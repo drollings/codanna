@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod behavior_state;
 pub mod c;
 pub mod clojure;

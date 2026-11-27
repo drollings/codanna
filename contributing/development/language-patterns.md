@@ -994,32 +994,39 @@ pub use {language}::{Language}Behavior, {Language}Parser, {Language}Language};
 
 ## Audit System (audit.rs)
 
-**Copy-paste template** - minimal customization needed.
+**Implement `AuditableParser`, do not copy the harness.** Shared logic lives in
+`src/parsing/audit.rs` (`AuditError`, `ParserAuditResult`, `AuditConfig`,
+`ReportStyle`, `AuditableParser`, `audit_code`, `audit_file`,
+`generate_report`, `discover_nodes`, `coverage_percentage`). Per-language files
+only declare grammar, construction, and key nodes, then delegate.
 
 ```rust
-//! {Language} parser audit module
-
 use super::{Language}Parser;
-use crate::io::format::format_utc_timestamp;
-use crate::parsing::NodeTracker;
-use crate::types::FileId;
+use crate::parsing::audit::{
+    AuditConfig, AuditError, AuditableParser, ParserAuditResult, ReportStyle,
+};
 use std::collections::{HashMap, HashSet};
-use thiserror::Error;
-use tree_sitter::{Node, Parser};
 
-#[derive(Error, Debug)]
-pub enum AuditError {
-    #[error("Failed to read file: {0}")]
-    FileRead(#[from] std::io::Error),
+impl AuditableParser for {Language}Parser {
+    fn ts_grammar() -> tree_sitter::Language {
+        tree_sitter_{language}::LANGUAGE_{LANGUAGE}.into()
+    }
 
-    #[error("Failed to set language: {0}")]
-    LanguageSetup(String),
+    fn new_audited_parser() -> Result<Self, String> {
+        {Language}Parser::new().map_err(|e| e.to_string())
+    }
 
-    #[error("Failed to parse code")]
-    ParseFailure,
-
-    #[error("Failed to create parser: {0}")]
-    ParserCreation(String),
+    fn audit_config() -> AuditConfig {
+        AuditConfig {
+            report_title: "# {Language} Parser Coverage Report",
+            note_body: "Key nodes are symbol-producing constructs (...).",
+            example_file_ext: "{language}",
+            compact_parser_path: "{language}/parser.rs",
+            success_footer: "✨ **Excellent coverage!** All key nodes are implemented.\n",
+            key_nodes: &["function_definition", "class_declaration"],
+            report_style: ReportStyle::Detailed,
+        }
+    }
 }
 
 pub struct {Language}ParserAudit {
@@ -1030,79 +1037,41 @@ pub struct {Language}ParserAudit {
 
 impl {Language}ParserAudit {
     pub fn audit_file(file_path: &str) -> Result<Self, AuditError> {
-        let code = std::fs::read_to_string(file_path)?;
-        Self::audit_code(&code)
+        let result = crate::parsing::audit::audit_file::<{Language}Parser>(file_path)?;
+        Ok(Self::from_shared(result))
     }
 
     pub fn audit_code(code: &str) -> Result<Self, AuditError> {
-        // Parse with tree-sitter to discover all nodes
-        let mut parser = Parser::new();
-        let language = tree_sitter_{language}::LANGUAGE_{LANGUAGE}.into();
-        parser.set_language(&language)
-            .map_err(|e| AuditError::LanguageSetup(e.to_string()))?;
-
-        let tree = parser.parse(code, None).ok_or(AuditError::ParseFailure)?;
-
-        let mut grammar_nodes = HashMap::new();
-        discover_nodes(tree.root_node(), &mut grammar_nodes);
-
-        // Parse with our parser to see what symbols get extracted
-        let mut lang_parser = {Language}Parser::new()
-            .map_err(|e| AuditError::ParserCreation(e.to_string()))?;
-        let file_id = FileId(1);
-        let mut symbol_counter = crate::types::SymbolCounter::new();
-        let symbols = lang_parser.parse(code, file_id, &mut symbol_counter);
-
-        let mut extracted_symbol_kinds = HashSet::new();
-        for symbol in &symbols {
-            extracted_symbol_kinds.insert(format!("{:?}", symbol.kind));
-        }
-
-        let implemented_nodes: HashSet<String> = lang_parser
-            .get_handled_nodes()
-            .iter()
-            .map(|handled_node| handled_node.name.clone())
-            .collect();
-
-        Ok(Self {
-            grammar_nodes,
-            implemented_nodes,
-            extracted_symbol_kinds,
-        })
+        let result = crate::parsing::audit::audit_code::<{Language}Parser>(code)?;
+        Ok(Self::from_shared(result))
     }
 
     pub fn generate_report(&self) -> String {
-        let mut report = String::new();
-
-        report.push_str("# {Language} Parser Coverage Report\n\n");
-        report.push_str(&format!("*Generated: {}*\n\n", format_utc_timestamp()));
-
-        // Summary
-        report.push_str("## Summary\n");
-        report.push_str(&format!("- Nodes in file: {}\n", self.grammar_nodes.len()));
-        report.push_str(&format!("- Nodes handled: {}\n", self.implemented_nodes.len()));
-
-        let coverage = if self.grammar_nodes.is_empty() {
-            0.0
-        } else {
-            (self.implemented_nodes.len() as f64 / self.grammar_nodes.len() as f64) * 100.0
+        let result = ParserAuditResult {
+            grammar_nodes: self.grammar_nodes.clone(),
+            implemented_nodes: self.implemented_nodes.clone(),
+            extracted_symbol_kinds: self.extracted_symbol_kinds.clone(),
         };
-        report.push_str(&format!("- Coverage: {:.1}%\n\n", coverage));
-
-        // ... more reporting ...
-
+        let mut report =
+            crate::parsing::audit::generate_report(&result, &{Language}Parser::audit_config());
+        {Language}Parser::extra_report_sections(&result, &mut report);
         report
     }
-}
 
-fn discover_nodes(node: Node, nodes: &mut HashMap<String, u16>) {
-    nodes.insert(node.kind().to_string(), node.kind_id());
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        discover_nodes(child, nodes);
+    fn from_shared(result: ParserAuditResult) -> Self {
+        Self {
+            grammar_nodes: result.grammar_nodes,
+            implemented_nodes: result.implemented_nodes,
+            extracted_symbol_kinds: result.extracted_symbol_kinds,
+        }
     }
 }
 ```
+
+Use `ReportStyle::Detailed` for `❌` / `Priority 1/2` reports and
+`ReportStyle::Compact` for `⭕` / `Implementation Gaps` / `Missing Samples`
+reports. Override `extra_report_sections` only for language-specific appendix
+sections; never duplicate `generate_report` or `discover_nodes`.
 
 ---
 
