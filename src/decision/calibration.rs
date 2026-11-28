@@ -203,6 +203,25 @@ impl CalibrationReport {
     pub fn stable_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
     }
+
+    /// Per-spec partition of the headline numbers. Golden excerpts are
+    /// relevance judgments, so the split carries the recall point alone
+    /// until more points earn calibration.
+    #[must_use]
+    pub fn spec_split(&self) -> serde_json::Value {
+        let point = super::points::DecisionPoint::RecallRelevance;
+        serde_json::json!({
+            format!("{}@v{}", point.id(), point.version()): {
+                "backend": self.backend,
+                "model": self.model,
+                "attempted": self.attempted,
+                "judged": self.judged,
+                "control_drops": self.control_drops,
+                "selected": self.selected,
+                "bars_met": self.bars_met,
+            }
+        })
+    }
 }
 
 /// All sweep pairs in fixed order.

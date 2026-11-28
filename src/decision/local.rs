@@ -88,6 +88,8 @@ pub struct LocalDecideBackend {
     model: String,
     max_excerpt_chars: usize,
     runner: Arc<dyn LocalRunner>,
+    point: String,
+    spec_version: u64,
 }
 
 impl LocalDecideBackend {
@@ -101,6 +103,8 @@ impl LocalDecideBackend {
             model: model.to_string(),
             max_excerpt_chars,
             runner: Arc::new(runner),
+            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            spec_version: super::points::DecisionPoint::RecallRelevance.version(),
         }
     }
 
@@ -116,6 +120,30 @@ impl LocalDecideBackend {
             model: model.to_string(),
             max_excerpt_chars,
             runner,
+            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            spec_version: super::points::DecisionPoint::RecallRelevance.version(),
+        }
+    }
+
+    /// Attribute subsequent judgments to another point.
+    #[must_use]
+    pub fn with_point(mut self, point: super::points::DecisionPoint) -> Self {
+        self.point = point.id().to_string();
+        self.spec_version = point.version();
+        self
+    }
+
+    /// Audit skeleton for this judge; byte counts filled at the call site.
+    fn audit(&self, request_bytes: usize, response_bytes: usize) -> AuditRecord {
+        AuditRecord {
+            call_id: LOCAL_CALL_ID.fetch_add(1, Ordering::Relaxed),
+            model: self.model.clone(),
+            host: "local".to_string(),
+            request_bytes,
+            response_bytes,
+            point: self.point.clone(),
+            spec_version: self.spec_version,
+            model_fingerprint: super::client::model_fingerprint(&self.model),
         }
     }
 
@@ -139,13 +167,7 @@ impl DecideBackend for LocalDecideBackend {
         if excerpts.is_empty() {
             return Ok(JudgeOutput {
                 verdicts: Vec::new(),
-                audit: AuditRecord {
-                    call_id: LOCAL_CALL_ID.fetch_add(1, Ordering::Relaxed),
-                    model: self.model.clone(),
-                    host: "local".to_string(),
-                    request_bytes: 0,
-                    response_bytes: 0,
-                },
+                audit: self.audit(0, 0),
             });
         }
         let rows = pack_rows(state, excerpts, self.max_excerpt_chars);
@@ -153,14 +175,9 @@ impl DecideBackend for LocalDecideBackend {
             .map(|b| b.len())
             .unwrap_or(0);
         let verdicts = self.runner.run_rows(&rows)?;
+        let response_bytes = verdicts.len() * 8;
         Ok(JudgeOutput {
-            audit: AuditRecord {
-                call_id: LOCAL_CALL_ID.fetch_add(1, Ordering::Relaxed),
-                model: self.model.clone(),
-                host: "local".to_string(),
-                request_bytes,
-                response_bytes: verdicts.len() * 8,
-            },
+            audit: self.audit(request_bytes, response_bytes),
             verdicts,
         })
     }

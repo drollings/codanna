@@ -1,168 +1,342 @@
-use codanna::query::{
-    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallHit, Rung, apply_rank_floor, recall_with, rrf_fuse,
-};
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Ladder composition: rule → cache → judge → fallback, shadow-costed.
 
-fn hit(id: &str, score: f32) -> RecallHit {
-    RecallHit {
-        id: id.to_string(),
-        score,
+use codanna::config::{DecisionConfig, Settings};
+use codanna::decision::{
+    AuditRecord, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, Ladder,
+    LadderBackend, LadderCtx, RowKind, Rung, ScoreVerdict, cache_key, decision_filter,
+    model_fingerprint, recall_ctx, recall_pair, rung_line,
+};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn verdict(label: &str, confidence: f32) -> ScoreVerdict {
+    ScoreVerdict {
+        label: label.to_string(),
+        confidence,
+        distribution: vec![(label.to_string(), confidence)],
+    }
+}
+
+fn audit() -> AuditRecord {
+    AuditRecord {
+        call_id: 1,
+        model: "stub".to_string(),
+        host: "stub".to_string(),
+        request_bytes: 0,
+        response_bytes: 0,
+        point: "recall.relevance".to_string(),
+        spec_version: 1,
+        model_fingerprint: model_fingerprint("stub"),
+    }
+}
+
+/// Scripted judge: fixed labels in order, counted sends, pluggable fault.
+struct Scripted {
+    labels: Vec<(String, f32)>,
+    hits: AtomicUsize,
+    fault: Mutex<fn(usize) -> Option<DecisionFault>>,
+}
+
+impl Scripted {
+    fn ok(labels: Vec<(&str, f32)>) -> Self {
+        Self::with_fault(labels, |_| None)
+    }
+    fn with_fault(labels: Vec<(&str, f32)>, fault: fn(usize) -> Option<DecisionFault>) -> Self {
+        Self {
+            labels: labels.into_iter().map(|(l, c)| (l.to_string(), c)).collect(),
+            hits: AtomicUsize::new(0),
+            fault: Mutex::new(fault),
+        }
+    }
+    fn sends(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl DecideBackend for Scripted {
+    fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
+        let hit = self.hits.fetch_add(1, Ordering::SeqCst);
+        if let Some(fault) = self.fault.lock().unwrap()(hit) {
+            return Err(fault);
+        }
+        assert_eq!(self.labels.len(), excerpts.len(), "script covers the batch");
+        Ok(JudgeOutput {
+            verdicts: self.labels.iter().map(|(l, c)| verdict(l, *c)).collect(),
+            audit: audit(),
+        })
+    }
+    fn backend_name(&self) -> &'static str {
+        "script"
+    }
+}
+
+fn ctx<'a>(model: &'a str, endpoint: &'a str) -> LadderCtx<'a> {
+    LadderCtx {
+        point: DecisionPoint::RecallRelevance,
+        model,
+        endpoint,
+        bypass: false,
     }
 }
 
 #[test]
-fn decision_ladder_precise_suppresses_later_rungs() {
-    let phrase_ran = Arc::new(AtomicBool::new(false));
-    let vector_ran = Arc::new(AtomicBool::new(false));
-    let (hits, audit) = recall_with(
-        vec![hit("a", 1.0)],
-        {
-            let flag = Arc::clone(&phrase_ran);
-            move || {
-                flag.store(true, Ordering::SeqCst);
-                vec![hit("b", 0.9)]
-            }
-        },
-        {
-            let flag = Arc::clone(&vector_ran);
-            move || {
-                flag.store(true, Ordering::SeqCst);
-                vec![hit("c", 0.8)]
-            }
-        },
-    );
-    assert_eq!(hits, vec![hit("a", 1.0)]);
-    assert!(!phrase_ran.load(Ordering::SeqCst));
-    assert!(!vector_ran.load(Ordering::SeqCst));
-    assert_eq!(audit.attempted, vec![Rung::Precise]);
-    assert_eq!(audit.fired, Some(Rung::Precise));
-    assert_eq!(audit.suppressed, vec![Rung::Phrase, Rung::Vector]);
-    assert!(!audit.abstained());
-}
-
-#[test]
-fn decision_ladder_phrase_fires_when_precise_empty() {
-    let (hits, audit) = recall_with(
-        vec![],
-        || vec![hit("b", 0.9)],
-        || panic!("vector must stay suppressed"),
-    );
-    assert_eq!(hits, vec![hit("b", 0.9)]);
-    assert_eq!(audit.attempted, vec![Rung::Precise, Rung::Phrase]);
-    assert_eq!(audit.fired, Some(Rung::Phrase));
-    assert_eq!(audit.suppressed, vec![Rung::Vector]);
-}
-
-#[test]
-fn decision_ladder_vector_fires_last_and_abstains_when_dry() {
-    let (hits, audit) = recall_with(vec![], Vec::new, || vec![hit("c", 0.4)]);
-    assert_eq!(hits, vec![hit("c", 0.4)]);
-    assert_eq!(audit.fired, Some(Rung::Vector));
-    assert!(audit.suppressed.is_empty());
-    let (empty, audit) =
-        recall_with(Vec::new(), Vec::new, Vec::new);
-    assert!(empty.is_empty());
-    assert!(audit.abstained());
+fn cache_serves_repeat_judgments_without_redial() {
+    let _g = lock();
+    let ladder = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![("relevant", 0.95)]);
+    let excerpts = vec!["fn f() {}".to_string()];
+    let first = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(first.rungs, vec![Rung::Judged]);
+    assert!(!first.degraded);
+    assert_eq!(ladder.cache_len(), 1);
+    let second = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(second.rungs, vec![Rung::Cache]);
+    assert_eq!(backend.sends(), 1, "repeat served from cache");
     assert_eq!(
-        audit.attempted,
-        vec![Rung::Precise, Rung::Phrase, Rung::Vector]
+        second.verdicts[0].as_ref().unwrap().label,
+        first.verdicts[0].as_ref().unwrap().label
     );
 }
 
 #[test]
-fn decision_ladder_rrf_deterministic_across_orders() {
-    let a = rrf_fuse(&[vec!["x".to_string(), "y".to_string()], vec!["y".to_string()]]);
-    let b = rrf_fuse(&[vec!["y".to_string()], vec!["x".to_string(), "y".to_string()]]);
-    assert_eq!(a, b, "identical multisets fuse bitwise identically");
-    // Hand-computed: x = 1/61, y = 1/62 + 1/61.
-    let expected_y = (1.0 / (RRF_K + 2.0) + 1.0 / (RRF_K + 1.0)) as f32;
-    let expected_x = (1.0 / (RRF_K + 1.0)) as f32;
-    assert_eq!(a[0].0, "y");
-    assert!((a[0].1 - expected_y).abs() < 1e-6);
-    assert_eq!(a[1].0, "x");
-    assert!((a[1].1 - expected_x).abs() < 1e-6);
+fn degraded_verdicts_never_store_or_serve() {
+    let _g = lock();
+    let ladder = Ladder::with_bounds(16, 8, 60_000).unwrap();
+    // First send faults, then the backend heals on the same script.
+    let backend = Scripted::with_fault(vec![("relevant", 0.9)], |hit| {
+        (hit == 0).then(|| DecisionFault::Unavailable("down".to_string()))
+    });
+    let excerpts = vec!["fn f() {}".to_string()];
+    let first = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(first.rungs, vec![Rung::Fallback]);
+    assert!(first.degraded);
+    assert_eq!(ladder.cache_len(), 0, "faults never store");
+    // Healed judge stores; the next call hits instead of redialing.
+    let second = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(second.rungs, vec![Rung::Judged]);
+    let third = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(third.rungs, vec![Rung::Cache]);
+    assert_eq!(backend.sends(), 2);
 }
 
 #[test]
-fn decision_ladder_rrf_ties_break_by_id() {
-    // Mirrored lists tie every id; order must fall back to id-asc.
-    let out = rrf_fuse(&[vec!["b".to_string(), "a".to_string()], vec![
+fn identity_axes_miss_by_construction() {
+    let _g = lock();
+    let ladder = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![("relevant", 0.9)]);
+    let excerpts = vec!["fn f() {}".to_string()];
+    let _ = ladder.judge_rows(&backend, &ctx("model-a", "e"), "s", &excerpts);
+    // Fingerprint change (new model string) misses.
+    let missed = ladder.judge_rows(&backend, &ctx("model-b", "e"), "s", &excerpts);
+    assert_eq!(missed.rungs, vec![Rung::Judged]);
+    assert_eq!(backend.sends(), 2);
+    // New excerpt misses.
+    let other = vec!["fn g() {}".to_string()];
+    let missed = ladder.judge_rows(&backend, &ctx("model-a", "e"), "s", &other);
+    assert_eq!(missed.rungs, vec![Rung::Judged]);
+    // Spec-version bump misses at the key scheme (registry frozen at v1,
+    // so the bump is pinned where versions can differ: the key).
+    let v1 = cache_key("recall.relevance", 1, "m", "e", "fp", "s", "x");
+    let v2 = cache_key("recall.relevance", 2, "m", "e", "fp", "s", "x");
+    assert_ne!(v1, v2);
+    assert_eq!(v1, cache_key("recall.relevance", 1, "m", "e", "fp", "s", "x"));
+}
+
+#[test]
+fn breaker_trips_on_consecutive_unavailable() {
+    let _g = lock();
+    let ladder = Ladder::with_bounds(16, 2, 60_000).unwrap();
+    let backend =
+        Scripted::with_fault(vec![("relevant", 0.9)], |_| {
+            Some(DecisionFault::Unavailable("down".to_string()))
+        });
+    let excerpts = vec!["fn f() {}".to_string()];
+    let c = ctx("m", "e");
+    let _ = ladder.judge_rows(&backend, &c, "s", &excerpts);
+    let _ = ladder.judge_rows(&backend, &c, "s", &excerpts);
+    assert!(ladder.breaker_open());
+    let third = ladder.judge_rows(&backend, &c, "s", &excerpts);
+    assert_eq!(third.rungs, vec![Rung::Fallback]);
+    assert_eq!(backend.sends(), 2, "open breaker sends nothing");
+}
+
+#[test]
+fn breaker_half_open_recovers_without_sleeping() {
+    let _g = lock();
+    // Zero cooldown expires the open window at once: the next call takes
+    // the single half-open trial instead of sleeping out a window.
+    let ladder = Ladder::with_bounds(16, 1, 0).unwrap();
+    let backend = Scripted::with_fault(vec![("relevant", 0.9)], |hit| {
+        (hit == 0).then(|| DecisionFault::Unavailable("blip".to_string()))
+    });
+    // First send trips on one fault, then the backend heals on its own.
+    let excerpts = vec!["fn f() {}".to_string()];
+    let c = ctx("m", "e");
+    let first = ladder.judge_rows(&backend, &c, "s", &excerpts);
+    assert_eq!(first.rungs, vec![Rung::Fallback]);
+    // The trial redials, the healed judge answers, the breaker closes.
+    let second = ladder.judge_rows(&backend, &c, "s", &excerpts);
+    assert_eq!(second.rungs, vec![Rung::Judged]);
+    assert!(!ladder.breaker_open());
+    assert_eq!(backend.sends(), 2);
+}
+
+#[test]
+fn flaky_transient_never_trips() {
+    let _g = lock();
+    let ladder = Ladder::with_bounds(16, 2, 60_000).unwrap();
+    // Fails every other send: consecutive count never reaches the trip.
+    let backend = Scripted::with_fault(vec![("relevant", 0.9)], |hit| {
+        (hit % 2 == 0).then(|| DecisionFault::Unavailable("flaky".to_string()))
+    });
+    let c = ctx("m", "e");
+    // Distinct excerpts per call so the cache never masks a send.
+    for i in 0..4 {
+        let excerpts = vec![format!("fn f{i}() {{}}")];
+        let outcome = ladder.judge_rows(&backend, &c, "s", &excerpts);
+        assert_eq!(
+            outcome.rungs,
+            vec![if i % 2 == 0 { Rung::Fallback } else { Rung::Judged }]
+        );
+    }
+    assert!(!ladder.breaker_open(), "flaky never trips");
+    assert_eq!(backend.sends(), 4);
+}
+
+#[test]
+fn permanent_faults_never_trip() {
+    let _g = lock();
+    for rejected in [true, false] {
+        let ladder = Ladder::with_bounds(16, 1, 60_000).unwrap();
+        // Threshold 1 would trip on any counted fault; permanent faults
+        // prove the endpoint alive and reset instead.
+        let backend = if rejected {
+            Scripted::with_fault(vec![("relevant", 0.9)], |_| {
+                Some(DecisionFault::Rejected("bad request".to_string()))
+            })
+        } else {
+            Scripted::with_fault(vec![("relevant", 0.9)], |_| {
+                Some(DecisionFault::Decode("unusable body".to_string()))
+            })
+        };
+        let c = ctx("m", "e");
+        for i in 0..2 {
+            let outcome = ladder.judge_rows(&backend, &c, "s", &[format!("fn f{i}() {{}}")]);
+            assert_eq!(outcome.rungs, vec![Rung::Fallback]);
+        }
+        assert!(!ladder.breaker_open());
+        assert_eq!(backend.sends(), 2);
+    }
+}
+
+#[test]
+fn bulk_preserves_input_order_with_unjudged_tail() {
+    let _g = lock();
+    let ladder = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![
+        ("relevant", 0.95),
+        ("irrelevant", 0.9),
+        ("relevant", 0.8),
+    ]);
+    let excerpts = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let outcome = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    let labels: Vec<&str> = outcome.verdicts.iter().map(|v| v.as_ref().unwrap().label.as_str()).collect();
+    assert_eq!(labels, vec!["relevant", "irrelevant", "relevant"]);
+    assert_eq!(outcome.rungs, vec![Rung::Judged; 3]);
+    // Through the filter: capped head judged, overflow passes unjudged.
+    let config = DecisionConfig {
+        enabled: true,
+        mode: "enforce".to_string(),
+        max_candidates: 2,
+        ..Default::default()
+    };
+    let ladder = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![("relevant", 0.95), ("relevant", 0.95)]);
+    let head = vec!["a".to_string(), "b".to_string()];
+    let composed = LadderBackend::new(&ladder, &backend, ctx("m", "e"));
+    let capped = decision_filter(&composed, &config, "s", &head);
+    assert_eq!(capped.judged, 2);
+    assert_eq!(composed.last_rungs(), vec![Rung::Judged, Rung::Judged]);
+    // Overflow rows pass through untouched in input-relative order.
+    let wide = vec![
         "a".to_string(),
         "b".to_string(),
-    ]]);
-    assert_eq!(out.len(), 2);
-    assert!((out[0].1 - out[1].1).abs() < 1e-9);
-    assert_eq!(out[0].0, "a");
-    assert_eq!(out[1].0, "b");
+        "c".to_string(),
+        "d".to_string(),
+    ];
+    let backend = Scripted::ok(vec![("relevant", 0.95), ("relevant", 0.95)]);
+    let ladder = Ladder::new().unwrap();
+    let composed = LadderBackend::new(&ladder, &backend, ctx("m", "e"));
+    let filtered = decision_filter(&composed, &config, "s", &wide);
+    assert_eq!(filtered.actions.len(), 4);
+    assert!(filtered.actions[..2].iter().all(|a| a.action == RowKind::Keep));
+    assert!(filtered.actions[2..].iter().all(|a| a.action == RowKind::Unjudged));
+    assert_eq!(composed.last_rungs().len(), 2, "rungs cover the head only");
 }
 
 #[test]
-fn decision_ladder_rank_floor_drops_backed_deep_votes() {
-    let lexical: HashSet<String> = ["s1".to_string()].into_iter().collect();
-    let mut vector: Vec<String> = (2..=60).map(|i| format!("s{i}")).collect();
-    vector.push("s1".to_string());
-    let dropped = apply_rank_floor(&vector, &lexical, DEFAULT_VECTOR_RANK_FLOOR);
-    assert_eq!(dropped, vec!["s1".to_string()]);
-    let kept = apply_rank_floor(&vector, &HashSet::new(), DEFAULT_VECTOR_RANK_FLOOR);
-    assert!(kept.is_empty(), "unbacked deep votes stay decisive");
-    let shallow: Vec<String> = vec!["s1".to_string(), "s2".to_string()];
-    assert!(apply_rank_floor(&shallow, &lexical, DEFAULT_VECTOR_RANK_FLOOR).is_empty());
+fn rung_audit_names_every_row() {
+    let _g = lock();
+    let ladder = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![("relevant", 0.9)]);
+    // Bypass names rule rows without judging.
+    let bypass = LadderCtx {
+        point: DecisionPoint::RecallRelevance,
+        model: "m",
+        endpoint: "e",
+        bypass: true,
+    };
+    let ruled = ladder.judge_rows(&backend, &bypass, "s", &["x".to_string()]);
+    assert_eq!(ruled.rungs, vec![Rung::Rule]);
+    assert!(ruled.verdicts.iter().all(|v| v.is_none()));
+    assert!(!ruled.degraded);
+    // Empty input judges nothing and degrades nothing.
+    let empty = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &[]);
+    assert!(empty.rungs.is_empty() && !empty.degraded);
+    // The tally line carries the partition key and the rung counts.
+    let line = rung_line("recall.relevance", 1, "fp", 0, 2, 1, 1, true);
+    for part in [
+        "point=recall.relevance",
+        "spec_version=1",
+        "fingerprint=fp",
+        "rule=0",
+        "cache=2",
+        "judged=1",
+        "fallback=1",
+        "degraded=true",
+    ] {
+        assert!(line.contains(part), "rung line names {part}: {line}");
+    }
 }
 
 #[test]
-fn decision_ladder_search_and_requires_every_term() {
-    use codanna::storage::DocumentIndex;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let settings = codanna::config::Settings::default();
-    let index = DocumentIndex::new(dir.path(), &settings).expect("index builds");
-    index.start_batch().expect("batch starts");
-    let sym = codanna::Symbol::new(
-        codanna::SymbolId::new(1).expect("id"),
-        "parse_json",
-        codanna::SymbolKind::Function,
-        codanna::FileId::new(1).expect("file"),
-        codanna::Range::new(42, 5, 50, 0),
-    )
-    .with_doc("Parse JSON string into a Value")
-    .with_visibility(codanna::Visibility::Public)
-    .with_scope(codanna::ScopeContext::Module);
-    index.add_document(&sym, "src/parser.rs").expect("doc added");
-    index.commit_batch().expect("batch commits");
-
-    let both = vec!["parse".to_string(), "json".to_string()];
-    let hits = index.search_and(&both, 10, None, None, None).expect("and runs");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].name, "parse_json");
-    let missing = vec!["parse".to_string(), "zzzqqq".to_string()];
-    assert!(index.search_and(&missing, 10, None, None, None).expect("and runs").is_empty());
-    let empty: Vec<String> = Vec::new();
-    assert!(index.search_and(&empty, 10, None, None, None).expect("and runs").is_empty());
-}
-
-#[test]
-fn decision_ladder_shadow_serves_bytes_identical() {
-    use codanna::config::Settings;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let make = |recall: codanna::config::RecallConfig| {
-        let settings = Settings {
-            index_path: dir.path().join("index"),
-            workspace_root: None,
-            recall,
+fn shadow_served_bytes_identical_through_the_ladder() {
+    let _g = lock();
+    let settings = Settings::default();
+    let (model, endpoint) = recall_pair(&settings);
+    for mode in ["shadow", "enforce"] {
+        let config = DecisionConfig {
+            enabled: true,
+            mode: mode.to_string(),
             ..Default::default()
         };
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds")
-    };
-    let on = make(Default::default());
-    let off = make(codanna::config::RecallConfig {
-        enabled: false,
-        ..Default::default()
-    });
-    for query in ["authenticate", "symbol_id:42", "how does login work"] {
-        let a = on.search(query, 5, None, None, None);
-        let b = off.search(query, 5, None, None, None);
-        assert_eq!(format!("{a:?}"), format!("{b:?}"), "shadow changes nothing: {query}");
+        let ladder = Ladder::new().unwrap();
+        let excerpts = vec!["fn f() {}".to_string(), "fn g() {}".to_string()];
+        let mk = || Scripted::ok(vec![("relevant", 0.95), ("irrelevant", 0.9)]);
+        let direct = decision_filter(&mk(), &config, "s", &excerpts);
+        let backend = mk();
+        let composed = LadderBackend::new(&ladder, &backend, recall_ctx(&model, &endpoint, false));
+        let via_ladder = decision_filter(&composed, &config, "s", &excerpts);
+        assert_eq!(direct.actions, via_ladder.actions, "mode={mode}");
+        assert_eq!(composed.last_rungs(), vec![Rung::Judged, Rung::Judged]);
+        // The composed audit carries the triple, never prompt bytes.
+        let out = composed.judge("s", &excerpts).unwrap();
+        assert_eq!(out.audit.point, "recall.relevance");
+        assert_eq!(out.audit.spec_version, 1);
     }
 }

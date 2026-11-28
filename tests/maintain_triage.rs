@@ -1,7 +1,7 @@
 //! Static triage table plus the model rung through a stub backend.
 
 use codanna::config::DecisionConfig;
-use codanna::decision::{AuditRecord, DecideBackend, DecisionFault, JudgeOutput};
+use codanna::decision::{AuditRecord, AuthOutcome, DecideBackend, DecisionFault, JudgeOutput};
 use codanna::maintain::triage_residual;
 use codanna::maintain::{TriageVerdict, fix_class_for_code, is_denied_code, static_classify};
 
@@ -51,6 +51,9 @@ impl DecideBackend for StubBackend {
                 host: "test".to_string(),
                 request_bytes: 0,
                 response_bytes: 0,
+                point: "recall.relevance".to_string(),
+                spec_version: 1,
+                model_fingerprint: codanna::decision::model_fingerprint("stub"),
             },
         })
     }
@@ -58,6 +61,10 @@ impl DecideBackend for StubBackend {
     fn backend_name(&self) -> &'static str {
         "stub"
     }
+}
+
+fn authorized() -> AuthOutcome {
+    AuthOutcome::Authorized { act: 0.75, review: 0.45 }
 }
 
 #[test]
@@ -75,6 +82,8 @@ fn maintain_triage_residual_keeps_on_confident_verdict() {
         &config,
         "warning: unused variable",
         &["removal".to_string()],
+        None,
+        &authorized(),
     );
     assert!(
         matches!(verdict, TriageVerdict::Mechanical { .. }),
@@ -97,6 +106,8 @@ fn maintain_triage_residual_holds_on_weak_verdict() {
         &config,
         "warning: unused variable",
         &["removal".to_string()],
+        None,
+        &authorized(),
     );
     assert!(
         matches!(verdict, TriageVerdict::NeedsHuman),
@@ -108,6 +119,7 @@ fn maintain_triage_residual_holds_on_weak_verdict() {
 fn maintain_triage_residual_needs_human_without_classes() {
     let backend = StubBackend { confidence: 0.95 };
     let config = DecisionConfig::default();
-    let verdict = triage_residual(&backend, &config, "E0308", &[]);
+    let shadow = AuthOutcome::Shadow { reason: "test hold".to_string() };
+    let verdict = triage_residual(&backend, &config, "E0308", &[], None, &shadow);
     assert!(matches!(verdict, TriageVerdict::NeedsHuman));
 }

@@ -27,9 +27,12 @@ use std::path::PathBuf;
 
 mod defaults;
 mod init;
+pub(crate) mod models;
 mod paths;
 
 use defaults::*;
+
+pub use models::{ModelEndpoint, ModelsConfig, PointThresholds};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Settings {
@@ -88,6 +91,10 @@ pub struct Settings {
     /// Decision relevance gate (default off, local-first preserved)
     #[serde(default)]
     pub decision: DecisionConfig,
+
+    /// One endpoint record per model role (additive; legacy keys alias in)
+    #[serde(default)]
+    pub models: ModelsConfig,
 
     /// Recall ladder and grounding gate (participate by default, shadow until earned)
     #[serde(default)]
@@ -442,6 +449,7 @@ impl Default for Settings {
             guidance: GuidanceConfig::default(),
             documents: crate::documents::DocumentsConfig::default(),
             decision: DecisionConfig::default(),
+            models: ModelsConfig::default(),
             recall: RecallConfig::default(),
             maintain: MaintainConfig::default(),
         }
@@ -720,7 +728,7 @@ impl DecisionConfig {
         }
         // Any set remote base validates, whatever the backend selects.
         if !self.base_url.trim().is_empty() {
-            if let Err(reason) = check_decision_base_url(&self.base_url) {
+            if let Err(reason) = models::check_endpoint_base_url(&self.base_url) {
                 return Err(format!("decision: base_url {reason}"));
             }
         }
@@ -754,70 +762,6 @@ impl DecisionConfig {
     pub fn is_shadow(&self) -> bool {
         self.enabled && self.mode == "shadow" && self.validate().is_ok()
     }
-}
-
-/// Loopback-or-https rule shared by validation.
-fn check_decision_base_url(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
-        format!("{trimmed:?} must be http(s)://host with loopback-or-https rule")
-    })?;
-    if scheme != "http" && scheme != "https" {
-        return Err(format!(
-            "{trimmed:?} must use http or https with loopback-or-https rule"
-        ));
-    }
-    // Host is up to first / ? # ; strip userinfo, port, brackets.
-    let mut host_part = rest.split(['/','?','#']).next().unwrap_or("").trim();
-    if let Some(at) = host_part.rfind('@') {
-        host_part = &host_part[at + 1..];
-    }
-    // Strip port (careful with IPv6 brackets).
-    let host = if let Some(stripped) = host_part.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("").trim()
-    } else if host_part.matches(':').count() == 1 {
-        host_part.split(':').next().unwrap_or("").trim()
-    } else {
-        host_part
-    };
-    if host.is_empty() {
-        return Err(format!("{trimmed:?} has empty host"));
-    }
-    let lower = host.to_ascii_lowercase();
-    let loopback = lower == "localhost"
-        || lower == "::1"
-        || host_part.starts_with("[::1]")
-        || is_loopback_ipv4(&lower);
-    if scheme == "http" && !loopback {
-        return Err(format!(
-            "{trimmed:?} uses http with non-loopback host; use loopback or https"
-        ));
-    }
-    if scheme == "https" && is_private_ipv4(&lower) && !loopback {
-        return Err(format!(
-            "{trimmed:?} targets a private network over https; use loopback or public https"
-        ));
-    }
-    Ok(())
-}
-
-/// 127.0.0.0/8 covers loopback.
-fn is_loopback_ipv4(host: &str) -> bool {
-    let octets: Vec<&str> = host.split('.').collect();
-    if octets.len() != 4 || octets[0] != "127" {
-        return false;
-    }
-    octets.iter().all(|o| o.parse::<u8>().is_ok())
-}
-
-/// Private RFC1918 ranges (10/8, 172.16/12, 192.168/16).
-fn is_private_ipv4(host: &str) -> bool {
-    let parts: Vec<Option<u8>> = host.split('.').map(|o| o.parse::<u8>().ok()).collect();
-    if parts.len() != 4 || parts.iter().any(|p| p.is_none()) {
-        return false;
-    }
-    let b: Vec<u8> = parts.into_iter().map(|p| p.unwrap()).collect();
-    b[0] == 10 || (b[0] == 172 && (16..=31).contains(&b[1])) || (b[0] == 192 && b[1] == 168)
 }
 
 impl Default for ServerConfig {
@@ -904,7 +848,8 @@ impl Settings {
     /// Fail-closed gate for the decision and recall tables.
     pub fn validate(&self) -> Result<(), String> {
         self.decision.validate()?;
-        self.recall.validate()
+        self.recall.validate()?;
+        self.models.validate()
     }
 
     /// Find the workspace root by looking for .codanna directory

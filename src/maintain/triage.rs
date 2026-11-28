@@ -5,7 +5,7 @@
 //! triage never burns attempts and never authorizes a write by itself.
 
 use crate::config::DecisionConfig;
-use crate::decision::{DecideBackend, RowKind};
+use crate::decision::{AuthOutcome, DecideBackend, RowKind, effective_config};
 
 /// Triage outcome for one file's residual diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,28 +79,52 @@ pub fn static_classify(diagnostic: &str) -> Option<TriageVerdict> {
 
 /// Judge one residual set through the shared relevance filter: the state
 /// carries the diagnostic, each excerpt describes one candidate class,
-/// and a kept row authorizes that class for this file only.
+/// and a kept row authorizes that class for this file only. The optional
+/// twin judges the same inputs for agreement diffs; its verdicts never
+/// serve. Without earned authority the rung holds without dialing.
 pub fn triage_residual(
     backend: &dyn DecideBackend,
     decision: &DecisionConfig,
     diagnostic: &str,
     classes: &[String],
+    twin: Option<&dyn DecideBackend>,
+    auth: &AuthOutcome,
 ) -> TriageVerdict {
     use crate::decision::truncate_excerpt;
     if classes.is_empty() {
         return TriageVerdict::NeedsHuman;
     }
-    let state = truncate_excerpt(&format!("codes: {diagnostic}"), decision.max_excerpt_chars);
+    // Uncalibrated points hold without dialing: no judgment, no twin.
+    let effective = effective_config(decision, auth);
+    if effective.mode != "enforce" {
+        return TriageVerdict::NeedsHuman;
+    }
+    let state = truncate_excerpt(&format!("codes: {diagnostic}"), effective.max_excerpt_chars);
     let excerpts: Vec<String> = classes
         .iter()
         .map(|class| {
             truncate_excerpt(
                 &format!("mechanical fix class {class}: auto-applicable via recipe"),
-                decision.max_excerpt_chars,
+                effective.max_excerpt_chars,
             )
         })
         .collect();
-    let filter = crate::decision::decision_filter(backend, decision, &state, &excerpts);
+    // Shadow twin over the same inputs: legacy verdicts serve, agreement
+    // diffs log. Nothing here moves the triage outcome.
+    if let Some(candidate) = twin {
+        let controls = vec![false; excerpts.len()];
+        let outcome =
+            crate::decision::twin_agreement(backend, candidate, &state, &excerpts, &controls);
+        tracing::debug!(
+            target: "decision",
+            "triage twin agreed={}/{} moves={:?} degraded={}",
+            outcome.agreed,
+            outcome.rows,
+            outcome.moves,
+            outcome.degraded,
+        );
+    }
+    let filter = crate::decision::decision_filter(backend, &effective, &state, &excerpts);
     for action in &filter.actions {
         if action.action == RowKind::Keep {
             if let Some(class) = classes.get(action.index) {

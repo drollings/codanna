@@ -3,7 +3,7 @@
 //! Shadow measures and serves bytes unchanged; enforce demotes before
 //! dropping and degrades open with a labelled gap.
 
-use super::client::{DecideBackend, DecisionFault};
+use super::client::{AuditRecord, DecideBackend, DecisionFault};
 use crate::config::DecisionConfig;
 
 /// Per-row gate outcome; order is always input-relative within a partition.
@@ -53,6 +53,12 @@ pub struct FilterDecision {
     pub transport: String,
     /// Labelled gap note when degraded; served bytes stay deterministic.
     pub gap_note: Option<String>,
+    /// Decision point judged; empty when degraded before any verdict.
+    pub point: String,
+    /// Spec version judged under; zero when degraded before any verdict.
+    pub spec_version: u64,
+    /// Fingerprint of the judging model; empty when degraded.
+    pub model_fingerprint: String,
 }
 
 /// Exact id lookups never enter the gate; they resolve structurally.
@@ -114,6 +120,28 @@ pub fn classify_verdict(
     }
 }
 
+/// One tally line for the `decision` debug stage; the per-version
+/// partition key (point, spec version, fingerprint) rides every judged
+/// call so shadow tallies separate without a second channel.
+#[must_use]
+pub fn tally_line(
+    backend_name: &str,
+    audit: &AuditRecord,
+    attempted: usize,
+    judged: usize,
+    kept: usize,
+    demoted: usize,
+    dropped: usize,
+    unjudged: usize,
+    p50_confidence: Option<f32>,
+    transport: &str,
+) -> String {
+    format!(
+        "backend={backend_name} point={} spec_version={} fingerprint={} attempted={attempted} judged={judged} kept={kept} demoted={demoted} dropped={dropped} unjudged={unjudged} p50={p50_confidence:?} transport={transport}",
+        audit.point, audit.spec_version, audit.model_fingerprint,
+    )
+}
+
 pub fn decision_filter(
     backend: &dyn DecideBackend,
     config: &DecisionConfig,
@@ -126,8 +154,8 @@ pub fn decision_filter(
     let (head, tail) = excerpts.split_at(judged_count);
     let shadow = config.mode != "enforce";
 
-    let verdicts = match backend.judge(state, head) {
-        Ok(out) => Some(out.verdicts),
+    let judged_out = match backend.judge(state, head) {
+        Ok(out) => out,
         Err(fault) => {
             let (kind, detail) = fault_kind(&fault);
             let transport = format!("{}:degraded:{kind}", backend.backend_name());
@@ -155,10 +183,14 @@ pub fn decision_filter(
                 gap_note: Some(format!(
                     "relevance gate degraded ({kind}); serving deterministic order"
                 )),
+                point: String::new(),
+                spec_version: 0,
+                model_fingerprint: String::new(),
             };
         }
     };
-    let verdicts = verdicts.unwrap_or_default();
+    let verdicts = judged_out.verdicts;
+    let audit = judged_out.audit;
 
     let mut kinds: Vec<RowKind> = Vec::with_capacity(attempted);
     let mut confs: Vec<f32> = Vec::with_capacity(judged_count);
@@ -195,9 +227,19 @@ pub fn decision_filter(
     let transport = backend.backend_name().to_string();
     tracing::debug!(
         target: "decision",
-        "backend={} attempted={attempted} judged={} kept={kept} demoted={demoted} dropped={dropped} unjudged={unjudged} p50={p50_confidence:?} transport={transport}",
-        backend.backend_name(),
-        verdicts.len(),
+        "{}",
+        tally_line(
+            backend.backend_name(),
+            &audit,
+            attempted,
+            verdicts.len(),
+            kept,
+            demoted,
+            dropped,
+            unjudged,
+            p50_confidence,
+            &transport,
+        ),
     );
 
     if shadow {
@@ -219,6 +261,9 @@ pub fn decision_filter(
             p50_confidence,
             transport,
             gap_note: None,
+            point: audit.point,
+            spec_version: audit.spec_version,
+            model_fingerprint: audit.model_fingerprint,
         };
     }
     // Enforce: kept, demoted tail, unjudged tail; drops vanish.
@@ -261,6 +306,9 @@ pub fn decision_filter(
         p50_confidence,
         transport,
         gap_note: None,
+        point: audit.point,
+        spec_version: audit.spec_version,
+        model_fingerprint: audit.model_fingerprint,
     }
 }
 

@@ -13,8 +13,15 @@ use crate::types::{FileId, SymbolCounter};
 use console::style;
 
 /// Run the decision relevance calibration report over frozen goldens.
-pub fn run_decision_report(config: &crate::config::Settings, backend_override: Option<&str>) {
-    use crate::decision::{DecideClient, LocalDecideBackend, load_goldens, run_report};
+pub fn run_decision_report(
+    config: &crate::config::Settings,
+    backend_override: Option<&str>,
+    by_spec: bool,
+    promote: bool,
+) {
+    use crate::decision::{
+        backend_for_selection, decision_selection, load_goldens, probe_canary, run_report,
+    };
 
     let decision = &config.decision;
     if let Err(e) = decision.validate() {
@@ -31,7 +38,7 @@ pub fn run_decision_report(config: &crate::config::Settings, backend_override: O
     let selected = match label {
         "local" => Some("local"),
         "remote" => Some("remote"),
-        _ => decision.selected_backend(),
+        _ => decision_selection(config),
     };
     let Some(kind) = selected else {
         eprintln!("decision gate enabled but no backend configured");
@@ -44,34 +51,48 @@ pub fn run_decision_report(config: &crate::config::Settings, backend_override: O
             std::process::exit(2);
         }
     };
-    let report = match kind {
-        "local" => {
-            let backend =
-                LocalDecideBackend::new(&decision.local_model, &decision.model, decision.max_excerpt_chars);
-            run_report(&goldens, &backend, "local", &decision.model)
-        }
-        _ => {
-            let client = match DecideClient::new(
-                &decision.base_url,
-                &decision.model,
-                decision.timeout_ms,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("decision client build failed: {e}");
-                    std::process::exit(2);
-                }
-            };
-            run_report(&goldens, &client, "remote", &decision.model)
+    let backend = match backend_for_selection(kind, config) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("decision client build failed: {e}");
+            std::process::exit(2);
         }
     };
-    println!("{}", report.stable_json());
+    let report = run_report(&goldens, backend.as_backend(), backend.kind(), &decision.model);
+    // Canary probes the native endpoint; the local leg has no HTTP
+    // surface, so a local report records unavailability, never green.
+    let canary = match backend.kind() {
+        "remote" => {
+            let resolved = config.models.resolved(&config.decision, &config.semantic_search);
+            probe_canary(
+                &resolved.decision.base_url,
+                &resolved.decision.model,
+                resolved.decision.timeout_ms,
+            )
+        }
+        _ => crate::decision::CanaryOutcome {
+            green: false,
+            drifts: vec!["canary unavailable for local leg".to_string()],
+        },
+    };
+    if by_spec {
+        let split = report.spec_split();
+        let value = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+        let canary_value = serde_json::to_value(&canary).unwrap_or(serde_json::Value::Null);
+        println!(
+            "{}",
+            serde_json::json!({"report": value, "by_spec": split, "canary": canary_value})
+        );
+    } else {
+        println!("{}", report.stable_json());
+    }
     eprintln!(
-        "decision-report backend={} judged={}/{} bars_met={} latency_ms={}<{}>",
+        "decision-report backend={} judged={}/{} bars_met={} canary_green={} latency_ms={}<{}>",
         report.backend,
         report.judged,
         report.attempted,
         report.bars_met,
+        canary.green,
         report.latency_ms,
         if report.postmortem.is_empty() {
             "selected"
@@ -79,8 +100,84 @@ pub fn run_decision_report(config: &crate::config::Settings, backend_override: O
             &report.postmortem
         }
     );
+    if promote {
+        match try_promote(config, &report, &canary, goldens.version) {
+            Ok(path) => eprintln!("decision-report promoted: {}", path.display()),
+            Err(e) => {
+                eprintln!("decision-report not promoted: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
 }
 
+/// Write the earned entry beside the index; unmet bars or a red canary
+/// fail closed with a reason and write nothing.
+fn try_promote(
+    config: &crate::config::Settings,
+    report: &crate::decision::CalibrationReport,
+    canary: &crate::decision::CanaryOutcome,
+    goldens_version: u32,
+) -> Result<std::path::PathBuf, String> {
+    use crate::decision::{fingerprint_for, promote_entry, registry_path};
+    use fluent_llm::decision::CalibrationRegistry;
+    let entry = promote_entry(
+        report,
+        &fingerprint_for(&report.model),
+        canary,
+        goldens_version,
+    )?;
+    let path = registry_path(config);
+    let mut registry = if path.exists() {
+        CalibrationRegistry::load(&path)?
+    } else {
+        CalibrationRegistry::empty()
+    };
+    registry.upsert(entry);
+    registry
+        .save(&path)
+        .map_err(|e| format!("registry save failed: {e}"))?;
+    Ok(path)
+}
+
+/// Probe the chat transport: handshake against the configured endpoint.
+/// Redaction and caps apply exactly as a real send; the audit carries
+/// metadata only. Fails loud when chat is unconfigured or unreachable.
+pub fn run_chat_probe(config: &crate::config::Settings) {
+    use crate::decision::ChatClient;
+    use fluent_llm::ChatMessage;
+
+    let Some(client) = ChatClient::for_settings(config) else {
+        eprintln!("chat transport is not configured; enable [models.chat] to probe");
+        std::process::exit(2);
+    };
+    let probe = vec![ChatMessage {
+        role: "user".to_string(),
+        content: "ping".to_string(),
+    }];
+    match client.send(&probe) {
+        Ok((reply, audit)) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "model": audit.model,
+                    "host": audit.host,
+                    "redacted": audit.redacted,
+                    "reply_chars": reply.chars().count(),
+                })
+            );
+            eprintln!(
+                "chat-probe ok model={} host={} sent_chars={}",
+                audit.model, audit.host, audit.sent_chars
+            );
+        }
+        Err(e) => {
+            eprintln!("chat-probe failed: {e}");
+            std::process::exit(2);
+        }
+    }
+}
 /// Run the recall calibration report over frozen NL goldens.
 pub fn run_recall_report() {
     use crate::query::{load_goldens, run_recall_sweep};

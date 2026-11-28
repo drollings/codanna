@@ -3,12 +3,18 @@
 //! This module provides a simple API for semantic search on documentation,
 //! designed to integrate with the existing indexing system.
 
+mod compat;
 mod metadata;
 mod onnx;
 mod pool;
 pub(crate) mod remote;
 mod simple;
 mod storage;
+
+pub use compat::{
+    EmbeddingSource, build_from_source, check_compatible, load_stamp, resolve_embedding_source,
+    validate_remote_base,
+};
 
 pub use metadata::{EmbeddingBackendKind, SemanticMetadata};
 pub(crate) use onnx::{clamp_embedding_threads, new_text_embedding};

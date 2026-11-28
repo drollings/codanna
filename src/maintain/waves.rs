@@ -24,6 +24,8 @@ pub type ImportResolver<'a> = Box<dyn Fn(&str) -> Vec<String> + Send + Sync + 'a
 pub struct DecideCtx {
     /// Judge backend.
     pub backend: Arc<dyn DecideBackend>,
+    /// Shadow twin for agreement diffs; never serves.
+    pub twin: Option<Arc<dyn DecideBackend>>,
     /// Gate config (thresholds, caps, enforce posture).
     pub config: Arc<DecisionConfig>,
 }
@@ -840,7 +842,32 @@ fn triage_hold(
         classes.dedup();
         classes
     };
-    match crate::maintain::triage_residual(&*decide.backend, &decide.config, &joined, &shaped) {
+    // Per-point authority: unregistered triples hold with the same reason
+    // as an unconfigured gate, so served bytes stay legacy. Earned triples
+    // judge under their authorized thresholds.
+    let fingerprint = {
+        let resolved = ctx
+            .settings
+            .models
+            .resolved(&decide.config, &ctx.settings.semantic_search);
+        crate::decision::model_fingerprint(&resolved.decision.model)
+    };
+    let auth = crate::decision::authorize_point(
+        crate::decision::load_registry(&ctx.settings).as_ref(),
+        crate::decision::DecisionPoint::TriageClass,
+        &fingerprint,
+    );
+    if matches!(auth, crate::decision::AuthOutcome::Shadow { .. }) {
+        escalate(
+            report,
+            path,
+            codes,
+            &[],
+            "held for review (uncalibrated decision point)".to_string(),
+        );
+        return TriageOutcome::Escalated;
+    }
+    match crate::maintain::triage_residual(&*decide.backend, &decide.config, &joined, &shaped, decide.twin.as_deref(), &auth) {
         TriageVerdict::Mechanical { fix_class } => {
             run_recipe_or_escalate(report, path, live, &fix_class, codes, diags, reports, ctx)
         }

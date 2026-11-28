@@ -1,0 +1,38 @@
+{
+  "cases": [
+    {
+      "point": "recall.relevance",
+      "question": "pub fn render(&self) { self.view.draw() }",
+      "rendered": "fn render widget\n\nRate the relevance of the excerpt to the state on this scale: 0 = irrelevant, 50 = partial, 100 = relevant. Answer with a single score.\nOptions: irrelevant,partial,relevant\n\npub fn render(&self) { self.view.draw() }",
+      "sha256": "a12c04c70f4991f7b75d6214664093142e752cbf1ccdf8af3aa66d9baabaf67b",
+      "spec_version": 1,
+      "state": "fn render widget"
+    },
+    {
+      "point": "triage.class",
+      "question": "residual: assign to immutable `config` in build script",
+      "rendered": "codes: E0384 assign to immutable variable\n\nClassify the residual diagnostic into exactly one mechanical fix class. Answer with the class name.\nOptions: style,removal,import,mut,external,needs-human,rustfmt,clippy-fix\n\nresidual: assign to immutable `config` in build script",
+      "sha256": "30b37a9132c209e9389f9a77579b445e152daad976bd4595f647c4ec3615e480",
+      "spec_version": 1,
+      "state": "codes: E0384 assign to immutable variable"
+    },
+    {
+      "point": "steer.disambiguate",
+      "question": "1. Widget at src/a.rs:10 (struct)\n2. Widget at src/b.rs:4 (function)",
+      "rendered": "Widget\n\nThe name below matches several symbols. Answer with the position of the intended referent.\nOptions: second,third,fourth,fifth,sixth,first\n\n1. Widget at src/a.rs:10 (struct)\n2. Widget at src/b.rs:4 (function)",
+      "sha256": "bf9b51c6284b5aa6b23379a86fe02a6765f6260c196b2402a00301bb137c6800",
+      "spec_version": 1,
+      "state": "Widget"
+    }
+  ],
+  "compat": {
+    "excerpts": [
+      "pub fn render(&self) { self.view.draw() }",
+      "fn draw_all(items: &[Item]) {}"
+    ],
+    "model": "decision",
+    "sha256": "ea063e83be4636b22eaef4a07e3c3ea4eb4cdc8921535a29a8e0f538c7d5d828",
+    "state": "null pointer in render"
+  },
+  "version": 1
+}

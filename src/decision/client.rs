@@ -205,7 +205,7 @@ pub fn score_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeErro
 }
 
 /// Canonicalize score/index labels to the fixed criteria order.
-fn canonical_score_label(raw: &str) -> String {
+pub(crate) fn canonical_score_label(raw: &str) -> String {
     match raw.trim() {
         "relevant" | "100" | "100.0" | "2" | "2.0" => "relevant".to_string(),
         "partial" | "50" | "50.0" | "1" | "1.0" => "partial".to_string(),
@@ -233,6 +233,14 @@ fn value_as_finite_f32(v: &Value) -> Option<f32> {
         }
         _ => None,
     }
+}
+
+/// Stable model identity for calibration keys; a pure function of the
+/// model string, so config-only changes never move it.
+#[must_use]
+pub fn model_fingerprint(model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(model.as_bytes()))[..16].to_string()
 }
 
 /// Transport taxonomy: cost/transience, never confidence or task value.
@@ -271,6 +279,12 @@ pub struct AuditRecord {
     pub request_bytes: usize,
     /// Response bytes.
     pub response_bytes: usize,
+    /// Decision point judged (`recall.relevance`, …).
+    pub point: String,
+    /// Spec version judged under.
+    pub spec_version: u64,
+    /// Fingerprint of the model string.
+    pub model_fingerprint: String,
 }
 
 /// Verdicts plus the audit for one judged batch.
@@ -315,6 +329,9 @@ pub trait DecideBackend: Send + Sync {
             host: String::new(),
             request_bytes: 0,
             response_bytes: 0,
+            point: String::new(),
+            spec_version: 0,
+            model_fingerprint: String::new(),
         });
         Ok(JudgeOutput {
             verdicts,
@@ -342,7 +359,7 @@ pub enum ProbeOutcome {
 
 static CALL_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_call_id() -> u64 {
+pub(crate) fn next_call_id() -> u64 {
     CALL_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -353,6 +370,8 @@ pub struct DecideClient {
     endpoint: String,
     model: String,
     host: String,
+    point: String,
+    spec_version: u64,
 }
 
 impl DecideClient {
@@ -373,7 +392,32 @@ impl DecideClient {
             endpoint,
             model: model.to_string(),
             host,
+            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            spec_version: super::points::DecisionPoint::RecallRelevance.version(),
         })
+    }
+
+    /// Attribute subsequent judgments to another point; the default is
+    /// the recall point, the only one with a serving path today.
+    #[must_use]
+    pub fn with_point(mut self, point: super::points::DecisionPoint) -> Self {
+        self.point = point.id().to_string();
+        self.spec_version = point.version();
+        self
+    }
+
+    /// Audit skeleton for this judge; byte counts filled at the call site.
+    fn audit_skeleton(&self) -> AuditRecord {
+        AuditRecord {
+            call_id: next_call_id(),
+            model: self.model.clone(),
+            host: self.host.clone(),
+            request_bytes: 0,
+            response_bytes: 0,
+            point: self.point.clone(),
+            spec_version: self.spec_version,
+            model_fingerprint: model_fingerprint(&self.model),
+        }
     }
 
     /// Judge one shared-state batch with a single retry on transient only.
@@ -381,13 +425,7 @@ impl DecideClient {
         if excerpts.is_empty() {
             return Ok(JudgeOutput {
                 verdicts: Vec::new(),
-                audit: AuditRecord {
-                    call_id: next_call_id(),
-                    model: self.model.clone(),
-                    host: self.host.clone(),
-                    request_bytes: 0,
-                    response_bytes: 0,
-                },
+                audit: self.audit_skeleton(),
             });
         }
         let body = batch_body(&self.model, state, excerpts);
@@ -477,20 +515,13 @@ impl DecideClient {
         if !status.is_success() {
             return Err(DecisionFault::Rejected(format!("rejected ({status})")));
         }
-        Self::verdicts_from_answers(
-            &raw,
-            &self.model,
-            &self.host,
-            bytes.len(),
-            next_call_id(),
-        )
+        self.verdicts_from_answers(&raw, bytes.len(), next_call_id())
     }
 
     /// Map a success payload to ordered verdicts with a metadata-only audit.
     fn verdicts_from_answers(
+        &self,
         raw: &[u8],
-        model: &str,
-        host: &str,
         request_bytes: usize,
         call_id: u64,
     ) -> Result<JudgeOutput, DecisionFault> {
@@ -523,10 +554,13 @@ impl DecideClient {
             verdicts,
             audit: AuditRecord {
                 call_id,
-                model: model.to_string(),
-                host: host.to_string(),
+                model: self.model.clone(),
+                host: self.host.clone(),
                 request_bytes,
                 response_bytes,
+                point: self.point.clone(),
+                spec_version: self.spec_version,
+                model_fingerprint: model_fingerprint(&self.model),
             },
         })
     }
@@ -575,13 +609,7 @@ impl DecideClient {
         if !status.is_success() {
             return Err(DecisionFault::Rejected(format!("rejected ({status})")));
         }
-        Self::verdicts_from_answers(
-            &raw,
-            &self.model,
-            &self.host,
-            request_bytes,
-            call_id,
-        )
+        self.verdicts_from_answers(&raw, request_bytes, call_id)
     }
 }
 
@@ -614,7 +642,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// Host tag for audit without leaking paths or queries.
-fn endpoint_host(endpoint: &str) -> String {
+pub(crate) fn endpoint_host(endpoint: &str) -> String {
     let after = endpoint.split("://").nth(1).unwrap_or(endpoint);
     let host_part = after.split(['/','?','#']).next().unwrap_or(after);
     let bare = host_part.strip_prefix('[').map_or_else(

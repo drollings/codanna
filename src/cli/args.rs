@@ -389,6 +389,18 @@ pub enum Commands {
         #[arg(long)]
         backend: Option<String>,
 
+        /// Partition the decision report by spec version
+        #[arg(long)]
+        by_spec: bool,
+
+        /// Promote passing bars into the calibration registry (fail-closed)
+        #[arg(long)]
+        promote: bool,
+
+        /// Probe the chat transport handshake against [models.chat]
+        #[arg(long)]
+        chat_probe: bool,
+
         /// Emit the recall calibration report over frozen NL goldens
         #[arg(long)]
         recall_report: bool,

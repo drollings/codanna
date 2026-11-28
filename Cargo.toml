@@ -108,6 +108,13 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 webpki-root-certs = "1.0.12"
 sysinfo = "0.40.4"
 indexmap = { version = "2.14.2", features = ["serde"] }
+# Decision plane: shared LLM capability crate (path dependency, not vendored).
+# Layout assumption (checked by scripts/check-decision-deps.sh): fluent-llm
+# lives at ../monorepo/src/llm relative to this crate, resolves its
+# `workspace = true` deps from the monorepo workspace, and is used with
+# default features only (`live-ai` and `local-inference` stay off so no
+# weight runtime or bundled SQLite enters this graph).
+fluent-llm = { path = "../monorepo/src/llm" }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }

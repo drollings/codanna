@@ -555,7 +555,8 @@ async fn main() {
             if let Err(e) = idx.enable_semantic_search() {
                 eprintln!("Warning: Failed to enable semantic search: {e}");
             } else {
-                let status = format_semantic_status(&config.semantic_search);
+                let status =
+                    format_semantic_status(&config, idx.get_semantic_metadata().as_ref());
                 eprintln!("{status}");
             }
         }
@@ -1019,15 +1020,22 @@ async fn main() {
             file,
             decision_report,
             backend,
+            by_spec,
+            promote,
+            chat_probe,
             recall_report,
         } => {
             if decision_report {
                 codanna::cli::commands::benchmark::run_decision_report(
                     &config,
                     backend.as_deref(),
+                    by_spec,
+                    promote,
                 );
             } else if recall_report {
                 codanna::cli::commands::benchmark::run_recall_report();
+            } else if chat_probe {
+                codanna::cli::commands::benchmark::run_chat_probe(&config);
             } else {
                 codanna::cli::commands::benchmark::run(&language, file);
             }

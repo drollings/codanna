@@ -25,9 +25,8 @@
 
 use crate::config::Settings;
 use crate::indexing::pipeline::Pipeline;
-use crate::semantic::remote::run_async;
 use crate::semantic::{
-    EmbeddingBackend, EmbeddingPool, RemoteEmbedder, SemanticSearchError, SimpleSemanticSearch,
+    EmbeddingBackend, SemanticSearchError, SimpleSemanticSearch,
 };
 use crate::storage::{DocumentIndex, SearchResult};
 use crate::symbol::context::{ContextIncludes, SymbolContext, SymbolRelationships};
@@ -108,6 +107,8 @@ pub struct IndexFacade {
 
     /// First-use decision probe, cached for the process lifetime.
     decision_probe: std::sync::OnceLock<crate::decision::ProbeOutcome>,
+    /// Shadow ladder (rule → cache → judge → fallback); warms across calls.
+    decision_ladder: std::sync::OnceLock<Option<crate::decision::Ladder>>,
 }
 
 /// Enforced row sets; legacy callers keep the plain variants.
@@ -174,6 +175,7 @@ impl IndexFacade {
             semantic_incompatible: false,
             semantic_metadata_snapshot: None,
             decision_probe: std::sync::OnceLock::new(),
+            decision_ladder: std::sync::OnceLock::new(),
         })
     }
 
@@ -201,6 +203,7 @@ impl IndexFacade {
             semantic_incompatible: false,
             semantic_metadata_snapshot: None,
             decision_probe: std::sync::OnceLock::new(),
+            decision_ladder: std::sync::OnceLock::new(),
         }
     }
 
@@ -230,25 +233,27 @@ impl IndexFacade {
 
     /// Enable semantic search with the configured model.
     pub fn enable_semantic_search(&mut self) -> FacadeResult<()> {
+        use crate::semantic::{
+            build_from_source, load_stamp, resolve_embedding_source,
+        };
         let semantic_path = self.index_base.join("semantic");
         std::fs::create_dir_all(&semantic_path)?;
 
-        let backend = build_embedding_backend(&self.settings.semantic_search)?;
+        // One resolution for every call site: explicit table, then the
+        // existing stamp, then env and file keys, then the local default.
+        let stamp = load_stamp(&semantic_path);
+        let source = resolve_embedding_source(&self.settings, stamp.as_ref())
+            .map_err(crate::IndexError::General)?;
+        let backend = build_from_source(&source, &self.settings, stamp.as_ref())?;
         let backend = Arc::new(backend);
 
         // In remote mode, skip local fastembed init; use new_empty so the
         // SemanticSearch instance carries the correct dimension from the backend.
-        let is_remote = self.settings.semantic_search.remote_url.is_some()
-            || std::env::var("CODANNA_EMBED_URL").is_ok();
-        let semantic = if is_remote {
-            SimpleSemanticSearch::new_empty(
-                backend.dimensions(),
-                &resolve_remote_model_name(&self.settings.semantic_search),
-            )
+        let semantic = if source.is_remote() {
+            SimpleSemanticSearch::new_empty(backend.dimensions(), source.model())
         } else {
-            let model = &self.settings.semantic_search.model;
             SimpleSemanticSearch::from_model_name(
-                model,
+                source.model(),
                 self.settings.semantic_search.embedding_threads,
             )?
         };
@@ -285,60 +290,27 @@ impl IndexFacade {
     /// This only loads pre-computed embeddings for querying.
     /// Embedding pool for generating new embeddings is initialized lazily.
     pub fn load_semantic_search(&mut self, path: &Path) -> FacadeResult<bool> {
+        use crate::semantic::{build_from_source, load_stamp, resolve_embedding_source};
         if path.join("metadata.json").exists() {
-            let is_remote = self.settings.semantic_search.remote_url.is_some()
-                || std::env::var("CODANNA_EMBED_URL").is_ok();
-            let load_result = if is_remote {
+            let stamp = load_stamp(path);
+            let source = resolve_embedding_source(&self.settings, stamp.as_ref())
+                .map_err(IndexError::General)?;
+            let load_result = if source.is_remote() {
                 SimpleSemanticSearch::load_remote(path)
             } else {
                 SimpleSemanticSearch::load(path, self.settings.semantic_search.embedding_threads)
             };
             match load_result {
                 Ok(semantic) => {
-                    // Restore the embedding backend so query-time remote embedding
-                    // works immediately without waiting for a lazy reindex call.
+                    // Restore the embedding backend through the same
+                    // resolution, gated on the stamp: drift refuses loudly.
                     if self.embedding_pool.is_none() {
-                        match build_embedding_backend(&self.settings.semantic_search) {
+                        match build_from_source(&source, &self.settings, stamp.as_ref()) {
                             Ok(b) => self.embedding_pool = Some(Arc::new(b)),
-                            Err(e) => tracing::warn!("Failed to restore embedding backend: {e}"),
-                        }
-                    }
-
-                    // Verify dimension and backend kind compatibility.
-                    if let Some(ref pool) = self.embedding_pool {
-                        let backend_dim = pool.dimensions();
-                        let index_dim = semantic.dimensions();
-
-                        if backend_dim != index_dim {
-                            self.semantic_incompatible = true;
-                            return Err(IndexError::SemanticSearch(
-                                SemanticSearchError::DimensionMismatch {
-                                    expected: backend_dim,
-                                    actual: index_dim,
-                                    suggestion: format!(
-                                        "Index was built with {index_dim}-dimensional embeddings \
-                                         but current backend produces {backend_dim}d. \
-                                         Re-index with: codanna index <path> --force"
-                                    ),
-                                },
-                            ));
-                        }
-
-                        // Warn when backend kind changed but dimensions happen to match.
-                        // Embedding spaces differ between models so similarity scores may
-                        // be meaningless. Only a --force re-index can fully fix this.
-                        let index_is_remote = semantic.is_remote_index();
-                        let backend_is_remote =
-                            matches!(pool.as_ref(), EmbeddingBackend::Remote(_));
-                        if index_is_remote != backend_is_remote {
-                            tracing::warn!(
-                                target: "semantic",
-                                "Backend kind changed (index={}, current={}). \
-                                 Embedding spaces may differ — similarity scores could be inaccurate. \
-                                 Re-index with --force to fix.",
-                                if index_is_remote { "remote" } else { "local" },
-                                if backend_is_remote { "remote" } else { "local" },
-                            );
+                            Err(e) => {
+                                self.semantic_incompatible = true;
+                                return Err(e);
+                            }
                         }
                     }
 
@@ -395,11 +367,16 @@ impl IndexFacade {
     ///
     /// Called lazily by methods that need to compute embeddings (reindexing, watcher).
     pub fn ensure_embedding_pool(&mut self) -> FacadeResult<()> {
+        use crate::semantic::{build_from_source, load_stamp, resolve_embedding_source};
         if self.embedding_pool.is_some() {
             return Ok(());
         }
 
-        let backend = build_embedding_backend(&self.settings.semantic_search)?;
+        let semantic_path = self.index_base.join("semantic");
+        let stamp = load_stamp(&semantic_path);
+        let source = resolve_embedding_source(&self.settings, stamp.as_ref())
+            .map_err(crate::IndexError::General)?;
+        let backend = build_from_source(&source, &self.settings, stamp.as_ref())?;
         self.embedding_pool = Some(Arc::new(backend));
         tracing::debug!("Initialized embedding backend for incremental updates");
         Ok(())
@@ -1397,35 +1374,13 @@ impl IndexFacade {
     /// Probe the decision backend once; Unsupported disables with warning.
     pub fn probe_decision_backend(&self) -> Option<crate::decision::ProbeOutcome> {
         use crate::decision::ProbeOutcome;
-        let cfg = &self.settings.decision;
-        if !cfg.is_active() {
-            return None;
-        }
         if let Some(cached) = self.decision_probe.get() {
             return match cached {
                 ProbeOutcome::Unsupported(_) => None,
                 other => Some(other.clone()),
             };
         }
-        let outcome = match cfg.selected_backend() {
-            Some("local") => Some(
-                crate::decision::LocalDecideBackend::new(
-                    &cfg.local_model,
-                    &cfg.model,
-                    cfg.max_excerpt_chars,
-                )
-                .probe(),
-            ),
-            Some("remote") => match crate::decision::DecideClient::new(
-                &cfg.base_url,
-                &cfg.model,
-                cfg.timeout_ms,
-            ) {
-                Ok(client) => Some(client.probe()),
-                Err(e) => Some(ProbeOutcome::Unreachable(format!("client build: {e}"))),
-            },
-            _ => None,
-        };
+        let outcome = crate::decision::probe_decision(&self.settings);
         if let Some(ProbeOutcome::Unsupported(detail)) = &outcome {
             tracing::warn!(target: "decision", "decision backend unsupported, gate disabled: {detail}");
             let _ = self.decision_probe.set(ProbeOutcome::Unsupported(detail.clone()));
@@ -1457,27 +1412,13 @@ impl IndexFacade {
             Some(ProbeOutcome::Supported) => {}
             Some(ProbeOutcome::Unsupported(_)) => return,
         }
-        let backend: Option<Box<dyn crate::decision::DecideBackend>> =
-            match cfg.selected_backend() {
-                Some("local") => Some(Box::new(crate::decision::LocalDecideBackend::new(
-                    &cfg.local_model,
-                    &cfg.model,
-                    cfg.max_excerpt_chars,
-                ))),
-                Some("remote") => match crate::decision::DecideClient::new(
-                    &cfg.base_url,
-                    &cfg.model,
-                    cfg.timeout_ms,
-                ) {
-                    Ok(client) => Some(Box::new(client)),
-                    Err(e) => {
-                        tracing::debug!(target: "decision", "remote backend skipped: {e}");
-                        None
-                    }
-                },
-                _ => None,
-            };
-        let Some(backend) = backend else { return };
+        let Some(backend) =
+            crate::decision::backend_for(crate::decision::ModelRole::Decision, &self.settings)
+                .map(|judge| judge.into_boxed())
+        else {
+            tracing::debug!(target: "decision", "judge backend unavailable; shadow skipped");
+            return;
+        };
         let state = crate::decision::truncate_excerpt(query, cfg.max_excerpt_chars);
         let take = cfg.max_candidates.max(1).min(symbols.len());
         let excerpts: Vec<String> = symbols[..take]
@@ -1500,8 +1441,45 @@ impl IndexFacade {
                 )
             })
             .collect();
+        // Shadow twin: identical excerpts through the shared judge while
+        // the legacy verdicts serve. Agreement diffs log; nothing here
+        // moves served bytes.
+        if let Some(fluent) = crate::decision::FluentBackend::for_settings(&self.settings) {
+            let controls = vec![false; excerpts.len()];
+            let twin = crate::decision::twin_agreement(
+                backend.as_ref(),
+                &fluent,
+                &state,
+                &excerpts,
+                &controls,
+            );
+            tracing::debug!(
+                target: "decision",
+                "twin agreed={}/{} moves={:?} degraded={} transport=fluent",
+                twin.agreed,
+                twin.rows,
+                twin.moves,
+                twin.degraded,
+            );
+        }
         // Filter traces its own tallies; the result is intentionally unused.
-        let _ = crate::decision::decision_filter(backend.as_ref(), cfg, &state, &excerpts);
+        // The ladder composes rule → cache → judge → fallback around the
+        // same backend: verdicts match the direct call while rungs accrue.
+        let ladder = self
+            .decision_ladder
+            .get_or_init(|| crate::decision::Ladder::new().ok());
+        match ladder.as_ref() {
+            Some(ladder) => {
+                let (model, endpoint) = crate::decision::recall_pair(&self.settings);
+                let ctx = crate::decision::recall_ctx(&model, &endpoint, false);
+                let composed =
+                    crate::decision::LadderBackend::new(ladder, backend.as_ref(), ctx);
+                let _ = crate::decision::decision_filter(&composed, cfg, &state, &excerpts);
+            }
+            None => {
+                let _ = crate::decision::decision_filter(backend.as_ref(), cfg, &state, &excerpts);
+            }
+        }
     }
 
     // =========================================================================
@@ -2048,88 +2026,29 @@ impl IndexFacade {
 }
 
 // ── Embedding backend factory ──────────────────────────────────────────────
-
-/// Resolve the effective remote model name, applying env-var-first precedence.
-///
-/// Both `build_embedding_backend` and `new_empty` call sites use this so that
-/// the model name embedded in saved metadata always matches what the backend uses.
-pub fn resolve_remote_model_name(cfg: &crate::config::SemanticSearchConfig) -> String {
-    std::env::var("CODANNA_EMBED_MODEL")
-        .ok()
-        .or_else(|| cfg.remote_model.clone())
-        .unwrap_or_else(|| "text-embedding-ada-002".to_string())
-}
+// Resolution lives in `crate::semantic::compat` (one precedence shared by
+// every call site); the status line below is its only other reader.
 
 /// Format a human-readable semantic search status line for CLI output.
-pub fn format_semantic_status(cfg: &crate::config::SemanticSearchConfig) -> String {
-    let is_remote = std::env::var("CODANNA_EMBED_URL").is_ok() || cfg.remote_url.is_some();
-    let threshold = cfg.threshold;
-
-    if is_remote {
-        let model = resolve_remote_model_name(cfg);
-        format!("Semantic search enabled (backend: remote, model: {model}, threshold: {threshold})")
-    } else {
-        let model = &cfg.model;
-        format!("Semantic search enabled (model: {model}, threshold: {threshold})")
-    }
-}
-
-pub fn build_embedding_backend(
-    cfg: &crate::config::SemanticSearchConfig,
-) -> FacadeResult<EmbeddingBackend> {
-    // Env vars override config file
-    let remote_url = std::env::var("CODANNA_EMBED_URL")
-        .ok()
-        .or_else(|| cfg.remote_url.clone());
-
-    if let Some(url) = remote_url {
-        let model = resolve_remote_model_name(cfg);
-
-        let dim: Option<usize> = match std::env::var("CODANNA_EMBED_DIM") {
-            Ok(s) => {
-                let parsed = s.parse::<usize>().map_err(|_| {
-                    IndexError::General(format!(
-                        "CODANNA_EMBED_DIM must be a positive integer, got: {s:?}"
-                    ))
-                })?;
-                if parsed == 0 {
-                    return Err(IndexError::General(
-                        "CODANNA_EMBED_DIM must be greater than zero".to_string(),
-                    ));
-                }
-                Some(parsed)
+pub fn format_semantic_status(
+    settings: &crate::config::Settings,
+    stamp: Option<&crate::semantic::SemanticMetadata>,
+) -> String {
+    use crate::semantic::resolve_embedding_source;
+    match resolve_embedding_source(settings, stamp) {
+        Ok(source) => {
+            let threshold = settings.semantic_search.threshold;
+            if source.is_remote() {
+                format!(
+                    "Semantic search enabled (backend: remote, model: {}, threshold: {threshold})",
+                    source.model()
+                )
+            } else {
+                format!("Semantic search enabled (model: {}, threshold: {threshold})", source.model())
             }
-            Err(_) => cfg.remote_dim,
-        };
-
-        // API key from env var only -- secrets must not live in config files.
-        let api_key = std::env::var("CODANNA_EMBED_API_KEY").ok();
-
-        tracing::info!(
-            target: "semantic",
-            "Using remote embedding backend: url={url} model={model} auth={}",
-            if api_key.is_some() { "bearer" } else { "none" }
-        );
-
-        let url_owned = url.clone();
-        let model_owned = model.clone();
-        let embedder =
-            run_async(
-                async move { RemoteEmbedder::new(&url_owned, &model_owned, dim, api_key).await },
-            )
-            .map_err(|e| IndexError::General(format!("Remote embedder init failed: {e}")))?;
-
-        return Ok(EmbeddingBackend::Remote(Arc::new(embedder)));
+        }
+        Err(detail) => format!("Semantic search misconfigured: {detail}"),
     }
-
-    // Local fastembed pool
-    let pool_size = cfg.embedding_threads;
-    let embedding_model = crate::vector::parse_embedding_model(&cfg.model)
-        .map_err(|e| IndexError::General(format!("Failed to parse embedding model: {e}")))?;
-    let pool = EmbeddingPool::new(pool_size, embedding_model)
-        .map_err(|e| IndexError::General(format!("Local embedding pool init failed: {e}")))?;
-
-    Ok(EmbeddingBackend::Local(pool))
 }
 
 #[cfg(test)]

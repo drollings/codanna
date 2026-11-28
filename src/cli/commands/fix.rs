@@ -234,29 +234,31 @@ fn run_waves(
 /// yield `None`: triage holds everything instead of judging on an
 /// uncalibrated or absent signal.
 fn build_decide_backend(config: &Settings) -> Option<crate::maintain::DecideCtx> {
-    use crate::decision::{DecideClient, LocalDecideBackend};
     use std::sync::Arc;
     let decision = &config.decision;
     if !(decision.enabled && decision.mode == "enforce" && decision.validate().is_ok()) {
         return None;
     }
-    let selected = match decision.backend.as_str() {
-        "local" => Some("local"),
-        "remote" => Some("remote"),
-        _ => decision.selected_backend(),
-    };
-    let backend: Arc<dyn crate::decision::DecideBackend> = match selected? {
-        "local" => Arc::new(LocalDecideBackend::new(
-            &decision.local_model,
-            &decision.model,
-            decision.max_excerpt_chars,
-        )),
-        _ => Arc::new(
-            DecideClient::new(&decision.base_url, &decision.model, decision.timeout_ms).ok()?,
-        ),
-    };
+    let kind = crate::decision::decision_selection(config)?;
+    let backend: Arc<dyn crate::decision::DecideBackend> =
+        match crate::decision::backend_for_selection(kind, config) {
+            Ok(judge) => Arc::from(
+                judge
+                    .with_point(crate::decision::DecisionPoint::TriageClass)
+                    .into_boxed(),
+            ),
+            Err(_) => return None,
+        };
+    let twin: Option<Arc<dyn crate::decision::DecideBackend>> =
+        match crate::decision::FluentBackend::for_settings(config) {
+            Some(fluent) => Some(Arc::new(
+                fluent.with_point(crate::decision::DecisionPoint::TriageClass),
+            )),
+            None => None,
+        };
     Some(crate::maintain::DecideCtx {
         backend,
+        twin,
         config: Arc::new(decision.clone()),
     })
 }
@@ -290,38 +292,17 @@ fn reindex_saved(
     }
 }
 
-/// Render the wave report: summary table plus owned escalations.
-fn render_report(report: &crate::maintain::WaveReport, reindexed: usize, json: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "waves_run": report.waves_run,
-                "formatted": report.formatted,
-                "fixed": report.fixed,
-                "compile_fixed": report.compile_fixed,
-                "clippy_invocations": report.clippy_invocations,
-                "reindexed": reindexed,
-                "fixed_files": report.fixed_files,
-                "stopped": report.stopped,
-                "witness_clean": report.witness_clean,
-                "residual": report.residual,
-                "escalated": report.escalated.iter().map(|esc| serde_json::json!({
-                    "file": esc.file,
-                    "reason": esc.reason,
-                    "lines": esc.lines,
-                    "fingerprint": esc.fingerprint,
-                    "detail": esc.detail,
-                })).collect::<Vec<_>>(),
-                "package_failures": report.package_failures.iter().map(|failure| serde_json::json!({
-                    "package": failure.package,
-                    "detail": failure.detail,
-                })).collect::<Vec<_>>(),
-            })
-        );
-        return;
-    }
-    println!(
+/// Row sets driving both renders: fixed files plus escalated files, in
+/// report order. Both surfaces read these; identity holds by construction.
+pub fn report_rows(report: &crate::maintain::WaveReport) -> (Vec<String>, Vec<String>) {
+    let fixed = report.fixed_files.clone();
+    let escalated = report.escalated.iter().map(|esc| esc.file.clone()).collect();
+    (fixed, escalated)
+}
+
+/// Text render of the wave report, newline-joined.
+pub fn render_report_text(report: &crate::maintain::WaveReport, reindexed: usize) -> String {
+    let mut out = format!(
         "fix: {} wave(s), {} formatted, {} fixed ({} compile), {} reindexed",
         report.waves_run, report.formatted, report.fixed, report.compile_fixed, reindexed
     );
@@ -342,21 +323,62 @@ fn render_report(report: &crate::maintain::WaveReport, reindexed: usize, json: b
                 esc.fingerprint.chars().take(12).collect(),
             ]);
         }
-        println!("{}", table.build());
+        out.push('\n');
+        out.push_str(&table.build());
         for esc in &report.escalated {
             if !esc.detail.is_empty() {
-                println!(
-                    "--- {} ---\n{}",
+                out.push_str(&format!(
+                    "\n--- {} ---\n{}",
                     esc.file,
                     esc.detail.lines().take(20).collect::<Vec<_>>().join("\n")
-                );
+                ));
             }
         }
     }
     if let Some(stop) = &report.stopped {
-        println!("fix: stopped: {stop}");
+        out.push_str(&format!("\nfix: stopped: {stop}"));
     }
     if report.witness_clean {
-        println!("fix: witness clean");
+        out.push_str("\nfix: witness clean");
     }
+    out
+}
+
+/// JSON render of the wave report.
+pub fn render_report_json(
+    report: &crate::maintain::WaveReport,
+    reindexed: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "waves_run": report.waves_run,
+        "formatted": report.formatted,
+        "fixed": report.fixed,
+        "compile_fixed": report.compile_fixed,
+        "clippy_invocations": report.clippy_invocations,
+        "reindexed": reindexed,
+        "fixed_files": report.fixed_files,
+        "stopped": report.stopped,
+        "witness_clean": report.witness_clean,
+        "residual": report.residual,
+        "escalated": report.escalated.iter().map(|esc| serde_json::json!({
+            "file": esc.file,
+            "reason": esc.reason,
+            "lines": esc.lines,
+            "fingerprint": esc.fingerprint,
+            "detail": esc.detail,
+        })).collect::<Vec<_>>(),
+        "package_failures": report.package_failures.iter().map(|failure| serde_json::json!({
+            "package": failure.package,
+            "detail": failure.detail,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Render the wave report: text table or structured JSON, same rows.
+fn render_report(report: &crate::maintain::WaveReport, reindexed: usize, json: bool) {
+    if json {
+        println!("{}", render_report_json(report, reindexed));
+        return;
+    }
+    println!("{}", render_report_text(report, reindexed));
 }

@@ -97,7 +97,15 @@ Every result carries `file:line` coordinates the agent can open directly, `symbo
 
 ## Local-first
 
-Codanna runs on your machine. The repository index lives on disk under `.codanna/`. The embedding model downloads once on first use, then runs locally. No source code, symbols, or queries are sent to a remote API by default. Remote OpenAI-compatible embeddings are opt-in: `remote_url` under `[semantic_search]` in `settings.toml`, or `CODANNA_EMBED_*` environment variables; the API key is environment-only. The decision relevance gate is likewise off by default: its remote judge is only contacted when `[decision]` sets a `base_url`, and its local judge only runs when `local_model` points at a model you downloaded.
+Codanna runs on your machine. The repository index lives on disk under `.codanna/`. The embedding model downloads once on first use, then runs locally. No source code, symbols, or queries are sent to a remote API by default. Remote OpenAI-compatible embeddings are opt-in: `remote_url` under `[semantic_search]` in `settings.toml`, or `CODANNA_EMBED_*` environment variables; the API key is environment-only. The decision relevance gate is likewise off by default: its remote judge is only contacted when `[models.decision]` sets a `base_url`, and its local judge only runs when `local_model` points at a model you downloaded.
+
+### Model endpoints and calibration
+
+All model contact lives under one `[models]` table — `[models.chat]`, `[models.decision]`, `[models.embedding]` — each a `base_url`/`model`/`timeout_ms`/`enabled` record validated loopback-or-https fail-closed. Resolution precedence: explicit `[models.*]` record, then the existing index stamp, then environment and legacy file keys, then the local default. Secrets never live in shared config files; the API key is environment-only.
+
+Decision models judge relevance only, over three versioned points: `recall.relevance` (shadow telemetry), `triage.class` (fix-loop triage, holds unless earned), `steer.disambiguate` (reserved). Shadow measures and serves bytes unchanged; enforcement demotes before dropping, keeps exact paths ungated (`symbol_id:` lookups, single-exact `find_symbol`, `get_calls`, `find_callers`, `analyze_impact` by resolved id), and degrades open with a labelled gap note instead of an empty success. Uncalibrated triples hold: no enforcement, reranking, or caching-for-service before bars pass.
+
+Calibration is mechanical: `codanna benchmark --decision-report` sweeps the frozen goldens (baseline recall 1.0, zero control drops, measured junk-drop lift) plus a live canary probe, and `--promote` writes the earned entry to `.codanna/decision-registry.json` — beside the index, never inside it. Unmet bars or a red canary write nothing. Budgets (`max_candidates` 20 judged candidates per call, `max_excerpt_chars` 2000, decision `timeout_ms` 2000, chat `timeout_ms` 10000, 256 verdict cache entries, breaker trips after 3 consecutive transport faults with a 30s cooldown, 4000 chars per chat message). Chat completions ship as governed transport only (capped, redacted, audited); the serving allowlist is empty, so no agent answer is ever generated prose.
 
 <h3 align="left"></h3>
 

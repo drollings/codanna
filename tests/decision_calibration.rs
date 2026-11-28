@@ -26,6 +26,9 @@ fn test_audit() -> AuditRecord {
         host: "stub".to_string(),
         request_bytes: 0,
         response_bytes: 0,
+        point: "recall.relevance".to_string(),
+        spec_version: 1,
+        model_fingerprint: codanna::decision::model_fingerprint("decision"),
     }
 }
 

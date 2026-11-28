@@ -172,3 +172,169 @@ fn decision_ratchet_budgets_enforced_at_choke_point() {
     let capped = finalize_output(big, "what is helper");
     assert!(capped.contains(GAP_TRUNCATED));
 }
+
+const POINT_BASELINE_JSON: &str = include_str!("../src/decision/point_baseline.json");
+
+fn point_sha_hex(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(body.as_bytes()))
+}
+
+/// Scripted judge answering every golden excerpt correctly and confidently.
+struct GoldenCorrect {
+    map: std::collections::HashMap<String, (String, f32)>,
+}
+
+impl GoldenCorrect {
+    fn scripted() -> Self {
+        use codanna::decision::load_goldens;
+        let goldens = load_goldens().expect("goldens parse");
+        let mut map = std::collections::HashMap::new();
+        for pair in &goldens.pairs {
+            let (label, confidence) = match pair.expected {
+                codanna::decision::Expected::Relevant => ("relevant", 0.93),
+                codanna::decision::Expected::Irrelevant => ("irrelevant", 0.91),
+            };
+            map.insert(pair.excerpt.clone(), (label.to_string(), confidence));
+        }
+        Self { map }
+    }
+}
+
+impl codanna::decision::DecideBackend for GoldenCorrect {
+    fn judge(
+        &self,
+        _state: &str,
+        excerpts: &[String],
+    ) -> Result<codanna::decision::JudgeOutput, codanna::decision::DecisionFault> {
+        use codanna::decision::{AuditRecord, ScoreVerdict, model_fingerprint};
+        Ok(codanna::decision::JudgeOutput {
+            verdicts: excerpts
+                .iter()
+                .map(|e| {
+                    let (label, confidence) = self.map.get(e).cloned().unwrap();
+                    ScoreVerdict {
+                        label: label.clone(),
+                        confidence,
+                        distribution: vec![(label, confidence)],
+                    }
+                })
+                .collect(),
+            audit: AuditRecord {
+                call_id: 1,
+                model: "decision".to_string(),
+                host: "stub".to_string(),
+                request_bytes: 0,
+                response_bytes: 0,
+                point: "recall.relevance".to_string(),
+                spec_version: 1,
+                model_fingerprint: model_fingerprint("decision"),
+            },
+        })
+    }
+    fn backend_name(&self) -> &'static str {
+        "script"
+    }
+}
+
+#[test]
+fn decision_ratchet_point_planes_hold_frozen_battery() {
+    use codanna::decision::{load_goldens, run_report};
+    let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
+    // Replay detection: goldens rotating without a reason-gated baseline
+    // update fail here.
+    assert_eq!(
+        point_sha_hex(include_str!("../src/decision/goldens.json")),
+        baseline["goldens_sha256"].as_str().unwrap(),
+        "decision goldens changed: record the reason, then update the baseline"
+    );
+    assert!(
+        !baseline["reason"].as_str().unwrap_or("").is_empty(),
+        "baseline updates carry their reason"
+    );
+    let mde = baseline["mde"].as_f64().unwrap();
+    assert!(mde > 0.0, "MDE tolerance stays positive");
+    // One scorer only: the calibration report measures the point.
+    let report = run_report(&load_goldens().unwrap(), &GoldenCorrect::scripted(), "script", "decision");
+    assert!(report.bars_met, "scripted-correct earns: {}", report.postmortem);
+    let selected = report.selected.clone().expect("a pair selected");
+    let row = report
+        .candidates
+        .iter()
+        .find(|r| (r.act, r.review) == (selected.act, selected.review))
+        .expect("selected row present");
+    for (key, measured) in [
+        ("precision", row.precision.unwrap_or(0.0)),
+        ("recall", row.recall.unwrap_or(0.0)),
+    ] {
+        let frozen = baseline["recall"][key].as_f64().unwrap() as f32;
+        assert!(
+            (measured - frozen).abs() <= mde as f32,
+            "{key} drifted past MDE: measured={measured} frozen={frozen}"
+        );
+    }
+    let drops = report.control_drops;
+    assert_eq!(drops, baseline["recall"]["control_drops"].as_u64().unwrap() as usize);
+}
+
+#[test]
+fn decision_ratchet_ladder_honesty_and_breaker_silence() {
+    use codanna::decision::{DecisionPoint, Ladder, LadderCtx, load_goldens};
+    let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
+    let goldens = load_goldens().unwrap();
+    let ladder = Ladder::new().unwrap();
+    let backend = GoldenCorrect::scripted();
+    let ctx = LadderCtx {
+        point: DecisionPoint::RecallRelevance,
+        model: "decision",
+        endpoint: "stub",
+        bypass: false,
+    };
+    let mut first_labels = Vec::new();
+    let mut groups = 0;
+    let mut states: Vec<(String, Vec<String>)> = Vec::new();
+    for pair in goldens.pairs.iter().filter(|p| p.control.is_none() || p.control == Some(codanna::decision::Control::Provenance)) {
+        match states.iter_mut().find(|(q, _)| q == &pair.query) {
+            Some((_, members)) => members.push(pair.excerpt.clone()),
+            None => states.push((pair.query.clone(), vec![pair.excerpt.clone()])),
+        }
+    }
+    for (state, excerpts) in &states {
+        let first = ladder.judge_rows(&backend, &ctx, state, excerpts);
+        assert!(first.rungs.iter().all(|r| *r == codanna::decision::Rung::Judged));
+        first_labels.push(
+            first.verdicts.iter().map(|v| v.as_ref().unwrap().label.clone()).collect::<Vec<_>>(),
+        );
+        let second = ladder.judge_rows(&backend, &ctx, state, excerpts);
+        assert!(second.rungs.iter().all(|r| *r == codanna::decision::Rung::Cache));
+        let relabelled = second.verdicts.iter().map(|v| v.as_ref().unwrap().label.clone()).collect::<Vec<_>>();
+        assert_eq!(first_labels[groups], relabelled, "cache serves identical verdicts");
+        groups += 1;
+    }
+    assert!(groups > 0);
+    assert!(!ladder.breaker_open(), "golden battery never trips");
+    let _ = baseline;
+}
+
+#[test]
+fn decision_ratchet_redaction_covers_secret_shapes() {
+    use fluent_llm::decision::anonymize_hook;
+    let hook = anonymize_hook();
+    let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
+    let shapes = baseline["redaction"]["shapes"].as_array().unwrap();
+    assert!(shapes.iter().any(|s| s == "ipv4"));
+    assert!(shapes.iter().any(|s| s == "api_key"));
+    assert!(shapes.iter().any(|s| s == "email"));
+    let mut misses = 0;
+    for (raw, marker) in [
+        ("server 192.168.1.1 is down", "[IP_ADDRESS]"),
+        (&format!("api_key={}", "A".repeat(32)), "[REDACTED]"),
+        ("mail user@example.com today", "[EMAIL]"),
+    ] {
+        let scrubbed = hook(raw);
+        if !scrubbed.contains(marker) || scrubbed.contains("192.168.1.1") {
+            misses += 1;
+        }
+    }
+    assert_eq!(misses, baseline["redaction"]["misses"].as_u64().unwrap() as usize);
+}
