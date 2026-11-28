@@ -159,6 +159,7 @@ fn no_serving_caller_depends_on_chat() {
         "src/decision/chat.rs",
         "src/decision/mod.rs",
         "src/cli/commands/benchmark.rs",
+        "src/cli/commands/explain/synthesize.rs",
     ];
     let mut checked = 0;
     let mut offenders = Vec::new();

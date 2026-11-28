@@ -247,6 +247,38 @@ pub enum Commands {
         revert: Option<String>,
     },
 
+    /// Explain a codebase question through intent-routed searches (read-only)
+    #[command(
+        about = "Explain a codebase question with cited evidence (read-only)",
+        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Never writes, never persists; exits nonzero on a blank question.",
+        after_help = "Examples:\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --no-chat --trace"
+    )]
+    Explain {
+        /// Question words (joined with spaces)
+        #[arg(value_name = "QUESTION")]
+        query: Vec<String>,
+
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+
+        /// Plan only: classify and report searches, skip evidence
+        #[arg(long)]
+        plan: bool,
+
+        /// Maximum evidence items served
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Skip the model even when configured; serve the digest
+        #[arg(long)]
+        no_chat: bool,
+
+        /// Include routing and judge provenance
+        #[arg(long)]
+        trace: bool,
+    },
+
     /// Dump the resolved graph as JSON Lines
     #[command(
         about = "Dump all symbols and relationships as JSON Lines",

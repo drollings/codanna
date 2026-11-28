@@ -939,6 +939,28 @@ async fn main() {
             std::process::exit(code as i32);
         }
 
+        Commands::Explain {
+            query,
+            json,
+            plan,
+            limit,
+            no_chat,
+            trace,
+        } => {
+            let code = codanna::cli::commands::explain::run(
+                codanna::cli::commands::explain::ExplainArgs {
+                    query,
+                    json,
+                    plan_only: plan,
+                    limit,
+                    no_chat,
+                    trace,
+                },
+                indexer.as_ref().expect("explain requires indexer"),
+            );
+            std::process::exit(code as i32);
+        }
+
         Commands::Retrieve { query } => {            let exit_code = codanna::cli::commands::retrieve::run(
                 query,
                 indexer.as_ref().expect("retrieve requires indexer"),

@@ -8,6 +8,7 @@ pub mod check;
 pub mod directories;
 pub mod documents;
 pub mod dump;
+pub mod explain;
 pub mod fix;
 pub mod index;
 pub mod init;

@@ -1,10 +1,11 @@
 //! Governed chat transport: capped, redacted, audited — and callerless.
 //!
-//! Serving allowlist: NONE. No serving path (retrieval, ranking, gating,
-//! fixing, or rendering) may depend on this module; the import-graph test
-//! pins that. The only caller is the `benchmark --chat-probe` command.
-//! Any future generative use needs its own roadmap with its own corpus
-//! and bars — never a quiet new call site.
+//! Serving allowlist: `explain` synthesis only. No other serving path
+//! (retrieval, ranking, gating, fixing, or rendering) may depend on this
+//! module; the import-graph test pins that. Besides the `benchmark
+//! --chat-probe` command, `explain` synthesis is the sole generative
+//! caller, with its own corpus and bars — any further generative use is
+//! a new roadmap, never a quiet new call site.
 //!
 //! Every send redacts through the single `anonymize` hook before the
 //! per-message char cap applies, aborts at the configured timeout, and
