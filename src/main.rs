@@ -319,10 +319,7 @@ async fn main() {
         if let Err(e) = initialize_providers(&provider_registry, &config) {
             // Only fatal for commands that need providers (like index and fix,
             // whose reindex tails resolve imports across roots)
-            if matches!(
-                cli.command,
-                Commands::Index { .. } | Commands::Fix { .. }
-            ) {
+            if matches!(cli.command, Commands::Index { .. } | Commands::Fix { .. }) {
                 eprintln!("\n{e}");
                 let suggestions = e.recovery_suggestions();
                 if !suggestions.is_empty() {
@@ -555,8 +552,7 @@ async fn main() {
             if let Err(e) = idx.enable_semantic_search() {
                 eprintln!("Warning: Failed to enable semantic search: {e}");
             } else {
-                let status =
-                    format_semantic_status(&config, idx.get_semantic_metadata().as_ref());
+                let status = format_semantic_status(&config, idx.get_semantic_metadata().as_ref());
                 eprintln!("{status}");
             }
         }
@@ -961,7 +957,8 @@ async fn main() {
             std::process::exit(code as i32);
         }
 
-        Commands::Retrieve { query } => {            let exit_code = codanna::cli::commands::retrieve::run(
+        Commands::Retrieve { query } => {
+            let exit_code = codanna::cli::commands::retrieve::run(
                 query,
                 indexer.as_ref().expect("retrieve requires indexer"),
             );

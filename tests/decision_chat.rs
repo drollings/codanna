@@ -12,7 +12,10 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn user(content: &str) -> Vec<ChatMessage> {
-    vec![ChatMessage { role: "user".to_string(), content: content.to_string() }]
+    vec![ChatMessage {
+        role: "user".to_string(),
+        content: content.to_string(),
+    }]
 }
 
 /// Scripted OpenAI-compatible stub: fixed reply, records raw bodies.
@@ -51,8 +54,14 @@ fn stub_server(reply: &str, requests: usize, delay_ms: u64) -> Stub {
                     }
                 }
             }
-            let start = seen.windows(4).position(|w| w == b"\r\n\r\n").map_or(seen.len(), |i| i + 4);
-            raw_c.lock().unwrap().push(String::from_utf8_lossy(&seen[start..]).into_owned());
+            let start = seen
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(seen.len(), |i| i + 4);
+            raw_c
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&seen[start..]).into_owned());
             if delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
@@ -64,7 +73,10 @@ fn stub_server(reply: &str, requests: usize, delay_ms: u64) -> Stub {
             let _ = stream.write_all(response.as_bytes());
         }
     });
-    Stub { url: format!("http://{addr}"), raw }
+    Stub {
+        url: format!("http://{addr}"),
+        raw,
+    }
 }
 
 #[test]
@@ -93,7 +105,11 @@ fn payload_caps_at_one_choke_point() {
     let client = ChatClient::new(&stub.url, "probe-model", 2000).unwrap();
     let long = "x".repeat(CHAT_MAX_CHARS + 500);
     let (_, audit) = client.send(&user(&long)).expect("capped send");
-    assert!(audit.sent_chars <= CHAT_MAX_CHARS, "cap holds: {}", audit.sent_chars);
+    assert!(
+        audit.sent_chars <= CHAT_MAX_CHARS,
+        "cap holds: {}",
+        audit.sent_chars
+    );
     let bodies = stub.raw.lock().unwrap();
     let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
     let content = sent["messages"][0]["content"].as_str().unwrap();
@@ -138,14 +154,15 @@ fn probe_faults_stay_typed() {
 #[test]
 fn chat_probe_flag_parses() {
     let _g = lock();
-    use codanna::cli::args::Commands;
     use clap::Parser;
+    use codanna::cli::args::Commands;
     #[derive(clap::Parser)]
     struct Probe {
         #[command(subcommand)]
         command: Commands,
     }
-    let probe = Probe::try_parse_from(["codanna", "benchmark", "--chat-probe"]).expect("flag parses");
+    let probe =
+        Probe::try_parse_from(["codanna", "benchmark", "--chat-probe"]).expect("flag parses");
     match probe.command {
         Commands::Benchmark { chat_probe, .. } => assert!(chat_probe),
         _ => panic!("benchmark subcommand"),
@@ -163,7 +180,10 @@ fn no_serving_caller_depends_on_chat() {
     ];
     let mut checked = 0;
     let mut offenders = Vec::new();
-    for entry in walkdir::WalkDir::new("src").into_iter().filter_map(Result::ok) {
+    for entry in walkdir::WalkDir::new("src")
+        .into_iter()
+        .filter_map(Result::ok)
+    {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
@@ -179,5 +199,8 @@ fn no_serving_caller_depends_on_chat() {
         }
     }
     assert!(checked > 200, "walked the tree: {checked} files");
-    assert!(offenders.is_empty(), "serving callers of chat: {offenders:?}");
+    assert!(
+        offenders.is_empty(),
+        "serving callers of chat: {offenders:?}"
+    );
 }

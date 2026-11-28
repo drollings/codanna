@@ -306,6 +306,20 @@ fn decision_explain_collect_resolves_single_symbol() {
 }
 
 #[test]
+fn decision_explain_collect_recovers_original_case() {
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    // Steering lowercases the target; the original-case retry recovers it.
+    let evidence = collect(&indexer, &config, Intent::Definition, "what is Rectangle", 8);
+    assert!(!evidence.items.is_empty(), "CamelCase symbol resolves");
+    assert_eq!(evidence.scope, "single-symbol");
+    assert_eq!(evidence.items[0].symbol, "Rectangle");
+}
+
+#[test]
 fn decision_explain_answer_renders_carry_citations() {
     let (_root, indexer) = workspace_fixture();
     let config = Settings {

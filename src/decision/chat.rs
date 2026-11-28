@@ -115,10 +115,7 @@ impl ChatClient {
             .iter()
             .map(|message| ChatMessage {
                 role: message.role.clone(),
-                content: super::client::truncate_excerpt(
-                    &hook(&message.content),
-                    self.max_chars,
-                ),
+                content: super::client::truncate_excerpt(&hook(&message.content), self.max_chars),
             })
             .collect();
         let sent_chars: usize = redacted.iter().map(|m| m.content.chars().count()).sum();

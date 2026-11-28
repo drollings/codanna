@@ -346,9 +346,28 @@ fn collect_resolved(
 ) {
     use crate::mcp::service::{SymbolResolution, resolve_symbol_or_id};
     let trimmed = query.trim();
-    let (id, name) = if let Some(rest) = trimmed.strip_prefix("symbol_id:") {
+    if let Some(rest) = trimmed.strip_prefix("symbol_id:") {
         match rest.trim().parse::<u32>() {
-            Ok(id) => (Some(id), None),
+            Ok(id) => {
+                match resolve_symbol_or_id(facade, Some(id), None) {
+                    SymbolResolution::Resolved { symbol, .. } => {
+                        collect_single(
+                            facade,
+                            config,
+                            intent,
+                            limit,
+                            excerpt_cap,
+                            evidence,
+                            &symbol,
+                        );
+                    }
+                    _ => evidence.gaps.push(Gap {
+                        kind: "no-definition".to_string(),
+                        detail: format!("symbol_id:{} resolves to no symbol", rest.trim()),
+                    }),
+                }
+                return;
+            }
             Err(_) => {
                 evidence.gaps.push(Gap {
                     kind: "no-definition".to_string(),
@@ -357,41 +376,53 @@ fn collect_resolved(
                 return;
             }
         }
-    } else if let Some(target) = steering_target(query) {
-        (None, Some(target))
-    } else {
-        (None, single_identifier(query))
-    };
-    match resolve_symbol_or_id(facade, id, name.clone()) {
-        SymbolResolution::Resolved { symbol, .. } => {
-            collect_single(
-                facade,
-                config,
-                intent,
-                limit,
-                excerpt_cap,
-                evidence,
-                &symbol,
-            );
-        }
-        SymbolResolution::Ambiguous { candidates, .. } => {
-            collect_ambiguous(limit, excerpt_cap, config, evidence, candidates);
-        }
-        SymbolResolution::NotFoundById(missing) => {
-            evidence.gaps.push(Gap {
-                kind: "no-definition".to_string(),
-                detail: format!("symbol_id:{missing} resolves to no symbol"),
-            });
-        }
-        SymbolResolution::NotFoundByName(missing) => {
-            evidence.gaps.push(Gap {
-                kind: "no-definition".to_string(),
-                detail: format!("'{missing}' matches no indexed symbol"),
-            });
-            collect_recall(facade, query, limit, excerpt_cap, config, evidence);
-        }
-        SymbolResolution::MissingParam => {}
     }
+    // Steering lowercases; the original-case token keeps its case, so
+    // retrying it recovers `IndexFacade`-style names the steer misses.
+    let mut attempts = Vec::new();
+    if let Some(target) = steering_target(query) {
+        if let Some(original) = original_case_token(query, &target) {
+            if original != target {
+                attempts.push(original);
+            }
+        }
+        attempts.push(target);
+    }
+    if let Some(token) = single_identifier(query) {
+        if !attempts.contains(&token) {
+            attempts.push(token);
+        }
+    }
+    let mut missed: Option<String> = None;
+    for name in attempts {
+        match resolve_symbol_or_id(facade, None, Some(name.clone())) {
+            SymbolResolution::Resolved { symbol, .. } => {
+                collect_single(
+                    facade,
+                    config,
+                    intent,
+                    limit,
+                    excerpt_cap,
+                    evidence,
+                    &symbol,
+                );
+                return;
+            }
+            SymbolResolution::Ambiguous { candidates, .. } => {
+                collect_ambiguous(limit, excerpt_cap, config, evidence, candidates);
+                return;
+            }
+            SymbolResolution::NotFoundByName(missing) => missed = Some(missing),
+            _ => {}
+        }
+    }
+    if let Some(missing) = missed {
+        evidence.gaps.push(Gap {
+            kind: "no-definition".to_string(),
+            detail: format!("'{missing}' matches no indexed symbol"),
+        });
+    }
+    collect_recall(facade, query, limit, excerpt_cap, config, evidence);
 }
 
 /// One resolved symbol plus its edge names; caller-seeking appends callers.
@@ -457,6 +488,15 @@ fn collect_ambiguous(
     evidence.list_only = true;
     evidence.answer_keys = names;
     evidence.scope = "multi-symbol".to_string();
+}
+
+/// Map a lowercased steering target back to the query's original case.
+/// Tokens split on non-identifier chars; first case-insensitive hit wins.
+fn original_case_token(query: &str, target: &str) -> Option<String> {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '.'))
+        .find(|piece| !piece.is_empty() && piece.eq_ignore_ascii_case(target))
+        .map(str::to_string)
 }
 
 /// Lone tokens name a symbol even when no signal word probed.
