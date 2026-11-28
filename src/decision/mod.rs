@@ -18,6 +18,7 @@ pub use client::{
     truncate_excerpt,
 };
 pub use filter::{
-    FilterDecision, RowAction, RowKind, build_excerpt, decision_filter, should_gate_query,
+    FilterDecision, RowAction, RowKind, build_excerpt, classify_verdict, decision_filter,
+    should_gate_query,
 };
 pub use local::{LocalDecideBackend, LocalRunner, PackedRow, pack_rows};

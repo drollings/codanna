@@ -4,9 +4,11 @@
 //! Commands are progressively migrated from main.rs.
 
 pub mod benchmark;
+pub mod check;
 pub mod directories;
 pub mod documents;
 pub mod dump;
+pub mod fix;
 pub mod index;
 pub mod init;
 pub mod mcp;

@@ -92,6 +92,10 @@ pub struct Settings {
     /// Recall ladder and grounding gate (participate by default, shadow until earned)
     #[serde(default)]
     pub recall: RecallConfig,
+
+    /// Mechanical fix loop (explicit `fix` command only, never MCP)
+    #[serde(default)]
+    pub maintain: MaintainConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -439,6 +443,7 @@ impl Default for Settings {
             documents: crate::documents::DocumentsConfig::default(),
             decision: DecisionConfig::default(),
             recall: RecallConfig::default(),
+            maintain: MaintainConfig::default(),
         }
     }
 }
@@ -525,6 +530,48 @@ impl Default for RecallConfig {
     }
 }
 
+impl Default for MaintainConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_maintain_enabled(),
+            max_waves: default_maintain_max_waves(),
+            max_attempts: default_maintain_max_attempts(),
+            mechanical_classes: default_maintain_mechanical_classes(),
+            requires_approval: Vec::new(),
+            protected_globs: Vec::new(),
+            max_bytes: default_maintain_max_bytes(),
+            max_changed_lines: default_maintain_max_changed_lines(),
+        }
+    }
+}
+
+impl MaintainConfig {
+    /// Fail-closed validation; inert when disabled.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_waves == 0 {
+            return Err("maintain: max_waves must be greater than zero".to_string());
+        }
+        if self.max_attempts == 0 {
+            return Err("maintain: max_attempts must be greater than zero".to_string());
+        }
+        if self.max_bytes == 0 {
+            return Err("maintain: max_bytes must be greater than zero".to_string());
+        }
+        if self.max_changed_lines == 0 {
+            return Err("maintain: max_changed_lines must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+
+    /// True when the fix loop may run (enabled and valid).
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.validate().is_ok()
+    }
+}
+
 impl RecallConfig {
     /// Fail-closed validation; inert when disabled.
     pub fn validate(&self) -> Result<(), String> {
@@ -569,6 +616,41 @@ impl RecallConfig {
     pub fn is_enforce(&self) -> bool {
         self.enabled && self.mode == "enforce" && self.validate().is_ok()
     }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct MaintainConfig {
+    /// Master kill switch; the loop never writes when false.
+    #[serde(default = "default_maintain_enabled")]
+    pub enabled: bool,
+
+    /// Wave budget per run; the loop stops to escalations past this.
+    #[serde(default = "default_maintain_max_waves")]
+    pub max_waves: usize,
+
+    /// Attempts per file before forced escalation.
+    #[serde(default = "default_maintain_max_attempts")]
+    pub max_attempts: u32,
+
+    /// Fix classes the loop may auto-execute (`rustfmt`, `clippy-fix`).
+    #[serde(default = "default_maintain_mechanical_classes")]
+    pub mechanical_classes: Vec<String>,
+
+    /// Classes or codes held for approval even when mechanical.
+    #[serde(default)]
+    pub requires_approval: Vec<String>,
+
+    /// Path globs patches must never touch.
+    #[serde(default)]
+    pub protected_globs: Vec<String>,
+
+    /// Patch byte cap per file.
+    #[serde(default = "default_maintain_max_bytes")]
+    pub max_bytes: usize,
+
+    /// Changed-line cap per file.
+    #[serde(default = "default_maintain_max_changed_lines")]
+    pub max_changed_lines: usize,
 }
 
 impl DecisionConfig {

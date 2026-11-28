@@ -125,6 +125,24 @@ pub(super) fn default_recall_vector_margin() -> f32 {
 pub(super) fn default_recall_max_candidates() -> usize {
     20
 }
+pub(super) fn default_maintain_enabled() -> bool {
+    true
+}
+pub(super) fn default_maintain_max_waves() -> usize {
+    5
+}
+pub(super) fn default_maintain_max_attempts() -> u32 {
+    3
+}
+pub(super) fn default_maintain_mechanical_classes() -> Vec<String> {
+    vec!["rustfmt".to_string(), "clippy-fix".to_string()]
+}
+pub(super) fn default_maintain_max_bytes() -> usize {
+    100_000
+}
+pub(super) fn default_maintain_max_changed_lines() -> usize {
+    200
+}
 
 pub(super) fn default_guidance_templates() -> IndexMap<String, GuidanceTemplate> {
     let mut templates = IndexMap::new();

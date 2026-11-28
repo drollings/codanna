@@ -229,6 +229,12 @@ impl FreshnessStore {
         self.generation
     }
 
+    /// Stored file keys for dirty-set classification.
+    #[must_use]
+    pub fn keys(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
     pub fn classify(&self, root: &Path, key: &str) -> Result<Bucket, FreshnessError> {
         let receipt = self.files.get(key);
         let disk = root.join(key);

@@ -203,6 +203,50 @@ pub enum Commands {
         query: RetrieveQuery,
     },
 
+    /// Check Rust sources for format and clippy findings (read-only)
+    #[command(
+        about = "Report format and clippy findings without writing",
+        long_about = "Check Rust sources: rustfmt status per file plus cargo clippy diagnostics per affected package. Empty paths check the dirty set from freshness receipts. Never writes; exits nonzero when findings remain.",
+        after_help = "Examples:\n  codanna check src/maintain\n  codanna check --json\n  codanna check src/main.rs"
+    )]
+    Check {
+        /// Paths to files or directories (empty = dirty set from receipts)
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Fix Rust sources through the gated wave loop (writes files)
+    #[command(
+        about = "Fix Rust sources in gated waves (explicit opt-in)",
+        long_about = "Run the mechanical fix loop: per-file rungs (rustfmt, clippy suggestions, triage) repeat to fixpoint within the wave budget. Every keep is journaled with its revert pre-image; fixed files are formatted and reindexed. Never exposed over MCP.",
+        after_help = "Examples:\n  codanna fix src/maintain\n  codanna fix --check src/lib.rs\n  codanna fix --waves 3 src/\n  codanna fix --revert abc123"
+    )]
+    Fix {
+        /// Paths to files or directories (empty = dirty set from receipts)
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+
+        /// Report the plan without writing (same as check plus the plan)
+        #[arg(long)]
+        check: bool,
+
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+
+        /// Wave budget override (default from settings)
+        #[arg(long)]
+        waves: Option<usize>,
+
+        /// Revert a kept edit by journal id (refuses if live moved)
+        #[arg(long)]
+        revert: Option<String>,
+    },
+
     /// Dump the resolved graph as JSON Lines
     #[command(
         about = "Dump all symbols and relationships as JSON Lines",

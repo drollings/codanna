@@ -16,6 +16,7 @@ pub mod indexing;
 pub mod init;
 pub mod io;
 pub mod logging;
+pub mod maintain;
 pub mod mcp;
 pub mod parsing;
 pub mod plugins;

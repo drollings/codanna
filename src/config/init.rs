@@ -96,6 +96,7 @@ impl Settings {
         let mut in_languages_section = false;
         let mut in_decision_section = false;
         let mut in_recall_section = false;
+        let mut in_maintain_section = false;
         let mut prev_line_was_section = false;
 
         for line in toml.lines() {
@@ -176,6 +177,33 @@ impl Settings {
                 result.push_str("\n# Steering confidence bar; pre-registered, earned in calibration\n");
             } else if line.starts_with("vector_margin = ") {
                 result.push_str("\n# Relative vector margin below the best vector hit; tuned in calibration\n");
+            } else if line == "[maintain]" {
+                result.push_str("\n[maintain]\n");
+                result.push_str("# Mechanical fix loop over Rust sources (explicit `fix` command only, never MCP)\n");
+                result.push_str("# Fail-closed: enabled-but-invalid refuses startup; invalid fields name themselves\n");
+                result.push_str("# Waves: per-file rungs (rustfmt, clippy suggestions, triage) repeat to fixpoint\n");
+                result.push_str("# Journal: every kept edit is journaled with pre/post hashes and is revertible\n");
+                in_recall_section = false;
+                in_decision_section = false;
+                in_maintain_section = true;
+                prev_line_was_section = true;
+                continue;
+            } else if in_maintain_section && line.starts_with("enabled = ") {
+                result.push_str("# Master kill switch; the loop never writes when false\n");
+            } else if in_maintain_section && line.starts_with("max_waves = ") {
+                result.push_str("\n# Wave budget per run; the loop stops to escalations past this\n");
+            } else if in_maintain_section && line.starts_with("max_attempts = ") {
+                result.push_str("\n# Attempts per file before forced escalation\n");
+            } else if line.starts_with("mechanical_classes = ") {
+                result.push_str("\n# Fix classes the loop may auto-execute (rustfmt, clippy-fix)\n");
+            } else if line.starts_with("requires_approval = ") {
+                result.push_str("\n# Classes or codes held for approval even when mechanical\n");
+            } else if line.starts_with("protected_globs = ") {
+                result.push_str("\n# Path globs patches must never touch\n");
+            } else if line.starts_with("max_bytes = ") {
+                result.push_str("\n# Patch byte cap per file\n");
+            } else if line.starts_with("max_changed_lines = ") {
+                result.push_str("\n# Changed-line cap per file\n");
             } else if line == "[indexing]" {
                 result.push_str("\n[indexing]\n");
                 prev_line_was_section = true;
@@ -236,7 +264,7 @@ impl Settings {
                 result.push_str("# Semantic search for natural language code queries\n");
                 prev_line_was_section = true;
                 continue;
-            } else if line.starts_with("enabled = ") && !in_languages_section && !in_decision_section && !in_recall_section {
+            } else if line.starts_with("enabled = ") && !in_languages_section && !in_decision_section && !in_recall_section && !in_maintain_section {
                 // enabled field in semantic_search - comment already added above
             } else if line.starts_with("model = ") && !in_decision_section {
                 result.push_str("\n# Model to use for embeddings\n");
@@ -299,7 +327,7 @@ impl Settings {
                 );
                 prev_line_was_section = true;
                 continue;
-            } else if line.starts_with("mode = ") && !in_recall_section {
+            } else if line.starts_with("mode = ") && !in_recall_section && !in_maintain_section {
                 // mode field - comment already added above
             } else if line.starts_with("bind = ") {
                 result.push_str("\n# HTTP server bind address (only used when mode = \"http\" or --http flag)\n");

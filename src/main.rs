@@ -317,8 +317,12 @@ async fn main() {
     if needs_providers {
         let provider_registry = create_provider_registry();
         if let Err(e) = initialize_providers(&provider_registry, &config) {
-            // Only fatal for commands that need providers (like index)
-            if matches!(cli.command, Commands::Index { .. }) {
+            // Only fatal for commands that need providers (like index and fix,
+            // whose reindex tails resolve imports across roots)
+            if matches!(
+                cli.command,
+                Commands::Index { .. } | Commands::Fix { .. }
+            ) {
                 eprintln!("\n{e}");
                 let suggestions = e.recovery_suggestions();
                 if !suggestions.is_empty() {
@@ -903,8 +907,38 @@ async fn main() {
             codanna::cli::commands::directories::run_list_dirs(&config);
         }
 
-        Commands::Retrieve { query } => {
-            let exit_code = codanna::cli::commands::retrieve::run(
+        Commands::Check { paths, json } => {
+            let code = codanna::cli::commands::check::run(
+                codanna::cli::commands::check::CheckArgs { paths, json },
+                indexer.as_ref().expect("check requires indexer"),
+                &config,
+            );
+            std::process::exit(code as i32);
+        }
+
+        Commands::Fix {
+            paths,
+            check,
+            json,
+            waves,
+            revert,
+        } => {
+            let code = codanna::cli::commands::fix::run(
+                codanna::cli::commands::fix::FixArgs {
+                    paths,
+                    check,
+                    json,
+                    waves,
+                    revert,
+                },
+                indexer.as_mut().expect("fix requires indexer"),
+                &config,
+                &persistence,
+            );
+            std::process::exit(code as i32);
+        }
+
+        Commands::Retrieve { query } => {            let exit_code = codanna::cli::commands::retrieve::run(
                 query,
                 indexer.as_ref().expect("retrieve requires indexer"),
             );

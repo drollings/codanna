@@ -1,0 +1,362 @@
+//! Fix command - gated mechanical fix loop over Rust sources.
+//!
+//! Explicit invocation is the opt-in: the loop edits bytes, journals
+//! every keep with its revert pre-image, formats fixed files on
+//! success, and reindexes them. `--check` reports without writing;
+//! `--revert` restores one kept edit unless live bytes moved.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::config::Settings;
+use crate::display::progress::{create_progress_bar, create_spinner};
+use crate::display::tables::TableBuilder;
+use crate::indexing::IndexFacade;
+use crate::io::ExitCode;
+use crate::maintain::maintain_dir;
+use crate::storage::IndexPersistence;
+
+/// Arguments for the fix command.
+pub struct FixArgs {
+    /// Files or directories (empty = dirty set from receipts).
+    pub paths: Vec<PathBuf>,
+    /// Report the plan without writing (same as check plus the plan).
+    pub check: bool,
+    /// Machine-readable output.
+    pub json: bool,
+    /// Wave budget override (default from settings).
+    pub waves: Option<usize>,
+    /// Revert a kept edit by journal id; writes nothing else.
+    pub revert: Option<String>,
+}
+
+/// Run the fix command.
+pub fn run(
+    args: FixArgs,
+    indexer: &mut IndexFacade,
+    config: &Settings,
+    persistence: &IndexPersistence,
+) -> ExitCode {
+    if let Err(e) = config.maintain.validate() {
+        eprintln!("Error: maintain config invalid: {e}");
+        return ExitCode::ConfigError;
+    }
+    if !config.maintain.enabled {
+        eprintln!("Error: [maintain] is disabled; enable it to run fix");
+        return ExitCode::BlockingError;
+    }
+    if let Some(id) = args.revert.as_deref() {
+        return run_revert(id, indexer, config, persistence, args.json);
+    }
+    if args.check {
+        let code = super::check::run(
+            super::check::CheckArgs {
+                paths: args.paths,
+                json: args.json,
+            },
+            indexer,
+            config,
+        );
+        if !args.json {
+            let max_waves = args.waves.unwrap_or(config.maintain.max_waves);
+            println!("fix: plan ready (wave budget {max_waves}); re-run without --check to apply");
+        }
+        return code;
+    }
+    run_waves(args, indexer, config, persistence)
+}
+
+/// Revert one kept edit: restores the pre-edit text unless live bytes
+/// moved since the keep, then reindexes the file.
+fn run_revert(
+    id: &str,
+    indexer: &mut IndexFacade,
+    config: &Settings,
+    persistence: &IndexPersistence,
+    json: bool,
+) -> ExitCode {
+    let dir = maintain_dir(config.workspace_root.as_deref());
+    let live_path = crate::maintain::read_reverts(&dir)
+        .into_iter()
+        .find(|record| record.id == id || record.id.starts_with(id))
+        .map(|record| PathBuf::from(record.path));
+    let Some(path) = live_path else {
+        eprintln!("Error: no revert record for id {id}");
+        return ExitCode::GeneralError;
+    };
+    let live = std::fs::read_to_string(&path).unwrap_or_default();
+    match crate::maintain::revert_to_text(&dir, id, &live) {
+        Ok(pre_text) => {
+            if std::fs::write(&path, pre_text).is_err() {
+                eprintln!("Error: could not write {}", path.display());
+                return ExitCode::GeneralError;
+            }
+            reindex_saved(indexer, persistence, config, std::slice::from_ref(&path));
+            let message = format!("reverted {} to its pre-edit text", path.display());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"reverted": path.to_string_lossy(), "id": id})
+                );
+            } else {
+                println!("fix: {message}");
+            }
+            ExitCode::Success
+        }
+        Err(conflict) => {
+            eprintln!("Error: {}", conflict.reason);
+            ExitCode::GeneralError
+        }
+    }
+}
+
+/// Wave loop over the scope, then format + reindex every kept file.
+fn run_waves(
+    args: FixArgs,
+    indexer: &mut IndexFacade,
+    config: &Settings,
+    persistence: &IndexPersistence,
+) -> ExitCode {
+    let files = match super::check::resolve_scope(&args.paths, indexer, config) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::GeneralError;
+        }
+    };
+    if files.is_empty() {
+        let message = "fix: no Rust files in scope";
+        if args.json {
+            println!("{}", serde_json::json!({"waves_run": 0, "fixed": []}));
+        } else {
+            println!("{message}");
+        }
+        return ExitCode::Success;
+    }
+    let max_waves = args.waves.unwrap_or(config.maintain.max_waves);
+    if max_waves == 0 {
+        eprintln!("Error: wave budget must be greater than zero");
+        return ExitCode::ConfigError;
+    }
+
+    let journal = maintain_dir(config.workspace_root.as_deref());
+    let settings = Arc::new(config.clone());
+    let clippy = Arc::new(|package: &std::path::Path| crate::maintain::run_clippy(package));
+    let decide = build_decide_backend(config);
+    // Import candidates come from the live index: exact-name symbol
+    // hits map to full `use` paths. The resolver borrows the facade
+    // for the wave loop only; the context drops before reindex below.
+    let resolve_import: crate::maintain::ImportResolver<'_> = Box::new(|name: &str| {
+        let mut out: Vec<String> = indexer
+            .search(name, 20, None, None, None)
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|row| row.name == name)
+                    .map(|row| format!("{}::{}", row.module_path, row.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out.dedup();
+        out
+    });
+
+    let report = {
+        let ctx = crate::maintain::WaveCtx {
+            journal_dir: journal,
+            settings,
+            protected_globs: &config.maintain.protected_globs,
+            max_attempts: config.maintain.max_attempts,
+            max_waves,
+            mechanical_classes: &config.maintain.mechanical_classes,
+            requires_approval: &config.maintain.requires_approval,
+            max_bytes: config.maintain.max_bytes,
+            max_changed_lines: config.maintain.max_changed_lines,
+            clippy,
+            decide,
+            resolve_import: Some(resolve_import),
+        };
+
+        let spinner = create_spinner("fix: running waves...");
+        let report = crate::maintain::run_fix_waves(&files, &ctx);
+        spinner.finish_and_clear();
+        report
+    };
+
+    // Format every kept file on success, then reindex what changed.
+    let mut reindexed = 0usize;
+    if !report.fixed_files.is_empty() {
+        let bar = create_progress_bar(report.fixed_files.len() as u64, "fix: finalize");
+        for file in &report.fixed_files {
+            let path = PathBuf::from(file);
+            match crate::maintain::rustfmt_file(&path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "warning: rustfmt left {} unformatted; keeping gated text",
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: rustfmt failed for {}: {e}; keeping gated text",
+                        path.display()
+                    );
+                }
+            }
+            match indexer.index_file_with_force(&path, true) {
+                Ok(result) => {
+                    if !result.is_cached() {
+                        reindexed += 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("warning: reindex failed for {}: {e}", path.display());
+                }
+            }
+            bar.inc(1);
+        }
+        bar.finish_with_message("fix: finalize done");
+        if reindexed > 0 {
+            if let Err(e) = persistence.save_facade(indexer) {
+                eprintln!("Error: could not save index: {e}");
+                return ExitCode::GeneralError;
+            }
+        }
+    }
+
+    render_report(&report, reindexed, args.json);
+    report.exit_code()
+}
+
+/// Build the triage judge backend when the decision gate is active
+/// in enforce posture. Shadow, disabled, or unconfigured backends
+/// yield `None`: triage holds everything instead of judging on an
+/// uncalibrated or absent signal.
+fn build_decide_backend(config: &Settings) -> Option<crate::maintain::DecideCtx> {
+    use crate::decision::{DecideClient, LocalDecideBackend};
+    use std::sync::Arc;
+    let decision = &config.decision;
+    if !(decision.enabled && decision.mode == "enforce" && decision.validate().is_ok()) {
+        return None;
+    }
+    let selected = match decision.backend.as_str() {
+        "local" => Some("local"),
+        "remote" => Some("remote"),
+        _ => decision.selected_backend(),
+    };
+    let backend: Arc<dyn crate::decision::DecideBackend> = match selected? {
+        "local" => Arc::new(LocalDecideBackend::new(
+            &decision.local_model,
+            &decision.model,
+            decision.max_excerpt_chars,
+        )),
+        _ => Arc::new(
+            DecideClient::new(&decision.base_url, &decision.model, decision.timeout_ms).ok()?,
+        ),
+    };
+    Some(crate::maintain::DecideCtx {
+        backend,
+        config: Arc::new(decision.clone()),
+    })
+}
+
+/// Reindex saved files and persist the index.
+fn reindex_saved(
+    indexer: &mut IndexFacade,
+    persistence: &IndexPersistence,
+    config: &Settings,
+    files: &[PathBuf],
+) {
+    let mut changed = 0usize;
+    for path in files {
+        match indexer.index_file_with_force(path, true) {
+            Ok(result) => {
+                if !result.is_cached() {
+                    changed += 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: reindex failed for {}: {e}", path.display());
+            }
+        }
+    }
+    if changed > 0 {
+        if let Err(e) = persistence.save_facade(indexer) {
+            eprintln!("Error: could not save index: {e}");
+        } else {
+            eprintln!("Index saved to: {}", config.index_path.display());
+        }
+    }
+}
+
+/// Render the wave report: summary table plus owned escalations.
+fn render_report(report: &crate::maintain::WaveReport, reindexed: usize, json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "waves_run": report.waves_run,
+                "formatted": report.formatted,
+                "fixed": report.fixed,
+                "compile_fixed": report.compile_fixed,
+                "clippy_invocations": report.clippy_invocations,
+                "reindexed": reindexed,
+                "fixed_files": report.fixed_files,
+                "stopped": report.stopped,
+                "witness_clean": report.witness_clean,
+                "residual": report.residual,
+                "escalated": report.escalated.iter().map(|esc| serde_json::json!({
+                    "file": esc.file,
+                    "reason": esc.reason,
+                    "lines": esc.lines,
+                    "fingerprint": esc.fingerprint,
+                    "detail": esc.detail,
+                })).collect::<Vec<_>>(),
+                "package_failures": report.package_failures.iter().map(|failure| serde_json::json!({
+                    "package": failure.package,
+                    "detail": failure.detail,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        return;
+    }
+    println!(
+        "fix: {} wave(s), {} formatted, {} fixed ({} compile), {} reindexed",
+        report.waves_run, report.formatted, report.fixed, report.compile_fixed, reindexed
+    );
+    if !report.escalated.is_empty() {
+        let mut table =
+            TableBuilder::new().set_headers(vec!["file", "reason", "lines", "fingerprint"]);
+        for esc in &report.escalated {
+            let lines = esc
+                .lines
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            table = table.add_row(vec![
+                esc.file.clone(),
+                esc.reason.clone(),
+                lines,
+                esc.fingerprint.chars().take(12).collect(),
+            ]);
+        }
+        println!("{}", table.build());
+        for esc in &report.escalated {
+            if !esc.detail.is_empty() {
+                println!(
+                    "--- {} ---\n{}",
+                    esc.file,
+                    esc.detail.lines().take(20).collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+    }
+    if let Some(stop) = &report.stopped {
+        println!("fix: stopped: {stop}");
+    }
+    if report.witness_clean {
+        println!("fix: witness clean");
+    }
+}
