@@ -308,13 +308,10 @@ See [Implementation Patterns](./language-patterns.md#resolution-implementation-r
 
 ### 6. audit.rs (Coverage Tracking)
 
-Provides ABI-15 node coverage reporting.
-
-**Key features**:
-- Discovers all nodes in grammar
-- Tracks which nodes the parser handles
-- Generates coverage reports
-- Zero maintenance (automatic tracking via `NodeTracker`)
+Delegating shim over the shared harness in `src/parsing/audit.rs`
+(`AuditError`, `AuditableParser`, `AuditConfig`, `audit_code`, `audit_file`,
+`generate_report`). Declare grammar, parser construction, and `key_nodes`;
+do not duplicate error, discovery, or report logic.
 
 **Usage**:
 ```bash
@@ -372,7 +369,7 @@ Follow this order:
 2. **parser.rs** - Core symbol extraction (refer to NODE_MAPPING.md)
 3. **behavior.rs** - Module paths and visibility
 4. **resolution.rs** - Scoping rules
-5. **audit.rs** - Copy from another language, adjust names
+5. **audit.rs** - Implement `AuditableParser` for the new parser, do not copy the harness
 6. **mod.rs** - Export everything
 
 **See**: [Implementation Patterns](./language-patterns.md) for detailed patterns, naming conventions, and examples.

@@ -249,3 +249,6 @@ mod test_csharp_extract_parameter_type;
 
 #[path = "parsers/csharp/test_variable_bindings.rs"]
 mod test_csharp_variable_bindings;
+
+#[path = "parsers/audit_equivalence.rs"]
+mod audit_equivalence;

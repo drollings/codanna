@@ -1,29 +1,49 @@
-//! Kotlin parser audit module
-//!
-//! Tracks which AST nodes the parser actually touches compared to the full
-//! grammar exposed by tree-sitter-kotlin. This helps highlight extraction gaps.
+//! Kotlin parser audit module (delegating shim).
 
 use super::KotlinParser;
-use crate::io::format::format_utc_timestamp;
-use crate::parsing::parser::LanguageParser;
-use crate::types::{FileId, SymbolCounter};
+use crate::parsing::audit::{
+    AuditConfig, AuditError, AuditableParser, ParserAuditResult, ReportStyle,
+};
 use std::collections::{HashMap, HashSet};
-use thiserror::Error;
-use tree_sitter::{Node, Parser};
 
-#[derive(Debug, Error)]
-pub enum AuditError {
-    #[error("Failed to read file: {0}")]
-    FileRead(#[from] std::io::Error),
+impl AuditableParser for KotlinParser {
+    fn ts_grammar() -> tree_sitter::Language {
+        tree_sitter_kotlin::language()
+    }
 
-    #[error("Failed to set language: {0}")]
-    LanguageSetup(String),
+    fn new_audited_parser() -> Result<Self, String> {
+        KotlinParser::new()
+    }
 
-    #[error("Failed to parse code")]
-    ParseFailure,
-
-    #[error("Failed to create parser: {0}")]
-    ParserCreation(String),
+    fn audit_config() -> AuditConfig {
+        AuditConfig {
+            report_title: "# Kotlin Parser Symbol Extraction Coverage Report",
+            note_body: "Key nodes are symbol-producing constructs (classes, functions, imports).",
+            example_file_ext: "kt",
+            compact_parser_path: "kotlin/parser.rs",
+            success_footer: "All tracked nodes are currently implemented ✅\n",
+            key_nodes: &[
+                "class_declaration",
+                "object_declaration",
+                "interface",
+                "function_declaration",
+                "property_declaration",
+                "secondary_constructor",
+                "primary_constructor",
+                "companion_object",
+                "enum_class_body",
+                "type_alias",
+                "package_header",
+                "import_header",
+                "import_list",
+                "delegation_specifier",
+                "annotation",
+                "modifiers",
+                "infix_expression",
+            ],
+            report_style: ReportStyle::Compact,
+        }
+    }
 }
 
 /// Summary of grammar coverage for the Kotlin parser
@@ -39,163 +59,35 @@ pub struct KotlinParserAudit {
 impl KotlinParserAudit {
     /// Run audit on a source file
     pub fn audit_file(path: &str) -> Result<Self, AuditError> {
-        let code = std::fs::read_to_string(path)?;
-        Self::audit_code(&code)
+        let result = crate::parsing::audit::audit_file::<KotlinParser>(path)?;
+        Ok(Self::from_shared(result))
     }
 
     /// Run audit directly on a source snippet
     pub fn audit_code(code: &str) -> Result<Self, AuditError> {
-        // First gather grammar nodes using raw tree-sitter traversal
-        let mut parser = Parser::new();
-        let language = tree_sitter_kotlin::language();
-        parser
-            .set_language(&language)
-            .map_err(|e| AuditError::LanguageSetup(e.to_string()))?;
-        let tree = parser.parse(code, None).ok_or(AuditError::ParseFailure)?;
-
-        let mut grammar_nodes = HashMap::new();
-        discover_nodes(tree.root_node(), &mut grammar_nodes);
-
-        // Now run our production parser to see what we actually index
-        let mut kotlin_parser = KotlinParser::new().map_err(AuditError::ParserCreation)?;
-        let mut counter = SymbolCounter::new();
-        let file_id = FileId::new(1).unwrap();
-        let symbols = kotlin_parser.parse(code, file_id, &mut counter);
-
-        let mut extracted_symbol_kinds = HashSet::new();
-        for symbol in &symbols {
-            extracted_symbol_kinds.insert(format!("{:?}", symbol.kind));
-        }
-
-        let implemented_nodes = kotlin_parser
-            .get_handled_nodes()
-            .iter()
-            .map(|handled| handled.name.clone())
-            .collect();
-
-        Ok(Self {
-            grammar_nodes,
-            implemented_nodes,
-            extracted_symbol_kinds,
-        })
+        let result = crate::parsing::audit::audit_code::<KotlinParser>(code)?;
+        Ok(Self::from_shared(result))
     }
 
     /// Produce a Markdown coverage report for docs or CI artifacts
     pub fn generate_report(&self) -> String {
-        let mut report = String::new();
-
-        report.push_str("# Kotlin Parser Symbol Extraction Coverage Report\n\n");
-        report.push_str(&format!("*Generated: {}*\n\n", format_utc_timestamp()));
-
-        let key_nodes = vec![
-            "class_declaration",
-            "object_declaration",
-            "interface",
-            "function_declaration",
-            "property_declaration",
-            "secondary_constructor",
-            "primary_constructor",
-            "companion_object",
-            "enum_class_body",
-            "type_alias",
-            "package_header",
-            "import_header",
-            "import_list",
-            "delegation_specifier",
-            "annotation",
-            "modifiers",
-            "infix_expression",
-        ];
-
-        // Count key nodes coverage
-        let key_implemented = key_nodes
-            .iter()
-            .filter(|n| self.implemented_nodes.contains(**n))
-            .count();
-
-        // Summary block
-        report.push_str("## Summary\n");
-        report.push_str(&format!(
-            "- Key nodes: {}/{} ({}%)\n",
-            key_implemented,
-            key_nodes.len(),
-            (key_implemented * 100) / key_nodes.len()
-        ));
-        report.push_str(&format!(
-            "- Symbol kinds extracted: {}\n",
-            self.extracted_symbol_kinds.len()
-        ));
-        report.push_str(
-            "\n> **Note:** Key nodes are symbol-producing constructs (classes, functions, imports).\n\n",
-        );
-
-        // Coverage table
-        report.push_str("## Coverage Table\n\n");
-        report.push_str("| Node Type | ID | Status |\n");
-        report.push_str("|-----------|-----|--------|\n");
-
-        let mut gaps = Vec::new();
-        let mut missing = Vec::new();
-
-        for node_name in &key_nodes {
-            let status = if let Some(id) = self.grammar_nodes.get(*node_name) {
-                if self.implemented_nodes.contains(*node_name) {
-                    format!("{id} | ✅ implemented")
-                } else {
-                    gaps.push(node_name);
-                    format!("{id} | ⚠️ gap")
-                }
-            } else {
-                missing.push(node_name);
-                "- | ⭕ not found".to_string()
-            };
-            report.push_str(&format!("| {node_name} | {status} |\n"));
-        }
-
-        // Legend
-        report.push_str("\n## Legend\n\n");
-        report.push_str("- ✅ **implemented**: node type is handled by the parser\n");
-        report.push_str(
-            "- ⚠️ **gap**: node exists in grammar but parser does not currently extract it\n",
-        );
-        report.push_str("- ⭕ **not found**: node isn't present in the audited sample; add fixtures to verify\n");
-
-        // Recommendations
-        report.push_str("\n## Recommended Actions\n\n");
-        if !gaps.is_empty() {
-            report.push_str("### Implementation Gaps\n");
-            for gap in &gaps {
-                report.push_str(&format!(
-                    "- `{gap}`: add handling in `kotlin/parser.rs` if symbol extraction is required.\n"
-                ));
-            }
-            report.push('\n');
-        }
-
-        if !missing.is_empty() {
-            report.push_str("### Missing Samples\n");
-            for node in &missing {
-                report.push_str(&format!(
-                    "- `{node}`: include representative code in audit fixtures to track coverage.\n"
-                ));
-            }
-            report.push('\n');
-        }
-
-        if gaps.is_empty() && missing.is_empty() {
-            report.push_str("All tracked nodes are currently implemented ✅\n");
-        }
-
+        let result = ParserAuditResult {
+            grammar_nodes: self.grammar_nodes.clone(),
+            implemented_nodes: self.implemented_nodes.clone(),
+            extracted_symbol_kinds: self.extracted_symbol_kinds.clone(),
+        };
+        let mut report =
+            crate::parsing::audit::generate_report(&result, &KotlinParser::audit_config());
+        KotlinParser::extra_report_sections(&result, &mut report);
         report
     }
-}
 
-fn discover_nodes(node: Node, registry: &mut HashMap<String, u16>) {
-    registry.insert(node.kind().to_string(), node.kind_id());
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        discover_nodes(child, registry);
+    fn from_shared(result: ParserAuditResult) -> Self {
+        Self {
+            grammar_nodes: result.grammar_nodes,
+            implemented_nodes: result.implemented_nodes,
+            extracted_symbol_kinds: result.extracted_symbol_kinds,
+        }
     }
 }
 
