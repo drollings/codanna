@@ -5,6 +5,7 @@ use super::{
     EmbedOptions, FileBarriers, FileBindings, FileSource, ParseStage, Phase1Options, Pipeline,
     PipelineError, PipelineMetrics, PipelineResult, ProgressSink, SemanticEmbedStage, StageMetrics,
     StageTracker, SymbolLookupCache, UnresolvedRelationship, init_parser_cache,
+    spawn_stage_thread,
 };
 use crate::indexing::IndexStats;
 use crate::storage::DocumentIndex;
@@ -155,7 +156,7 @@ impl Pipeline {
         // Stage 1: SOURCE - directory walk or explicit file list
         type SourceJoinHandle = thread::JoinHandle<(PipelineResult<usize>, Option<StageMetrics>)>;
         let source_handle: SourceJoinHandle = match source {
-            FileSource::Walk(root) => thread::spawn(move || {
+            FileSource::Walk(root) => spawn_stage_thread("codanna-source", move || {
                 let tracker = if tracing_enabled {
                     Some(StageTracker::new("DISCOVER", discover_threads))
                 } else {
@@ -172,7 +173,7 @@ impl Pipeline {
 
                 (result, tracker.map(|t| t.finalize()))
             }),
-            FileSource::List(files) => thread::spawn(move || {
+            FileSource::List(files) => spawn_stage_thread("codanna-source", move || {
                 let mut sent = 0;
                 for path in files {
                     if path_tx.send(path).is_err() {
@@ -191,7 +192,7 @@ impl Pipeline {
                 let rx = path_rx.clone();
                 let tx = content_tx.clone();
                 let workspace_root = workspace_root.clone();
-                thread::spawn(move || {
+                spawn_stage_thread("codanna-read", move || {
                     let stage = ReadStage::with_workspace_root(1, workspace_root);
                     stage.run(rx, tx)
                 })
@@ -207,7 +208,7 @@ impl Pipeline {
                 let tx = parsed_tx.clone();
                 let settings = Arc::clone(&settings);
                 let module_root = module_root.clone();
-                thread::spawn(move || {
+                spawn_stage_thread("codanna-parse", move || {
                     let start = Instant::now();
                     // Initialize thread-local parser cache
                     init_parser_cache(settings.clone());
@@ -283,7 +284,7 @@ impl Pipeline {
             }
             _ => None,
         };
-        let collect_handle = thread::spawn(move || {
+        let collect_handle = spawn_stage_thread("codanna-collect", move || {
             let tracker = if tracing_enabled {
                 Some(StageTracker::new("COLLECT", 1).with_secondary("batches"))
             } else {
@@ -322,7 +323,7 @@ impl Pipeline {
                 _ => None,
             };
 
-            Some(thread::spawn(move || {
+            Some(spawn_stage_thread("codanna-embed", move || {
                 let mut stage = SemanticEmbedStage::new(pool, semantic);
                 if let Some(callback) = embed_callback {
                     stage = stage.with_progress(callback);
@@ -363,7 +364,7 @@ impl Pipeline {
                 }
             }
 
-            thread::spawn(move || {
+            spawn_stage_thread("codanna-index", move || {
                 let tracker = if tracing_enabled {
                     Some(StageTracker::new("INDEX", 1).with_secondary("commits"))
                 } else {

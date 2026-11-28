@@ -71,6 +71,60 @@ pub(super) fn default_bind_address() -> String {
 pub(super) fn default_watch_interval() -> u64 {
     5
 }
+pub(super) fn default_decision_enabled() -> bool {
+    false
+}
+pub(super) fn default_decision_backend() -> String {
+    "auto".to_string()
+}
+pub(super) fn default_decision_base_url() -> String {
+    String::new()
+}
+pub(super) fn default_decision_local_model() -> String {
+    String::new()
+}
+pub(super) fn default_decision_model() -> String {
+    "decision".to_string()
+}
+pub(super) fn default_decision_timeout_ms() -> u64 {
+    2000
+}
+pub(super) fn default_decision_mode() -> String {
+    "shadow".to_string()
+}
+pub(super) fn default_decision_threshold_act() -> f32 {
+    0.75
+}
+pub(super) fn default_decision_threshold_review() -> f32 {
+    0.45
+}
+pub(super) fn default_decision_max_candidates() -> usize {
+    20
+}
+pub(super) fn default_decision_max_excerpt_chars() -> usize {
+    2000
+}
+pub(super) fn default_recall_enabled() -> bool {
+    true
+}
+pub(super) fn default_recall_mode() -> String {
+    // Served sets enforce: steer, ladder fallback, capability boost, demotion
+    // markers. Drops and abstain-serving stay unwired until calibration earns
+    // them (see enforce_ranking suppress=false in the serving path).
+    "enforce".to_string()
+}
+pub(super) fn default_recall_flag() -> bool {
+    true
+}
+pub(super) fn default_recall_steer_threshold() -> f32 {
+    0.7
+}
+pub(super) fn default_recall_vector_margin() -> f32 {
+    0.2
+}
+pub(super) fn default_recall_max_candidates() -> usize {
+    20
+}
 
 pub(super) fn default_guidance_templates() -> IndexMap<String, GuidanceTemplate> {
     let mut templates = IndexMap::new();

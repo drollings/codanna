@@ -94,6 +94,8 @@ impl Settings {
         );
 
         let mut in_languages_section = false;
+        let mut in_decision_section = false;
+        let mut in_recall_section = false;
         let mut prev_line_was_section = false;
 
         for line in toml.lines() {
@@ -111,6 +113,69 @@ impl Settings {
                 result.push_str("\n# Path to the index directory (relative to workspace root)\n");
             } else if line.starts_with("workspace_root = ") {
                 result.push_str("\n# Workspace root directory (automatically detected)\n");
+            } else if line == "[decision]" {
+                result.push_str("\n[decision]\n");
+                result.push_str("# Decision relevance gate over semantic recall (default: off)\n");
+                result.push_str("# Backend: \"auto\" prefers a configured local model, else the remote endpoint\n");
+                result.push_str("# Fail-closed: enabled-but-invalid refuses startup; invalid fields name themselves\n");
+                result.push_str("# Remote base must be loopback or https; excerpts never leave loopback except to that base\n");
+                in_decision_section = true;
+                prev_line_was_section = true;
+                continue;
+            } else if in_decision_section && line.starts_with("enabled = ") {
+                result.push_str("# Master kill switch; false preserves today's bytes exactly\n");
+            } else if in_decision_section && line.starts_with("backend = ") {
+                result.push_str("\n# Judge selector: \"auto\" (local-first), \"local\", or \"remote\"\n");
+            } else if line.starts_with("base_url = ") {
+                result.push_str("\n# Remote /v1/systemone base (loopback or https when set)\n");
+            } else if line.starts_with("local_model = ") {
+                result.push_str("\n# Local judge: dir with decoder + tokenizer.json, or HF id for the shared cache\n");
+            } else if in_decision_section && line.starts_with("model = ") {
+                result.push_str("\n# Judge model name sent to the backend\n");
+            } else if line.starts_with("timeout_ms = ") {
+                result.push_str("\n# Per-attempt backend timeout in milliseconds (cost control, not quality)\n");
+            } else if in_decision_section && line.starts_with("mode = ") {
+                result.push_str("\n# Gate posture: \"shadow\" measures only, \"enforce\" demotes/drops when earned\n");
+            } else if line.starts_with("threshold_act = ") {
+                result.push_str("\n# Keep at or above this confidence (high-confidence relevance)\n");
+            } else if line.starts_with("threshold_review = ") {
+                result.push_str("\n# Demote at or above, drop below (ordered: review <= act)\n");
+            } else if line.starts_with("max_candidates = ") {
+                if in_recall_section {
+                    result.push_str("\n# Max candidates gated per call; rest pass unjudged at the tail\n");
+                } else {
+                    result.push_str("\n# Max candidates judged per call; rest pass unjudged\n");
+                }
+            } else if line.starts_with("max_excerpt_chars = ") {
+                result.push_str("\n# Max excerpt chars per candidate, identical for both backends\n");
+            } else if line == "[recall]" {
+                result.push_str("\n[recall]\n");
+                result.push_str("# Intent-routed recall over an ordered ladder with grounding gate\n");
+                result.push_str("# Precedence: defaults < settings.toml < CI_RECALL__* env < --no-* flags; invalid values refuse startup\n");
+                result.push_str("# Fail-closed: enabled-but-invalid refuses startup; invalid fields name themselves\n");
+                result.push_str("# Modes: \"shadow\" measures only, \"enforce\" steers, boosts, demotes, and cites; drops stay unwired\n");
+                result.push_str("# Bypass: symbol_id: probes never enter the ladder or gate on any surface\n");
+                result.push_str("# Degraded: every fault serves pre-gate bytes plus a labelled gap, never an empty success\n");
+                result.push_str("# Budgets: per-intent char caps at the render choke point; truncation is cost, never relevance\n");
+                result.push_str("# Cards: orientation questions answer from a model-free project card, never from code recall\n");
+                result.push_str("# Calibration: steering 14/14 on frozen goldens; strict gating held recall 0.5 with 2 control drops, so drops stay unwired\n");
+                in_recall_section = true;
+                prev_line_was_section = true;
+                continue;
+            } else if in_recall_section && line.starts_with("enabled = ") {
+                result.push_str("# Master switch for intent routing, ladder, and grounding gate\n");
+            } else if in_recall_section && line.starts_with("mode = ") {
+                result.push_str("\n# Harness posture: \"shadow\" measures only, \"enforce\" routes and filters when earned\n");
+            } else if line.starts_with("intent = ") {
+                result.push_str("\n# Route queries by closed intent table (shadow until earned)\n");
+            } else if line.starts_with("ladder = ") {
+                result.push_str("\n# Recall through the ordered ladder instead of single-shape search\n");
+            } else if line.starts_with("gate = ") {
+                result.push_str("\n# Apply the deterministic grounding gate to ladder hits\n");
+            } else if line.starts_with("steer_threshold = ") {
+                result.push_str("\n# Steering confidence bar; pre-registered, earned in calibration\n");
+            } else if line.starts_with("vector_margin = ") {
+                result.push_str("\n# Relative vector margin below the best vector hit; tuned in calibration\n");
             } else if line == "[indexing]" {
                 result.push_str("\n[indexing]\n");
                 prev_line_was_section = true;
@@ -171,9 +236,9 @@ impl Settings {
                 result.push_str("# Semantic search for natural language code queries\n");
                 prev_line_was_section = true;
                 continue;
-            } else if line.starts_with("enabled = ") && !in_languages_section {
+            } else if line.starts_with("enabled = ") && !in_languages_section && !in_decision_section && !in_recall_section {
                 // enabled field in semantic_search - comment already added above
-            } else if line.starts_with("model = ") {
+            } else if line.starts_with("model = ") && !in_decision_section {
                 result.push_str("\n# Model to use for embeddings\n");
                 result.push_str(
                     "# Note: Changing models requires re-indexing (codanna index --force)\n",
@@ -234,7 +299,7 @@ impl Settings {
                 );
                 prev_line_was_section = true;
                 continue;
-            } else if line.starts_with("mode = ") {
+            } else if line.starts_with("mode = ") && !in_recall_section {
                 // mode field - comment already added above
             } else if line.starts_with("bind = ") {
                 result.push_str("\n# HTTP server bind address (only used when mode = \"http\" or --http flag)\n");

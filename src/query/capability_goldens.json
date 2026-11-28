@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "symbols": [
+    {
+      "id": "sym-auth-login",
+      "name": "authenticate_user",
+      "module": "auth",
+      "doc": "validates the password hash against the stored credential record",
+      "expected": ["authentication"]
+    },
+    {
+      "id": "sym-parse-json",
+      "name": "parse_json",
+      "module": "parsing",
+      "doc": "parse a JSON string into a value",
+      "expected": ["parsing"]
+    },
+    {
+      "id": "sym-index-facade",
+      "name": "IndexFacade",
+      "module": "indexing",
+      "doc": "facade over the parallel indexing pipeline",
+      "expected": ["indexing"]
+    },
+    {
+      "id": "sym-watcher",
+      "name": "UnifiedWatcher",
+      "module": "watcher",
+      "doc": "debounces file events and hot-reloads the index",
+      "expected": ["watching"]
+    },
+    {
+      "id": "sym-settings",
+      "name": "Settings",
+      "module": "config",
+      "doc": "loads settings.toml with environment overrides",
+      "expected": ["config"]
+    },
+    {
+      "id": "sym-mcp-serve",
+      "name": "mcp_serve",
+      "module": "mcp",
+      "doc": "serves tools over stdio transport",
+      "expected": ["mcp"]
+    },
+    {
+      "id": "sym-tantivy-writer",
+      "name": "tantivy_writer",
+      "module": "storage",
+      "doc": "writes index segments to disk",
+      "expected": ["storage"]
+    },
+    {
+      "id": "sym-search-symbols",
+      "name": "search_symbols",
+      "module": "search",
+      "doc": "full-text search over the symbol table",
+      "expected": ["search"]
+    },
+    {
+      "id": "sym-semantic-result",
+      "name": "SemanticSearchResult",
+      "module": "semantic",
+      "doc": "semantic match with similarity score",
+      "expected": ["embeddings"]
+    },
+    {
+      "id": "sym-pool-acquire",
+      "name": "pool_acquire",
+      "module": "vector",
+      "doc": "checks out an embedding from the pool",
+      "expected": ["embeddings"]
+    },
+    {
+      "id": "sym-retry-policy",
+      "name": "RetryPolicy",
+      "module": "pipeline",
+      "doc": "retries failed batches with backoff",
+      "expected": ["indexing"]
+    },
+    {
+      "id": "sym-cli-parse",
+      "name": "parse_arguments",
+      "module": "cli",
+      "doc": "parses command flags into options",
+      "expected": ["cli"]
+    },
+    {
+      "id": "sym-json-envelope",
+      "name": "JsonEnvelope",
+      "module": "io",
+      "doc": "serializes responses with schema version",
+      "expected": ["serialization"]
+    },
+    {
+      "id": "sym-test-fixture",
+      "name": "TestFixture",
+      "module": "tests",
+      "doc": "canned data for golden tests",
+      "expected": ["testing"]
+    },
+    {
+      "id": "sym-doc-chunker",
+      "name": "DocChunker",
+      "module": "documents",
+      "doc": "splits markdown into chunks",
+      "expected": ["documents"]
+    },
+    {
+      "id": "sym-format-guidance",
+      "name": "format_guidance",
+      "module": "guidance",
+      "doc": "renders footer hints for the response",
+      "expected": ["guidance"]
+    },
+    {
+      "id": "sym-neg-cache",
+      "name": "flush_cache",
+      "module": "cache",
+      "doc": "evicts stale entries",
+      "expected": []
+    },
+    {
+      "id": "sym-neg-random",
+      "name": "zogwort",
+      "module": "xyz",
+      "doc": "quux plugh wibble",
+      "expected": []
+    }
+  ],
+  "queries": [
+    {
+      "id": "q-cap-auth",
+      "query": "where is authentication handled",
+      "expected": ["authentication"]
+    },
+    {
+      "id": "q-cap-index",
+      "query": "how does indexing work",
+      "expected": ["indexing"]
+    },
+    {
+      "id": "q-cap-search",
+      "query": "search for symbols",
+      "expected": ["search"]
+    },
+    {
+      "id": "q-cap-config",
+      "query": "configure the server",
+      "expected": ["config"]
+    },
+    {
+      "id": "q-cap-watch",
+      "query": "watch files for changes",
+      "expected": ["watching"]
+    },
+    {
+      "id": "q-cap-embed",
+      "query": "where are vector embeddings stored",
+      "expected": ["embeddings"]
+    },
+    {
+      "id": "q-cap-mcp",
+      "query": "mcp tool protocol",
+      "expected": ["mcp"]
+    },
+    {
+      "id": "q-cap-parse",
+      "query": "parse rust code",
+      "expected": ["parsing"]
+    },
+    {
+      "id": "q-cap-empty",
+      "query": "retry failed writes",
+      "expected": ["errors"]
+    },
+    {
+      "id": "q-cap-void",
+      "query": "flibbertigibbet Omegaverse",
+      "expected": []
+    }
+  ]
+}

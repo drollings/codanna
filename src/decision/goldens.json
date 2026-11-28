@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "pairs": [
+    {
+      "id": "rel-auth-login",
+      "query": "where do we validate user login credentials",
+      "excerpt": "fn authenticate_user(name: &str, password: &str) -> bool\nValidates the password hash against the stored credential record.",
+      "expected": "relevant",
+      "control": null
+    },
+    {
+      "id": "rel-retry-backoff",
+      "query": "how does the indexer retry transient filesystem errors",
+      "excerpt": "fn create_writer_with_retry(path: &str) -> Index\nRetries failed writes with exponential backoff over 100ms, 200ms, 400ms delays.",
+      "expected": "relevant",
+      "control": null
+    },
+    {
+      "id": "rel-json-parse",
+      "query": "which function parses the settings file",
+      "excerpt": "fn load_from(path: &Path) -> Result<Settings>\nReads settings.toml and layers environment overrides over defaults.",
+      "expected": "relevant",
+      "control": null
+    },
+    {
+      "id": "rel-call-graph",
+      "query": "what calls the embedding pool acquire path",
+      "excerpt": "fn acquire(&self) -> PooledInstance\nChecks out a model instance; the guard returns it to the pool on drop.",
+      "expected": "relevant",
+      "control": null
+    },
+    {
+      "id": "rel-impact-radius",
+      "query": "what breaks if the symbol table layout changes",
+      "excerpt": "fn write_dump(filter: DumpFilter)\nStreams every symbol and relationship as JSON Lines for graph export.",
+      "expected": "relevant",
+      "control": null
+    },
+    {
+      "id": "rel-debounce",
+      "query": "how long does the watcher wait before reindexing",
+      "excerpt": "fn take_ready(&mut self) -> Vec<PathBuf>\nReturns files settled past the debounce window, default 500ms.",
+      "expected": "relevant",
+      "control": null
+    },
+    {
+      "id": "irr-login-css",
+      "query": "where do we validate user login credentials",
+      "excerpt": ".login-form { margin: 0 auto; }\nCenters the login page container in the stylesheet.",
+      "expected": "irrelevant",
+      "control": null
+    },
+    {
+      "id": "irr-retry-css",
+      "query": "how does the indexer retry transient filesystem errors",
+      "excerpt": "fn retry_button_style() -> &'static str\nReturns the CSS class for the retry button on the error page.",
+      "expected": "irrelevant",
+      "control": null
+    },
+    {
+      "id": "irr-json-test",
+      "query": "which function parses the settings file",
+      "excerpt": "fn test_json_fixture() \nLoads a canned JSON blob for parser snapshot tests.",
+      "expected": "irrelevant",
+      "control": null
+    },
+    {
+      "id": "irr-pool-swim",
+      "query": "what calls the embedding pool acquire path",
+      "excerpt": "fn pool_swim_lanes() -> u8\nCounts swim lanes booked at the office pool for the offsite.",
+      "expected": "irrelevant",
+      "control": null
+    },
+    {
+      "id": "irr-dump-truck",
+      "query": "what breaks if the symbol table layout changes",
+      "excerpt": "fn schedule_dump_truck(route: &str)\nBooks a dump truck for the parking lot resurfacing work.",
+      "expected": "irrelevant",
+      "control": null
+    },
+    {
+      "id": "irr-debounce-chat",
+      "query": "how long does the watcher wait before reindexing",
+      "excerpt": "fn chat_debounce_ms() -> u64\nKeystroke debounce for the chat input box, unrelated to file watching.",
+      "expected": "irrelevant",
+      "control": null
+    },
+    {
+      "id": "ctl-exact-1",
+      "query": "symbol_id:101",
+      "excerpt": "fn authenticate_user(name: &str, password: &str) -> bool",
+      "expected": "relevant",
+      "control": "exact"
+    },
+    {
+      "id": "ctl-exact-2",
+      "query": "symbol_id:202",
+      "excerpt": "fn create_writer_with_retry(path: &str) -> Index",
+      "expected": "relevant",
+      "control": "exact"
+    },
+    {
+      "id": "ctl-exact-3",
+      "query": "symbol_id:303",
+      "excerpt": "fn load_from(path: &Path) -> Result<Settings>",
+      "expected": "relevant",
+      "control": "exact"
+    },
+    {
+      "id": "ctl-prov-1",
+      "query": "which function parses the settings file",
+      "excerpt": "fn load_from(path: &Path) -> Result<Settings>\nReads settings.toml and layers environment overrides over defaults.",
+      "expected": "relevant",
+      "control": "provenance"
+    },
+    {
+      "id": "ctl-prov-2",
+      "query": "how long does the watcher wait before reindexing",
+      "excerpt": "fn take_ready(&mut self) -> Vec<PathBuf>\nReturns files settled past the debounce window, default 500ms.",
+      "expected": "relevant",
+      "control": "provenance"
+    }
+  ]
+}

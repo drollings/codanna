@@ -269,6 +269,20 @@ async fn main() {
         eprintln!("Using default configuration for now.");
     }
 
+    // Recall off-switches for controls; defaults utilize the new path.
+    if cli.no_intent {
+        config.recall.intent = false;
+    }
+    if cli.no_ladder {
+        config.recall.ladder = false;
+    }
+    if cli.no_gate {
+        config.recall.gate = false;
+    }
+    if cli.debug {
+        config.recall.debug_flow = true;
+    }
+
     // Initialize logging with config (supports RUST_LOG env var override)
     // All logging goes to stderr to avoid polluting stdout (JSON output, piping)
     codanna::logging::init_with_config(&config.logging);
@@ -966,8 +980,23 @@ async fn main() {
             .await;
         }
 
-        Commands::Benchmark { language, file } => {
-            codanna::cli::commands::benchmark::run(&language, file);
+        Commands::Benchmark {
+            language,
+            file,
+            decision_report,
+            backend,
+            recall_report,
+        } => {
+            if decision_report {
+                codanna::cli::commands::benchmark::run_decision_report(
+                    &config,
+                    backend.as_deref(),
+                );
+            } else if recall_report {
+                codanna::cli::commands::benchmark::run_recall_report();
+            } else {
+                codanna::cli::commands::benchmark::run(&language, file);
+            }
         }
 
         Commands::Plugin { action } => {

@@ -4,13 +4,13 @@
 //! Runs with multiple threads to saturate I/O.
 
 use crate::indexing::file_info::calculate_hash;
+use crate::indexing::pipeline::config::spawn_stage_thread;
 use crate::indexing::pipeline::types::{FileContent, PipelineError, PipelineResult};
 use crossbeam_channel::{Receiver, Sender};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::thread;
 
 /// Read stage for file content loading.
 pub struct ReadStage {
@@ -76,7 +76,7 @@ impl ReadStage {
                 let output_wait_ns = output_wait_ns.clone();
                 let workspace_root = workspace_root.clone();
 
-                thread::spawn(move || {
+                spawn_stage_thread("codanna-read", move || {
                     loop {
                         // Track input wait (time blocked on recv)
                         let recv_start = Instant::now();

@@ -185,6 +185,20 @@ struct SearchSymbolResult {
     highlights: Vec<crate::storage::tantivy::TextHighlight>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<String>,
+    /// Present only for gated rows the deterministic gate demoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relevance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    citation: Option<crate::query::Citation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gaps: Option<Vec<crate::query::Gap>>,
+}
+
+impl SearchSymbolResult {
+    fn demoted(mut self) -> Self {
+        self.relevance = Some(crate::query::DEMOTED_RELEVANCE.to_string());
+        self
+    }
 }
 
 impl From<crate::storage::tantivy::SearchResult> for SearchSymbolResult {
@@ -205,6 +219,9 @@ impl From<crate::storage::tantivy::SearchResult> for SearchSymbolResult {
             score: sr.score,
             highlights: sr.highlights,
             context: sr.context,
+            relevance: None,
+            citation: None,
+            gaps: None,
         }
     }
 }
@@ -633,8 +650,48 @@ pub async fn run(
                 }
             };
 
-            match facade.search(q, limit as usize, kind_filter, module, language) {
-                Ok(results) => Some(results),
+            match facade.search_gated(q, limit as usize, kind_filter, module, language) {
+                Ok(gated) => {
+                    let gap = if gated.doctrine_abstained {
+                        Some(format!(
+                            "No verified results for '{q}'. Serving unfiltered matches.\n{}",
+                            gated
+                                .doctrine_reasons
+                                .iter()
+                                .map(|r| format!("- {r}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut rows: Vec<SearchSymbolResult> = Vec::with_capacity(
+                        gated.kept.len() + gated.demoted.len() + gated.unjudged.len(),
+                    );
+                    rows.extend(gated.kept.into_iter().map(SearchSymbolResult::from));
+                    rows.extend(
+                        gated
+                            .demoted
+                            .into_iter()
+                            .map(|row| SearchSymbolResult::from(row).demoted()),
+                    );
+                    rows.extend(gated.unjudged.into_iter().map(SearchSymbolResult::from));
+                    let root = facade.settings().workspace_root.as_deref();
+                    for row in &mut rows {
+                        let (citation, gaps, _) = crate::query::cite_live(
+                            root,
+                            &row.symbol.file_path,
+                            &row.symbol.name,
+                            row.symbol.id.value(),
+                            &format!("{:?}", row.symbol.kind),
+                            row.symbol.signature.as_deref(),
+                            row.symbol.doc_comment.as_deref(),
+                        );
+                        row.citation = Some(citation);
+                        row.gaps = if gaps.is_empty() { None } else { Some(gaps) };
+                    }
+                    Some((rows, gap))
+                }
                 Err(e) => exit_index_error(EntityType::SearchResult, q, e),
             }
         } else {
@@ -649,6 +706,13 @@ pub async fn run(
     struct SemanticSearchResult {
         symbol: Symbol,
         score: f32,
+        /// Present only for gated rows the deterministic gate demoted.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        relevance: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citation: Option<crate::query::Citation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gaps: Option<Vec<crate::query::Gap>>,
     }
 
     /// Context without the symbol (avoids duplication since symbol is at top level)
@@ -663,6 +727,13 @@ pub async fn run(
         symbol: Symbol,
         score: f32,
         context: ContextWithoutSymbol,
+        /// Present only for gated rows the deterministic gate demoted.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        relevance: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citation: Option<crate::query::Citation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gaps: Option<Vec<crate::query::Gap>>,
     }
 
     // Get guidance config before moving indexer
@@ -693,19 +764,82 @@ pub async fn run(
                     .and_then(|m| m.get("lang"))
                     .and_then(|v| v.as_str());
 
-                let results = match threshold {
-                    Some(t) => facade
-                        .semantic_search_docs_with_threshold_and_language(q, limit, t, language),
-                    None => facade.semantic_search_docs_with_language(q, limit, language),
-                };
-
-                match results {
-                    Ok(results) => {
-                        let semantic_results: Vec<SemanticSearchResult> = results
-                            .into_iter()
-                            .map(|(symbol, score)| SemanticSearchResult { symbol, score })
-                            .collect();
-                        Some(semantic_results)
+                match facade.semantic_search_docs_gated(q, limit, threshold, language) {
+                    Ok(gated) => {
+                        let gap = if gated.doctrine_abstained {
+                            Some(format!(
+                                "No verified results for '{q}'. Serving unfiltered matches.\n{}",
+                                gated
+                                    .doctrine_reasons
+                                    .iter()
+                                    .map(|r| format!("- {r}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            ))
+                        } else {
+                            None
+                        };
+                        let mut semantic_results = Vec::with_capacity(
+                            gated.kept.len() + gated.demoted.len() + gated.unjudged.len(),
+                        );
+                        let root = facade.settings().workspace_root.as_deref();
+                        for (symbol, score) in gated.kept {
+                            let (citation, gaps, _) = crate::query::cite_live(
+                                root,
+                                &symbol.file_path,
+                                &symbol.name,
+                                symbol.id.value(),
+                                &format!("{:?}", symbol.kind),
+                                symbol.signature.as_deref(),
+                                symbol.doc_comment.as_deref(),
+                            );
+                            semantic_results.push(SemanticSearchResult {
+                                symbol,
+                                score,
+                                relevance: None,
+                                citation: Some(citation),
+                                gaps: if gaps.is_empty() { None } else { Some(gaps) },
+                            });
+                        }
+                        for (symbol, score) in gated.demoted {
+                            let (citation, gaps, _) = crate::query::cite_live(
+                                root,
+                                &symbol.file_path,
+                                &symbol.name,
+                                symbol.id.value(),
+                                &format!("{:?}", symbol.kind),
+                                symbol.signature.as_deref(),
+                                symbol.doc_comment.as_deref(),
+                            );
+                            semantic_results.push(SemanticSearchResult {
+                                symbol,
+                                score,
+                                relevance: Some(
+                                    crate::query::DEMOTED_RELEVANCE.to_string(),
+                                ),
+                                citation: Some(citation),
+                                gaps: if gaps.is_empty() { None } else { Some(gaps) },
+                            });
+                        }
+                        for (symbol, score) in gated.unjudged {
+                            let (citation, gaps, _) = crate::query::cite_live(
+                                root,
+                                &symbol.file_path,
+                                &symbol.name,
+                                symbol.id.value(),
+                                &format!("{:?}", symbol.kind),
+                                symbol.signature.as_deref(),
+                                symbol.doc_comment.as_deref(),
+                            );
+                            semantic_results.push(SemanticSearchResult {
+                                symbol,
+                                score,
+                                relevance: None,
+                                citation: Some(citation),
+                                gaps: if gaps.is_empty() { None } else { Some(gaps) },
+                            });
+                        }
+                        Some((semantic_results, gap))
                     }
                     Err(e) => exit_index_error(EntityType::SearchResult, q, e),
                 }
@@ -717,10 +851,29 @@ pub async fn run(
         None
     };
 
+    // Orientation answers come from the project card on every surface.
+    let swc_card_data = if json && tool == "semantic_search_with_context" {
+        let q = arguments
+            .as_ref()
+            .and_then(|m| m.get("query"))
+            .and_then(|v| v.as_str());
+        match q {
+            Some(q) if crate::query::should_serve_card(&facade.settings().recall, q) => {
+                let root =
+                    crate::query::workspace_dir(facade.settings().workspace_root.as_deref());
+                Some(crate::query::build_card(&root))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // Collect data for semantic_search_with_context if JSON output is requested
     let semantic_search_with_context_data = if json && tool == "semantic_search_with_context" {
-        if !facade.has_semantic_search() {
-            None // Semantic search not enabled
+        // Card serves instead of code recall, never alongside it.
+        if swc_card_data.is_some() || !facade.has_semantic_search() {
+            None
         } else {
             let query = arguments
                 .as_ref()
@@ -743,41 +896,87 @@ pub async fn run(
                     .and_then(|m| m.get("lang"))
                     .and_then(|v| v.as_str());
 
-                let search_results = match threshold {
-                    Some(t) => facade.semantic_search_docs_with_threshold_and_language(
+                // First, route by intent: steer exact classes to one symbol,
+                // otherwise run the gated ladder (never starves on fallback).
+                let steered: Option<(crate::Symbol, f32)> =
+                    match crate::mcp::service::steer_fused_search(&facade, q) {
+                        crate::mcp::service::SteerPlan::Single(symbol) => Some((symbol, 1.0)),
+                        crate::mcp::service::SteerPlan::Ladder => None,
+                    };
+                let gated = match steered {
+                    Some(single) => crate::indexing::facade::GatedRows::legacy(vec![single]),
+                    None => match facade.semantic_search_docs_gated(
                         q,
                         limit as usize,
-                        t,
+                        threshold,
                         language,
-                    ),
-                    None => facade.semantic_search_docs_with_language(q, limit as usize, language),
+                    ) {
+                        Ok(gated) => gated,
+                        Err(e) => exit_index_error(EntityType::SearchResult, q, e),
+                    },
                 };
-
-                match search_results {
-                    Ok(results) => {
-                        use crate::symbol::context::ContextIncludes;
-                        let context_results: Vec<SemanticSearchWithContextResult> = results
-                            .into_iter()
-                            .filter_map(|(symbol, score)| {
-                                // Get full context for each symbol
-                                let context = facade.get_symbol_context(
-                                    symbol.id,
-                                    ContextIncludes::SYMBOL_CARD | ContextIncludes::CALLS,
-                                );
-
-                                context.map(|ctx| SemanticSearchWithContextResult {
-                                    symbol,
-                                    score,
-                                    context: ContextWithoutSymbol {
-                                        file_path: ctx.file_path,
-                                        relationships: ctx.relationships,
-                                    },
-                                })
-                            })
-                            .collect();
-                        Some(context_results)
+                {
+                    use crate::symbol::context::ContextIncludes;
+                    let gap = if gated.doctrine_abstained {
+                        Some(format!(
+                            "No verified results for '{q}'. Serving unfiltered matches.\n{}",
+                            gated
+                                .doctrine_reasons
+                                .iter()
+                                .map(|r| format!("- {r}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut context_results: Vec<SemanticSearchWithContextResult> =
+                        Vec::with_capacity(
+                            gated.kept.len() + gated.demoted.len() + gated.unjudged.len(),
+                        );
+                    let mut ordered = Vec::new();
+                    for row in gated.kept {
+                        ordered.push((row, None));
                     }
-                    Err(e) => exit_index_error(EntityType::SearchResult, q, e),
+                    for row in gated.demoted {
+                        ordered.push((
+                            row,
+                            Some(crate::query::DEMOTED_RELEVANCE.to_string()),
+                        ));
+                    }
+                    for row in gated.unjudged {
+                        ordered.push((row, None));
+                    }
+                    let root = facade.settings().workspace_root.as_deref();
+                    for ((symbol, score), relevance) in ordered {
+                        let (citation, gaps, _) = crate::query::cite_live(
+                            root,
+                            &symbol.file_path,
+                            &symbol.name,
+                            symbol.id.value(),
+                            &format!("{:?}", symbol.kind),
+                            symbol.signature.as_deref(),
+                            symbol.doc_comment.as_deref(),
+                        );
+                        // Get full context for each symbol
+                        if let Some(ctx) = facade.get_symbol_context(
+                            symbol.id,
+                            ContextIncludes::SYMBOL_CARD | ContextIncludes::CALLS,
+                        ) {
+                            context_results.push(SemanticSearchWithContextResult {
+                                symbol,
+                                score,
+                                context: ContextWithoutSymbol {
+                                    file_path: ctx.file_path,
+                                    relationships: ctx.relationships,
+                                },
+                                relevance,
+                                citation: Some(citation),
+                                gaps: if gaps.is_empty() { None } else { Some(gaps) },
+                            });
+                        }
+                    }
+                    Some((context_results, gap))
                 }
             } else {
                 None
@@ -1523,10 +1722,7 @@ pub async fn run(
                     .and_then(|m| m.get("lang"))
                     .and_then(|v| v.as_str());
 
-                if let Some(results) = search_symbols_data {
-                    // Transform to consistent nested symbol shape
-                    let transformed: Vec<SearchSymbolResult> =
-                        results.into_iter().map(Into::into).collect();
+                if let Some((transformed, gap)) = search_symbols_data {
                     let count = transformed.len();
 
                     let mut envelope = if count == 0 {
@@ -1547,13 +1743,20 @@ pub async fn run(
                         envelope = envelope.with_lang(lang);
                     }
 
+                    let mut hint_parts = Vec::new();
+                    if let Some(gap) = gap {
+                        hint_parts.push(gap);
+                    }
                     if let Some(hint) = generate_guidance_from_config(
                         &guidance_config,
                         "search_symbols",
                         Some(query),
                         count,
                     ) {
-                        envelope = envelope.with_hint(hint);
+                        hint_parts.push(hint);
+                    }
+                    if !hint_parts.is_empty() {
+                        envelope = envelope.with_hint(hint_parts.join("\n"));
                     }
 
                     let output = render_envelope_json(&envelope, fields.as_ref());
@@ -1586,7 +1789,7 @@ pub async fn run(
                     .and_then(|m| m.get("lang"))
                     .and_then(|v| v.as_str());
 
-                if let Some(results) = semantic_search_docs_data {
+                if let Some((results, gap)) = semantic_search_docs_data {
                     let count = results.len();
 
                     let mut envelope = if count == 0 {
@@ -1607,13 +1810,20 @@ pub async fn run(
                         envelope = envelope.with_lang(lang);
                     }
 
+                    let mut hint_parts = Vec::new();
+                    if let Some(gap) = gap {
+                        hint_parts.push(gap);
+                    }
                     if let Some(hint) = generate_guidance_from_config(
                         &guidance_config,
                         "semantic_search_docs",
                         Some(query),
                         count,
                     ) {
-                        envelope = envelope.with_hint(hint);
+                        hint_parts.push(hint);
+                    }
+                    if !hint_parts.is_empty() {
+                        envelope = envelope.with_hint(hint_parts.join("\n"));
                     }
 
                     let output = render_envelope_json(&envelope, fields.as_ref());
@@ -1656,7 +1866,25 @@ pub async fn run(
                     .and_then(|m| m.get("lang"))
                     .and_then(|v| v.as_str());
 
-                if let Some(results) = semantic_search_with_context_data {
+                if let Some(card) = swc_card_data {
+                    let mut envelope = Envelope::success(card)
+                        .with_entity_type(EntityType::Document)
+                        .with_query(query)
+                        .with_message(format!("Project card for '{query}'"));
+                    if let Some(hint) = generate_guidance_from_config(
+                        &guidance_config,
+                        "semantic_search_with_context",
+                        Some(query),
+                        1,
+                    ) {
+                        envelope = envelope.with_hint(hint);
+                    }
+                    let output = render_envelope_json(&envelope, fields.as_ref());
+                    println!("{output}");
+                    if envelope.exit_code != 0 {
+                        std::process::exit(envelope.exit_code.into());
+                    }
+                } else if let Some((results, gap)) = semantic_search_with_context_data {
                     let count = results.len();
 
                     let mut envelope = if count == 0 {
@@ -1677,13 +1905,20 @@ pub async fn run(
                         envelope = envelope.with_lang(lang);
                     }
 
+                    let mut hint_parts = Vec::new();
+                    if let Some(gap) = gap {
+                        hint_parts.push(gap);
+                    }
                     if let Some(hint) = generate_guidance_from_config(
                         &guidance_config,
                         "semantic_search_with_context",
                         Some(query),
                         count,
                     ) {
-                        envelope = envelope.with_hint(hint);
+                        hint_parts.push(hint);
+                    }
+                    if !hint_parts.is_empty() {
+                        envelope = envelope.with_hint(hint_parts.join("\n"));
                     }
 
                     let output = render_envelope_json(&envelope, fields.as_ref());

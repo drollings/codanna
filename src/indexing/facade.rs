@@ -105,6 +105,43 @@ pub struct IndexFacade {
     /// Persisted semantic metadata for status/reporting when semantic search
     /// is not loaded into memory (for example, lite facade loads).
     semantic_metadata_snapshot: Option<crate::semantic::SemanticMetadata>,
+
+    /// First-use decision probe, cached for the process lifetime.
+    decision_probe: std::sync::OnceLock<crate::decision::ProbeOutcome>,
+}
+
+/// Enforced row sets; legacy callers keep the plain variants.
+///
+/// Serving order is kept, demoted tail, unjudged tail. Drops and
+/// abstentions stay unwired: the gate measures them (see
+/// `doctrine_abstained`) but serving never withholds on them.
+#[derive(Debug)]
+pub struct GatedRows<T> {
+    /// Firm hits, input-relative order.
+    pub kept: Vec<T>,
+    /// Grounded but unnamed hits, input-relative order.
+    pub demoted: Vec<T>,
+    /// Beyond-cap hits, input-relative order.
+    pub unjudged: Vec<T>,
+    /// Rows the strict doctrine would drop.
+    pub dropped: usize,
+    /// What the strict doctrine said, regardless of suppression.
+    pub doctrine_abstained: bool,
+    /// Doctrine reasons, always measured.
+    pub doctrine_reasons: Vec<String>,
+}
+
+impl<T> GatedRows<T> {
+    pub(crate) fn legacy(rows: Vec<T>) -> Self {
+        Self {
+            kept: rows,
+            demoted: Vec::new(),
+            unjudged: Vec::new(),
+            dropped: 0,
+            doctrine_abstained: false,
+            doctrine_reasons: Vec::new(),
+        }
+    }
 }
 
 impl IndexFacade {
@@ -136,6 +173,7 @@ impl IndexFacade {
             index_base,
             semantic_incompatible: false,
             semantic_metadata_snapshot: None,
+            decision_probe: std::sync::OnceLock::new(),
         })
     }
 
@@ -162,6 +200,7 @@ impl IndexFacade {
             index_base,
             semantic_incompatible: false,
             semantic_metadata_snapshot: None,
+            decision_probe: std::sync::OnceLock::new(),
         }
     }
 
@@ -877,9 +916,111 @@ impl IndexFacade {
         module_filter: Option<&str>,
         language_filter: Option<&str>,
     ) -> FacadeResult<Vec<SearchResult>> {
-        self.document_index
+        let results = self
+            .document_index
             .search(query, limit, kind_filter, module_filter, language_filter)
-            .map_err(Into::into)
+            .map_err(Into::into);
+        if let Ok(hits) = &results {
+            self.shadow_recall_search(
+                query,
+                hits,
+                kind_filter,
+                module_filter,
+                language_filter,
+                limit,
+            );
+        }
+        results
+    }
+
+    /// Shadow recall audit for the lexical path; serves nothing, changes nothing.
+    fn shadow_recall_search(
+        &self,
+        query: &str,
+        results: &[SearchResult],
+        kind_filter: Option<SymbolKind>,
+        module_filter: Option<&str>,
+        language_filter: Option<&str>,
+        limit: usize,
+    ) {
+        let cfg = &self.settings.recall;
+        if !cfg.is_shadow() || !(cfg.ladder || cfg.gate) {
+            return;
+        }
+        if crate::query::is_exact_id_query(query) {
+            return;
+        }
+        let take = cfg.max_candidates.max(1);
+        let precise: Vec<crate::query::GroundedHit> = results
+            .iter()
+            .take(take)
+            .map(|hit| crate::query::GroundedHit {
+                id: hit.symbol_id.0.to_string(),
+                name: hit.name.clone(),
+                content: hit.signature.clone().unwrap_or_default(),
+                doc: hit.doc_comment.clone().unwrap_or_default(),
+                vector_score: None,
+                edge_names: Vec::new(),
+            })
+            .collect();
+        // First-non-empty-wins; later rungs never execute once one fires.
+        let mut ladder_out = precise;
+        let mut attempted = vec![crate::query::Rung::Precise];
+        if ladder_out.is_empty() && cfg.ladder {
+            let terms = crate::query::significant_terms(query);
+            if !terms.is_empty() {
+                match self.document_index.search_and(
+                    &terms,
+                    limit,
+                    kind_filter,
+                    module_filter,
+                    language_filter,
+                ) {
+                    Ok(hits) => {
+                        attempted.push(crate::query::Rung::Phrase);
+                        if !hits.is_empty() {
+                            tracing::debug!(target: "recall", "ladder phrase fired");
+                        }
+                        ladder_out = hits
+                            .into_iter()
+                            .take(take)
+                            .map(|hit| crate::query::GroundedHit {
+                                id: hit.symbol_id.0.to_string(),
+                                name: hit.name.clone(),
+                                content: hit.signature.clone().unwrap_or_default(),
+                                doc: hit.doc_comment.clone().unwrap_or_default(),
+                                vector_score: None,
+                                edge_names: Vec::new(),
+                            })
+                            .collect();
+                    }
+                    Err(e) => tracing::debug!(target: "recall", "ladder phrase error: {e}"),
+                }
+            }
+        } else if !ladder_out.is_empty() {
+            tracing::debug!(target: "recall", "ladder precise fired; phrase+vector suppressed");
+        }
+        if cfg.gate {
+            let terms = crate::query::significant_terms(query);
+            let decision = crate::query::apply_gate(
+                &ladder_out,
+                &terms,
+                cfg.vector_margin,
+                &crate::query::GatePolicy {
+                    fail_open: true,
+                    strict: false,
+                },
+                &attempted,
+            );
+            tracing::debug!(
+                target: "recall",
+                "gate tallies kept={} would_drop={} would_abstain={} reasons={:?}",
+                decision.kept.len(),
+                decision.dropped.len(),
+                decision.would_abstain,
+                decision.abstain_reasons,
+            );
+        }
     }
 
     /// Semantic search using doc comment embeddings.
@@ -930,7 +1071,76 @@ impl IndexFacade {
             }
         }
 
+        // Shadow honesty layer: measure only, served bytes unchanged.
+        self.shadow_measure(query, &symbols);
+        self.shadow_ladder_semantic(query, &symbols, limit, language_filter);
+
         Ok(symbols)
+    }
+
+    /// Shadow ladder audit for the vector path; serves nothing, changes nothing.
+    fn shadow_ladder_semantic(
+        &self,
+        query: &str,
+        symbols: &[(Symbol, f32)],
+        limit: usize,
+        language_filter: Option<&str>,
+    ) {
+        let cfg = &self.settings.recall;
+        if !cfg.is_shadow() || !(cfg.ladder || cfg.gate) {
+            return;
+        }
+        if crate::query::is_exact_id_query(query) {
+            return;
+        }
+        if symbols.is_empty() {
+            tracing::debug!(target: "recall", "ladder abstained on vector rung: empty");
+            return;
+        }
+        // Precise check: would lexical backing have suppressed the vector rung?
+        let backing = self
+            .document_index
+            .search(query, limit.clamp(1, 5), None, None, language_filter)
+            .map(|hits| hits.len())
+            .unwrap_or(0);
+        tracing::debug!(
+            target: "recall",
+            "ladder vector fired; precise backing={backing}"
+        );
+        if cfg.gate {
+            let take = cfg.max_candidates.max(1);
+            let vector: Vec<crate::query::GroundedHit> = symbols
+                .iter()
+                .take(take)
+                .map(|(symbol, score)| crate::query::GroundedHit {
+                    id: symbol.id.0.to_string(),
+                    name: symbol.name.to_string(),
+                    content: symbol.signature.as_deref().unwrap_or("").to_string(),
+                    doc: symbol.doc_comment.as_deref().unwrap_or("").to_string(),
+                    vector_score: Some(*score),
+                    edge_names: Vec::new(),
+                })
+                .collect();
+            let terms = crate::query::significant_terms(query);
+            let decision = crate::query::apply_gate(
+                &vector,
+                &terms,
+                cfg.vector_margin,
+                &crate::query::GatePolicy {
+                    fail_open: true,
+                    strict: false,
+                },
+                &[crate::query::Rung::Vector],
+            );
+            tracing::debug!(
+                target: "recall",
+                "gate tallies kept={} would_drop={} would_abstain={} reasons={:?}",
+                decision.kept.len(),
+                decision.dropped.len(),
+                decision.would_abstain,
+                decision.abstain_reasons,
+            );
+        }
     }
 
     /// Semantic search with score threshold.
@@ -957,6 +1167,341 @@ impl IndexFacade {
             .into_iter()
             .filter(|(_, score)| *score >= threshold)
             .collect())
+    }
+
+    /// Lexical search with enforced ladder, capability boost, and gate.
+    pub fn search_gated(
+        &self,
+        query: &str,
+        limit: usize,
+        kind_filter: Option<SymbolKind>,
+        module_filter: Option<&str>,
+        language_filter: Option<&str>,
+    ) -> FacadeResult<GatedRows<SearchResult>> {
+        let results: Vec<SearchResult> = self
+            .document_index
+            .search(query, limit, kind_filter, module_filter, language_filter)
+            .map_err(crate::IndexError::from)?;
+        let cfg = &self.settings.recall;
+        let debug = cfg.debug_flow;
+        if !cfg.is_enforce() || !(cfg.ladder || cfg.gate) {
+            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "legacy".to_string())]);
+            return Ok(GatedRows::legacy(results));
+        }
+        if crate::query::is_exact_id_query(query) {
+            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "bypass-exact".to_string())]);
+            return Ok(GatedRows::legacy(results));
+        }
+        // Ladder: precise first, phrase on empty when the rung is on.
+        let mut ladder = results;
+        let mut attempted = vec![crate::query::Rung::Precise];
+        if ladder.is_empty() && cfg.ladder {
+            let terms = crate::query::significant_terms(query);
+            if !terms.is_empty() {
+                match self.document_index.search_and(
+                    &terms,
+                    limit,
+                    kind_filter,
+                    module_filter,
+                    language_filter,
+                ) {
+                    Ok(hits) if !hits.is_empty() => {
+                        attempted.push(crate::query::Rung::Phrase);
+                        ladder = hits;
+                    }
+                    Ok(_) => {
+                        attempted.push(crate::query::Rung::Phrase);
+                    }
+                    Err(e) => {
+                        crate::query::debug_emit(
+                            debug,
+                            "recall.gated",
+                            query,
+                            &[("ladder_error", e.to_string())],
+                        );
+                    }
+                }
+            }
+        }
+        Ok(self.enforce_search_rows(query, ladder, attempted))
+    }
+
+    /// Semantic search with enforced ladder, capability boost, and gate.
+    pub fn semantic_search_docs_gated(
+        &self,
+        query: &str,
+        limit: usize,
+        threshold: Option<f32>,
+        language_filter: Option<&str>,
+    ) -> FacadeResult<GatedRows<(Symbol, f32)>> {
+        let results = match threshold {
+            Some(t) => self.semantic_search_docs_with_threshold_and_language(
+                query,
+                limit,
+                t,
+                language_filter,
+            )?,
+            None => self.semantic_search_docs_with_language(query, limit, language_filter)?,
+        };
+        let cfg = &self.settings.recall;
+        let debug = cfg.debug_flow;
+        if !cfg.is_enforce() || !(cfg.ladder || cfg.gate) {
+            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "legacy".to_string())]);
+            return Ok(GatedRows::legacy(results));
+        }
+        if crate::query::is_exact_id_query(query) {
+            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "bypass-exact".to_string())]);
+            return Ok(GatedRows::legacy(results));
+        }
+        // Precise backing audit: would lexical grounding have suppressed this?
+        if !results.is_empty() {
+            let backing = self
+                .document_index
+                .search(query, limit.clamp(1, 5), None, None, language_filter)
+                .map(|hits| hits.len())
+                .unwrap_or(0);
+            crate::query::debug_emit(
+                debug,
+                "recall.ladder",
+                query,
+                &[
+                    ("rung", "vector".to_string()),
+                    ("precise_backing", backing.to_string()),
+                ],
+            );
+        }
+        Ok(self.enforce_semantic_rows(query, results, vec![crate::query::Rung::Vector]))
+    }
+
+    /// Shared enforce composition for lexical rows.
+    fn enforce_search_rows(
+        &self,
+        query: &str,
+        rows: Vec<SearchResult>,
+        attempted: Vec<crate::query::Rung>,
+    ) -> GatedRows<SearchResult> {
+        self.enforce_rows(query, rows, attempted, |hit: &SearchResult| {
+            (
+                hit.name.clone(),
+                hit.module_path.clone(),
+                hit.signature.clone().unwrap_or_default(),
+                hit.doc_comment.clone().unwrap_or_default(),
+                None,
+            )
+        })
+    }
+
+    /// Shared enforce composition for semantic rows.
+    fn enforce_semantic_rows(
+        &self,
+        query: &str,
+        rows: Vec<(Symbol, f32)>,
+        attempted: Vec<crate::query::Rung>,
+    ) -> GatedRows<(Symbol, f32)> {
+        self.enforce_rows(query, rows, attempted, |(symbol, score)| {
+            (
+                symbol.name.to_string(),
+                symbol.module_path.as_deref().unwrap_or("").to_string(),
+                symbol.signature.as_deref().unwrap_or("").to_string(),
+                symbol.doc_comment.as_deref().unwrap_or("").to_string(),
+                Some(*score),
+            )
+        })
+    }
+
+    /// One choke point: capability boost, gate, demote split, unjudged tail.
+    /// `describe` yields name, module, content, doc, and vector score if any.
+    fn enforce_rows<T>(
+        &self,
+        query: &str,
+        rows: Vec<T>,
+        attempted: Vec<crate::query::Rung>,
+        describe: impl Fn(&T) -> (String, String, String, String, Option<f32>),
+    ) -> GatedRows<T>
+    where
+        T: Clone,
+    {
+        let cfg = &self.settings.recall;
+        let terms = crate::query::significant_terms(query);
+        let table = crate::query::capability_table();
+        let query_caps: Vec<String> = crate::query::capability_of_query(table, &terms)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut grounded: Vec<crate::query::GroundedHit> = Vec::with_capacity(rows.len());
+        let mut row_caps: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let (name, module, content, doc, score) = describe(row);
+            row_caps.push(
+                crate::query::classify_symbol(table, &name, &module, &doc)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect(),
+            );
+            grounded.push(crate::query::GroundedHit {
+                id: String::new(),
+                name,
+                content,
+                doc,
+                vector_score: score,
+                edge_names: Vec::new(),
+            });
+        }
+        // Drops and abstain-serving stay unwired: serving never withholds
+        // rows on an uncalibrated signal. Flip only with earned calibration.
+        let decision = crate::query::enforce_ranking(
+            &grounded,
+            &terms,
+            cfg.vector_margin,
+            cfg.max_candidates,
+            &attempted,
+            &query_caps,
+            &row_caps,
+            false,
+        );
+        crate::query::debug_emit(
+            cfg.debug_flow,
+            "recall.enforced",
+            query,
+            &[
+                ("kept", decision.firm.len().to_string()),
+                ("demoted", decision.demoted.len().to_string()),
+                ("would_drop", decision.dropped.len().to_string()),
+                ("unjudged", decision.unjudged.len().to_string()),
+                ("doctrine_abstained", decision.doctrine_abstained.to_string()),
+                ("capabilities", query_caps.join("+")),
+            ],
+        );
+        let mut kept = Vec::with_capacity(decision.firm.len());
+        let mut demoted = Vec::with_capacity(decision.demoted.len());
+        let mut unjudged = Vec::with_capacity(decision.unjudged.len());
+        for (position, row) in rows.into_iter().enumerate() {
+            if decision.firm.contains(&position) {
+                kept.push(row);
+            } else if decision.demoted.contains(&position) {
+                demoted.push(row);
+            } else {
+                unjudged.push(row);
+            }
+        }
+        GatedRows {
+            kept,
+            demoted,
+            unjudged,
+            dropped: decision.dropped.len(),
+            doctrine_abstained: decision.doctrine_abstained,
+            doctrine_reasons: decision.doctrine_reasons,
+        }
+    }
+
+    /// Probe the decision backend once; Unsupported disables with warning.
+    pub fn probe_decision_backend(&self) -> Option<crate::decision::ProbeOutcome> {
+        use crate::decision::ProbeOutcome;
+        let cfg = &self.settings.decision;
+        if !cfg.is_active() {
+            return None;
+        }
+        if let Some(cached) = self.decision_probe.get() {
+            return match cached {
+                ProbeOutcome::Unsupported(_) => None,
+                other => Some(other.clone()),
+            };
+        }
+        let outcome = match cfg.selected_backend() {
+            Some("local") => Some(
+                crate::decision::LocalDecideBackend::new(
+                    &cfg.local_model,
+                    &cfg.model,
+                    cfg.max_excerpt_chars,
+                )
+                .probe(),
+            ),
+            Some("remote") => match crate::decision::DecideClient::new(
+                &cfg.base_url,
+                &cfg.model,
+                cfg.timeout_ms,
+            ) {
+                Ok(client) => Some(client.probe()),
+                Err(e) => Some(ProbeOutcome::Unreachable(format!("client build: {e}"))),
+            },
+            _ => None,
+        };
+        if let Some(ProbeOutcome::Unsupported(detail)) = &outcome {
+            tracing::warn!(target: "decision", "decision backend unsupported, gate disabled: {detail}");
+            let _ = self.decision_probe.set(ProbeOutcome::Unsupported(detail.clone()));
+            return None;
+        }
+        if let Some(o) = outcome {
+            let _ = self.decision_probe.set(o.clone());
+            return Some(o);
+        }
+        None
+    }
+
+    /// Shadow honesty layer below both renders; never alters served bytes.
+    fn shadow_measure(&self, query: &str, symbols: &[(Symbol, f32)]) {
+        use crate::decision::ProbeOutcome;
+        let cfg = &self.settings.decision;
+        if !cfg.is_shadow() || symbols.is_empty() {
+            return;
+        }
+        if !crate::decision::should_gate_query(query) {
+            return;
+        }
+        match self.probe_decision_backend() {
+            None => return,
+            Some(ProbeOutcome::Unreachable(detail)) => {
+                tracing::debug!(target: "decision", "degraded (probe unreachable): {detail}");
+                return;
+            }
+            Some(ProbeOutcome::Supported) => {}
+            Some(ProbeOutcome::Unsupported(_)) => return,
+        }
+        let backend: Option<Box<dyn crate::decision::DecideBackend>> =
+            match cfg.selected_backend() {
+                Some("local") => Some(Box::new(crate::decision::LocalDecideBackend::new(
+                    &cfg.local_model,
+                    &cfg.model,
+                    cfg.max_excerpt_chars,
+                ))),
+                Some("remote") => match crate::decision::DecideClient::new(
+                    &cfg.base_url,
+                    &cfg.model,
+                    cfg.timeout_ms,
+                ) {
+                    Ok(client) => Some(Box::new(client)),
+                    Err(e) => {
+                        tracing::debug!(target: "decision", "remote backend skipped: {e}");
+                        None
+                    }
+                },
+                _ => None,
+            };
+        let Some(backend) = backend else { return };
+        let state = crate::decision::truncate_excerpt(query, cfg.max_excerpt_chars);
+        let take = cfg.max_candidates.max(1).min(symbols.len());
+        let excerpts: Vec<String> = symbols[..take]
+            .iter()
+            .map(|(symbol, _)| {
+                let callers: Vec<String> = self
+                    .get_calling_functions_with_metadata(symbol.id)
+                    .iter()
+                    .take(3)
+                    .map(|(caller, _)| caller.name.to_string())
+                    .collect();
+                let caller_refs: Vec<&str> =
+                    callers.iter().map(String::as_str).collect();
+                crate::decision::build_excerpt(
+                    symbol.signature.as_deref(),
+                    symbol.doc_comment.as_deref(),
+                    &caller_refs,
+                    &format!("{}:{}", symbol.file_path, symbol.range.start_line + 1),
+                    cfg.max_excerpt_chars,
+                )
+            })
+            .collect();
+        // Filter traces its own tallies; the result is intentionally unused.
+        let _ = crate::decision::decision_filter(backend.as_ref(), cfg, &state, &excerpts);
     }
 
     // =========================================================================
@@ -1012,6 +1557,23 @@ impl IndexFacade {
     /// Get total Tantivy document count.
     pub fn document_count(&self) -> FacadeResult<u64> {
         self.document_index.document_count().map_err(Into::into)
+    }
+
+    /// True when the receipt pair is mixed and the next run must heal
+    /// fully: unreadable receipts on a live index, or a manifest stamped
+    /// past the last committed receipt generation.
+    pub fn freshness_dirty(&self) -> bool {
+        use crate::indexing::freshness::{FreshnessStore, StoreState, generation_mismatch};
+        let nonempty = self.document_count().unwrap_or(0) > 0;
+        match FreshnessStore::open(&self.settings.index_path, nonempty) {
+            StoreState::Dirty(_) => true,
+            StoreState::Clean(store) => {
+                let stamped = crate::storage::IndexMetadata::load(&self.settings.index_path)
+                    .ok()
+                    .and_then(|meta| meta.freshness_generation);
+                generation_mismatch(stamped, store.generation())
+            }
+        }
     }
 
     // =========================================================================
@@ -1343,7 +1905,8 @@ impl IndexFacade {
             }
 
             // Auto-force mode for empty indexes (clean index behaves like --force)
-            let force = force || self.document_count().unwrap_or(0) == 0;
+            // A mixed receipt pair heals the same way: full pass, no trust.
+            let force = force || self.document_count().unwrap_or(0) == 0 || self.freshness_dirty();
 
             if self.has_semantic_search() {
                 if let Err(e) = self.ensure_embedding_pool() {

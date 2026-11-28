@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "domains": [
+    {
+      "id": "authentication",
+      "label": "Authentication and sessions",
+      "terms": ["auth", "login", "logout", "session", "password", "credential", "token", "oauth", "signin", "signup", "identity", "verify"],
+      "modules": ["auth", "session", "login", "account"]
+    },
+    {
+      "id": "parsing",
+      "label": "Language parsing and grammars",
+      "terms": ["parse", "parser", "grammar", "lexer", "token", "ast", "syntax", "node", "span", "tree_sitter"],
+      "modules": ["parsing", "parser", "grammar", "lexer", "syntax"]
+    },
+    {
+      "id": "indexing",
+      "label": "Code indexing pipeline",
+      "terms": ["index", "pipeline", "ingest", "discover", "resolve", "batch", "commit", "sync", "reindex"],
+      "modules": ["indexing", "pipeline", "sync", "walker"]
+    },
+    {
+      "id": "search",
+      "label": "Full-text and ranked search",
+      "terms": ["search", "query", "rank", "recall", "precision", "fuzzy", "ladder", "rerank"],
+      "modules": ["search", "recall", "query", "retrieval"]
+    },
+    {
+      "id": "storage",
+      "label": "Index storage and persistence",
+      "terms": ["store", "storage", "persist", "tantivy", "document", "writer", "reader", "schema", "commit"],
+      "modules": ["storage", "tantivy", "persistence", "store"]
+    },
+    {
+      "id": "embeddings",
+      "label": "Vector embeddings and semantic search",
+      "terms": ["embed", "vector", "semantic", "similarity", "cosine", "onnx", "dimension", "model"],
+      "modules": ["semantic", "vector", "embed", "onnx"]
+    },
+    {
+      "id": "config",
+      "label": "Configuration and settings",
+      "terms": ["config", "configure", "setting", "option", "default", "figment", "env", "toml", "validate", "server"],
+      "modules": ["config", "setting"]
+    },
+    {
+      "id": "cli",
+      "label": "Command-line interface",
+      "terms": ["cli", "command", "arg", "flag", "subcommand", "terminal", "stdout", "exit"],
+      "modules": ["cli", "commands", "args"]
+    },
+    {
+      "id": "mcp",
+      "label": "MCP protocol and tool serving",
+      "terms": ["mcp", "tool", "protocol", "request", "response", "handler", "router", "transport", "server", "serve"],
+      "modules": ["mcp", "protocol", "server", "transport", "handler"]
+    },
+    {
+      "id": "watching",
+      "label": "File watching and hot reload",
+      "terms": ["watch", "reload", "notify", "debounce", "hot", "file", "event", "change"],
+      "modules": ["watcher", "watch", "hot_reload", "notify"]
+    },
+    {
+      "id": "testing",
+      "label": "Tests and fixtures",
+      "terms": ["test", "fixture", "assert", "mock", "stub", "golden", "suite", "spec"],
+      "modules": ["test", "tests", "fixture", "spec"]
+    },
+    {
+      "id": "logging",
+      "label": "Logging and diagnostics",
+      "terms": ["log", "trace", "debug", "diagnostic", "telemetry", "metric", "instrument"],
+      "modules": ["logging", "telemetry", "diagnostic", "metric"]
+    },
+    {
+      "id": "serialization",
+      "label": "Serialization formats",
+      "terms": ["json", "toml", "serialize", "deserialize", "serde", "envelope", "schema", "encode", "decode"],
+      "modules": ["io", "envelope", "serde", "format"]
+    },
+    {
+      "id": "concurrency",
+      "label": "Concurrency and parallelism",
+      "terms": ["rayon", "tokio", "async", "parallel", "thread", "pool", "channel", "spawn", "mutex", "lock"],
+      "modules": ["pipeline", "pool", "worker"]
+    },
+    {
+      "id": "errors",
+      "label": "Error handling",
+      "terms": ["error", "result", "fail", "invalid", "missing", "bail", "anyhow", "thiserror"],
+      "modules": ["error"]
+    },
+    {
+      "id": "documents",
+      "label": "Document collections and RAG",
+      "terms": ["document", "collection", "chunk", "rag", "markdown", "corpus", "passage"],
+      "modules": ["documents", "doc", "collection", "rag"]
+    },
+    {
+      "id": "guidance",
+      "label": "Guidance hints and next steps",
+      "terms": ["guidance", "hint", "suggest", "next", "footer"],
+      "modules": ["guidance"]
+    },
+    {
+      "id": "relationships",
+      "label": "Call graphs and dependencies",
+      "terms": ["call", "caller", "callee", "graph", "edge", "depend", "impact", "relation", "caller"],
+      "modules": ["relationship", "graph", "depend", "impact"]
+    }
+  ]
+}

@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "pairs": [
+    {
+      "id": "def-auth-login",
+      "query": "where is authenticate_user defined",
+      "class": "definition",
+      "expected_intent": "definition",
+      "relevant": ["fn authenticate_user(name: &str, password: &str) -> bool"],
+      "irrelevant": [".login-form { margin: 0 auto; }"],
+      "control": null
+    },
+    {
+      "id": "def-json-parse",
+      "query": "definition of load_from",
+      "class": "definition",
+      "expected_intent": "definition",
+      "relevant": ["fn load_from(path: &Path) -> Result<Settings>"],
+      "irrelevant": ["fn load_balancer_pick(nodes: &[Node]) -> &Node"],
+      "control": null
+    },
+    {
+      "id": "def-retry-writer",
+      "query": "show me create_writer_with_retry",
+      "class": "definition",
+      "expected_intent": "definition",
+      "relevant": ["fn create_writer_with_retry(path: &str) -> Index"],
+      "irrelevant": ["fn retry_button_style() -> &'static str"],
+      "control": null
+    },
+    {
+      "id": "call-auth-login",
+      "query": "who calls authenticate_user",
+      "class": "caller",
+      "expected_intent": "caller_seeking",
+      "relevant": ["login_handler calls authenticate_user at session.rs:88"],
+      "irrelevant": ["fn authenticate_user(name: &str, password: &str) -> bool"],
+      "control": null
+    },
+    {
+      "id": "call-json-parse",
+      "query": "what calls load_from",
+      "class": "caller",
+      "expected_intent": "caller_seeking",
+      "relevant": ["config_init calls load_from at main.rs:240"],
+      "irrelevant": ["fn load_balancer_pick(nodes: &[Node]) -> &Node"],
+      "control": null
+    },
+    {
+      "id": "call-embed-pool",
+      "query": "callers of embed_one",
+      "class": "caller",
+      "expected_intent": "caller_seeking",
+      "relevant": ["semantic_search calls embed_one at facade.rs:922"],
+      "irrelevant": ["fn embed_two(x: f32) -> f32"],
+      "control": null
+    },
+    {
+      "id": "con-auth-concept",
+      "query": "how does login validation work",
+      "class": "conceptual",
+      "expected_intent": "conceptual",
+      "relevant": ["fn authenticate_user validates the password hash against the stored credential record"],
+      "irrelevant": [".login-form { margin: 0 auto; }"],
+      "control": null
+    },
+    {
+      "id": "con-retry-concept",
+      "query": "how are transient filesystem errors retried",
+      "class": "conceptual",
+      "expected_intent": "conceptual",
+      "relevant": ["retries failed writes with exponential backoff over 100ms, 200ms, 400ms delays"],
+      "irrelevant": ["fn retry_button_style() -> &'static str"],
+      "control": null
+    },
+    {
+      "id": "con-impact-concept",
+      "query": "what breaks if the symbol table layout changes",
+      "class": "conceptual",
+      "expected_intent": "conceptual",
+      "relevant": ["write_dump streams every symbol and relationship as JSON Lines for graph export"],
+      "irrelevant": ["fn schedule_dump_truck(route: &str)"],
+      "control": null
+    },
+    {
+      "id": "ori-auth-module",
+      "query": "where does authentication live",
+      "class": "orientation",
+      "expected_intent": "orientation",
+      "relevant": ["crate::auth owns login, sessions, and credential records"],
+      "irrelevant": [".login-form { margin: 0 auto; }"],
+      "control": null
+    },
+    {
+      "id": "ori-owners",
+      "query": "who owns the indexing pipeline",
+      "class": "orientation",
+      "expected_intent": "orientation",
+      "relevant": ["crate::indexing owns the staged parallel pipeline and the facade"],
+      "irrelevant": ["fn pool_swim_lanes() -> u8"],
+      "control": null
+    },
+    {
+      "id": "ori-layout",
+      "query": "project layout overview",
+      "class": "orientation",
+      "expected_intent": "orientation",
+      "relevant": ["src/indexing holds the facade and pipeline stages"],
+      "irrelevant": ["fn schedule_dump_truck(route: &str)"],
+      "control": null
+    },
+    {
+      "id": "ctl-exact-1",
+      "query": "symbol_id:101",
+      "class": "control",
+      "expected_intent": "exact",
+      "relevant": ["fn authenticate_user(name: &str, password: &str) -> bool"],
+      "irrelevant": [],
+      "control": "exact"
+    },
+    {
+      "id": "ctl-exact-2",
+      "query": "symbol_id:202",
+      "class": "control",
+      "expected_intent": "exact",
+      "relevant": ["fn create_writer_with_retry(path: &str) -> Index"],
+      "irrelevant": [],
+      "control": "exact"
+    },
+    {
+      "id": "ctl-exact-3",
+      "query": "symbol_id:303",
+      "class": "control",
+      "expected_intent": "exact",
+      "relevant": ["fn load_from(path: &Path) -> Result<Settings>"],
+      "irrelevant": [],
+      "control": "exact"
+    },
+    {
+      "id": "ctl-prov-1",
+      "query": "which function parses the settings file",
+      "class": "control",
+      "expected_intent": "definition",
+      "relevant": ["fn load_from(path: &Path) -> Result<Settings>\nReads settings.toml and layers environment overrides over defaults."],
+      "irrelevant": [],
+      "control": "provenance"
+    },
+    {
+      "id": "ctl-prov-2",
+      "query": "how long does the watcher wait before reindexing",
+      "class": "control",
+      "expected_intent": "conceptual",
+      "relevant": ["fn take_ready(&mut self) -> Vec<PathBuf>\nReturns files settled past the debounce window, default 500ms."],
+      "irrelevant": [],
+      "control": "provenance"
+    }
+  ]
+}

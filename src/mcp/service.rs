@@ -251,6 +251,59 @@ pub fn qualified_call(receiver: &str, is_static: bool, name: &str) -> String {
     }
 }
 
+/// Fused-query routing plan: exact steering or the gated ladder.
+pub enum SteerPlan {
+    /// One resolved symbol; render the fused card for it directly.
+    Single(Symbol),
+    /// Run the gated ladder as usual; steering found nothing to aim at.
+    Ladder,
+}
+
+/// Route a fused NL query: caller/definition intents with a resolvable
+/// target steer to that symbol; everything else runs the gated ladder.
+/// Gated fallback replays the ladder so steering never starves.
+pub fn steer_fused_search(facade: &IndexFacade, query: &str) -> SteerPlan {
+    use crate::query::{Intent, classify, steering_target};
+    let cfg = &facade.settings().recall;
+    let debug = cfg.debug_flow;
+    let emit = |key: &str, value: String| {
+        crate::query::debug_emit(debug, "intent.route", query, &[(key, value)]);
+    };
+    if !cfg.is_enforce() || !cfg.intent {
+        emit("decision", "ladder (shadow or intent off)".to_string());
+        return SteerPlan::Ladder;
+    }
+    if crate::query::is_exact_id_query(query) {
+        emit("decision", "bypass-exact".to_string());
+        return SteerPlan::Ladder;
+    }
+    let verdict = classify(query);
+    emit(
+        "verdict",
+        format!("{:?}@{:.2}", verdict.intent, verdict.confidence),
+    );
+    if verdict.confidence < cfg.steer_threshold {
+        emit("decision", "ladder (below steering bar)".to_string());
+        return SteerPlan::Ladder;
+    }
+    match verdict.intent {
+        Intent::CallerSeeking | Intent::Definition => match steering_target(query) {
+            Some(target) => match resolve_symbol_or_id(facade, None, Some(target.clone())) {
+                SymbolResolution::Resolved { symbol, .. } => {
+                    emit("decision", format!("steer single-symbol target={target}"));
+                    SteerPlan::Single(symbol)
+                }
+                _ => {
+                    emit("decision", "ladder (unresolved or ambiguous target)".to_string());
+                    SteerPlan::Ladder
+                }
+            },
+            None => SteerPlan::Ladder,
+        },
+        _ => SteerPlan::Ladder,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

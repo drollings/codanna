@@ -6,6 +6,7 @@ extern crate tree_sitter_kotlin_codanna as tree_sitter_kotlin;
 
 pub mod cli;
 pub mod config;
+pub mod decision;
 pub mod display;
 pub mod documents;
 pub mod dump;
@@ -20,6 +21,7 @@ pub mod parsing;
 pub mod plugins;
 pub mod profiles;
 pub mod project_resolver;
+pub mod query;
 pub mod relationship;
 pub mod retrieve;
 pub mod semantic;

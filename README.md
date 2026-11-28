@@ -97,7 +97,7 @@ Every result carries `file:line` coordinates the agent can open directly, `symbo
 
 ## Local-first
 
-Codanna runs on your machine. The repository index lives on disk under `.codanna/`. The embedding model downloads once on first use, then runs locally. No source code, symbols, or queries are sent to a remote API by default. Remote OpenAI-compatible embeddings are opt-in: `remote_url` under `[semantic_search]` in `settings.toml`, or `CODANNA_EMBED_*` environment variables; the API key is environment-only.
+Codanna runs on your machine. The repository index lives on disk under `.codanna/`. The embedding model downloads once on first use, then runs locally. No source code, symbols, or queries are sent to a remote API by default. Remote OpenAI-compatible embeddings are opt-in: `remote_url` under `[semantic_search]` in `settings.toml`, or `CODANNA_EMBED_*` environment variables; the API key is environment-only. The decision relevance gate is likewise off by default: its remote judge is only contacted when `[decision]` sets a `base_url`, and its local judge only runs when `local_model` points at a model you downloaded.
 
 <h3 align="left"></h3>
 

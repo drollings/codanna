@@ -54,3 +54,6 @@ mod test_dump;
 
 #[path = "cli/test_config_parse_failure_exit_code.rs"]
 mod test_config_parse_failure_exit_code;
+
+#[path = "cli/test_text_json_parity.rs"]
+mod test_text_json_parity;

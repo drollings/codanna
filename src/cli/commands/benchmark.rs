@@ -12,6 +12,102 @@ use crate::parsing::{
 use crate::types::{FileId, SymbolCounter};
 use console::style;
 
+/// Run the decision relevance calibration report over frozen goldens.
+pub fn run_decision_report(config: &crate::config::Settings, backend_override: Option<&str>) {
+    use crate::decision::{DecideClient, LocalDecideBackend, load_goldens, run_report};
+
+    let decision = &config.decision;
+    if let Err(e) = decision.validate() {
+        eprintln!("decision config invalid: {e}");
+        std::process::exit(2);
+    }
+    if !decision.enabled {
+        eprintln!("decision gate is disabled; enable [decision] to calibrate");
+        std::process::exit(2);
+    }
+    let label = backend_override
+        .or(Some(decision.backend.as_str()))
+        .unwrap_or("auto");
+    let selected = match label {
+        "local" => Some("local"),
+        "remote" => Some("remote"),
+        _ => decision.selected_backend(),
+    };
+    let Some(kind) = selected else {
+        eprintln!("decision gate enabled but no backend configured");
+        std::process::exit(2);
+    };
+    let goldens = match load_goldens() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("decision goldens invalid: {e}");
+            std::process::exit(2);
+        }
+    };
+    let report = match kind {
+        "local" => {
+            let backend =
+                LocalDecideBackend::new(&decision.local_model, &decision.model, decision.max_excerpt_chars);
+            run_report(&goldens, &backend, "local", &decision.model)
+        }
+        _ => {
+            let client = match DecideClient::new(
+                &decision.base_url,
+                &decision.model,
+                decision.timeout_ms,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("decision client build failed: {e}");
+                    std::process::exit(2);
+                }
+            };
+            run_report(&goldens, &client, "remote", &decision.model)
+        }
+    };
+    println!("{}", report.stable_json());
+    eprintln!(
+        "decision-report backend={} judged={}/{} bars_met={} latency_ms={}<{}>",
+        report.backend,
+        report.judged,
+        report.attempted,
+        report.bars_met,
+        report.latency_ms,
+        if report.postmortem.is_empty() {
+            "selected"
+        } else {
+            &report.postmortem
+        }
+    );
+}
+
+/// Run the recall calibration report over frozen NL goldens.
+pub fn run_recall_report() {
+    use crate::query::{load_goldens, run_recall_sweep};
+
+    let goldens = match load_goldens() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("recall goldens invalid: {e}");
+            std::process::exit(2);
+        }
+    };
+    let report = run_recall_sweep(&goldens);
+    println!("{}", report.stable_json());
+    eprintln!(
+        "recall-report judged={}/{} bars_met={} latency_ms={}<{}>",
+        report.judged,
+        report.attempted,
+        report.bars_met,
+        report.latency_ms,
+        if report.postmortem.is_empty() {
+            "selected"
+        } else {
+            &report.postmortem
+        }
+    );
+}
+
 /// Run parser performance benchmarks
 pub fn run(language: &str, custom_file: Option<PathBuf>) {
     // Print styled header

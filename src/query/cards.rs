@@ -1,0 +1,281 @@
+use super::cite::{
+    Freshness, Gap, GAP_NO_DEFINITION, GAP_NO_MANIFEST, GAP_NO_README, GAP_STALE_EXCERPT,
+    GAP_TRUNCATED, gap_line, rollup, verify_excerpt,
+};
+use super::intent::{Intent, classify};
+use crate::config::RecallConfig;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCard {
+    pub name: String,
+    pub version: Option<String>,
+    pub manifest: Option<String>,
+    pub readme_lead: String,
+    pub layout: Vec<String>,
+    pub gaps: Vec<Gap>,
+    pub freshness: Freshness,
+}
+
+impl ProjectCard {
+    #[must_use]
+    pub fn stable_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+#[must_use]
+pub fn budget_for(intent: Intent) -> usize {
+    // Cost controls: exact lookups serve whole rows, the rest cap output.
+    match intent {
+        Intent::Exact => usize::MAX,
+        Intent::CallerSeeking => 16_000,
+        _ => 8_000,
+    }
+}
+
+#[must_use]
+pub fn apply_budget(text: &str, intent: Intent) -> (String, Option<Gap>) {
+    let cap = budget_for(intent);
+    let cut = crate::decision::truncate_excerpt(text, cap);
+    // Truncation is a cost control; the cut is labelled, never silent.
+    if cut.chars().count() < text.chars().count() {
+        let gap = Gap {
+            kind: GAP_TRUNCATED.to_string(),
+            detail: format!(
+                "output capped at {cap} chars for {:?}",
+                intent
+            ),
+        };
+        (cut, Some(gap))
+    } else {
+        (text.to_string(), None)
+    }
+}
+
+#[must_use]
+pub fn workspace_dir(configured: Option<&Path>) -> PathBuf {
+    if let Some(dir) = configured {
+        return dir.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+#[must_use]
+pub fn should_serve_card(cfg: &RecallConfig, query: &str) -> bool {
+    // Cards answer ownership questions; code recall stays for everything else.
+    if !cfg.enabled || !cfg.intent {
+        return false;
+    }
+    if super::vocabulary::is_exact_id_query(query) {
+        return false;
+    }
+    let verdict = classify(query);
+    verdict.intent == Intent::Orientation && verdict.confidence >= cfg.steer_threshold
+}
+
+fn read_file(root: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(root.join(name)).ok()
+}
+
+fn cargo_identity(body: &str) -> (Option<String>, Option<String>) {
+    // Minimal section scan; manifests stay machine-readable without a parser.
+    let mut in_package = false;
+    let mut name = None;
+    let mut version = None;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let mut parts = line.splitn(2, '=');
+        let key = parts.next().map(str::trim);
+        let value = parts
+            .next()
+            .map(str::trim)
+            .map(|v| v.trim_matches(|c| c == '"' || c == '\''));
+        match (key, value) {
+            (Some("name"), Some(v)) if name.is_none() => name = Some(v.to_string()),
+            (Some("version"), Some(v)) if version.is_none() => version = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    (name, version)
+}
+
+fn manifest_identity(root: &Path) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    if let Some(body) = read_file(root, "Cargo.toml") {
+        let (name, version) = cargo_identity(&body);
+        if name.is_some() {
+            return (name, version, Some("Cargo.toml".to_string()), Some(body));
+        }
+    }
+    if let Some(body) = read_file(root, "package.json") {
+        let value: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+        let name = value
+            .as_ref()
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if name.is_some() {
+            let version = value
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return (name, version, Some("package.json".to_string()), Some(body));
+        }
+    }
+    if let Some(body) = read_file(root, "go.mod") {
+        let module = body
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("module "))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map(str::to_string);
+        if module.is_some() {
+            return (module, None, Some("go.mod".to_string()), Some(body));
+        }
+    }
+    (None, None, None, None)
+}
+
+fn readme_lead(root: &Path) -> Option<(String, String)> {
+    for name in ["README.md", "README", "readme.md", "Readme.md"] {
+        if let Some(body) = read_file(root, name) {
+            let lead: String = body.lines().take(30).collect::<Vec<_>>().join("\n");
+            return Some((lead, body));
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn build_card(root: &Path) -> ProjectCard {
+    let (name, version, manifest, manifest_body) = manifest_identity(root);
+    let readme = readme_lead(root);
+    let layout: Vec<String> = match std::fs::read_dir(root) {
+        Ok(entries) => {
+            let mut dirs: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            dirs.sort();
+            dirs
+        }
+        Err(_) => Vec::new(),
+    };
+    // Sections are built from live bytes, so proofs confirm by construction.
+    let mut parts = Vec::new();
+    let mut gaps = Vec::new();
+    let display_name = name.clone().unwrap_or_else(|| {
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string()
+    });
+    if let (Some(want), Some(live)) = (name.as_deref(), manifest_body.as_deref()) {
+        parts.push(verify_excerpt(Some(live), Some(want)));
+    }
+    if let Some((lead, live)) = readme.as_ref() {
+        if !lead.trim().is_empty() {
+            parts.push(verify_excerpt(Some(live), Some(lead)));
+        }
+    }
+    if manifest.is_none() {
+        gaps.push(Gap {
+            kind: GAP_NO_MANIFEST.to_string(),
+            detail: "no Cargo.toml, package.json, or go.mod found".to_string(),
+        });
+    }
+    if readme.is_none() {
+        gaps.push(Gap {
+            kind: GAP_NO_README.to_string(),
+            detail: "no README found".to_string(),
+        });
+    }
+    let freshness = if parts.is_empty() {
+        Freshness::Unverified
+    } else {
+        rollup(&parts)
+    };
+    if freshness == Freshness::Stale {
+        gaps.push(Gap {
+            kind: GAP_STALE_EXCERPT.to_string(),
+            detail: "card section differs from live bytes".to_string(),
+        });
+    }
+    if manifest.is_none() && readme.is_none() && layout.is_empty() {
+        gaps.push(Gap {
+            kind: GAP_NO_DEFINITION.to_string(),
+            detail: "workspace has no readable project sources".to_string(),
+        });
+    }
+    ProjectCard {
+        name: display_name,
+        version,
+        manifest,
+        readme_lead: readme.map(|(lead, _)| lead).unwrap_or_default(),
+        layout,
+        gaps,
+        freshness,
+    }
+}
+
+#[must_use]
+pub fn finalize_output(output: String, query: &str) -> String {
+    // Every text render passes here; overflow is labelled in place.
+    let intent = classify(query).intent;
+    let (capped, gap) = apply_budget(&output, intent);
+    match gap {
+        Some(g) => format!("{capped}\n{}\n", gap_line(&g)),
+        None => capped,
+    }
+}
+
+#[must_use]
+pub fn render_card(card: &ProjectCard) -> (String, Vec<Gap>) {
+    let mut out = String::new();
+    out.push_str(&format!("Project: {}", card.name));
+    if let Some(version) = card.version.as_deref() {
+        out.push_str(&format!(" v{version}"));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "Manifest: {}\n",
+        card.manifest.as_deref().unwrap_or("none")
+    ));
+    if card.readme_lead.trim().is_empty() {
+        out.push_str("Readme: (none)\n");
+    } else {
+        out.push_str("Readme:\n");
+        out.push_str(&card.readme_lead);
+        out.push('\n');
+    }
+    if card.layout.is_empty() {
+        out.push_str("Layout: (empty)\n");
+    } else {
+        out.push_str("Layout:\n");
+        for dir in &card.layout {
+            out.push_str(&format!("  - {dir}\n"));
+        }
+    }
+    out.push_str(&format!("Freshness: {}\n", card.freshness));
+    for gap in &card.gaps {
+        out.push_str(&format!("{}\n", gap_line(gap)));
+    }
+    // One cap for the whole card; overflow is labelled, never dropped quietly.
+    let (capped, extra) = apply_budget(&out, Intent::Orientation);
+    let mut gaps = card.gaps.clone();
+    if let Some(gap) = extra {
+        gaps.push(gap);
+    }
+    (capped, gaps)
+}

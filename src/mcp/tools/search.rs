@@ -103,23 +103,21 @@ impl CodeIntelligenceServer {
             ))]));
         }
 
-        let results = match threshold {
-            Some(t) => indexer.semantic_search_docs_with_threshold_and_language(
-                &query,
-                limit as usize,
-                t,
-                lang.as_deref(),
-            ),
-            None => {
-                indexer.semantic_search_docs_with_language(&query, limit as usize, lang.as_deref())
-            }
-        };
+        let results =
+            indexer.semantic_search_docs_gated(&query, limit as usize, threshold, lang.as_deref());
 
         match results {
-            Ok(results) => {
-                if results.is_empty() {
+            Ok(gated) => {
+                let total = gated.kept.len() + gated.demoted.len() + gated.unjudged.len();
+                if total == 0 {
                     let mut output =
                         format!("No semantically similar documentation found for: {query}");
+                    if gated.doctrine_abstained {
+                        output.push_str("\nNo verified rows for this query.\n");
+                        for reason in &gated.doctrine_reasons {
+                            output.push_str(&format!("- {reason}\n"));
+                        }
+                    }
                     // Add guidance for no results
                     if let Some(guidance) =
                         generate_mcp_guidance(indexer.settings(), "semantic_search_docs", 0)
@@ -128,16 +126,23 @@ impl CodeIntelligenceServer {
                         output.push_str(&guidance);
                         output.push('\n');
                     }
+                    let output = crate::query::finalize_output(output, &query);
                     return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
                 }
 
                 let mut result = format!(
                     "Found {} semantically similar result(s) for '{}':\n\n",
-                    results.len(),
+                    total,
                     query
                 );
 
-                for (i, (symbol, score)) in results.iter().enumerate() {
+                // Kept, demoted tail with marker, unjudged tail.
+                let mut ordered: Vec<(&(crate::Symbol, f32), bool)> =
+                    Vec::with_capacity(total);
+                ordered.extend(gated.kept.iter().map(|row| (row, false)));
+                ordered.extend(gated.demoted.iter().map(|row| (row, true)));
+                ordered.extend(gated.unjudged.iter().map(|row| (row, false)));
+                for (i, ((symbol, score), demoted)) in ordered.iter().enumerate() {
                     result.push_str(&format!(
                         "{}. {} ({:?}) - Similarity: {:.3}\n",
                         i + 1,
@@ -145,6 +150,9 @@ impl CodeIntelligenceServer {
                         symbol.kind,
                         score
                     ));
+                    if *demoted {
+                        result.push_str(&format!("   [{}]\n", crate::query::DEMOTED_MARKER));
+                    }
                     result.push_str(&format!(
                         "   File: {}:{}\n",
                         symbol.file_path,
@@ -166,18 +174,44 @@ impl CodeIntelligenceServer {
                         result.push_str(&format!("   Signature: {sig}\n"));
                     }
 
+                    let root = indexer.settings().workspace_root.as_deref();
+                    let (citation, gaps, _) = crate::query::cite_live(
+                        root,
+                        &symbol.file_path,
+                        &symbol.name,
+                        symbol.id.value(),
+                        &format!("{:?}", symbol.kind),
+                        symbol.signature.as_deref(),
+                        symbol.doc_comment.as_deref(),
+                    );
+                    result.push_str(&format!("   {}\n", crate::query::citation_line(&citation)));
+                    for gap in &gaps {
+                        result.push_str(&format!("   {}\n", crate::query::gap_line(gap)));
+                    }
+
                     result.push('\n');
+                }
+
+                if let Some(g) = crate::query::dropped_gap(gated.dropped) {
+                    result.push_str(&format!("{}\n", crate::query::gap_line(&g)));
+                }
+                if gated.doctrine_abstained {
+                    result.push_str("\nNote: no verified rows for this query (serving unfiltered).\n");
+                    for reason in &gated.doctrine_reasons {
+                        result.push_str(&format!("- {reason}\n"));
+                    }
                 }
 
                 // Add system guidance
                 if let Some(guidance) =
-                    generate_mcp_guidance(indexer.settings(), "semantic_search_docs", results.len())
+                    generate_mcp_guidance(indexer.settings(), "semantic_search_docs", total)
                 {
                     result.push_str("\n---\nGuidance: ");
                     result.push_str(&guidance);
                     result.push('\n');
                 }
 
+                let result = crate::query::finalize_output(result, &query);
                 Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
             }
             Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
@@ -199,6 +233,31 @@ impl CodeIntelligenceServer {
         }): Parameters<SemanticSearchWithContextRequest>,
     ) -> Result<CallToolResult, McpError> {
         let indexer = self.facade.read().await;
+
+        // Ownership questions answer from the project card, no vectors needed.
+        if crate::query::should_serve_card(&indexer.settings().recall, &query) {
+            let root =
+                crate::query::workspace_dir(indexer.settings().workspace_root.as_deref());
+            let card = crate::query::build_card(&root);
+            crate::query::debug_emit(
+                indexer.settings().recall.debug_flow,
+                "intent.route",
+                &query,
+                &[("decision", "card orientation".to_string())],
+            );
+            let (body, _) = crate::query::render_card(&card);
+            let mut output = format!("Project card for query: '{query}'\n\n{body}\n");
+            if let Some(guidance) = generate_mcp_guidance(
+                indexer.settings(),
+                "semantic_search_with_context",
+                1,
+            ) {
+                output.push_str("\n---\nGuidance: ");
+                output.push_str(&guidance);
+                output.push('\n');
+            }
+            return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
+        }
 
         if !indexer.has_semantic_search() {
             tracing::debug!(
@@ -223,23 +282,76 @@ impl CodeIntelligenceServer {
             ))]));
         }
 
-        // First, perform semantic search
-        let search_results = match threshold {
-            Some(t) => indexer.semantic_search_docs_with_threshold_and_language(
-                &query,
-                limit as usize,
-                t,
-                lang.as_deref(),
-            ),
-            None => {
-                indexer.semantic_search_docs_with_language(&query, limit as usize, lang.as_deref())
+        // First, route by intent: steer exact classes to one symbol,
+        // otherwise run the gated ladder (never starves on fallback).
+        type SteeredOutput = (
+            Vec<(crate::Symbol, f32)>,
+            std::collections::HashSet<usize>,
+            Option<String>,
+        );
+        let steered: Result<SteeredOutput, String> =
+            match crate::mcp::service::steer_fused_search(&indexer, &query) {
+            crate::mcp::service::SteerPlan::Single(symbol) => {
+                Ok((vec![(symbol, 1.0)], std::collections::HashSet::new(), None))
+            }
+            crate::mcp::service::SteerPlan::Ladder => {
+                match indexer.semantic_search_docs_gated(
+                    &query,
+                    limit as usize,
+                    threshold,
+                    lang.as_deref(),
+                ) {
+                    Ok(gated) => {
+                        let mut served = Vec::with_capacity(
+                            gated.kept.len() + gated.demoted.len() + gated.unjudged.len(),
+                        );
+                        let mut demoted = std::collections::HashSet::new();
+                        for row in gated.kept {
+                            served.push(row);
+                        }
+                        for row in gated.demoted {
+                            demoted.insert(served.len());
+                            served.push(row);
+                        }
+                        for row in gated.unjudged {
+                            served.push(row);
+                        }
+                        let gap = if gated.doctrine_abstained {
+                            Some(format!(
+                                "No verified results for query: '{query}'. Serving unfiltered matches.\n{}",
+                                gated
+                                    .doctrine_reasons
+                                    .iter()
+                                    .map(|r| format!("- {r}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            ))
+                        } else {
+                            None
+                        };
+                        Ok((served, demoted, gap))
+                    }
+                    Err(e) => Err(format!("Semantic search failed: {e}")),
+                }
             }
         };
 
-        match search_results {
-            Ok(results) => {
+        match steered {
+            Ok((results, demoted, gap_note)) => {
                 if results.is_empty() {
                     let mut output = format!("No documentation found matching query: {query}");
+                    output.push_str(&format!(
+                        "\n{}",
+                        crate::query::gap_line(&crate::query::Gap {
+                            kind: crate::query::GAP_NO_DEFINITION.to_string(),
+                            detail: format!("no rows served for '{query}'"),
+                        })
+                    ));
+                    if let Some(note) = gap_note.as_deref() {
+                        output.push_str("\nNote: ");
+                        output.push_str(note);
+                        output.push('\n');
+                    }
                     // Add guidance for no results
                     if let Some(guidance) =
                         generate_mcp_guidance(indexer.settings(), "semantic_search_with_context", 0)
@@ -248,6 +360,7 @@ impl CodeIntelligenceServer {
                         output.push_str(&guidance);
                         output.push('\n');
                     }
+                    let output = crate::query::finalize_output(output, &query);
                     return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
                 }
 
@@ -270,6 +383,9 @@ impl CodeIntelligenceServer {
                         symbol.id.value()
                     ));
                     output.push_str(&format!("   Similarity Score: {score:.3}\n"));
+                    if demoted.contains(&idx) {
+                        output.push_str(&format!("   [{}]\n", crate::query::DEMOTED_MARKER));
+                    }
 
                     // Documentation
                     if let Some(ref doc) = symbol.doc_comment {
@@ -285,6 +401,21 @@ impl CodeIntelligenceServer {
                     // Signature
                     if let Some(ref sig) = symbol.signature {
                         output.push_str(&format!("   Signature: {sig}\n"));
+                    }
+
+                    let root = indexer.settings().workspace_root.as_deref();
+                    let (citation, gaps, _) = crate::query::cite_live(
+                        root,
+                        &symbol.file_path,
+                        &symbol.name,
+                        symbol.id.value(),
+                        &format!("{:?}", symbol.kind),
+                        symbol.signature.as_deref(),
+                        symbol.doc_comment.as_deref(),
+                    );
+                    output.push_str(&format!("   {}\n", crate::query::citation_line(&citation)));
+                    for gap in &gaps {
+                        output.push_str(&format!("   {}\n", crate::query::gap_line(gap)));
                     }
 
                     // Only gather additional context for functions/methods
@@ -700,6 +831,12 @@ impl CodeIntelligenceServer {
                     output.push('\n');
                 }
 
+                if let Some(note) = gap_note.as_deref() {
+                    output.push_str("\nNote: ");
+                    output.push_str(note);
+                    output.push('\n');
+                }
+
                 // Add system guidance
                 if let Some(guidance) = generate_mcp_guidance(
                     indexer.settings(),
@@ -711,11 +848,10 @@ impl CodeIntelligenceServer {
                     output.push('\n');
                 }
 
+                let output = crate::query::finalize_output(output, &query);
                 Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "Semantic search failed: {e}"
-            ))])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
@@ -744,16 +880,27 @@ impl CodeIntelligenceServer {
             }
         };
 
-        match indexer.search(
+        match indexer.search_gated(
             &query,
             limit as usize,
             kind_filter,
             module.as_deref(),
             lang.as_deref(),
         ) {
-            Ok(results) => {
-                if results.is_empty() {
+            Ok(gated) => {
+                let total = gated.kept.len() + gated.demoted.len() + gated.unjudged.len();
+                if total == 0 {
                     let mut output = format!("No results found for query: {query}");
+                    output.push_str(&format!(
+                        "\n{}",
+                        crate::query::gap_line(&crate::query::Gap {
+                            kind: crate::query::GAP_NO_DEFINITION.to_string(),
+                            detail: format!("no rows served for '{query}'"),
+                        })
+                    ));
+                    if let Some(g) = crate::query::dropped_gap(gated.dropped) {
+                        output.push_str(&format!("\n{}", crate::query::gap_line(&g)));
+                    }
                     // Add guidance for no results
                     if let Some(guidance) =
                         generate_mcp_guidance(indexer.settings(), "search_symbols", 0)
@@ -762,16 +909,22 @@ impl CodeIntelligenceServer {
                         output.push_str(&guidance);
                         output.push('\n');
                     }
+                    let output = crate::query::finalize_output(output, &query);
                     return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
                 }
 
                 let mut result = format!(
                     "Found {} result(s) for query '{}':\n\n",
-                    results.len(),
+                    total,
                     query
                 );
 
-                for (i, search_result) in results.iter().enumerate() {
+                // One choke point: kept, demoted tail with marker, unjudged tail.
+                let mut ordered: Vec<(&crate::storage::SearchResult, bool)> = Vec::with_capacity(total);
+                ordered.extend(gated.kept.iter().map(|row| (row, false)));
+                ordered.extend(gated.demoted.iter().map(|row| (row, true)));
+                ordered.extend(gated.unjudged.iter().map(|row| (row, false)));
+                for (i, (search_result, demoted)) in ordered.iter().enumerate() {
                     result.push_str(&format!(
                         "{}. {} ({:?})\n",
                         i + 1,
@@ -798,18 +951,43 @@ impl CodeIntelligenceServer {
                     }
 
                     result.push_str(&format!("   Score: {:.2}\n", search_result.score));
+                    if *demoted {
+                        result.push_str(&format!("   [{}]\n", crate::query::DEMOTED_MARKER));
+                    }
+                    let root = indexer.settings().workspace_root.as_deref();
+                    let (citation, gaps, _) = crate::query::cite_live(
+                        root,
+                        &search_result.file_path,
+                        &search_result.name,
+                        search_result.symbol_id.value(),
+                        &format!("{:?}", search_result.kind),
+                        search_result.signature.as_deref(),
+                        search_result.doc_comment.as_deref(),
+                    );
+                    result.push_str(&format!("   {}\n", crate::query::citation_line(&citation)));
+                    for gap in &gaps {
+                        result.push_str(&format!("   {}\n", crate::query::gap_line(gap)));
+                    }
                     result.push('\n');
+                }
+
+                if gated.doctrine_abstained {
+                    result.push_str("\nNote: no verified rows for this query (serving unfiltered).\n");
+                    for reason in &gated.doctrine_reasons {
+                        result.push_str(&format!("- {reason}\n"));
+                    }
                 }
 
                 // Add system guidance
                 if let Some(guidance) =
-                    generate_mcp_guidance(indexer.settings(), "search_symbols", results.len())
+                    generate_mcp_guidance(indexer.settings(), "search_symbols", total)
                 {
                     result.push_str("\n---\nGuidance: ");
                     result.push_str(&guidance);
                     result.push('\n');
                 }
 
+                let result = crate::query::finalize_output(result, &query);
                 Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
             }
             Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(

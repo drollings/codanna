@@ -1,0 +1,23 @@
+{
+  "firm": [
+    0,
+    3
+  ],
+  "demoted": [
+    1
+  ],
+  "dropped": [
+    2
+  ],
+  "unjudged": [],
+  "abstained": false,
+  "reasons": [],
+  "doctrine_abstained": false,
+  "doctrine_reasons": [],
+  "grounded": [
+    2,
+    2,
+    0,
+    1
+  ]
+}

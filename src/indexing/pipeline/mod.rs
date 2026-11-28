@@ -39,7 +39,7 @@ mod stats;
 pub mod types;
 mod workers;
 
-pub use config::PipelineConfig;
+pub use config::{PIPELINE_THREAD_STACK_SIZE, PipelineConfig, spawn_stage_thread};
 pub use incremental::PendingResolution;
 pub use metrics::{PipelineMetrics, StageMetrics, StageTracker};
 pub use stages::cleanup::{CleanupStage, CleanupStats};

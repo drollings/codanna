@@ -53,6 +53,12 @@ pub struct IndexMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emission_version: Option<u32>,
 
+    /// Freshness generation last committed beside this index. Stamped
+    /// at save from the receipt store; a manifest ahead of the store
+    /// means the receipt write was lost and the next run heals fully.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_generation: Option<u64>,
+
     /// Commit of the binary that last wrote this index, `-dirty` when that
     /// binary came from a modified tree. Two binaries reporting the same
     /// `--version` between releases are told apart by this field and by
@@ -88,6 +94,7 @@ impl Default for IndexMetadata {
             indexed_paths: None,
             emission_version: None,
             builder_commit: None,
+            freshness_generation: None,
         }
     }
 }

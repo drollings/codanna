@@ -216,9 +216,9 @@ pub fn safe_truncate_str(s: &str, max_bytes: usize) -> &str {
 /// warning is logged if debug mode is enabled.
 ///
 /// Value chosen based on:
-/// - Default Rust stack size: 2MB
-/// - Average stack frame size: ~4KB per recursive call
-/// - Safety margin: 500 levels uses ~2MB, well within limits
+/// - Pipeline stage threads run 8 MiB stacks (debug frames reach ~14 KiB,
+///   so 500 levels stay within limits; release frames are smaller)
+/// - Safety margin: the guard fires with a warning well before exhaustion
 pub const MAX_AST_DEPTH: usize = 500;
 
 /// Check if recursion depth exceeds safe limits

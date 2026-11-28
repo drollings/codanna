@@ -1,5 +1,6 @@
 pub mod facade;
 pub mod file_info;
+pub mod freshness;
 pub mod progress;
 pub mod walker;
 

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "tolerance": 0.05,
+  "goldens_sha256": "8089e23845f813e7f3b89d00808731ec73f9a45f962d5592cbd6716fe46646f9",
+  "capability_goldens_sha256": "288a1efeed50a402ce410a11d54cc505ebb06fad3ef2ea316d34e2f71b983e19",
+  "metrics": {
+    "intent_accuracy": 1.0,
+    "capability_symbol_top1": 1.0,
+    "capability_query_top1": 1.0,
+    "control_card_fires": 0
+  }
+}

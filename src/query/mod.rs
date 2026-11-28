@@ -1,0 +1,51 @@
+//! Intent-routed recall over an ordered ladder with a grounding gate.
+//!
+//! Deterministic only: models judge candidates elsewhere, never routes.
+
+pub mod capability;
+pub mod cards;
+pub mod cite;
+pub mod debug;
+pub mod enforce;
+pub mod eval;
+pub mod gate;
+pub mod intent;
+pub mod recall;
+pub mod vocabulary;
+
+pub use capability::{
+    CAPABILITIES_JSON, CAPABILITY_GOLDENS_JSON, DOC_WEIGHT, GoldenCapQuery, GoldenCapSymbol,
+    MODULE_WEIGHT, NAME_WEIGHT, CapabilityDomain, CapabilityTable, boost_by_capability,
+    capability_of_query, classify_symbol, load_capabilities, load_capability_goldens, table as capability_table,
+};
+pub use cards::{
+    ProjectCard, apply_budget, budget_for, build_card, finalize_output, render_card,
+    should_serve_card, workspace_dir,
+};
+pub use cite::{
+    Citation, CollisionEntry, Freshness, Gap, GAP_AMBIGUITY, GAP_DROPPED_NEVER_SERVED,
+    GAP_NO_DEFINITION, GAP_NO_DOCSTRING, GAP_NO_MANIFEST, GAP_NO_README, GAP_STALE_EXCERPT,
+    GAP_TRUNCATED, ambiguity_gap, citation_line, cite_live, cite_row, cite_symbol,
+    collision_entries, dropped_gap, gap_line, live_bytes_for, rollup, verify_excerpt,
+};
+pub use debug::{emit as debug_emit, format_event as debug_format};
+pub use enforce::{DEMOTED_MARKER, DEMOTED_RELEVANCE, Enforced, enforce_ranking};
+pub use eval::{
+    BASELINE_RECALL, Control, EvalReport, Expected, GOLDENS_JSON, GoldenPair, GoldenSet, MDE,
+    RecallReport, RecallSweepRow, SCORECARD_BASELINE_JSON, SWEEP_MARGIN, SWEEP_STEER, ScoredCase,
+    ScorecardBaseline, ScorecardMetrics, SweepCandidate, bars_hold, eval_report, load_goldens,
+    load_scorecard_baseline, run_recall_sweep, significant, sweep_candidates,
+};
+pub use gate::{
+    GateDecision, GatePolicy, GroundedHit, apply_gate, grounded_atoms, row_names_subject,
+    subject_coverage, term_floor,
+};
+pub use intent::{Intent, IntentVerdict, STEER_THRESHOLD, classify, steering_target};
+pub use recall::{
+    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, apply_rank_floor,
+    recall_with, rrf_fuse,
+};
+pub use vocabulary::{
+    TERM_CAP, is_exact_id_query, is_filler, significant_terms, split_camel_token,
+    tokens_with_camel_subtokens,
+};

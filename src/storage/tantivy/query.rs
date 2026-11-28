@@ -129,45 +129,113 @@ impl DocumentIndex {
             ])),
         ));
 
-        // Add mandatory filters.
-        all_clauses.push((
-            Occur::Must,
-            Box::new(TermQuery::new(
-                Term::from_field_text(self.schema.doc_type, "symbol"),
-                IndexRecordOption::Basic,
-            )),
-        ));
-
-        if let Some(kind) = kind_filter {
-            let term = Term::from_field_text(self.schema.kind, &format!("{kind:?}"));
-            all_clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
-        }
-
-        if let Some(module) = module_filter {
-            let term = Term::from_field_text(self.schema.module_path, module);
-            all_clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
-        }
-
-        // Add language filter if provided
-        if let Some(lang) = language_filter {
-            let term = Term::from_field_text(self.schema.language, lang);
-            all_clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
-        }
+        // Mandatory symbol + caller-supplied filters share one builder.
+        all_clauses.extend(self.symbol_filter_clauses(kind_filter, module_filter, language_filter));
 
         let final_query = BooleanQuery::new(all_clauses);
 
         let top_docs =
             searcher.search(&final_query, &TopDocs::with_limit(limit).order_by_score())?;
 
+        self.collect_search_results(&searcher, top_docs)
+    }
+
+    /// AND-first phrase search for the recall ladder: every term must hit.
+    ///
+    /// Empty terms run dry rather than matching everything; callers fall
+    /// through to the next rung instead of serving a match-all.
+    pub fn search_and(
+        &self,
+        terms: &[String],
+        limit: usize,
+        kind_filter: Option<SymbolKind>,
+        module_filter: Option<&str>,
+        language_filter: Option<&str>,
+    ) -> StorageResult<Vec<SearchResult>> {
+        let fields = [
+            self.schema.name_text,
+            self.schema.doc_comment,
+            self.schema.signature,
+            self.schema.context,
+        ];
+        let mut term_groups: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for term in terms {
+            let cleaned = term.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let group = BooleanQuery::new(
+                fields
+                    .iter()
+                    .map(|field| {
+                        (
+                            Occur::Should,
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(*field, cleaned),
+                                IndexRecordOption::Basic,
+                            )) as Box<dyn Query>,
+                        )
+                    })
+                    .collect(),
+            );
+            term_groups.push((Occur::Must, Box::new(group) as Box<dyn Query>));
+        }
+        if term_groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let mut clauses = term_groups;
+        clauses.extend(self.symbol_filter_clauses(kind_filter, module_filter, language_filter));
+        let final_query = BooleanQuery::new(clauses);
+        let top_docs =
+            searcher.search(&final_query, &TopDocs::with_limit(limit).order_by_score())?;
+        self.collect_search_results(&searcher, top_docs)
+    }
+
+    /// Mandatory symbol row plus caller-supplied filters; one builder for all lexical rungs.
+    fn symbol_filter_clauses(
+        &self,
+        kind_filter: Option<SymbolKind>,
+        module_filter: Option<&str>,
+        language_filter: Option<&str>,
+    ) -> Vec<(Occur, Box<dyn Query>)> {
+        let mut clauses = vec![(
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.schema.doc_type, "symbol"),
+                IndexRecordOption::Basic,
+            )) as Box<dyn Query>,
+        )];
+        if let Some(kind) = kind_filter {
+            let term = Term::from_field_text(self.schema.kind, &format!("{kind:?}"));
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            ));
+        }
+        if let Some(module) = module_filter {
+            let term = Term::from_field_text(self.schema.module_path, module);
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            ));
+        }
+        if let Some(lang) = language_filter {
+            let term = Term::from_field_text(self.schema.language, lang);
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            ));
+        }
+        clauses
+    }
+
+    /// Map scored address hits to result rows; shared by every lexical rung.
+    fn collect_search_results(
+        &self,
+        searcher: &tantivy::Searcher,
+        top_docs: Vec<(f32, tantivy::DocAddress)>,
+    ) -> StorageResult<Vec<SearchResult>> {
         let mut results = Vec::new();
         for (score, doc_address) in top_docs {
             let doc: Document = searcher.doc(doc_address)?;

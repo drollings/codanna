@@ -168,6 +168,24 @@ impl PipelineConfig {
     }
 }
 
+/// Stack for pipeline stage threads. Tree-sitter symbol extraction recurses
+/// per AST level, so the 2 MiB default overflows on ordinary files; 8 MiB
+/// fits the worst case the depth guard still permits.
+pub const PIPELINE_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Spawn a named pipeline stage thread with room for parser recursion.
+pub fn spawn_stage_thread<F, T>(name: &str, f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(PIPELINE_THREAD_STACK_SIZE)
+        .spawn(f)
+        .expect("pipeline stage thread spawns")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

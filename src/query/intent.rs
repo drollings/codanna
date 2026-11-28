@@ -1,0 +1,214 @@
+//! Closed rule-table intent routing: steer exact classes, starve nothing.
+//!
+//! Unprobed phrasings fall to Unknown and run the ladder, never a model.
+
+use super::vocabulary::{is_exact_id_query, significant_terms};
+
+/// Closed routing targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// `symbol_id:` lookups and path-shaped queries.
+    Exact,
+    /// Name and definition lookups.
+    Definition,
+    /// Caller/callee and impact questions.
+    CallerSeeking,
+    /// How/why mechanism questions.
+    Conceptual,
+    /// Ownership, layout, and project questions.
+    Orientation,
+    /// No rule probed; runs the ladder.
+    Unknown,
+}
+
+/// Classified intent with steering confidence and subject atoms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntentVerdict {
+    /// Routing target.
+    pub intent: Intent,
+    /// Steering confidence: self-doubt until calibration earns it.
+    pub confidence: f32,
+    /// Significant terms minus routing signal words.
+    pub subject: Vec<String>,
+}
+
+/// Pre-registered steering bar; validated, never trusted, until measured.
+pub const STEER_THRESHOLD: f32 = 0.7;
+
+const CALLER_SIGNALS: &[&str] = &[
+    "who calls",
+    "callers of",
+    "callers",
+    "caller",
+    "called by",
+    "what calls",
+    "calling",
+    "call graph",
+    "call-graph",
+    "callee",
+    "callees",
+    "used by",
+    "usages",
+];
+const CALLER_SIGNAL_WORDS: &[&str] = &[
+    "call", "calls", "caller", "callers", "calling", "called", "callee", "callees", "graph",
+    "used", "usages", "by",
+];
+const DEFINITION_PATTERNS: &[&str] = &[
+    "what is",
+    "define ",
+    "definition of",
+    "defined",
+    "where is",
+    "show me",
+    "find symbol",
+    "lookup",
+    "describe",
+    "which function",
+    "which method",
+];
+const ORIENTATION_SIGNALS: &[&str] = &[
+    "where does",
+    "lives",
+    "live in",
+    "who owns",
+    "owner",
+    "ownership",
+    "project structure",
+    "layout",
+    "overview",
+    "architecture",
+    "codebase",
+    "directory",
+    "folder",
+];
+const CONCEPTUAL_SIGNALS: &[&str] = &[
+    "how does",
+    "how do",
+    "how to",
+    "how are",
+    "how is",
+    "how long",
+    "what breaks",
+    "why",
+    "explain",
+    "mechanism",
+];
+
+fn contains_signal(haystack: &str, signals: &[&str]) -> bool {
+    let lower = haystack.to_lowercase();
+    signals.iter().any(|s| lower.contains(s))
+}
+
+fn strip_signal_words(terms: Vec<String>) -> Vec<String> {
+    terms
+        .into_iter()
+        .filter(|t| !CALLER_SIGNAL_WORDS.contains(&t.as_str()))
+        .collect()
+}
+
+/// Best-effort routing target: strip known signal phrases, keep one
+/// identifier-shaped token. Returns None when nothing routable remains.
+#[must_use]
+pub fn steering_target(query: &str) -> Option<String> {
+    let mut text = format!(" {} ", query.trim().to_lowercase());
+    let mut signals: Vec<&str> = CALLER_SIGNALS
+        .iter()
+        .chain(DEFINITION_PATTERNS.iter())
+        .chain(ORIENTATION_SIGNALS.iter())
+        .chain(CONCEPTUAL_SIGNALS.iter())
+        .copied()
+        .collect();
+    signals.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for signal in signals {
+        text = text.replace(signal, " ");
+    }
+    let token = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '/' || c == '.'))
+        .map(str::trim)
+        .find(|piece| {
+            !piece.is_empty()
+                && piece.chars().any(|c| c.is_alphanumeric())
+                && !piece.contains('/')
+                && !piece.contains("symbol_id:")
+        })?;
+    Some(token.to_string())
+}
+
+fn is_single_identifier(query: &str) -> bool {
+    let q = query.trim();
+    !q.contains(char::is_whitespace)
+        && q.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.')
+        && q.chars().any(|c| c.is_alphanumeric())
+}
+
+fn looks_like_path(query: &str) -> bool {
+    let q = query.trim();
+    q.contains('/') || q.contains('\\') || q.starts_with("./") || q.starts_with("src/")
+}
+
+/// Classify a query with the closed rule table.
+/// Order is structural signals first, then mechanism, then topic: a lone
+/// token names a symbol even when it reads like a topic word, and generic
+/// definition phrasing ("what is") is the weakest, most shadowed signal.
+#[must_use]
+pub fn classify(query: &str) -> IntentVerdict {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return IntentVerdict {
+            intent: Intent::Unknown,
+            confidence: 0.0,
+            subject: Vec::new(),
+        };
+    }
+    if is_exact_id_query(trimmed) || looks_like_path(trimmed) {
+        return IntentVerdict {
+            intent: Intent::Exact,
+            confidence: 1.0,
+            subject: significant_terms(trimmed),
+        };
+    }
+    if contains_signal(trimmed, CALLER_SIGNALS)
+        || (trimmed.to_lowercase().contains("what does")
+            && trimmed.to_lowercase().contains("call"))
+    {        return IntentVerdict {
+            intent: Intent::CallerSeeking,
+            confidence: 0.9,
+            subject: strip_signal_words(significant_terms(trimmed)),
+        };
+    }
+    // A lone token is a symbol lookup even when it matches a topic word.
+    if is_single_identifier(trimmed) {
+        return IntentVerdict {
+            intent: Intent::Definition,
+            confidence: 0.85,
+            subject: significant_terms(trimmed),
+        };
+    }
+    if contains_signal(trimmed, CONCEPTUAL_SIGNALS) {
+        return IntentVerdict {
+            intent: Intent::Conceptual,
+            confidence: 0.8,
+            subject: significant_terms(trimmed),
+        };
+    }
+    if contains_signal(trimmed, ORIENTATION_SIGNALS) {
+        return IntentVerdict {
+            intent: Intent::Orientation,
+            confidence: 0.85,
+            subject: significant_terms(trimmed),
+        };
+    }
+    if contains_signal(trimmed, DEFINITION_PATTERNS) {
+        return IntentVerdict {
+            intent: Intent::Definition,
+            confidence: 0.85,
+            subject: significant_terms(trimmed),
+        };
+    }
+    IntentVerdict {
+        intent: Intent::Unknown,
+        confidence: 0.0,
+        subject: significant_terms(trimmed),
+    }
+}

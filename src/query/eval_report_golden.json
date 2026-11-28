@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "judged": 29,
+  "served_relevant": 17,
+  "served_total": 29,
+  "dropped_relevant": 0,
+  "dropped_irrelevant": 0,
+  "control_fires": 0,
+  "precision": 0.5862069,
+  "recall": 1.0,
+  "fpr": 1.0,
+  "baseline_recall": 1.0,
+  "bars_met": false,
+  "postmortem": "harness only: no filtering measured"
+}

@@ -183,6 +183,10 @@ impl IndexPersistence {
         // in both cases.
         metadata.emission_version = Some(crate::storage::metadata::EMISSION_SEMANTICS_VERSION);
         metadata.builder_commit = crate::storage::metadata::builder_commit().map(str::to_string);
+        // Receipts commit before this save, so the stamp trails the store;
+        // a manifest ahead of the store is the detectable mixed state.
+        metadata.freshness_generation =
+            crate::indexing::freshness::FreshnessStore::last_committed(&self.base_path);
 
         // Update indexed paths for sync detection on next load
         let indexed_paths: Vec<PathBuf> = facade.get_indexed_paths().iter().cloned().collect();

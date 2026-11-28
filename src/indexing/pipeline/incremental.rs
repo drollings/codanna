@@ -5,7 +5,7 @@ use super::{
     CleanupStats, DiscoverResult, EmbedOptions, FileBarriers, FileBindings, FileSource,
     IncrementalStats, ParseStage, Phase1Options, Phase2Stats, Pipeline, PipelineError,
     PipelineResult, ProgressSink, SingleFileStats, SymbolLookupCache, SyncStats,
-    UnresolvedRelationship, init_parser_cache,
+    UnresolvedRelationship, init_parser_cache, spawn_stage_thread,
 };
 use crate::FileId;
 use crate::indexing::IndexStats;
@@ -27,11 +27,18 @@ pub struct PendingResolution {
     variable_bindings: FileBindings,
     this_barriers: FileBarriers,
     captured_inbound: Vec<super::stages::cleanup::CapturedInboundEdge>,
+    /// Stored-form paths Phase 1 consumed; receipts commit after resolve.
+    pub(crate) touched_files: Vec<PathBuf>,
+    /// Stored-form paths leaving the index; receipts forget after resolve.
+    pub(crate) gone_files: Vec<PathBuf>,
     /// True once any deferred run reached its indexing tail; an
     /// all-cached sequence never ran cleanup or Phase 1, so resolution
     /// and embedding persistence are skipped entirely (matches the
     /// pre-deferral early-return).
     ran: bool,
+    /// Force walks the world without per-file lists; receipts recapture
+    /// the whole index after resolve instead.
+    pub(crate) full_recapture: bool,
 }
 
 impl Pipeline {
@@ -172,9 +179,19 @@ impl Pipeline {
         // Parse BEFORE cleanup: parse is pure (settings-only), so a parse
         // failure here leaves the file's old rows untouched. Cleanup-first
         // turned a construction failure into durable row loss.
-        init_parser_cache(Arc::clone(&self.settings));
-        let parse_stage = ParseStage::new(Arc::clone(&self.settings));
-        let parsed = parse_stage.parse(file_content)?;
+        // Deep ASTs overflow small caller stacks, so this runs on a
+        // dedicated thread sized for the guarded depth.
+        let settings = Arc::clone(&self.settings);
+        let parse_path = file_content.path.clone();
+        let parsed = spawn_stage_thread("codanna-parse-single", move || {
+            init_parser_cache(Arc::clone(&settings));
+            ParseStage::new(settings).parse(file_content)
+        })
+        .join()
+        .map_err(|_| PipelineError::Parse {
+            path: parse_path.clone(),
+            reason: "parse thread panicked".to_string(),
+        })??;
 
         if existing_changed {
             // File has changed - cleanup old data within a batch
@@ -200,7 +217,7 @@ impl Pipeline {
 
         // Collect into a batch (now includes embedding candidates)
         let collect_stage = CollectStage::new(self.config.batch_size);
-        let (mut batch, unresolved, embed_batch) =
+        let (mut batch, unresolved, mut embed_batch) =
             collect_stage.process_single(parsed, Arc::clone(&index))?;
         let variable_bindings = std::mem::take(&mut batch.variable_bindings);
         let this_barrier_spans = std::mem::take(&mut batch.this_barrier_spans);
@@ -256,6 +273,35 @@ impl Pipeline {
             rebind_stage.rebind_inbound_edges(&captured_inbound)?;
         }
 
+        // Doc-unchanged symbols keep their vectors: embeddings are a
+        // pure function of doc text, so regenerating identical docs is
+        // pure cost. Unknown files and changed docs still regenerate.
+        if !embed_batch.candidates.is_empty() {
+            use crate::indexing::freshness::{
+                FreshnessStore, StoreState, retain_changed_docs,
+            };
+            let key = normalized_path.to_string_lossy().to_string();
+            if let StoreState::Clean(store) =
+                FreshnessStore::open(&self.settings.index_path, true)
+            {
+                if let Some(known) = store.file_symbols(&key) {
+                    let known_docs: std::collections::HashMap<&str, &str> = known
+                        .iter()
+                        .map(|s| (s.name.as_str(), s.doc_hash.as_str()))
+                        .collect();
+                    if let Ok(live) = index.find_symbols_by_file(file_id) {
+                        let live_names: std::collections::HashMap<crate::SymbolId, &str> =
+                            live.iter().map(|s| (s.id, s.name.as_ref())).collect();
+                        retain_changed_docs(
+                            &mut embed_batch.candidates,
+                            &known_docs,
+                            &live_names,
+                        );
+                    }
+                }
+            }
+        }
+
         // Generate embeddings for symbols with doc_comments
         if let (Some(pool), Some(sem)) = (&embedding_pool, &semantic) {
             if !embed_batch.candidates.is_empty() {
@@ -299,11 +345,14 @@ impl Pipeline {
             variable_bindings,
             this_barrier_spans,
             symbol_cache,
-            index,
+            Arc::clone(&index),
         )?;
 
         // Save embeddings
         self.persist_embeddings(semantic.as_ref(), &semantic_path)?;
+
+        // Receipts follow durable rows; single-file watches heal by replays.
+        self.commit_receipts(&index, &[normalized_path.to_path_buf()], &[]);
 
         Ok(SingleFileStats {
             file_id,
@@ -555,6 +604,16 @@ impl Pipeline {
                 .chain(discover_result.renamed_files.iter().map(|(_, new)| new))
                 .cloned()
                 .collect();
+            // Receipt inputs ride with the other deferred outputs; the
+            // commit lands after resolution so a crash replays the files.
+            pending.touched_files.extend(files_to_index.iter().cloned());
+            pending.gone_files.extend(
+                discover_result
+                    .deleted_files
+                    .iter()
+                    .chain(discover_result.renamed_files.iter().map(|(old, _)| old))
+                    .cloned(),
+            );
 
             // Validate parser construction for every language in the
             // change set BEFORE removing the modified files' old rows: a
@@ -667,6 +726,7 @@ impl Pipeline {
         pending.variable_bindings.extend(variable_bindings);
         pending.this_barriers.extend(this_barriers);
         pending.captured_inbound.extend(captured_inbound);
+        pending.full_recapture = pending.full_recapture || force;
         pending.ran = true;
 
         Ok(IncrementalStats {
@@ -732,7 +792,41 @@ impl Pipeline {
         // Save embeddings
         self.persist_embeddings(semantic.as_ref(), &semantic_path)?;
 
+        if pending.full_recapture {
+            // Force walks the world; recapture what the index now holds.
+            match index.get_all_indexed_paths() {
+                Ok(files) => self.commit_receipts(&index, &files, &[]),
+                Err(e) => tracing::warn!(target: "pipeline", "freshness recapture skipped: {e}"),
+            }
+        } else {
+            self.commit_receipts(&index, &pending.touched_files, &pending.gone_files);
+        }
+
         Ok(phase2_stats)
+    }
+
+    /// Commit freshness receipts for one success path. Rows, edges, and
+    /// embeddings are durable by the time this runs; a crash before it
+    /// replays the files instead of trusting stale receipts.
+    fn commit_receipts(&self, index: &Arc<DocumentIndex>, touched: &[PathBuf], gone: &[PathBuf]) {
+        use crate::indexing::freshness::{forget_indexed_files, record_indexed_files};
+        let outcome = (|| -> Result<(), crate::indexing::freshness::FreshnessError> {
+            record_indexed_files(
+                &self.settings.index_path,
+                self.settings.workspace_root.as_deref(),
+                index,
+                touched,
+            )?;
+            if !gone.is_empty() {
+                let keys: Vec<String> =
+                    gone.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                forget_indexed_files(&self.settings.index_path, &keys)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            tracing::warn!(target: "pipeline", "freshness receipts skipped: {e}");
+        }
     }
 
     /// Index a directory with optional progress bar.
@@ -900,6 +994,22 @@ impl Pipeline {
 
         // Save embeddings
         self.persist_embeddings(semantic.as_ref(), &semantic_path)?;
+
+        // Receipts follow durable rows, edges, and embeddings.
+        let touched: Vec<PathBuf> = discover_result
+            .new_files
+            .iter()
+            .chain(discover_result.modified_files.iter())
+            .chain(discover_result.renamed_files.iter().map(|(_, new)| new))
+            .cloned()
+            .collect();
+        let gone: Vec<PathBuf> = discover_result
+            .deleted_files
+            .iter()
+            .chain(discover_result.renamed_files.iter().map(|(old, _)| old))
+            .cloned()
+            .collect();
+        self.commit_receipts(&index, &touched, &gone);
 
         Ok(IncrementalStats {
             new_files: discover_result.new_files.len(),

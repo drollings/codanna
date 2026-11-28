@@ -84,6 +84,14 @@ pub struct Settings {
     /// Document embedding settings for RAG
     #[serde(default)]
     pub documents: crate::documents::DocumentsConfig,
+
+    /// Decision relevance gate (default off, local-first preserved)
+    #[serde(default)]
+    pub decision: DecisionConfig,
+
+    /// Recall ladder and grounding gate (participate by default, shadow until earned)
+    #[serde(default)]
+    pub recall: RecallConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -236,6 +244,53 @@ pub struct SemanticSearchConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct DecisionConfig {
+    /// Enable the decision relevance gate (default: off)
+    #[serde(default = "default_decision_enabled")]
+    pub enabled: bool,
+
+    /// Backend selector: `auto` (local-first), `local`, or `remote`
+    #[serde(default = "default_decision_backend")]
+    pub backend: String,
+
+    /// Decision endpoint base URL (loopback or https, validated when enabled)
+    #[serde(default = "default_decision_base_url")]
+    pub base_url: String,
+
+    /// Local judge model: dir with decoder + tokenizer, or HF id
+    #[serde(default = "default_decision_local_model")]
+    pub local_model: String,
+
+    /// Model name sent to the decision endpoint
+    #[serde(default = "default_decision_model")]
+    pub model: String,
+
+    /// Per-attempt HTTP timeout in milliseconds
+    #[serde(default = "default_decision_timeout_ms")]
+    pub timeout_ms: u64,
+
+    /// Gate posture: `shadow` (measure only) or `enforce` (demote/drop)
+    #[serde(default = "default_decision_mode")]
+    pub mode: String,
+
+    /// High-confidence threshold: keep at or above
+    #[serde(default = "default_decision_threshold_act")]
+    pub threshold_act: f32,
+
+    /// Review threshold: demote at or above, drop below
+    #[serde(default = "default_decision_threshold_review")]
+    pub threshold_review: f32,
+
+    /// Max candidates judged per call; rest pass unjudged
+    #[serde(default = "default_decision_max_candidates")]
+    pub max_candidates: usize,
+
+    /// Max excerpt chars per candidate
+    #[serde(default = "default_decision_max_excerpt_chars")]
+    pub max_excerpt_chars: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FileWatchConfig {
     /// Enable automatic file watching for indexed files
     #[serde(default = "default_true")]
@@ -327,6 +382,45 @@ pub struct GuidanceRange {
     pub template: String,
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct RecallConfig {
+    /// Master switch for intent routing, ladder, and grounding gate
+    #[serde(default = "default_recall_enabled")]
+    pub enabled: bool,
+
+    /// Harness posture: `shadow` measures only, `enforce` routes and filters
+    #[serde(default = "default_recall_mode")]
+    pub mode: String,
+
+    /// Route queries by closed intent table (shadow until earned)
+    #[serde(default = "default_recall_flag")]
+    pub intent: bool,
+
+    /// Recall through the ordered ladder instead of single-shape search
+    #[serde(default = "default_recall_flag")]
+    pub ladder: bool,
+
+    /// Apply the deterministic grounding gate to ladder hits
+    #[serde(default = "default_recall_flag")]
+    pub gate: bool,
+
+    /// Steering confidence bar; pre-registered, earned in calibration
+    #[serde(default = "default_recall_steer_threshold")]
+    pub steer_threshold: f32,
+
+    /// Relative vector margin below the best vector hit; tuned in calibration
+    #[serde(default = "default_recall_vector_margin")]
+    pub vector_margin: f32,
+
+    /// Max candidates judged or gated per call; rest pass unjudged
+    #[serde(default = "default_recall_max_candidates")]
+    pub max_candidates: usize,
+
+    /// Emit JSONL recall-flow diagnostics to stderr (CLI --debug only)
+    #[serde(skip)]
+    pub debug_flow: bool,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -343,6 +437,8 @@ impl Default for Settings {
             logging: LoggingConfig::default(),
             guidance: GuidanceConfig::default(),
             documents: crate::documents::DocumentsConfig::default(),
+            decision: DecisionConfig::default(),
+            recall: RecallConfig::default(),
         }
     }
 }
@@ -393,6 +489,253 @@ impl Default for FileWatchConfig {
             debounce_ms: default_debounce_ms(),
         }
     }
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_decision_enabled(),
+            backend: default_decision_backend(),
+            base_url: default_decision_base_url(),
+            local_model: default_decision_local_model(),
+            model: default_decision_model(),
+            timeout_ms: default_decision_timeout_ms(),
+            mode: default_decision_mode(),
+            threshold_act: default_decision_threshold_act(),
+            threshold_review: default_decision_threshold_review(),
+            max_candidates: default_decision_max_candidates(),
+            max_excerpt_chars: default_decision_max_excerpt_chars(),
+        }
+    }
+}
+
+impl Default for RecallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_recall_enabled(),
+            mode: default_recall_mode(),
+            intent: default_recall_flag(),
+            ladder: default_recall_flag(),
+            gate: default_recall_flag(),
+            steer_threshold: default_recall_steer_threshold(),
+            vector_margin: default_recall_vector_margin(),
+            max_candidates: default_recall_max_candidates(),
+            debug_flow: false,
+        }
+    }
+}
+
+impl RecallConfig {
+    /// Fail-closed validation; inert when disabled.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.mode != "shadow" && self.mode != "enforce" {
+            return Err(format!(
+                "recall: mode must be 'shadow' or 'enforce', got {:?}",
+                self.mode
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.steer_threshold) {
+            return Err(format!(
+                "recall: steer_threshold {} out of range [0,1]",
+                self.steer_threshold
+            ));
+        }
+        if !self.vector_margin.is_finite() || self.vector_margin < 0.0 {
+            return Err(format!(
+                "recall: vector_margin must be a finite non-negative number, got {}",
+                self.vector_margin
+            ));
+        }
+        if self.max_candidates == 0 {
+            return Err("recall: max_candidates must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+
+    /// True when recall stages may run (enabled and valid).
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.validate().is_ok()
+    }
+
+    /// True when measuring only (shadow never filters or reranks).
+    pub fn is_shadow(&self) -> bool {
+        self.enabled && self.mode == "shadow" && self.validate().is_ok()
+    }
+
+    /// True when recall composes enforced output (routing, ladder, gate).
+    pub fn is_enforce(&self) -> bool {
+        self.enabled && self.mode == "enforce" && self.validate().is_ok()
+    }
+}
+
+impl DecisionConfig {
+    /// Fail-closed validation; inert when disabled.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.backend != "auto" && self.backend != "local" && self.backend != "remote" {
+            return Err(format!(
+                "decision: backend must be 'auto', 'local', or 'remote', got {:?}",
+                self.backend
+            ));
+        }
+        if self.backend == "remote" && self.base_url.trim().is_empty() {
+            return Err(
+                "decision: base_url must be set when decision.enabled is true with backend 'remote'"
+                    .to_string(),
+            );
+        }
+        if self.backend == "local" && self.local_model.trim().is_empty() {
+            return Err(
+                "decision: local_model must be set when decision.enabled is true with backend 'local'"
+                    .to_string(),
+            );
+        }
+        if self.backend == "auto"
+            && self.base_url.trim().is_empty()
+            && self.local_model.trim().is_empty()
+        {
+            return Err(
+                "decision: one of base_url or local_model must be set when decision.enabled is true with backend 'auto'"
+                    .to_string(),
+            );
+        }
+        if self.model.trim().is_empty() {
+            return Err("decision: model must be set when decision.enabled is true".to_string());
+        }
+        if !(0.0..=1.0).contains(&self.threshold_act)
+            || !(0.0..=1.0).contains(&self.threshold_review)
+        {
+            return Err(format!(
+                "decision: thresholds out of range (threshold_review={} threshold_act={}); need 0<=threshold_review<=threshold_act<=1",
+                self.threshold_review, self.threshold_act
+            ));
+        }
+        if self.threshold_review > self.threshold_act {
+            return Err(format!(
+                "decision: threshold_review ({}) must not exceed threshold_act ({}); need 0<=threshold_review<=threshold_act<=1",
+                self.threshold_review, self.threshold_act
+            ));
+        }
+        if self.mode != "shadow" && self.mode != "enforce" {
+            return Err(format!(
+                "decision: mode must be 'shadow' or 'enforce', got {:?}",
+                self.mode
+            ));
+        }
+        if self.timeout_ms == 0 {
+            return Err("decision: timeout_ms must be greater than zero".to_string());
+        }
+        if self.max_candidates == 0 {
+            return Err("decision: max_candidates must be greater than zero".to_string());
+        }
+        if self.max_excerpt_chars == 0 {
+            return Err("decision: max_excerpt_chars must be greater than zero".to_string());
+        }
+        // Any set remote base validates, whatever the backend selects.
+        if !self.base_url.trim().is_empty() {
+            if let Err(reason) = check_decision_base_url(&self.base_url) {
+                return Err(format!("decision: base_url {reason}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Selected judge: local wins on `auto` when both are set.
+    pub fn selected_backend(&self) -> Option<&'static str> {
+        match self.backend.as_str() {
+            "local" => Some("local"),
+            "remote" => Some("remote"),
+            "auto" => {
+                if !self.local_model.trim().is_empty() {
+                    Some("local")
+                } else if !self.base_url.trim().is_empty() {
+                    Some("remote")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// True when the gate may judge (enabled and valid).
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.validate().is_ok()
+    }
+
+    /// True when shadow measuring is selected.
+    pub fn is_shadow(&self) -> bool {
+        self.enabled && self.mode == "shadow" && self.validate().is_ok()
+    }
+}
+
+/// Loopback-or-https rule shared by validation.
+fn check_decision_base_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        format!("{trimmed:?} must be http(s)://host with loopback-or-https rule")
+    })?;
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "{trimmed:?} must use http or https with loopback-or-https rule"
+        ));
+    }
+    // Host is up to first / ? # ; strip userinfo, port, brackets.
+    let mut host_part = rest.split(['/','?','#']).next().unwrap_or("").trim();
+    if let Some(at) = host_part.rfind('@') {
+        host_part = &host_part[at + 1..];
+    }
+    // Strip port (careful with IPv6 brackets).
+    let host = if let Some(stripped) = host_part.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("").trim()
+    } else if host_part.matches(':').count() == 1 {
+        host_part.split(':').next().unwrap_or("").trim()
+    } else {
+        host_part
+    };
+    if host.is_empty() {
+        return Err(format!("{trimmed:?} has empty host"));
+    }
+    let lower = host.to_ascii_lowercase();
+    let loopback = lower == "localhost"
+        || lower == "::1"
+        || host_part.starts_with("[::1]")
+        || is_loopback_ipv4(&lower);
+    if scheme == "http" && !loopback {
+        return Err(format!(
+            "{trimmed:?} uses http with non-loopback host; use loopback or https"
+        ));
+    }
+    if scheme == "https" && is_private_ipv4(&lower) && !loopback {
+        return Err(format!(
+            "{trimmed:?} targets a private network over https; use loopback or public https"
+        ));
+    }
+    Ok(())
+}
+
+/// 127.0.0.0/8 covers loopback.
+fn is_loopback_ipv4(host: &str) -> bool {
+    let octets: Vec<&str> = host.split('.').collect();
+    if octets.len() != 4 || octets[0] != "127" {
+        return false;
+    }
+    octets.iter().all(|o| o.parse::<u8>().is_ok())
+}
+
+/// Private RFC1918 ranges (10/8, 172.16/12, 192.168/16).
+fn is_private_ipv4(host: &str) -> bool {
+    let parts: Vec<Option<u8>> = host.split('.').map(|o| o.parse::<u8>().ok()).collect();
+    if parts.len() != 4 || parts.iter().any(|p| p.is_none()) {
+        return false;
+    }
+    let b: Vec<u8> = parts.into_iter().map(|p| p.unwrap()).collect();
+    b[0] == 10 || (b[0] == 172 && (16..=31).contains(&b[1])) || (b[0] == 192 && b[1] == 168)
 }
 
 impl Default for ServerConfig {
@@ -476,6 +819,12 @@ impl Settings {
         self
     }
 
+    /// Fail-closed gate for the decision and recall tables.
+    pub fn validate(&self) -> Result<(), String> {
+        self.decision.validate()?;
+        self.recall.validate()
+    }
+
     /// Find the workspace root by looking for .codanna directory
     /// Searches from current directory up to root
     pub fn find_workspace_config() -> Option<PathBuf> {
@@ -544,7 +893,12 @@ impl Settings {
         Figment::new()
             .merge(Serialized::defaults(Settings::default()))
             .merge(Toml::file(path))
-            .merge(Env::prefixed("CI_").split("_"))
+            .merge(Env::prefixed("CI_").map(|key| {
+                key.as_str()
+                    .to_lowercase()
+                    .replace("__", ".") // Double underscore becomes dot
+                    .into()
+            }))
             .extract()
             .map(Settings::normalize_loaded)
             .map_err(Box::new)

@@ -115,6 +115,22 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub info: bool,
 
+    /// Disable intent routing (control for recall comparisons)
+    #[arg(long, global = true)]
+    pub no_intent: bool,
+
+    /// Disable the ordered recall ladder (control for recall comparisons)
+    #[arg(long, global = true)]
+    pub no_ladder: bool,
+
+    /// Disable the deterministic grounding gate (control for recall comparisons)
+    #[arg(long, global = true)]
+    pub no_gate: bool,
+
+    /// Emit JSONL recall-flow diagnostics to stderr for troubleshooting
+    #[arg(long, global = true)]
+    pub debug: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -320,6 +336,18 @@ pub enum Commands {
         /// Custom file to benchmark
         #[arg(short, long)]
         file: Option<PathBuf>,
+
+        /// Emit the decision relevance calibration report instead of parser benchmarks
+        #[arg(long)]
+        decision_report: bool,
+
+        /// Backend for the calibration report (auto, local, remote)
+        #[arg(long)]
+        backend: Option<String>,
+
+        /// Emit the recall calibration report over frozen NL goldens
+        #[arg(long)]
+        recall_report: bool,
     },
 
     /// Parse a file and output AST nodes in JSONL format
