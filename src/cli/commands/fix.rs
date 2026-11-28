@@ -125,7 +125,7 @@ fn run_waves(
         }
     };
     if files.is_empty() {
-        let message = "fix: no Rust files in scope";
+        let message = "fix: no Rust files in scope (nothing changed since the last index; pass explicit paths to fix specific files)";
         if args.json {
             println!("{}", serde_json::json!({"waves_run": 0, "fixed": []}));
         } else {
@@ -296,7 +296,11 @@ fn reindex_saved(
 /// report order. Both surfaces read these; identity holds by construction.
 pub fn report_rows(report: &crate::maintain::WaveReport) -> (Vec<String>, Vec<String>) {
     let fixed = report.fixed_files.clone();
-    let escalated = report.escalated.iter().map(|esc| esc.file.clone()).collect();
+    let escalated = report
+        .escalated
+        .iter()
+        .map(|esc| esc.file.clone())
+        .collect();
     (fixed, escalated)
 }
 
