@@ -115,6 +115,44 @@ pub fn load_goldens() -> Result<GoldenSet, String> {
     })
 }
 
+/// Frozen intent label per judged golden id; the v2 rubric reads these.
+/// Exact controls never judge, so they are absent by construction.
+pub const INTENT_LABELS_JSON: &str = include_str!("intent_labels.json");
+
+/// Load and validate the frozen intent labels. Every label must name a
+/// classifier-vocabulary intent; coverage against the golden set (every
+/// judged id labeled) is asserted by the twin tests beside the live
+/// classifier, so routing-table drift fails loudly.
+pub fn load_intent_labels() -> Result<std::collections::HashMap<String, String>, String> {
+    #[derive(serde::Deserialize)]
+    struct LabelsFile {
+        version: u32,
+        labels: std::collections::HashMap<String, String>,
+    }
+    let file: LabelsFile = serde_json::from_str(INTENT_LABELS_JSON)
+        .map_err(|e| format!("intent labels parse: {e}"))?;
+    if file.version != 1 {
+        return Err(format!("intent labels version {} unsupported", file.version));
+    }
+    const KNOWN: &[&str] = &[
+        "exact",
+        "definition",
+        "caller_seeking",
+        "conceptual",
+        "orientation",
+        "unknown",
+    ];
+    for (id, label) in &file.labels {
+        if !KNOWN.contains(&label.as_str()) {
+            return Err(format!("intent label {id} outside classifier vocabulary: {label:?}"));
+        }
+    }
+    if file.labels.is_empty() {
+        return Err("intent labels set is empty".to_string());
+    }
+    Ok(file.labels)
+}
+
 /// One judged golden with its live verdict.
 struct Judged {
     expected: Expected,

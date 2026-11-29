@@ -70,6 +70,19 @@ fn models_endpoint_validation_pins() {
 }
 
 #[test]
+fn models_semantic_cutoff_stays_picked_value() {
+    // Pick-then-pin from the live threshold sweep (46 scored cases,
+    // highest cutoff preserving the max hit-rate): the shipped 0.6 is
+    // the serving backstop. A default change is a calibration event —
+    // name the old value in the diff and re-run the sweep.
+    let _g = lock();
+    assert!(
+        (Settings::default().semantic_search.threshold - 0.6).abs() < f32::EPSILON,
+        "picked cutoff drifted"
+    );
+}
+
+#[test]
 fn models_point_threshold_validation_pins() {
     let _g = lock();
     let mut models = ModelsConfig::default();
@@ -141,11 +154,7 @@ fn models_warns_at_most_once_for_legacy_aliases() {
     where
         S: tracing::Subscriber,
     {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: Context<'_, S>,
-        ) {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
             if event.metadata().level() == &tracing::Level::WARN {
                 COUNT.fetch_add(1, Ordering::SeqCst);
             }
@@ -163,7 +172,10 @@ fn models_warns_at_most_once_for_legacy_aliases() {
             .resolved(&settings.decision, &settings.semantic_search);
     }
     let delta = COUNT.load(Ordering::SeqCst) - before;
-    assert!(delta <= 1, "legacy alias must warn at most once, warned {delta}x");
+    assert!(
+        delta <= 1,
+        "legacy alias must warn at most once, warned {delta}x"
+    );
 }
 
 #[test]

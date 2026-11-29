@@ -16,7 +16,7 @@ use crate::config::Settings;
 use crate::decision::{model_fingerprint, truncate_excerpt};
 use crate::query::{Gap, build_card, render_card, significant_terms, workspace_dir};
 
-use super::synthesize::split_terms;
+use super::synthesize::{split_sections, split_terms};
 
 /// Cache file beside the index directory, never inside it.
 const CACHE_FILENAME: &str = "interpret-cache.json";
@@ -121,7 +121,15 @@ pub fn ground_terms(reply: &str, context: &str) -> Vec<String> {
     let lower = context.to_lowercase();
     let mut out: Vec<String> = split_terms(reply)
         .into_iter()
-        .flat_map(|token| significant_terms(&token))
+        .flat_map(|token| {
+            let mut atoms = significant_terms(&token);
+            // Path identities keep their whole shape when shown verbatim;
+            // atoms still serve recall, the whole serves routing.
+            if token.contains('/') && lower.contains(&token.to_lowercase()) {
+                atoms.push(token.to_lowercase());
+            }
+            atoms
+        })
         .filter(|term| term.len() >= 2 && lower.contains(term.as_str()))
         .collect();
     for token in reply.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
@@ -202,23 +210,68 @@ pub fn store_terms(config: &Settings, intent: &str, query: &str, terms: &[String
     cache.save(&path);
 }
 
+/// Keep phrases that occur verbatim in the docs context, shredded to
+/// recall atoms. Whole-phrase containment gates first (the unit that
+/// differs from `ground_terms`); surviving phrases shred through the
+/// shared significant-term rule under the same cap, so one merged set
+/// feeds recall. The `/`-tolerant charset is the file-identity lane's
+/// future splitter: no second one will be built.
+#[must_use]
+pub fn ground_phrases(reply: &str, context: &str) -> Vec<String> {
+    let lower = context.to_lowercase();
+    let mut out = Vec::new();
+    for piece in reply.split([',', '\n']) {
+        let phrase = piece.split_whitespace().collect::<Vec<_>>().join(" ");
+        if phrase.len() < 2
+            || phrase.len() > 64
+            || !phrase.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/')
+            })
+        {
+            continue;
+        }
+        if !lower.contains(phrase.to_lowercase().as_str()) {
+            continue;
+        }
+        if phrase.contains('/') {
+            out.push(phrase.to_lowercase());
+        }
+        out.extend(
+            significant_terms(&phrase)
+                .into_iter()
+                .filter(|term| term.len() >= 2),
+        );
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(super::evidence::EXPLAIN_NAME_TERMS);
+    out
+}
+
 /// Dial the chat model once and ground the reply, without touching the
-/// cache. The model sees the full ledgered context but terms must occur
-/// verbatim in the grounding corpus (code only); ledger words never
-/// become search terms. Ungrounded replies yield no terms, never rows.
+/// cache. One dial returns two labeled sections; identifiers ground
+/// against verbatim code, phrases against card/docs, and the merged
+/// atoms feed recall. Ungrounded replies yield no terms, never rows.
 #[must_use]
 pub fn interpret_live(
     config: &Settings,
     query: &str,
     llm_context: &str,
-    grounding_context: &str,
+    code_context: &str,
+    docs_context: &str,
 ) -> (Vec<String>, bool, Option<Gap>) {
     let (reply, gap) = super::synthesize::interpret_terms(config, query, llm_context);
     if gap.is_some() {
         return (Vec::new(), true, gap);
     }
     let dialed = !reply.trim().is_empty();
-    let terms = ground_terms(&reply, grounding_context);
+    let (identifiers, phrases) = split_sections(&reply);
+    let mut terms = ground_terms(&identifiers, code_context);
+    let mut phrased = ground_phrases(&phrases, docs_context);
+    terms.append(&mut phrased);
+    terms.sort();
+    terms.dedup();
+    terms.truncate(super::evidence::EXPLAIN_NAME_TERMS);
     if terms.is_empty() && dialed {
         return (
             Vec::new(),

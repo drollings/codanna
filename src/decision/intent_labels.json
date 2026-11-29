@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "notes": "Classifier-vocabulary intent label per judged golden id (exact controls never judge, so they are absent). Labels were read off the live closed table and are re-verified against it by the twin tests; a routing-table change that moves a query fails the twin loudly instead of silently rewording v2 states.",
+  "labels": {
+    "rel-auth-login": "unknown",
+    "rel-retry-backoff": "conceptual",
+    "rel-json-parse": "definition",
+    "rel-call-graph": "caller_seeking",
+    "rel-impact-radius": "conceptual",
+    "rel-debounce": "conceptual",
+    "irr-login-css": "unknown",
+    "irr-retry-css": "conceptual",
+    "irr-json-test": "definition",
+    "irr-pool-swim": "caller_seeking",
+    "irr-dump-truck": "conceptual",
+    "irr-debounce-chat": "conceptual",
+    "ctl-prov-1": "definition",
+    "ctl-prov-2": "conceptual"
+  }
+}

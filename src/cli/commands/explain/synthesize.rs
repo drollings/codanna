@@ -267,6 +267,12 @@ pub fn rerank(
 /// for search terms drawn verbatim from the supplied context. Returns the
 /// raw reply; grounding (verbatim containment) happens at the call site,
 /// which drops anything the retriever never showed the model.
+///
+/// One dial returns two labeled sections: IDENTIFIERS (single code
+/// identifiers, grounded against verbatim code) and PHRASES (short
+/// natural-language phrases, grounded against the project card and
+/// docs). Sections ground separately and merge downstream; a single
+/// dial preserves the one-dial-per-thin-run budget.
 #[must_use]
 pub fn interpret_terms(
     config: &Settings,
@@ -282,7 +288,7 @@ pub fn interpret_terms(
     let messages = vec![
         fluent_llm::ChatMessage {
             role: "system".to_string(),
-            content: "You expand a failed code search. Reply with ONLY a comma-separated list of single code identifiers drawn VERBATIM from the Code context below. Ledger lines orient the choice and must never be emitted as terms. No other text.".to_string(),
+            content: "You expand a failed code search. Reply with EXACTLY two labeled sections and no other text. Section IDENTIFIERS: a comma-separated list of single code identifiers drawn VERBATIM from the Code context below. Section PHRASES: a comma-separated list of short phrases drawn VERBATIM from the Project context below. Ledger lines orient the choice and must never be emitted as terms. Example:\nIDENTIFIERS: foo_bar, BazQux\nPHRASES: hot reload, index watcher".to_string(),
         },
         fluent_llm::ChatMessage {
             role: "user".to_string(),
@@ -326,7 +332,9 @@ pub fn interpret_terms(
     }
 }
 
-/// Split a comma-separated reply into cleaned single tokens.
+/// Split a comma-separated reply into cleaned single tokens. Path
+/// separators survive the split so file identities stay whole for the
+/// verbatim grounding below; the shredder still atoms them for recall.
 pub(crate) fn split_terms(reply: &str) -> Vec<String> {
     reply
         .split(',')
@@ -341,9 +349,92 @@ pub(crate) fn split_terms(reply: &str) -> Vec<String> {
                 && term.len() <= 64
                 && term
                     .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/')
         })
         .collect()
+}
+
+/// Split one two-section reply into its raw section texts. Lines before
+/// any label (and replies with no labels at all) count as IDENTIFIERS,
+/// so pre-section stubs keep working; unknown labels never become
+/// terms. The phrases charset admits `/` so file-identity terms route
+/// through this same machinery later instead of a second splitter.
+/// Make the splitter reachable from integration tests.
+pub fn split_sections(reply: &str) -> (String, String) {
+    fn label_rest<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+        let trimmed = line.trim_start();
+        if trimmed.len() < label.len()
+            || !trimmed[..label.len()].eq_ignore_ascii_case(label)
+        {
+            return None;
+        }
+        let rest = &trimmed[label.len()..];
+        if rest.is_empty() {
+            return Some("");
+        }
+        let head = rest.chars().next().unwrap();
+        if head == ':' || head.is_whitespace() {
+            return Some(rest.trim_start_matches([':', ' ', '\t']));
+        }
+        None
+    }
+    let mut ident = String::new();
+    let mut phrases = String::new();
+    let mut current: Option<usize> = None;
+    for line in reply.lines() {
+        if let Some(rest) = label_rest(line, "identifiers") {
+            current = Some(0);
+            if !rest.is_empty() {
+                ident.push_str(rest);
+                ident.push('\n');
+            }
+            continue;
+        }
+        if let Some(rest) = label_rest(line, "phrases") {
+            current = Some(1);
+            if !rest.is_empty() {
+                phrases.push_str(rest);
+                phrases.push('\n');
+            }
+            continue;
+        }
+        if is_unknown_label(line) {
+            continue;
+        }
+        match current {
+            Some(0) => {
+                ident.push_str(line);
+                ident.push('\n');
+            }
+            Some(1) => {
+                phrases.push_str(line);
+                phrases.push('\n');
+            }
+            _ => {
+                ident.push_str(line);
+                ident.push('\n');
+            }
+        }
+    }
+    (ident, phrases)
+}
+
+/// A label-looking line (`Word:`) that names no known section is
+/// structural noise, never term content. Lines without that shape keep
+/// flowing to the current section (backward-compat preamble included).
+fn is_unknown_label(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    let word_len = trimmed
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+        .map(|(i, _)| i)
+        .unwrap_or(trimmed.len());
+    trimmed[word_len..].trim_start().starts_with(':')
 }
 
 /// Deterministic digest over evidence; always available, never dials.

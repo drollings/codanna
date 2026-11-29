@@ -171,3 +171,32 @@ fn rotation_is_stable_per_question_and_spreads_across_questions() {
     assert!(r1.contains("Options: irrelevant,partial,relevant"));
     assert!(r2.contains("Options: irrelevant,partial,relevant"));
 }
+
+#[test]
+fn rendered_v2_prompts_match_goldens_byte_identical() {
+    let settings = Settings::default();
+    let golden: serde_json::Value = serde_json::from_str(GOLDENS).unwrap();
+    assert_eq!(golden["version"], 1);
+    let spec = DecisionPoint::relevance_spec_v2(&settings);
+    assert_eq!(spec.id, "recall.relevance");
+    assert_eq!(spec.version, 2);
+    assert!(spec.validate().is_ok());
+    // v1 stays generic: the conditioned criteria live only in v2.
+    let v1 = DecisionPoint::RecallRelevance.spec(&settings);
+    assert_eq!(v1.version, 1);
+    assert!(!v1.prompt_template.contains("caller-seeking"));
+    assert!(spec.prompt_template.contains("caller-seeking"));
+    assert!(spec.prompt_template.contains("definition:"));
+    let cases = golden["v2_cases"].as_array().expect("v2 goldens pinned");
+    assert_eq!(cases.len(), 2, "one golden per exercised intent branch");
+    for case in cases {
+        let state = DecisionPoint::relevance_state_v2(
+            case["intent"].as_str().unwrap(),
+            case["question"].as_str().unwrap(),
+        );
+        assert_eq!(state, case["state"].as_str().unwrap());
+        let rendered = render_question(&spec, &state, case["question"].as_str().unwrap());
+        assert_eq!(rendered, case["rendered"].as_str().unwrap());
+        assert_eq!(sha(rendered.as_bytes()), case["sha256"].as_str().unwrap());
+    }
+}

@@ -1,4 +1,24 @@
 {
+  "v2_cases": [
+    {
+      "point": "recall.relevance",
+      "question": "which function parses the settings file",
+      "rendered": "intent: definition\nwhich function parses the settings file\n\nRate the relevance of the excerpt to the state on this scale: 0 = irrelevant, 50 = partial, 100 = relevant. Answer with a single score. The state names the question's intent; apply only its criterion. definition: the excerpt defines the exact symbol the question names. caller-seeking: the excerpt calls the symbol the question names. Any other intent: the excerpt explains how it works.\nOptions: irrelevant,partial,relevant\n\nwhich function parses the settings file",
+      "sha256": "311d8b017402c18570191f24ae99df72d739bc95f5e2381182fb61ae70152c21",
+      "spec_version": 2,
+      "intent": "definition",
+      "state": "intent: definition\nwhich function parses the settings file"
+    },
+    {
+      "point": "recall.relevance",
+      "question": "what calls the embedding pool acquire path",
+      "rendered": "intent: caller_seeking\nwhat calls the embedding pool acquire path\n\nRate the relevance of the excerpt to the state on this scale: 0 = irrelevant, 50 = partial, 100 = relevant. Answer with a single score. The state names the question's intent; apply only its criterion. definition: the excerpt defines the exact symbol the question names. caller-seeking: the excerpt calls the symbol the question names. Any other intent: the excerpt explains how it works.\nOptions: irrelevant,partial,relevant\n\nwhat calls the embedding pool acquire path",
+      "sha256": "1f183af2f670d78efaa39fc9d766e58cc2f6c766b116f0e6958df947ef0f8873",
+      "spec_version": 2,
+      "intent": "caller_seeking",
+      "state": "intent: caller_seeking\nwhat calls the embedding pool acquire path"
+    }
+  ],
   "cases": [
     {
       "point": "recall.relevance",

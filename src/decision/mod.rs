@@ -18,7 +18,7 @@ pub mod registry;
 
 pub use calibration::{
     BASELINE_RECALL, CalibrationReport, Control, Expected, GoldenPair, GoldenSet, SweepRow,
-    ThresholdPair, bars_hold, load_goldens, run_report, sweep_candidates,
+    ThresholdPair, bars_hold, load_goldens, load_intent_labels, run_report, sweep_candidates,
 };
 pub use client::{
     AuditRecord, DecideBackend, DecideClient, DecisionFault, JudgeOutput, ProbeOutcome,
@@ -28,7 +28,7 @@ pub use client::{
 };
 pub use endpoints::{
     JudgeBackend, ModelRole, TwinOutcome, backend_for, backend_for_selection, decision_selection,
-    judge_choice_best, probe_decision, twin_agreement,
+    disambiguate_best, judge_choice_best, probe_decision, twin_agreement,
 };
 pub use points::DecisionPoint;
 pub use prompts::{choice_batch_body, recall_batch_body, render_question};

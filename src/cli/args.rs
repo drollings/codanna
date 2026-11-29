@@ -61,6 +61,10 @@ fn create_custom_help() -> String {
     help.push_str("  remove-dir    Remove a directory from indexed paths\n");
     help.push_str("  list-dirs     List all directories that are being indexed\n");
     help.push_str("  retrieve      Query symbols, relationships, and dependencies\n");
+    help.push_str("  check         Check Rust sources for findings (read-only)\n");
+    help.push_str("  fix           Fix Rust sources in gated waves (explicit opt-in)\n");
+    help.push_str("  explain       Explain a codebase question with cited evidence\n");
+    help.push_str("  dump          Dump all symbols and relationships as JSON Lines\n");
     help.push_str("  serve         Start MCP server\n");
     help.push_str("  config        Display active settings\n");
     help.push_str("  mcp-test      Test MCP connection\n");
@@ -69,6 +73,7 @@ fn create_custom_help() -> String {
     help.push_str("  parse         Output AST nodes in JSONL format\n");
     help.push_str("  plugin        Manage Claude Code plugins\n");
     help.push_str("  documents     Index and search document collections\n");
+    help.push_str("  profile       Initialize and manage project profiles\n");
     help.push_str("  help          Print this message or the help of the given subcommand(s)\n\n");
 
     help.push_str("See 'codanna help <command>' for more information on a specific command.\n\n");

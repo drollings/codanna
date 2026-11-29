@@ -48,6 +48,10 @@ mod test_mcp_test_client_generation;
 #[path = "cli/test_version_stamp.rs"]
 mod test_version_stamp;
 
+/// `--help` lists every subcommand (hand-rolled string must not drift).
+#[path = "cli/test_help_lists_all_subcommands.rs"]
+mod test_help_lists_all_subcommands;
+
 /// `codanna dump` envelope stream and stale gate
 #[path = "cli/test_dump.rs"]
 mod test_dump;

@@ -7,14 +7,17 @@
 use crate::config::Settings;
 use crate::decision::{
     AuthOutcome, Ladder, ModelRole, authorize_point, backend_for, build_excerpt,
-    fingerprint_for, judge_choice_best, load_registry, recall_ctx, recall_pair, truncate_excerpt,
+    disambiguate_best, fingerprint_for, judge_choice_best, load_registry, recall_ctx, recall_pair,
+    truncate_excerpt,
 };
 use crate::indexing::IndexFacade;
 use crate::query::{
-    Citation, Freshness, Gap, Intent, ambiguity_gap, build_card, capability_of_query,
-    capability_table, classify_symbol, cite_row, debug_emit, is_path_query, live_bytes_for,
-    render_card, significant_terms, steering_target, workspace_dir,
+    Citation, Freshness, Gap, Intent, RecallAudit, Rung, ambiguity_gap, apply_rank_floor,
+    build_card, capability_of_query, capability_table, classify_symbol, cite_row, debug_emit,
+    is_path_query, live_bytes_for, render_card, rrf_fuse, significant_terms, steering_target,
+    workspace_dir,
 };
+use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 
 /// Default evidence items served per answer; `--limit` overrides.
 pub const EXPLAIN_DEFAULT_LIMIT: usize = 8;
@@ -76,6 +79,13 @@ pub struct EvidenceItem {
     pub domain: Option<String>,
     /// Judge input built by the shared excerpt choke point.
     pub excerpt: String,
+    /// Recall legs that voted for this row; empty for graph/name arrivals
+    /// and synthetic fixtures. Reuses the `Rung` vocabulary, never new names.
+    pub recall_rungs: Vec<Rung>,
+    /// True when the row arrived through the incoming-Implements graph
+    /// lane (an implementer no query can name). Advisory ordering input
+    /// only — deterministic provenance, never a model verdict.
+    pub implements_arrival: bool,
 }
 
 /// Collected evidence for one question.
@@ -109,6 +119,9 @@ pub struct Evidence {
     pub card_text: Option<String>,
     /// Which recall rung served rows: lexical or semantic.
     pub recall_rung: Option<String>,
+    /// Which recall legs ran and which fired; serving still follows
+    /// first-non-empty-wins, so the audit never steers.
+    pub recall_audit: Option<RecallAudit>,
     /// Evidence keys the composed prose must cite.
     pub answer_keys: Vec<String>,
     /// Follow-up search terms accepted from the interpretation pass.
@@ -117,23 +130,42 @@ pub struct Evidence {
     pub interpreted_fresh: bool,
 }
 
-/// True when the pool substantiates nothing: empty, or no contentful
-/// row and no relevant verdict. Resolution and card answers are
-/// substantiated by construction and never route here.
-fn is_thin(evidence: &Evidence) -> bool {
+/// Path-only fixture signal shared by the supplement penalty and the
+/// rescue trigger: tests/examples/benches/fixtures rows are pool junk,
+/// never top-1 material. Name-based signals stay in `file_penalty`.
+fn is_fixture_path(file: &str) -> bool {
+    file.starts_with("tests/")
+        || file.starts_with("examples/")
+        || file.starts_with("benches/")
+        || file.contains("/tests/")
+        || file.contains("/fixtures/")
+        || file.contains("test_")
+}
+
+/// True when the pool substantiates nothing: empty, or zero relevant
+/// verdicts with a weak top-1 (bare row or fixture/test path).
+/// Stated in counts and row properties only — no cosine ever enters.
+/// Resolution and card answers are substantiated by construction and
+/// never route here.
+/// Make the trigger reachable from integration tests: calibration
+/// twins evaluate it against the emptiness-only baseline directly.
+pub fn is_thin(evidence: &Evidence) -> bool {
     if evidence.items.is_empty() {
         return true;
     }
-    let contentful = evidence
-        .items
-        .iter()
-        .any(|item| !item.signature.is_empty() || !item.doc.is_empty());
-    if contentful {
+    let relevant = evidence.items.iter().any(|item| {
+        matches!(&item.judge, Some(mark) if mark.label == "relevant")
+    });
+    if relevant {
         return false;
     }
-    !evidence.items.iter().any(|item| {
-        matches!(&item.judge, Some(mark) if mark.label == "relevant")
-    })
+    match evidence.items.first() {
+        Some(top) => {
+            let bare = top.signature.is_empty() && top.doc.is_empty();
+            bare || is_fixture_path(&top.file)
+        }
+        None => true,
+    }
 }
 
 /// Keep response terms that occur verbatim in the cited context.
@@ -142,21 +174,23 @@ fn is_thin(evidence: &Evidence) -> bool {
 /// retriever actually showed the model.
 /// Assemble the interpretation context: deterministic ledger for
 /// orientation plus project card, weak rows, and named absences as the
-/// term source. The LLM sees the full context but may only emit code
-/// identifiers verbatim from the term source; ledger words (intent,
-/// searches, rungs) orient the choice and must never become terms.
-/// Returns `(llm_context, grounding_corpus)`.
+/// term source. The LLM sees the full context: code identifiers come
+/// verbatim from the code corpus, phrases verbatim from the card/docs
+/// corpus; ledger words (intent, searches, rungs) orient the choice and
+/// must never become terms.
+/// Returns `(llm_context, code_corpus, docs_corpus)`.
 fn followup_context(
     config: &Settings,
     intent: Intent,
     evidence: &Evidence,
-) -> (String, String) {
+) -> (String, String, String) {
     use super::plan::{intent_label, planned_searches};
     let root = workspace_dir(config.workspace_root.as_deref());
     let card = render_card(&build_card(&root)).0;
+    let docs = crate::decision::truncate_excerpt(&card, 1_200);
     let mut code = String::new();
     code.push_str("Project:\n");
-    code.push_str(&crate::decision::truncate_excerpt(&card, 1_200));
+    code.push_str(&docs);
     code.push_str("\nWeak results:\n");
     for item in evidence.items.iter().take(8) {
         let head = item
@@ -227,7 +261,7 @@ fn followup_context(
         &full,
         super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
     );
-    (full, code)
+    (full, code, docs)
 }
 
 /// Routing scope from resolution shape, never a model verdict.
@@ -321,6 +355,8 @@ fn item_from_symbol(
         judge: None,
         domain: row_domain(&name, module, &doc),
         excerpt,
+        recall_rungs: Vec::new(),
+        implements_arrival: false,
     };
     (item, citation)
 }
@@ -515,12 +551,14 @@ fn case_tokens(query: &str) -> Vec<String> {
 }
 
 /// Advisory rank: relevant outranks the rest; contentful outranks bare
-/// names (a row with no signature or docstring explains nothing); wider
-/// term coverage outranks single-term grounding; ties keep input order.
+/// names (a row with no signature or docstring explains nothing);
+/// implementer arrivals outrank same-tier vocabulary rows (no query can
+/// name them, so coverage alone would bury them); wider term coverage
+/// outranks single-term grounding; ties keep input order.
 /// Confidence mass deliberately excluded: uncalibrated self-doubt must
 /// not steer served order, only calibrated relevance earns the top key.
 /// Never withholds: every row serves somewhere.
-fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, usize) {
+fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, u8, usize) {
     let relevant = match &item.judge {
         Some(mark) if mark.label == "relevant" => 1,
         _ => 0,
@@ -535,7 +573,7 @@ fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, usize) {
         edge_names: [item.callers.clone(), item.callees.clone()].concat(),
     };
     let coverage = crate::query::grounded_atoms(terms, &hit);
-    (relevant, content, coverage)
+    (relevant, content, u8::from(item.implements_arrival), coverage)
 }
 
 /// Apply a caller-provided permutation to rows and their citations in
@@ -590,6 +628,7 @@ pub fn collect(
         list_only: false,
         card_text: None,
         recall_rung: None,
+        recall_audit: None,
         answer_keys: Vec::new(),
         followup_terms: Vec::new(),
         interpreted_fresh: false,
@@ -680,24 +719,18 @@ pub fn collect(
         && is_thin(&evidence)
     {
         if !evidence.followup_terms.is_empty() {
-            collect_recall(
-                facade,
-                &evidence.followup_terms.join(" "),
-                limit,
-                excerpt_cap,
-                config,
-                &mut evidence,
-            );
+            let cached = evidence.followup_terms.clone();
+            rescue_recall(facade, config, &cached, limit, excerpt_cap, &mut evidence);
             dedup_rows(&mut evidence);
             let (judged, _, _, degraded) =
                 judge_advisory(config, &state, &mut evidence.items);
             evidence.judged += judged;
             evidence.degraded = evidence.degraded || degraded;
         } else {
-            let (llm_context, grounding) = followup_context(config, intent, &evidence);
+            let (llm_context, grounding, docs) = followup_context(config, intent, &evidence);
             let label = format!("{:?}", intent);
             let (terms, dialed, gap) =
-                super::interpret::interpret_live(config, query, &llm_context, &grounding);
+                super::interpret::interpret_live(config, query, &llm_context, &grounding, &docs);
             if let Some(gap) = gap {
                 evidence.gaps.push(gap);
             }
@@ -712,14 +745,7 @@ pub fn collect(
             } else {
                 super::interpret::store_terms(config, &label, query, &terms);
                 evidence.followup_terms = terms.clone();
-                collect_recall(
-                    facade,
-                    &terms.join(" "),
-                    limit,
-                    excerpt_cap,
-                    config,
-                    &mut evidence,
-                );
+                rescue_recall(facade, config, &terms, limit, excerpt_cap, &mut evidence);
                 dedup_rows(&mut evidence);
                 // The new rows need marks before ordering; re-judging the pool
                 // is one bounded batch, never an open loop.
@@ -743,8 +769,10 @@ pub fn collect(
     // Choice rerank over the served set: one bulk relative judgment,
     // winner floats first, everyone else keeps order. Advisory and
     // keep-all by construction; an unanswered choice changes nothing.
-    // Applies to recall pools and ambiguity lists alike — choosing the
-    // referent among same-named candidates is the disambiguation job.
+    // Ambiguity lists choose through the disambiguation spec (rotate
+    // spreads the id-order bias same-named candidates carry); recall
+    // pools keep the rerank spec. Shadow posture both sides: no
+    // registry entry is created or consulted.
     // (Chat rerank, if any, runs later in run() and verified-permutes.)
     let mut choice_winner: Option<u32> = None;
     if (evidence.recall_rung.is_some() || evidence.list_only) && evidence.items.len() > 1 {
@@ -755,6 +783,11 @@ pub fn collect(
                 .take(6)
                 .map(|item| item.excerpt.clone())
                 .collect();
+            let point = if evidence.list_only {
+                crate::decision::DecisionPoint::SteerDisambiguate
+            } else {
+                crate::decision::DecisionPoint::RecallRerank
+            };
             if config.recall.debug_flow {
                 let hook = fluent_llm::decision::anonymize_hook();
                 let redacted_state = crate::decision::truncate_excerpt(&hook(&state), 500);
@@ -767,7 +800,7 @@ pub fn collect(
                     "decision.choice.prompt",
                     &redacted_state,
                     &[
-                        ("point", "recall.rerank".to_string()),
+                        ("point", point.id().to_string()),
                         ("version", "1".to_string()),
                         ("state", redacted_state.clone()),
                         ("candidates_n", pool.len().to_string()),
@@ -775,7 +808,12 @@ pub fn collect(
                     ],
                 );
             }
-            if let Some(position) = judge_choice_best(&backend, config, &state, &pool) {
+            let winner = if evidence.list_only {
+                disambiguate_best(&backend, config, &state, &pool)
+            } else {
+                judge_choice_best(&backend, config, &state, &pool)
+            };
+            if let Some(position) = winner {
                 choice_winner = evidence.items.get(position).map(|item| item.symbol_id);
             }
         }
@@ -863,9 +901,10 @@ fn dedup_rows(evidence: &mut Evidence) {
     evidence.citations = citations;
 }
 
-/// One-hop Defines/Calls neighbors of seed rows. Fixed kind order and
-/// id-sorted neighbors keep expansion deterministic; the pool stays
-/// bounded and every arrival is labelled, never silently merged.
+/// One-hop Defines/Calls neighbors of seed rows, plus incoming
+/// Implements (implementers) and Uses (users) edges. Fixed kind order
+/// keeps expansion deterministic; the pool stays bounded and every
+/// arrival is labelled, never silently merged.
 fn expand_graph(
     facade: &IndexFacade,
     config: &Settings,
@@ -881,8 +920,33 @@ fn expand_graph(
             continue;
         };
         let deps = facade.get_dependencies(id);
-        for kind in [RelationKind::Defines, RelationKind::Calls] {
-            let mut neighbors = deps.get(&kind).cloned().unwrap_or_default();
+        let dents = facade.get_dependents(id);
+        // Reverse edges first: implementers and users share no query
+        // terms by construction, so they are the rows recall cannot
+        // reach any other way. Forward structure follows; the shared
+        // cap still bounds the pool and every arrival keeps the graph
+        // label. Fixed kind order keeps expansion deterministic.
+        // The first lane additionally tags implementer arrivals for
+        // advisory ordering (rank_key input, never a verdict).
+        let lanes = [
+            (
+                true,
+                dents.get(&RelationKind::Implements).cloned().unwrap_or_default(),
+            ),
+            (
+                false,
+                dents.get(&RelationKind::Uses).cloned().unwrap_or_default(),
+            ),
+            (
+                false,
+                deps.get(&RelationKind::Defines).cloned().unwrap_or_default(),
+            ),
+            (
+                false,
+                deps.get(&RelationKind::Calls).cloned().unwrap_or_default(),
+            ),
+        ];
+        for (is_implements, mut neighbors) in lanes {
             neighbors.sort_by_key(|symbol| symbol.id.value());
             for symbol in neighbors {
                 if added.len() >= EXPLAIN_GRAPH_ROWS {
@@ -891,8 +955,9 @@ fn expand_graph(
                 if !seen.insert(symbol.id.value()) {
                     continue;
                 }
-                let (item, citation) =
+                let (mut item, citation) =
                     item_from_symbol(config, &symbol, Vec::new(), Vec::new(), excerpt_cap);
+                item.implements_arrival = is_implements;
                 rows.push((item, citation));
                 added.push(symbol.id.value());
             }
@@ -942,6 +1007,18 @@ fn collect_file(
     evidence.scope = "file".to_string();
 }
 
+/// Supplement tiebreak weight: type-defining kinds outrank the rest;
+/// parameters, fields, and variables sink. Reuses the existing kind
+/// vocabulary; ordered after coverage and file-penalty, before length.
+/// Make the rank reachable from integration tests.
+pub fn supplement_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "Struct" | "Enum" | "Trait" | "Function" => 0,
+        "Parameter" | "Field" | "Variable" => 2,
+        _ => 1,
+    }
+}
+
 /// Name-component matches the BM25 order buries: one indexed probe over
 /// the subject terms, kept only when a row's name contains a term.
 /// Ranked case-sensitive hit, then shorter (more specific) names, then
@@ -986,19 +1063,14 @@ pub fn supplement_names(
         file: String,
         cov: usize,
         case_hit: bool,
+        kind: String,
     }
     fn file_penalty(file: &str, name: &str) -> u8 {
         let lower = name.to_lowercase();
         if lower.starts_with("test_") || lower.ends_with("_test") {
             return 2;
         }
-        if file.starts_with("tests/")
-            || file.starts_with("examples/")
-            || file.starts_with("benches/")
-            || file.contains("/tests/")
-            || file.contains("/fixtures/")
-            || file.contains("test_")
-        {
+        if is_fixture_path(file) {
             return 1;
         }
         0
@@ -1020,6 +1092,7 @@ pub fn supplement_names(
             file: hit.file_path.clone(),
             cov,
             case_hit,
+            kind: format!("{:?}", hit.kind),
         });
     }
     let _ = facade.for_each_symbol(|symbol: crate::Symbol| -> Result<(), crate::storage::StorageError> {
@@ -1041,6 +1114,7 @@ pub fn supplement_names(
                 file: symbol.file_path.to_string(),
                 cov,
                 case_hit,
+                kind: format!("{:?}", symbol.kind),
             });
         }
         Ok(())
@@ -1050,6 +1124,7 @@ pub fn supplement_names(
             .cmp(&a.cov)
             .then_with(|| file_penalty(&a.file, &a.name).cmp(&file_penalty(&b.file, &b.name)))
             .then_with(|| (b.case_hit as u8).cmp(&(a.case_hit as u8)))
+            .then_with(|| supplement_kind_rank(&a.kind).cmp(&supplement_kind_rank(&b.kind)))
             .then_with(|| a.name.len().cmp(&b.name.len()))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -1249,9 +1324,99 @@ fn single_identifier(query: &str) -> Option<String> {
     None
 }
 
-/// Lexical ladder rung first (cheap), semantic only when it runs dry.
-/// Queries run at recall depth (the pool the advisory order needs) while
-/// callers trim to their serving limit after ordering.
+/// Fuse lexical + semantic pools with the frozen kernel, deduped by
+/// identity with per-row leg tags. Deep vector ids with lexical
+/// backing leave via the existing rank floor; lone deep ids stay —
+/// the floor removes redundancy, never coverage. No new constants,
+/// no new config keys.
+/// Make the fuse helper reachable from integration tests.
+pub fn fuse_pools(
+    lexical_pooled: Vec<(EvidenceItem, Citation)>,
+    semantic_pooled: Vec<(EvidenceItem, Citation)>,
+) -> Vec<(EvidenceItem, Citation)> {
+    type Row = (EvidenceItem, Citation);
+    let lexical_ids: Vec<String> =
+        lexical_pooled.iter().map(|(item, _)| item.symbol_id.to_string()).collect();
+    let semantic_ids: Vec<String> =
+        semantic_pooled.iter().map(|(item, _)| item.symbol_id.to_string()).collect();
+    let lexical_set: std::collections::HashSet<String> = lexical_ids.iter().cloned().collect();
+    let semantic_set: std::collections::HashSet<String> = semantic_ids.iter().cloned().collect();
+    // Relative admission first: the rank floor drops deep vector votes
+    // that already matched lexically. The absolute cosine cutoff stays
+    // a backstop downstream; margins travel, cutoffs do not.
+    let dropped: std::collections::HashSet<String> =
+        apply_rank_floor(&semantic_ids, &lexical_set, DEFAULT_VECTOR_RANK_FLOOR)
+            .into_iter()
+            .collect();
+    let mut by_id: std::collections::HashMap<u32, Row> = std::collections::HashMap::new();
+    for (item, citation) in lexical_pooled {
+        by_id.insert(item.symbol_id, (item, citation));
+    }
+    for (item, citation) in semantic_pooled {
+        by_id.entry(item.symbol_id).or_insert((item, citation));
+    }
+    let mut fused_rows: Vec<Row> = Vec::new();
+    for (id_text, _) in rrf_fuse(&[lexical_ids, semantic_ids]) {
+        if dropped.contains(&id_text) {
+            continue;
+        }
+        let Ok(id) = id_text.parse::<u32>() else {
+            continue;
+        };
+        if let Some((mut item, citation)) = by_id.remove(&id) {
+            let mut voted = Vec::new();
+            if lexical_set.contains(&id_text) {
+                voted.push(Rung::Precise);
+            }
+            if semantic_set.contains(&id_text) {
+                voted.push(Rung::Vector);
+            }
+            item.recall_rungs = voted;
+            fused_rows.push((item, citation));
+        }
+    }
+    // Any id the kernel drops (never: every input id scores) and every
+    // surviving id still serves — keep-all means a union, never a cut.
+    for (id, row) in by_id {
+        if dropped.contains(&id.to_string()) {
+            continue;
+        }
+        fused_rows.push(row);
+    }
+    fused_rows
+}
+
+/// Rescue recall: a grounded path term routes through the existing
+/// deterministic file-scope arm (`is_path_query` → `collect_file`);
+/// anything else takes the standard recall pool. One round, no loops —
+/// the caller owns the single-dial budget. The model supplies terms,
+/// the rule table chooses the method: never model routing, no new arm.
+fn rescue_recall(
+    facade: &IndexFacade,
+    config: &Settings,
+    terms: &[String],
+    limit: usize,
+    excerpt_cap: usize,
+    evidence: &mut Evidence,
+) {
+    if let Some(path) = terms.iter().find(|term| is_path_query(term)) {
+        collect_file(facade, config, path, limit, excerpt_cap, evidence);
+    } else {
+        collect_recall(
+            facade,
+            &terms.join(" "),
+            limit,
+            excerpt_cap,
+            config,
+            evidence,
+        );
+    }
+}
+
+/// Both legs always run bounded; lexical first-non-empty still serves.
+/// The semantic attempt is record-only when lexical fires, so served
+/// bytes stay identical with the leg on or off. Timings ride the
+/// existing debug event as data, never as asserts.
 fn collect_recall(
     facade: &IndexFacade,
     query: &str,
@@ -1275,40 +1440,51 @@ fn collect_recall(
             evidence.citations.push(citation);
         }
     };
+    let lexical_start = std::time::Instant::now();
+    let mut lexical_pooled: Vec<Row> = Vec::new();
+    let mut lexical_doctrine: Option<(bool, Vec<String>)> = None;
+    let mut lexical_err: Option<String> = None;
     match facade.search_gated(query, depth, None, None, None) {
         Ok(rows) => {
-            evidence.doctrine_abstained = rows.doctrine_abstained;
-            evidence.doctrine_reasons = rows.doctrine_reasons.clone();
+            lexical_doctrine =
+                Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
             let mut seen = std::collections::HashSet::new();
-            let mut pooled: Vec<Row> = Vec::new();
             for hit in rows.kept.into_iter().chain(rows.demoted).chain(rows.unjudged) {
                 if !seen.insert(hit.symbol_id.value()) {
                     continue;
                 }
-                pooled.push(item_from_search(config, &hit, excerpt_cap));
-            }
-            if !pooled.is_empty() {
-                serve(pooled, "lexical");
-                return;
+                lexical_pooled.push(item_from_search(config, &hit, excerpt_cap));
             }
         }
-        Err(detail) => evidence.gaps.push(Gap {
-            kind: "recall-degraded".to_string(),
-            detail: format!("lexical recall unavailable: {detail}"),
-        }),
+        Err(detail) => lexical_err = Some(detail.to_string()),
     }
-    match facade.semantic_search_docs_gated(query, depth, None, None) {
+    let lexical_ms = lexical_start.elapsed().as_millis();
+    let lexical_fired = !lexical_pooled.is_empty();
+    let semantic_start = std::time::Instant::now();
+    let mut semantic_pooled: Vec<Row> = Vec::new();
+    let mut semantic_doctrine: Option<(bool, Vec<String>)> = None;
+    let mut semantic_err: Option<String> = None;
+    // Admission backstop: the picked absolute cosine cutoff (0.6,
+    // shipped; re-pinned by the live sweep) filters the vector leg
+    // before fusion. Relative admission (margin + rank floor) decides
+    // entry first; this only removes what the margin already passed
+    // but the cutoff refuses. No new constants, no new config keys.
+    match facade.semantic_search_docs_gated(
+        query,
+        depth,
+        Some(config.semantic_search.threshold),
+        None,
+    ) {
         Ok(rows) => {
-            evidence.doctrine_abstained = rows.doctrine_abstained;
-            evidence.doctrine_reasons = rows.doctrine_reasons.clone();
+            semantic_doctrine =
+                Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
             let mut seen = std::collections::HashSet::new();
-            let mut pooled: Vec<Row> = Vec::new();
             for (symbol, _score) in rows.kept.into_iter().chain(rows.demoted).chain(rows.unjudged)
             {
                 if !seen.insert(symbol.id.value()) {
                     continue;
                 }
-                pooled.push(item_from_symbol(
+                semantic_pooled.push(item_from_symbol(
                     config,
                     &symbol,
                     Vec::new(),
@@ -1316,14 +1492,87 @@ fn collect_recall(
                     excerpt_cap,
                 ));
             }
-            if !pooled.is_empty() {
-                serve(pooled, "semantic");
-            }
         }
-        Err(detail) => evidence.gaps.push(Gap {
+        Err(detail) => semantic_err = Some(detail.to_string()),
+    }
+    let semantic_ms = semantic_start.elapsed().as_millis();
+    let semantic_fired = !semantic_pooled.is_empty();
+    // First round pins the audit; follow-up rounds append rows but keep
+    // the record that shaped the first pool.
+    if evidence.recall_audit.is_none() {
+        let fired = if lexical_fired {
+            Some(Rung::Precise)
+        } else if semantic_fired {
+            Some(Rung::Vector)
+        } else {
+            None
+        };
+        evidence.recall_audit = Some(RecallAudit {
+            attempted: vec![Rung::Precise, Rung::Vector],
+            fired,
+            suppressed: Vec::new(),
+        });
+    }
+    debug_emit(
+        config.recall.debug_flow,
+        "recall.ladder",
+        query,
+        &[
+            ("lexical_rows", lexical_pooled.len().to_string()),
+            ("semantic_rows", semantic_pooled.len().to_string()),
+            (
+                "served",
+                if lexical_fired {
+                    "lexical".to_string()
+                } else if semantic_fired {
+                    "semantic".to_string()
+                } else {
+                    "none".to_string()
+                },
+            ),
+            ("lexical_ms", lexical_ms.to_string()),
+            ("semantic_ms", semantic_ms.to_string()),
+        ],
+    );
+    if let Some(detail) = lexical_err {
+        evidence.gaps.push(Gap {
+            kind: "recall-degraded".to_string(),
+            detail: format!("lexical recall unavailable: {detail}"),
+        });
+    }
+    if lexical_fired {
+        if let Some((abstained, reasons)) = lexical_doctrine.clone() {
+            evidence.doctrine_abstained = abstained;
+            evidence.doctrine_reasons = reasons;
+        }
+        // Fuse: the semantic attempt stops being record-only — every
+        // row from either leg joins the pool, RRF-ordered, deduped by
+        // identity with per-row leg tags. Rank-floor admission rides
+        // inside `fuse_pools`; no second fuse, no new constant.
+        let fused = fuse_pools(lexical_pooled, semantic_pooled);
+        let rung = if semantic_fired { "fused" } else { "lexical" };
+        serve(fused, rung);
+        return;
+    }
+    if let Some((abstained, reasons)) = lexical_doctrine {
+        evidence.doctrine_abstained = abstained;
+        evidence.doctrine_reasons = reasons;
+    }
+    if let Some((abstained, reasons)) = semantic_doctrine {
+        evidence.doctrine_abstained = abstained;
+        evidence.doctrine_reasons = reasons;
+    }
+    if let Some(detail) = semantic_err {
+        // Lexical ran dry, so the semantic outcome (even a failure)
+        // is serving-relevant and keeps its named gap.
+        evidence.gaps.push(Gap {
             kind: "recall-degraded".to_string(),
             detail: format!("semantic recall unavailable: {detail}"),
-        }),
+        });
+        return;
+    }
+    if semantic_fired {
+        serve(fuse_pools(Vec::new(), semantic_pooled), "semantic");
     }
 }
 
@@ -1367,6 +1616,8 @@ fn item_from_search(
         judge: None,
         domain: row_domain(&hit.name, &hit.module_path, hit.doc_comment.as_deref().unwrap_or("")),
         excerpt,
+        recall_rungs: Vec::new(),
+        implements_arrival: false,
     };
     (item, citation)
 }

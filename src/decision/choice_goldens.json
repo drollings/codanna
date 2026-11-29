@@ -1,0 +1,66 @@
+{
+  "notes": "Frozen choice goldens: winner is the relevant excerpt by construction (derived from the frozen relevance goldens, not human-labeled). Guards the choice float's top-1 on unambiguous pools; same-named ambiguity pools have no deterministic winner and stay out. Verified rows only; unverified rows report, never bar.",
+  "rows": [
+    {
+      "excerpts": [
+        "fn authenticate_user(name: &str, password: &str) -> bool\nValidates the password hash against the stored credential record.",
+        ".login-form { margin: 0 auto; }\nCenters the login page container in the stylesheet."
+      ],
+      "expect": 0,
+      "id": "choice-rel-auth-login",
+      "note": "relevant-vs-junk pair derived from frozen goldens; winner must be the relevant excerpt",
+      "query": "where do we validate user login credentials"
+    },
+    {
+      "excerpts": [
+        "fn create_writer_with_retry(path: &str) -> Index\nRetries failed writes with exponential backoff over 100ms, 200ms, 400ms delays.",
+        "fn retry_button_style() -> &'static str\nReturns the CSS class for the retry button on the error page."
+      ],
+      "expect": 0,
+      "id": "choice-rel-retry-backoff",
+      "note": "relevant-vs-junk pair derived from frozen goldens; winner must be the relevant excerpt",
+      "query": "how does the indexer retry transient filesystem errors"
+    },
+    {
+      "excerpts": [
+        "fn load_from(path: &Path) -> Result<Settings>\nReads settings.toml and layers environment overrides over defaults.",
+        "fn test_json_fixture() \nLoads a canned JSON blob for parser snapshot tests."
+      ],
+      "expect": 0,
+      "id": "choice-ctl-prov-1",
+      "note": "relevant-vs-junk pair derived from frozen goldens; winner must be the relevant excerpt",
+      "query": "which function parses the settings file"
+    },
+    {
+      "excerpts": [
+        "fn acquire(&self) -> PooledInstance\nChecks out a model instance; the guard returns it to the pool on drop.",
+        "fn pool_swim_lanes() -> u8\nCounts swim lanes booked at the office pool for the offsite."
+      ],
+      "expect": 0,
+      "id": "choice-rel-call-graph",
+      "note": "relevant-vs-junk pair derived from frozen goldens; winner must be the relevant excerpt",
+      "query": "what calls the embedding pool acquire path"
+    },
+    {
+      "excerpts": [
+        "fn write_dump(filter: DumpFilter)\nStreams every symbol and relationship as JSON Lines for graph export.",
+        "fn schedule_dump_truck(route: &str)\nBooks a dump truck for the parking lot resurfacing work."
+      ],
+      "expect": 0,
+      "id": "choice-rel-impact-radius",
+      "note": "relevant-vs-junk pair derived from frozen goldens; winner must be the relevant excerpt",
+      "query": "what breaks if the symbol table layout changes"
+    },
+    {
+      "excerpts": [
+        "fn take_ready(&mut self) -> Vec<PathBuf>\nReturns files settled past the debounce window, default 500ms.",
+        "fn chat_debounce_ms() -> u64\nKeystroke debounce for the chat input box, unrelated to file watching."
+      ],
+      "expect": 0,
+      "id": "choice-ctl-prov-2",
+      "note": "relevant-vs-junk pair derived from frozen goldens; winner must be the relevant excerpt",
+      "query": "how long does the watcher wait before reindexing"
+    }
+  ],
+  "version": 1
+}

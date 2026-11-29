@@ -158,29 +158,77 @@ pub fn judge_choice_best(
     state: &str,
     excerpts: &[String],
 ) -> Option<usize> {
+    choice_best_for_point(backend, settings, state, excerpts, DecisionPoint::RecallRerank)
+}
+
+/// Best-of-ambiguity choice over same-named candidates. Mirrors
+/// [`judge_choice_best`] but renders the disambiguation spec, whose
+/// `rotate` spreads the id-order position bias ambiguity lists carry
+/// (they serve id-sorted). Advisory keep-all, shadow posture: no
+/// registry entry is created or consulted here.
+#[must_use]
+pub fn disambiguate_best(
+    backend: &JudgeBackend,
+    settings: &Settings,
+    state: &str,
+    excerpts: &[String],
+) -> Option<usize> {
+    choice_best_for_point(
+        backend,
+        settings,
+        state,
+        excerpts,
+        DecisionPoint::SteerDisambiguate,
+    )
+}
+
+/// Shared choice core behind both public paths: positional keys over
+/// the pool, winner mapped back to its served index. Rotation-sensitive
+/// points spread served-order position bias through the shared
+/// [`rotated_options`] scheme (salt derives from the pool, so identical
+/// pools rotate identically); `none` passes through byte-identically.
+/// One wire builder, one rotation scheme, two specs.
+fn choice_best_for_point(
+    backend: &JudgeBackend,
+    settings: &Settings,
+    state: &str,
+    excerpts: &[String],
+    point: DecisionPoint,
+) -> Option<usize> {
     if excerpts.len() < 2 {
         return None;
     }
     let JudgeBackend::Remote(client) = backend else {
         return None;
     };
-    let spec = DecisionPoint::RecallRerank.spec(settings);
+    let spec = point.spec(settings);
     let mut keys = spec.options();
     keys.truncate(excerpts.len());
     if keys.len() < 2 {
         return None;
     }
+    let slots: Vec<String> = (0..excerpts.len()).map(|i| i.to_string()).collect();
+    let salt = excerpts
+        .iter()
+        .fold(0u64, |acc, excerpt| acc.wrapping_add(excerpt.len() as u64));
+    let mut order = Vec::with_capacity(slots.len());
+    for slot in fluent_llm::decision::rotated_options(&slots, &spec.rotation, spec.seed, salt) {
+        let Ok(index) = slot.parse::<usize>() else {
+            return None;
+        };
+        order.push(index);
+    }
     let candidates: Vec<(String, String)> = keys
         .iter()
-        .zip(excerpts.iter())
-        .take(keys.len())
-        .map(|(key, text)| (key.clone(), text.clone()))
+        .zip(order.iter())
+        .map(|(key, &index)| (key.clone(), excerpts[index].clone()))
         .collect();
     let outcome = client
         .judge_choice(state, &candidates, &spec.prompt_template)
         .ok()?;
     let winner = outcome.verdicts.first()?;
-    keys.iter().position(|key| key == &winner.label)
+    let position = keys.iter().position(|key| key == &winner.label)?;
+    order.get(position).copied()
 }
 
 /// Build this role's judge, if any. The decision leg follows

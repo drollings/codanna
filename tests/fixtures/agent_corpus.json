@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "notes": "Agent-natural benchmark corpus: questions a newcomer or external agent asks with little codebase context. Complements tests/fixtures/explain_corpus.json (routing pins) and src/query/goldens.json (synthetic excerpts). Every expectation below was verified against the live index; intent pins record actual classifier behavior (including misses like 'where is'->definition and 'what uses'->unknown). Semantic arms load persisted vectors via the same load_semantic_search path as the serving layer (ONNX local model). Harness: tests/decision_battery.rs (ignored live test, read-only). Conventions: no git writes, hermetic tests never dial; this corpus runs live+read-only and stays #[ignore]d.",
+  "notes": "Agent-natural benchmark corpus: questions a newcomer or external agent asks with little codebase context (30 cases) plus Rust-verifiable cases (22: trait impls, macros, generics, async, modules, errors, test splits, one-hop callers; 15 marked blind). Complements tests/fixtures/explain_corpus.json (routing pins) and src/query/goldens.json (synthetic excerpts). Every expectation below was verified against the live index; intent pins record actual classifier behavior (including misses like 'where is'->definition and 'what uses'->unknown). Semantic arms load persisted vectors via the same load_semantic_search path as the serving layer, whatever backend the resolved config selects, and report unavailable (never fail) on backend drift. Cases with blind:true form the blind slice: never tuned against; the battery reports blind hit-rates with paired bootstrap widths. Harness: tests/decision_battery.rs (ignored live test, read-only). Conventions: no git writes, hermetic tests never dial; this corpus runs live+read-only and stays #[ignore]d.",
   "cases": [
     {
       "id": "ori-newcomer-purpose",
@@ -375,6 +375,392 @@
       ],
       "expect": {"min_items": 1},
       "note": "Caller signal present but no symbol: ambiguity-list over three same-named 'found' rows (go/js fixtures). Ambiguity behavior probe; no file assertion."
+    },
+    {
+      "id": "impl-trait-behavior",
+      "question": "who implements the LanguageBehavior trait?",
+      "paraphrases": ["which structs implement LanguageBehavior?"],
+      "class": "trait-impl",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "symbol", "name": "LanguageBehavior"},
+        {"tool": "implementations", "name": "LanguageBehavior", "want": ["JavaScriptBehavior@src/parsing/javascript/behavior.rs"]}
+      ],
+      "expect": {"any_of": ["LanguageBehavior@src/parsing/language_behavior.rs"], "min_items": 1, "top_n": 32},
+      "note": "'implements' routes unknown (same miss as unk-implementations). Explain rank-1 is the trait itself; the deterministic implementations arm surfaces the 15 behavior structs (JavaScriptBehavior verified first).",
+      "blind": true
+    },
+    {
+      "id": "impl-trait-chunker",
+      "question": "which types implement the Chunker trait?",
+      "paraphrases": [],
+      "class": "trait-impl",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "symbol", "name": "Chunker"},
+        {"tool": "implementations", "name": "Chunker", "want": ["HybridChunker@src/documents/chunker.rs"]}
+      ],
+      "expect": {"any_of": ["Chunker@src/documents/chunker.rs"], "min_items": 1, "top_n": 32},
+      "note": "Single-implementer trait: explain rank-2 is the trait; implementations arm resolves HybridChunker directly. Minimal trait-impl pair beside impl-trait-behavior.",
+      "blind": true
+    },
+    {
+      "id": "def-macro-log-event",
+      "question": "what is log_event?",
+      "paraphrases": [],
+      "class": "definition-macro",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "log_event"}
+      ],
+      "expect": {"any_of": ["logging.rs", "log_event"], "min_items": 1, "top_n": 32},
+      "note": "Macro-indexing probe: log_event! is a macro_rules! macro (logging.rs), indexed as a Macro symbol and resolved single-symbol. Guards macro coverage in the definition arm.",
+      "blind": true
+    },
+    {
+      "id": "def-generic-output",
+      "question": "what is UnifiedOutput?",
+      "paraphrases": [],
+      "class": "definition-generic",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "UnifiedOutput"}
+      ],
+      "expect": {"any_of": ["io/schema", "UnifiedOutput"], "min_items": 1, "top_n": 32},
+      "note": "Generics/lifetimes probe: UnifiedOutput<'a> is a lifetime-parameterized envelope (io/schema.rs), resolved single-symbol. Stands in for lifetime-heavy code that naive phrasing cannot reach.",
+      "blind": true
+    },
+    {
+      "id": "con-hot-reload",
+      "question": "how does hot reload work?",
+      "paraphrases": ["how does the tool pick up external index changes?"],
+      "class": "conceptual-async",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "hot reload", "top": 8}
+      ],
+      "expect": {"any_of": ["hot_reload", "check_and_reload"], "min_items": 1, "top_n": 32},
+      "note": "Async-fn probe: rank-1 check_and_reload is an async fn (watcher/hot_reload.rs). Deterministic search rank-1 is the hot_reload module.",
+      "blind": true
+    },
+    {
+      "id": "def-tantivy-schema",
+      "question": "where is the Tantivy schema defined?",
+      "paraphrases": [],
+      "class": "definition-module",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "tantivy schema", "top": 8}
+      ],
+      "expect": {"any_of": ["storage/tantivy"], "min_items": 1, "top_n": 32},
+      "note": "'where is' routes definition; module-path probe. storage/tantivy/schema.rs rows at ranks 8/11/21/22 in the 32-row pool (test_schema_has_language_field, build, schema x2).",
+      "blind": true
+    },
+    {
+      "id": "def-use-resolve",
+      "question": "what does resolve_symbol_or_id do?",
+      "paraphrases": [],
+      "class": "definition-module",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "symbol", "name": "resolve_symbol_or_id"}
+      ],
+      "expect": {"any_of": ["mcp/service", "resolve_symbol_or_id"], "min_items": 1, "top_n": 32},
+      "note": "'what does X do' misses all intents (same miss as unk-watcher-does) yet recall lands rank-1 on the resolver. Intent-coverage gap, recall holds."
+    },
+    {
+      "id": "def-index-error",
+      "question": "what is IndexError?",
+      "paraphrases": [],
+      "class": "definition-error",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "IndexError"}
+      ],
+      "expect": {"any_of": ["error.rs", "IndexError"], "min_items": 1, "top_n": 32},
+      "note": "Error-idiom probe: the central error enum (src/error.rs), rank-1 in both arms. Healthy-path definition case.",
+      "blind": true
+    },
+    {
+      "id": "con-errors-how",
+      "question": "how are errors handled?",
+      "paraphrases": [],
+      "class": "conceptual-error",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "errors handled", "top": 8, "want": ["indexing/progress", "profiles/error"]}
+      ],
+      "expect": {"any_of": ["indexing/progress", "profiles/error"], "min_items": 1, "top_n": 32},
+      "note": "Error-handling conceptual: ranks 1-2 are rollback_failed_delegates_exit_code (profiles/error.rs) and errors@progress.rs. Per-arm want pins the same rows for the search arm."
+    },
+    {
+      "id": "def-test-ladder",
+      "question": "where are tests for the recall ladder?",
+      "paraphrases": [],
+      "class": "definition-test-split",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "search", "query": "recall ladder", "top": 8, "want": ["decision/ladder", "recall"]}
+      ],
+      "expect": {"any_of": ["decision_enforce_recall", "decision/ladder"], "min_items": 1, "top_n": 32},
+      "note": "#[test]-vs-src split probe: 'where are' misses orientation, routes unknown; rank-1 is the recall-ladder test file with ladder.rs rows behind it. Per-arm want pins ladder rows for search.",
+      "blind": true
+    },
+    {
+      "id": "caller-who-index-file",
+      "question": "who calls index_file?",
+      "paraphrases": [],
+      "class": "caller-onehop",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "callers", "name": "index_file", "want": ["index_file_with_force"]}
+      ],
+      "expect": {"any_of": ["index_file_with_force@src/indexing/facade.rs"], "min_items": 1, "top_n": 32},
+      "note": "One-hop caller probe: single resolve, callers appended (index_file_with_force). Both arms agree on the same edge."
+    },
+    {
+      "id": "caller-who-build-card",
+      "question": "who calls build_card?",
+      "paraphrases": [],
+      "class": "caller-onehop",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "callers", "name": "build_card", "want": ["followup_context"]}
+      ],
+      "expect": {"any_of": ["followup_context@src/cli/commands/explain/evidence.rs"], "min_items": 1, "top_n": 32},
+      "note": "Cross-module caller edge: the card builder is called from explain's followup_context. Complements the in-facade index_file edge.",
+      "blind": true
+    },
+    {
+      "id": "def-index-facade",
+      "question": "where is IndexFacade defined?",
+      "paraphrases": [],
+      "class": "definition-module",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "IndexFacade"}
+      ],
+      "expect": {"any_of": ["indexing/facade", "IndexFacade"], "min_items": 1, "top_n": 32},
+      "note": "Module-path definition probe on the central facade type; single-symbol resolve. Healthy-path case.",
+      "blind": true
+    },
+    {
+      "id": "def-pipeline-struct",
+      "question": "what is the Pipeline?",
+      "paraphrases": [],
+      "class": "definition-module",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "Pipeline", "want": ["Pipeline@src/indexing/pipeline/mod.rs"]}
+      ],
+      "expect": {"any_of": ["indexing/pipeline/mod", "Pipeline"], "min_items": 1, "top_n": 32},
+      "note": "Name-collision probe: a Go fixture also defines Pipeline, yet steering resolves the Rust struct rank-1. Per-arm want pins the struct for the symbol arm."
+    },
+    {
+      "id": "def-vector-engine",
+      "question": "what is VectorSearchEngine?",
+      "paraphrases": [],
+      "class": "definition-module",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "VectorSearchEngine"}
+      ],
+      "expect": {"any_of": ["vector/engine"], "min_items": 1, "top_n": 32},
+      "note": "Vector-rung vocabulary probe (currently lexical-only while the remote backend drifts): the engine struct resolves single-symbol regardless of leg.",
+      "blind": true
+    },
+    {
+      "id": "def-embedding-pool",
+      "question": "what is EmbeddingPool?",
+      "paraphrases": [],
+      "class": "definition-module",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "EmbeddingPool"}
+      ],
+      "expect": {"any_of": ["semantic/pool"], "min_items": 1, "top_n": 32},
+      "note": "Embedding-backend probe beside def-vector-engine: the pool type resolves single-symbol. Healthy-path definition case.",
+      "blind": true
+    },
+    {
+      "id": "con-incremental",
+      "question": "how does incremental reindexing work?",
+      "paraphrases": ["how does the index update without a full rebuild?"],
+      "class": "conceptual-pipeline",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "incremental reindexing", "top": 8}
+      ],
+      "expect": {"any_of": ["incremental"], "min_items": 1, "top_n": 32},
+      "note": "Pipeline-mechanism probe: rank-1 index_incremental (pipeline/incremental.rs) with run_incremental behind it. Paraphrase tests wording stability.",
+      "blind": true
+    },
+    {
+      "id": "con-impact",
+      "question": "how is impact analysis done?",
+      "paraphrases": [],
+      "class": "conceptual-pipeline",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "impact analysis", "top": 8, "want": ["impact_analysis_output", "analyze_impact"]}
+      ],
+      "expect": {"any_of": ["analyze_impact", "get_impact_radius"], "min_items": 1, "top_n": 32},
+      "note": "Dilution probe: keyword-rich question buries analyze_impact at ranks 7-8 behind audit-fixture '*_analysis' rows. Per-arm want pins the schema/analysis rows the search arm actually returns.",
+      "blind": true
+    },
+    {
+      "id": "con-semantic-backend",
+      "question": "what calls the semantic backend?",
+      "paraphrases": [],
+      "class": "caller-conceptual",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "search", "query": "semantic backend", "top": 8, "want": ["stages/cleanup", "semantic_embed"]}
+      ],
+      "expect": {"any_of": ["with_semantic", "load_semantic_metadata_snapshot"], "min_items": 1, "top_n": 32},
+      "note": "Caller-seeking with no resolvable symbol falls back to recall; rank-1 with_semantic@cleanup.rs. Per-arm want pins the cleanup/semantic_embed rows for search."
+    },
+    {
+      "id": "def-pipeline-token",
+      "question": "pipeline",
+      "paraphrases": [],
+      "class": "vague",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "pipeline", "top": 8}
+      ],
+      "expect": {"any_of": ["indexing/facade"], "min_items": 1, "top_n": 32},
+      "note": "Single-token vague probe beside vague-cache/errors/fast: lands on the facade pipeline field/module rows rather than junk. Graceful-handling case."
+    },
+    {
+      "id": "ori-decision-home",
+      "question": "where does the decision code live?",
+      "paraphrases": [],
+      "class": "orientation-naive",
+      "expected_intent": "orientation",
+      "deterministic": [],
+      "expect": {"scope": "project", "card": true, "min_items": 0},
+      "note": "Orientation phrase probe ('where does' fires): serves the project card with zero code rows by design. Twin of ori-cli-home.",
+      "blind": true
+    },
+    {
+      "id": "ori-fix-owner",
+      "question": "who owns the fix loop?",
+      "paraphrases": [],
+      "class": "orientation-naive",
+      "expected_intent": "orientation",
+      "deterministic": [],
+      "expect": {"scope": "project", "card": true, "min_items": 0},
+      "note": "Ownership-phrase probe ('who owns' fires): card-only answer. Twin of ori-decision-home."
+    },
+    {
+      "id": "con-force-rebuild",
+      "question": "how do I force the index to rebuild from scratch?",
+      "paraphrases": ["how do I trigger a full re-index?"],
+      "class": "conceptual-pipeline",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "force rebuild index", "top": 8, "want": ["rebuild"]},
+        {"tool": "semantic", "query": "how do I force the index to rebuild from scratch?", "top": 8}
+      ],
+      "expect": {"any_of": ["index_file_with_force", "handle_force_reindex", "needs_rebuild", "index_full"], "min_items": 1, "top_n": 32},
+      "note": "Lexical lands a same-word row (rebuild); semantic lands the force verbs (handle_force_reindex, needs_rebuild, index_full). Both legs earn their rows.",
+      "blind": true
+    },
+    {
+      "id": "con-markdown-search",
+      "question": "how do I search markdown notes in my repo?",
+      "paraphrases": [],
+      "class": "conceptual-semantic",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "semantic", "query": "how do I search markdown notes in my repo?", "top": 8}
+      ],
+      "expect": {"any_of": ["documents/store"], "min_items": 1, "top_n": 32},
+      "note": "Semantic-win showcase: lexical has no markdown/document vocabulary hit in top-8 (render_markdown false friend); semantic rank-1 is search@documents/store.rs and explain serves store rows at ranks 11/14/17. No lexical arm by design — the M11 legs already record lexical-only per case.",
+      "blind": true
+    },
+    {
+      "id": "con-embed-model",
+      "question": "what embedding model is used for code?",
+      "paraphrases": [],
+      "class": "conceptual-naive",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "search", "query": "embedding model code", "top": 8, "want": ["embedding", "models"]},
+        {"tool": "semantic", "query": "what embedding model is used for code?", "top": 8}
+      ],
+      "expect": {"any_of": ["semantic/pool", "model_name", "EmbeddingPool"], "min_items": 1, "top_n": 32},
+      "note": "'what ... is used' misses all intents (unknown) yet both legs land: lexical on embedding-adjacent rows, semantic rank-1 model_name@semantic/metadata.rs (0.84), explain rank-6 EmbeddingPool. Remote-vectors era case.",
+      "blind": true
+    },
+    {
+      "id": "con-ignore-discovery",
+      "question": "how are ignored files filtered during discovery?",
+      "paraphrases": [],
+      "class": "conceptual-pipeline",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "semantic", "query": "how are ignored files filtered during discovery?", "top": 8}
+      ],
+      "expect": {"any_of": ["walker", "run_incremental", "new_files"], "min_items": 1, "top_n": 32},
+      "note": "Semantic-win showcase: lexical top-8 is fixture junk (filtered variables, ignored_test); semantic lands discovery rows (files_removed/new_files/run_incremental) and explain rank-1 is walk_dirs_prunes_ignored_subtrees. No lexical arm by design.",
+      "blind": true
+    },
+    {
+      "id": "con-chunk-split",
+      "question": "how is long text split before searching?",
+      "paraphrases": [],
+      "class": "conceptual-naive",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "semantic", "query": "how is long text split before searching?", "top": 8}
+      ],
+      "expect": {"any_of": ["chunker", "split_paragraphs", "HybridChunker"], "min_items": 1, "top_n": 32},
+      "note": "Semantic-win showcase: lexical top-8 is split_terms/split_sections vocabulary (the query's own words); semantic lands split_paragraphs@chunker.rs and explain serves chunker rows at ranks 7/24/28. No lexical arm by design.",
+      "blind": true
+    },
+    {
+      "id": "def-steer-fused",
+      "question": "what is steer_fused_search?",
+      "paraphrases": [],
+      "class": "definition-semantic-miss",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "steer_fused_search"},
+        {"tool": "semantic", "query": "what is steer_fused_search?", "top": 8, "want": ["steer_fused_search"]}
+      ],
+      "expect": {"any_of": ["steer_fused_search", "mcp/service"], "min_items": 1, "top_n": 32},
+      "note": "Blind semantic-loser probe (the slice's only det-arm miss): the underscore identifier lands outside the semantic top-8 (generic query/search rows) though it surfaces by top-32 — depth matters as much as direction. Steering resolves single-symbol; the miss is recorded, never hidden.",
+      "blind": true
+    },
+    {
+      "id": "def-rrf-k",
+      "question": "where is RRF_K defined?",
+      "paraphrases": [],
+      "class": "definition-naive",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "RRF_K"},
+        {"tool": "semantic", "query": "where is RRF_K defined?", "top": 8, "want": ["RRF_K"]}
+      ],
+      "expect": {"any_of": ["RRF_K", "query/recall"], "min_items": 1, "top_n": 32},
+      "note": "Short-constant probe: my MCP probe (top-6) showed no RRF_K, but the battery's facade arm (top-8, in-process) scores HIT — instrument of record rules, recorded as HIT. Lesson: probe depth and call path matter; corpus expectations follow the harness, never the probe.",
+      "blind": true
+    },
+    {
+      "id": "def-term-cap",
+      "question": "what is TERM_CAP?",
+      "paraphrases": [],
+      "class": "definition-naive",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "symbol", "name": "TERM_CAP"},
+        {"tool": "semantic", "query": "what is TERM_CAP?", "top": 8, "want": ["TERM_CAP"]}
+      ],
+      "expect": {"any_of": ["TERM_CAP", "query/vocabulary"], "min_items": 1, "top_n": 32},
+      "note": "Short-constant probe: MCP's gated top-10 shows no TERM_CAP while the battery's ungated facade arm scores HIT — same vectors, different ordering (gated path re-ranks via capability boost + demote split). Lesson twin of def-rrf-k: the gated-vs-ungrounded order gap is real; corpus expectations follow the harness arm, never the MCP probe.",
+      "blind": true
     }
   ]
 }
