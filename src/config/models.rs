@@ -17,8 +17,10 @@ use super::defaults::{
 use super::{DecisionConfig, SemanticSearchConfig};
 
 /// Timeout for the chat role; no legacy value exists (chat is new here).
+/// Cold model loads on shared gateways routinely exceed ten seconds,
+/// and the transport degrades open past the budget anyway.
 fn default_chat_timeout_ms() -> u64 {
-    10_000
+    60_000
 }
 
 /// Timeout for the embedding role, matching the remote embedder's

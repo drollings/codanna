@@ -25,6 +25,10 @@ pub struct Provenance {
     pub model: Option<ModelAudit>,
     /// Chat rerank ordered the served rows (positions only, keep-all).
     pub reranked: bool,
+    /// Follow-up terms accepted from the docs-grounded interpretation pass.
+    pub followup: Vec<String>,
+    /// A fresh chat interpretation dialed this run (vs cache hit or none).
+    pub interpreted: bool,
 }
 
 /// One fully composed answer.
@@ -134,6 +138,23 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         if provenance.reranked {
             out.push_str("- reranked: chat ordered the served rows (positions only, keep-all)\n");
         }
+        if !provenance.followup.is_empty() {
+            out.push_str(&format!(
+                "- followup terms: {}{}\n",
+                provenance.followup.join(", "),
+                if provenance.interpreted {
+                    " (fresh this run)"
+                } else {
+                    " (from cache)"
+                }
+            ));
+        }
+        if !provenance.followup.is_empty() {
+            out.push_str(&format!(
+                "- followup terms: {}\n",
+                provenance.followup.join(", ")
+            ));
+        }
     }
     out.push_str("\n---\n");
     if answer.scope == "none" {
@@ -204,6 +225,8 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             "rungs": answer.provenance.rungs,
             "degraded": answer.provenance.degraded,
             "reranked": answer.provenance.reranked,
+            "followup": answer.provenance.followup,
+            "interpreted": answer.provenance.interpreted,
             "model": answer.provenance.model.as_ref().map(|model| serde_json::json!({
                 "model": model.model,
                 "host": model.host,

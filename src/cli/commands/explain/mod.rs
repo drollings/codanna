@@ -5,6 +5,7 @@
 //! deterministic digest. Nothing here edits, persists, or reindexes.
 
 pub mod evidence;
+pub mod interpret;
 pub mod plan;
 pub mod render;
 pub mod synthesize;
@@ -18,7 +19,7 @@ use crate::indexing::IndexFacade;
 use crate::io::ExitCode;
 use crate::query::{GAP_TRUNCATED, Gap, Intent, apply_budget, classify};
 
-use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence, collect};
+use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_ITEM_CHARS, EXPLAIN_MAX_ITEMS, Evidence, collect};
 use render::{Answer, Provenance, render_answer_json, render_markdown};
 use synthesize::{
     EXPLAIN_EVIDENCE_BUDGET_CHARS, ModelAudit, Synthesis, deterministic_digest, prompt_evidence,
@@ -70,7 +71,14 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
         .limit
         .unwrap_or(EXPLAIN_DEFAULT_LIMIT)
         .clamp(1, EXPLAIN_MAX_ITEMS);
-    let mut evidence = collect(indexer, config, verdict.intent, &query, limit);
+    let mut evidence = collect(
+        indexer,
+        config,
+        verdict.intent,
+        &query,
+        limit,
+        !args.no_chat,
+    );
     let route = route_of(verdict.intent, &evidence);
     let mut reranked = false;
     if !args.no_chat
@@ -79,7 +87,13 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
     {
         // Advisory rerank over the served set: positions only, keep-all
         // by construction, deterministic fallback on any invalid reply.
-        let (order, gap) = synthesize::rerank(config, &query, &evidence.items);
+        // Intent scopes relevance; judge labels steer, never bind.
+        let (order, gap) = synthesize::rerank(
+            config,
+            &query,
+            intent_label(verdict.intent),
+            &evidence.items,
+        );
         if let Some(gap) = gap {
             evidence.gaps.push(gap);
         }
@@ -92,7 +106,13 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             reranked = true;
         }
     }
-    let (body, model, extra_gap) = compose(config, &query, &mut evidence, args.no_chat);
+    let (body, model, extra_gap) = compose(
+        config,
+        &query,
+        intent_label(verdict.intent),
+        &mut evidence,
+        args.no_chat,
+    );
     if let Some(gap) = extra_gap {
         evidence.gaps.push(gap);
     }
@@ -129,6 +149,8 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             degraded: evidence.degraded,
             model,
             reranked,
+            followup: evidence.followup_terms.clone(),
+            interpreted: evidence.interpreted_fresh,
         },
     };
     if args.json {
@@ -165,9 +187,11 @@ fn route_of(intent: Intent, evidence: &Evidence) -> String {
 
 /// Compose the body: empty evidence abstains without dialing, lists and
 /// `--no-chat` serve the digest, otherwise the model earns its turn.
+/// Intent scopes prose relevance; the citation bar still binds claims.
 fn compose(
     config: &Settings,
     query: &str,
+    intent: &str,
     evidence: &mut Evidence,
     no_chat: bool,
 ) -> (String, Option<ModelAudit>, Option<Gap>) {
@@ -185,7 +209,7 @@ fn compose(
     if evidence.list_only || no_chat {
         return (fallback, None, None);
     }
-    let (evidence_text, dropped) = match &evidence.card_text {
+    let (mut evidence_text, dropped) = match &evidence.card_text {
         Some(card) => {
             let capped = crate::decision::truncate_excerpt(card, EXPLAIN_EVIDENCE_BUDGET_CHARS);
             let cut = capped.len() < card.len();
@@ -193,6 +217,21 @@ fn compose(
         }
         None => prompt_evidence(&evidence.items),
     };
+    // The model is ordered to report what is missing; show it the named
+    // gaps so thin-pool prose names absences instead of inventing.
+    // Prose-only: serving rows are untouched, citation bar unchanged.
+    if !evidence.gaps.is_empty() {
+        use crate::query::gap_line;
+        let mut gap_text = String::from("\nKnown gaps:\n");
+        for gap in evidence.gaps.iter().take(5) {
+            gap_text.push_str(&gap_line(gap));
+            gap_text.push('\n');
+        }
+        evidence_text = crate::decision::truncate_excerpt(
+            &format!("{evidence_text}{gap_text}"),
+            EXPLAIN_EVIDENCE_BUDGET_CHARS + EXPLAIN_ITEM_CHARS,
+        );
+    }
     if dropped > 0 {
         evidence.gaps.push(Gap {
             kind: GAP_TRUNCATED.to_string(),
@@ -202,6 +241,9 @@ fn compose(
     let Synthesis { body, model, gap } = synthesize(
         config,
         query,
+        intent,
+        &evidence.scope,
+        &evidence.domain,
         &evidence_text,
         &evidence.answer_keys,
         &fallback,

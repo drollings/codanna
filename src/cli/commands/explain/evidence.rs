@@ -12,8 +12,8 @@ use crate::decision::{
 use crate::indexing::IndexFacade;
 use crate::query::{
     Citation, Freshness, Gap, Intent, ambiguity_gap, build_card, capability_of_query,
-    capability_table, classify_symbol, cite_row, is_path_query, live_bytes_for, render_card,
-    significant_terms, steering_target, workspace_dir,
+    capability_table, classify_symbol, cite_row, debug_emit, is_path_query, live_bytes_for,
+    render_card, significant_terms, steering_target, workspace_dir,
 };
 
 /// Default evidence items served per answer; `--limit` overrides.
@@ -111,6 +111,123 @@ pub struct Evidence {
     pub recall_rung: Option<String>,
     /// Evidence keys the composed prose must cite.
     pub answer_keys: Vec<String>,
+    /// Follow-up search terms accepted from the interpretation pass.
+    pub followup_terms: Vec<String>,
+    /// A fresh chat interpretation dialed this run (vs cache hit or none).
+    pub interpreted_fresh: bool,
+}
+
+/// True when the pool substantiates nothing: empty, or no contentful
+/// row and no relevant verdict. Resolution and card answers are
+/// substantiated by construction and never route here.
+fn is_thin(evidence: &Evidence) -> bool {
+    if evidence.items.is_empty() {
+        return true;
+    }
+    let contentful = evidence
+        .items
+        .iter()
+        .any(|item| !item.signature.is_empty() || !item.doc.is_empty());
+    if contentful {
+        return false;
+    }
+    !evidence.items.iter().any(|item| {
+        matches!(&item.judge, Some(mark) if mark.label == "relevant")
+    })
+}
+
+/// Keep response terms that occur verbatim in the cited context.
+/// Significant terms minus routing noise, plus case-carrying short
+/// tokens the vocabulary drops; every survivor names something the
+/// retriever actually showed the model.
+/// Assemble the interpretation context: deterministic ledger for
+/// orientation plus project card, weak rows, and named absences as the
+/// term source. The LLM sees the full context but may only emit code
+/// identifiers verbatim from the term source; ledger words (intent,
+/// searches, rungs) orient the choice and must never become terms.
+/// Returns `(llm_context, grounding_corpus)`.
+fn followup_context(
+    config: &Settings,
+    intent: Intent,
+    evidence: &Evidence,
+) -> (String, String) {
+    use super::plan::{intent_label, planned_searches};
+    let root = workspace_dir(config.workspace_root.as_deref());
+    let card = render_card(&build_card(&root)).0;
+    let mut code = String::new();
+    code.push_str("Project:\n");
+    code.push_str(&crate::decision::truncate_excerpt(&card, 1_200));
+    code.push_str("\nWeak results:\n");
+    for item in evidence.items.iter().take(8) {
+        let head = item
+            .signature
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                item.doc
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "(no summary indexed)".to_string());
+        let (label, rung) = match &item.judge {
+            Some(mark) => (mark.label.as_str(), mark.rung.as_str()),
+            None => ("unjudged", "deterministic"),
+        };
+        code.push_str(&format!(
+            "{} :: {} — {} [judge: {}, rung: {}]\n",
+            item.file, item.symbol, head, label, rung
+        ));
+    }
+    code.push_str("Known gaps:\n");
+    for gap in evidence.gaps.iter().take(5) {
+        code.push_str(&crate::query::gap_line(gap));
+        code.push('\n');
+    }
+    let code = crate::decision::truncate_excerpt(
+        &code,
+        super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+    );
+    // Deterministic ledger: what was asked, tried, and measured. Cheap,
+    // local, never a model verdict; orients term choice without routing.
+    let mut judged_dist = std::collections::BTreeMap::new();
+    for item in &evidence.items {
+        let label = item
+            .judge
+            .as_ref()
+            .map(|mark| mark.label.as_str())
+            .unwrap_or("unjudged");
+        *judged_dist.entry(label).or_insert(0usize) += 1;
+    }
+    let dist = judged_dist
+        .iter()
+        .map(|(label, count)| format!("{label}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ledger = format!(
+        "Ledger (orientation only, never emit as terms):\nintent: {}\nplanned: {}\nrecall: {}\njudged: {} of {} [{}]\nscope: {} domain: {}\n",
+        intent_label(intent),
+        planned_searches(intent).join(","),
+        evidence.recall_rung.as_deref().unwrap_or("none"),
+        evidence.judged,
+        evidence.items.len(),
+        dist,
+        evidence.scope,
+        evidence.domain,
+    );
+    let full = format!(
+        "{ledger}\nCode context (emit terms verbatim from here only):\n{code}"
+    );
+    let full = crate::decision::truncate_excerpt(
+        &full,
+        super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+    );
+    (full, code)
 }
 
 /// Routing scope from resolution shape, never a model verdict.
@@ -278,6 +395,30 @@ fn judge_advisory(
         AuthOutcome::Shadow { reason } => format!("shadow: {reason}"),
     };
     let excerpts: Vec<String> = items.iter().map(|item| item.excerpt.clone()).collect();
+    // --debug prompt visibility: redacted + capped, stderr only, never
+    // persisted. Audit records stay metadata-only; this is the triage
+    // channel for mis-constructed prompts.
+    if config.recall.debug_flow {
+        let hook = fluent_llm::decision::anonymize_hook();
+        let redacted_state =
+            crate::decision::truncate_excerpt(&hook(state), 500);
+        let mut heads = Vec::new();
+        for excerpt in excerpts.iter().take(3) {
+            heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
+        }
+        debug_emit(
+            true,
+            "decision.score.prompt",
+            &redacted_state,
+            &[
+                ("point", "recall.relevance".to_string()),
+                ("version", "1".to_string()),
+                ("state", redacted_state.clone()),
+                ("excerpts_n", excerpts.len().to_string()),
+                ("excerpts_head", heads.join(" || ")),
+            ],
+        );
+    }
     let outcome = ladder.judge_rows(
         judge.as_backend(),
         &recall_ctx(&model, &endpoint, false),
@@ -431,6 +572,7 @@ pub fn collect(
     intent: Intent,
     query: &str,
     limit: usize,
+    allow_model: bool,
 ) -> Evidence {
     let excerpt_cap = config.decision.max_excerpt_chars.max(1);
     let mut evidence = Evidence {
@@ -449,6 +591,8 @@ pub fn collect(
         card_text: None,
         recall_rung: None,
         answer_keys: Vec::new(),
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
     };
     match intent {
         Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
@@ -459,9 +603,19 @@ pub fn collect(
             collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
         }
     }
-    if evidence.items.is_empty() || intent == Intent::Orientation {
+    if intent == Intent::Orientation {
         evidence.scope = scope_of(intent, evidence.items.len(), false).to_string();
         return evidence;
+    }
+    // Early interpretation for recall intents: cached grounded terms before
+    // any judging. Lookup only, never a dial here — the follow-up below
+    // owns the single allowed dial, so a run costs at most one chat call.
+    let mut interpreted_fresh = false;
+    if allow_model && matches!(intent, Intent::Conceptual | Intent::Unknown) {
+        let label = format!("{:?}", intent);
+        if let Some(cached) = super::interpret::lookup_cached(config, &label, query) {
+            evidence.followup_terms = cached;
+        }
     }
     // Recall rows gain one-hop Defines/Calls neighbors before judging, so
     // mechanism answers reach callees and type answers reach members that
@@ -487,11 +641,13 @@ pub fn collect(
             evidence.citations.push(citation);
         }
         // Name-component matches the BM25 order buries arrive the same way.
+        // Early interpreted terms join the query atoms (all grounded).
         let mut named = Vec::new();
         name_ids = supplement_names(
             facade,
             config,
             query,
+            &evidence.followup_terms,
             &mut seen,
             excerpt_cap,
             &mut named,
@@ -502,11 +658,79 @@ pub fn collect(
         }
     }
     // Judge only when rows exist; empty evidence abstains without dialing.
+    // State stays the bare query: intent-prefixing was tried twice
+    // (pipe-joined, then labeled) and detracted both times on live
+    // recall pools (22/30, then 19/30 vs 23-24 baseline) while frozen
+    // calibration held flat. Intent conditions routing upstream, never
+    // the generic rubric here; intent-aware judging needs a v2 rubric
+    // with frozen goldens, not a state prefix. Template untouched.
     let state = truncate_excerpt(query, excerpt_cap);
     let (judged, _, auth, degraded) =
         judge_advisory(config, &state, &mut evidence.items);
     evidence.judged = judged;
     evidence.auth = auth;
+    evidence.degraded = degraded;
+    // Docs-grounded second chance, one round only: when the pool
+    // substantiates nothing, recall once more with interpreted terms.
+    // Early terms are reused without redialing; only an empty early
+    // result triggers one rescue dial with the richer post-recall context.
+    // Ungrounded terms never reach recall.
+    if allow_model
+        && matches!(intent, Intent::Conceptual | Intent::Unknown)
+        && is_thin(&evidence)
+    {
+        if !evidence.followup_terms.is_empty() {
+            collect_recall(
+                facade,
+                &evidence.followup_terms.join(" "),
+                limit,
+                excerpt_cap,
+                config,
+                &mut evidence,
+            );
+            dedup_rows(&mut evidence);
+            let (judged, _, _, degraded) =
+                judge_advisory(config, &state, &mut evidence.items);
+            evidence.judged += judged;
+            evidence.degraded = evidence.degraded || degraded;
+        } else {
+            let (llm_context, grounding) = followup_context(config, intent, &evidence);
+            let label = format!("{:?}", intent);
+            let (terms, dialed, gap) =
+                super::interpret::interpret_live(config, query, &llm_context, &grounding);
+            if let Some(gap) = gap {
+                evidence.gaps.push(gap);
+            }
+            if dialed {
+                interpreted_fresh = true;
+            }
+            if terms.is_empty() {
+                if dialed {
+                    // The model answered but nothing survived grounding;
+                    // interpret_live already recorded why.
+                }
+            } else {
+                super::interpret::store_terms(config, &label, query, &terms);
+                evidence.followup_terms = terms.clone();
+                collect_recall(
+                    facade,
+                    &terms.join(" "),
+                    limit,
+                    excerpt_cap,
+                    config,
+                    &mut evidence,
+                );
+                dedup_rows(&mut evidence);
+                // The new rows need marks before ordering; re-judging the pool
+                // is one bounded batch, never an open loop.
+                let (judged, _, _, degraded) =
+                    judge_advisory(config, &state, &mut evidence.items);
+                evidence.judged += judged;
+                evidence.degraded = evidence.degraded || degraded;
+            }
+        }
+    }
+    evidence.interpreted_fresh = interpreted_fresh;
     // Recall pools at depth; order and trim to the serving limit here so
     // relevant rows below the lexical cutoff still surface. Resolved arms
     // already cap, so the trim is a no-op for them.
@@ -531,7 +755,27 @@ pub fn collect(
                 .take(6)
                 .map(|item| item.excerpt.clone())
                 .collect();
-            if let Some(position) = judge_choice_best(&backend, config, query, &pool) {
+            if config.recall.debug_flow {
+                let hook = fluent_llm::decision::anonymize_hook();
+                let redacted_state = crate::decision::truncate_excerpt(&hook(&state), 500);
+                let mut heads = Vec::new();
+                for excerpt in pool.iter().take(3) {
+                    heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
+                }
+                debug_emit(
+                    true,
+                    "decision.choice.prompt",
+                    &redacted_state,
+                    &[
+                        ("point", "recall.rerank".to_string()),
+                        ("version", "1".to_string()),
+                        ("state", redacted_state.clone()),
+                        ("candidates_n", pool.len().to_string()),
+                        ("candidates_head", heads.join(" || ")),
+                    ],
+                );
+            }
+            if let Some(position) = judge_choice_best(&backend, config, &state, &pool) {
                 choice_winner = evidence.items.get(position).map(|item| item.symbol_id);
             }
         }
@@ -599,6 +843,24 @@ pub fn collect(
         evidence.scope = scope_of(intent, evidence.items.len(), single).to_string();
     }
     evidence
+}
+
+/// Drop duplicate rows by symbol identity, keeping the first occurrence
+/// (original pool order wins over second-round repeats) with citations.
+/// Rows and citations travel in lockstep everywhere; a mismatch is a bug.
+fn dedup_rows(evidence: &mut Evidence) {
+    debug_assert_eq!(evidence.items.len(), evidence.citations.len());
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(evidence.items.len());
+    let mut citations = Vec::with_capacity(evidence.citations.len());
+    for (item, citation) in evidence.items.drain(..).zip(evidence.citations.drain(..)) {
+        if seen.insert(item.symbol_id) {
+            items.push(item);
+            citations.push(citation);
+        }
+    }
+    evidence.items = items;
+    evidence.citations = citations;
 }
 
 /// One-hop Defines/Calls neighbors of seed rows. Fixed kind order and
@@ -689,15 +951,20 @@ pub fn supplement_names(
     facade: &IndexFacade,
     config: &Settings,
     query: &str,
+    extra: &[String],
     seen: &mut std::collections::HashSet<u32>,
     excerpt_cap: usize,
     rows: &mut Vec<(EvidenceItem, Citation)>,
 ) -> Vec<u32> {
-    let terms: Vec<String> = significant_terms(query)
-        .into_iter()
-        .filter(|term| term.len() >= 3)
-        .take(EXPLAIN_NAME_TERMS)
-        .collect();
+    // interpreted terms join the query's own atoms; all grounded upstream.
+    // First-seen order wins the budget cut (question order is salience).
+    let mut ordered: Vec<String> = Vec::new();
+    for term in significant_terms(query).into_iter().chain(extra.iter().cloned()) {
+        if term.len() >= 2 && !ordered.contains(&term) {
+            ordered.push(term);
+        }
+    }
+    let terms: Vec<String> = ordered.into_iter().take(EXPLAIN_NAME_TERMS).collect();
     if terms.is_empty() {
         return Vec::new();
     }
@@ -708,33 +975,99 @@ pub fn supplement_names(
     // Reads are indexed and local; only four rows ever serve.
     let probe = terms.join(" ");
     let hits = facade.search(&probe, 1000, None, None, None).unwrap_or_default();
-    let mut ranked: Vec<&crate::storage::tantivy::SearchResult> = hits
-        .iter()
-        .filter(|hit| {
-            let name = hit.name.to_lowercase();
-            terms.iter().any(|term| name.contains(term.as_str()))
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        let case_a = u8::from(cased.iter().any(|term| a.name.contains(term.as_str())));
-        let case_b = u8::from(cased.iter().any(|term| b.name.contains(term.as_str())));
-        case_b
-            .cmp(&case_a)
-            .then_with(|| a.name.len().cmp(&b.name.len()))
-            .then_with(|| a.symbol_id.value().cmp(&b.symbol_id.value()))
-    });
-    let mut added = Vec::new();
-    for hit in ranked {
-        if added.len() >= EXPLAIN_NAME_ROWS {
-            break;
+    // Merge BM25 candidates with a deterministic name scan. BM25 buries
+    // component matches (RustParser beyond top 383 for "rust parser
+    // work"); the scan guarantees coverage-2+ rows. Merged, ranked,
+    // capped — strictly additive, keep-all.
+    #[derive(Clone)]
+    struct Candidate {
+        id: u32,
+        name: String,
+        file: String,
+        cov: usize,
+        case_hit: bool,
+    }
+    fn file_penalty(file: &str, name: &str) -> u8 {
+        let lower = name.to_lowercase();
+        if lower.starts_with("test_") || lower.ends_with("_test") {
+            return 2;
         }
-        if !seen.insert(hit.symbol_id.value()) {
+        if file.starts_with("tests/")
+            || file.starts_with("examples/")
+            || file.starts_with("benches/")
+            || file.contains("/tests/")
+            || file.contains("/fixtures/")
+            || file.contains("test_")
+        {
+            return 1;
+        }
+        0
+    }
+    let mut pool: Vec<Candidate> = Vec::new();
+    for hit in hits.iter() {
+        let lower = hit.name.to_lowercase();
+        if !terms.iter().any(|term| lower.contains(term.as_str())) {
             continue;
         }
-        // The hit already carries signature, doc, and module identity.
-        let (item, citation) = item_from_search(config, hit, excerpt_cap);
+        if seen.contains(&hit.symbol_id.value()) {
+            continue;
+        }
+        let cov = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        let case_hit = cased.iter().any(|term| hit.name.contains(term.as_str()));
+        pool.push(Candidate {
+            id: hit.symbol_id.value(),
+            name: hit.name.clone(),
+            file: hit.file_path.clone(),
+            cov,
+            case_hit,
+        });
+    }
+    let _ = facade.for_each_symbol(|symbol: crate::Symbol| -> Result<(), crate::storage::StorageError> {
+        let id = symbol.id.value();
+        if seen.contains(&id) {
+            return Ok(());
+        }
+        if pool.iter().any(|c| c.id == id) {
+            return Ok(());
+        }
+        let name = symbol.name.to_string();
+        let lower = name.to_lowercase();
+        let cov = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if cov >= 2 {
+            let case_hit = cased.iter().any(|term| name.contains(term.as_str()));
+            pool.push(Candidate {
+                id,
+                name,
+                file: symbol.file_path.to_string(),
+                cov,
+                case_hit,
+            });
+        }
+        Ok(())
+    });
+    pool.sort_by(|a, b| {
+        b.cov
+            .cmp(&a.cov)
+            .then_with(|| file_penalty(&a.file, &a.name).cmp(&file_penalty(&b.file, &b.name)))
+            .then_with(|| (b.case_hit as u8).cmp(&(a.case_hit as u8)))
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut added = Vec::new();
+    for cand in pool.into_iter().take(EXPLAIN_NAME_ROWS) {
+        if !seen.insert(cand.id) {
+            continue;
+        }
+        let Some(sym_id) = crate::SymbolId::new(cand.id) else {
+            continue;
+        };
+        let Some(symbol) = facade.get_symbol(sym_id) else {
+            continue;
+        };
+        let (item, citation) =
+            item_from_symbol(config, &symbol, Vec::new(), Vec::new(), excerpt_cap);
         rows.push((item, citation));
-        added.push(hit.symbol_id.value());
+        added.push(cand.id);
     }
     added
 }

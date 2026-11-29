@@ -1,6 +1,7 @@
 use codanna::cli::commands::explain::evidence::{
     EvidenceItem, collect, domain_of, scope_of,
 };
+use codanna::cli::commands::explain::interpret::ground_terms;
 use codanna::cli::commands::explain::synthesize::{
     deterministic_digest, prompt_evidence, reply_cites_evidence, synthesize,
 };
@@ -333,7 +334,7 @@ fn decision_explain_name_supplement_selects_and_dedups() {
     // Selection: names containing a subject term are recovered with excerpts.
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
-    let added = supplement_names(&indexer, &config, "what is Rectangle", &mut seen, 2000, &mut rows);
+    let added = supplement_names(&indexer, &config, "what is Rectangle", &[], &mut seen, 2000, &mut rows);
     assert!(!added.is_empty(), "name matches serve");
     assert_eq!(added.len(), rows.len(), "rows track ids");
     for (item, citation) in &rows {
@@ -343,7 +344,7 @@ fn decision_explain_name_supplement_selects_and_dedups() {
     }
     // Dedup: a second pass over the same pool adds nothing.
     let mut again = Vec::new();
-    let redone = supplement_names(&indexer, &config, "what is Rectangle", &mut seen, 2000, &mut again);
+    let redone = supplement_names(&indexer, &config, "what is Rectangle", &[], &mut seen, 2000, &mut again);
     assert!(redone.is_empty() && again.is_empty(), "seen rows never re-serve");
 }
 
@@ -394,18 +395,155 @@ fn decision_explain_choice_floats_winner() {
 }
 
 #[test]
+fn decision_explain_grounding_keeps_only_cited_terms() {
+    let context = "Project: calc\ncalculator arithmetic tools\ncalc.py :: calculator — calculate numbers";
+    // Verbatim terms survive, in sorted order; the rest is dropped.
+    assert_eq!(
+        ground_terms("calculator, arithmetic, zebra", context),
+        vec!["arithmetic".to_string(), "calculator".to_string()]
+    );
+    // Case-insensitive match against the context as shown.
+    assert_eq!(
+        ground_terms("Calculator", context),
+        vec!["calculator".to_string()]
+    );
+    // Nothing cited, nothing kept.
+    assert!(ground_terms("zebra, quantum", context).is_empty());
+    assert!(ground_terms("", context).is_empty());
+    assert!(ground_terms("calculator", "").is_empty());
+}
+
+#[test]
+fn decision_explain_followup_rescues_thin_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Calc\ncalculator arithmetic tools\n",
+    )
+    .expect("write readme");
+    std::fs::write(
+        dir.path().join("calc.py"),
+        "def calculator(x):\n    \"\"\"Calculate a number.\"\"\"\n    return x\n",
+    )
+    .expect("write fixture");
+    let stub = stub_server("calculator, arithmetic");
+    let mut settings = chat_settings(&stub.url);
+    settings.index_path = dir.path().join("index");
+    settings.workspace_root = Some(dir.path().to_path_buf());
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("calc.py").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
+    assert_eq!(evidence.followup_terms, vec!["arithmetic".to_string(), "calculator".to_string()]);
+    assert!(
+        evidence.items.iter().any(|item| item.symbol == "calculator"),
+        "second recall serves the grounded term"
+    );
+    assert!(!evidence.doctrine_abstained || !evidence.items.is_empty());
+    assert_eq!(*stub.hits.lock().unwrap(), 1, "one interpretation call");
+}
+
+#[test]
+fn decision_explain_followup_drops_uncited_terms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    let stub = stub_server("zebra, quantum");
+    let mut settings = chat_settings(&stub.url);
+    settings.index_path = dir.path().join("index");
+    settings.workspace_root = Some(dir.path().to_path_buf());
+    let indexer = facade_with(settings.clone());
+    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
+    assert!(evidence.followup_terms.is_empty(), "nothing cited, nothing kept");
+    assert!(evidence.items.is_empty(), "still abstains");
+    assert!(
+        evidence.gaps.iter().any(|gap| gap.kind == "followup-uncited"),
+        "names the refusal"
+    );
+}
+
+#[test]
+fn decision_explain_followup_respects_no_chat() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    let stub = stub_server("calculator");
+    let mut settings = chat_settings(&stub.url);
+    settings.index_path = dir.path().join("index");
+    settings.workspace_root = Some(dir.path().to_path_buf());
+    let indexer = facade_with(settings.clone());
+    // allow_model=false: the pool stays as recalled, no dial, no terms.
+    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, false);
+    assert!(evidence.followup_terms.is_empty());
+    assert_eq!(*stub.hits.lock().unwrap(), 0, "never dials");
+}
+
+#[test]
+fn decision_explain_interpretation_caches_across_runs() {
+    use codanna::cli::commands::explain::interpret::cache_path;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Calc\ncalculator arithmetic tools\n",
+    )
+    .expect("write readme");
+    std::fs::write(
+        dir.path().join("calc.py"),
+        "def calculator(x):\n    \"\"\"Calculate a number.\"\"\"\n    return x\n",
+    )
+    .expect("write fixture");
+    let stub = stub_server("calculator, arithmetic");
+    let mut settings = chat_settings(&stub.url);
+    settings.index_path = dir.path().join("index");
+    settings.workspace_root = Some(dir.path().to_path_buf());
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("calc.py").to_str().expect("utf8"))
+        .expect("index fixture");
+    let run = |indexer: &codanna::indexing::facade::IndexFacade| {
+        run(
+            ExplainArgs {
+                query: words("xyzzy unseen"),
+                json: false,
+                plan_only: false,
+                limit: None,
+                no_chat: false,
+                trace: false,
+            },
+            indexer,
+        )
+    };
+    // First run dials for interpretation plus synthesis; the cache file
+    // lands beside the index.
+    assert_eq!(run(&indexer), ExitCode::Success);
+    assert_eq!(*stub.hits.lock().unwrap(), 2);
+    assert!(cache_path(&settings).is_file(), "cache persists beside the index");
+    // A direct collect reuses the cached interpretation with no new dial.
+    let before = *stub.hits.lock().unwrap();
+    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
+    assert_eq!(*stub.hits.lock().unwrap(), before, "cached interpretation redials nothing");
+    assert_eq!(evidence.followup_terms, vec!["arithmetic".to_string(), "calculator".to_string()]);
+    assert!(evidence.items.iter().any(|item| item.symbol == "calculator"));
+}
+
+#[test]
 fn decision_explain_collect_lists_file_members() {
     let (_root, indexer) = workspace_fixture();
     let config = Settings {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Exact, "simple.rs", 8);
+    let evidence = collect(&indexer, &config, Intent::Exact, "simple.rs", 8, false);
     assert!(!evidence.items.is_empty(), "file members serve");
     assert_eq!(evidence.scope, "file");
     assert!(evidence.items.iter().all(|item| item.file.ends_with("simple.rs")));
     assert!(evidence.items.iter().any(|item| item.symbol == "add"));
-    let missing = collect(&indexer, &config, Intent::Exact, "src/nope.rs", 8);
+    let missing = collect(&indexer, &config, Intent::Exact, "src/nope.rs", 8, false);
     assert!(missing.items.is_empty());
     assert_eq!(missing.scope, "none");
     assert!(missing.gaps.iter().any(|gap| gap.detail.contains("not an indexed file")));
@@ -434,7 +572,7 @@ fn decision_explain_graph_expansion_reaches_callees() {
     indexer
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
-    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8);
+    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
     let names: Vec<&str> = evidence.items.iter().map(|item| item.symbol.as_str()).collect();
     assert!(names.contains(&"orchestrator"), "seed serves: {names:?}");
     assert!(names.contains(&"worker_step"), "graph expansion serves callees: {names:?}");
@@ -453,7 +591,7 @@ fn decision_explain_digest_serves_citations_without_dialing() {
 #[test]
 fn decision_explain_collect_abstains_honestly_on_empty_index() {
     let indexer = facade();
-    let evidence = collect(&indexer, &Settings::default(), Intent::Unknown, "xyzzy unseen", 8);
+    let evidence = collect(&indexer, &Settings::default(), Intent::Unknown, "xyzzy unseen", 8, false);
     assert!(evidence.items.is_empty());
     assert_eq!(evidence.scope, "none");
     let code = run(
@@ -507,20 +645,20 @@ fn decision_explain_rerank_orders_and_falls_back() {
     let stub = stub_server("2, 1");
     let settings = chat_settings(&stub.url);
     let items = vec![synthetic_item("alpha"), synthetic_item("beta")];
-    let (order, gap) = rerank(&settings, "which one", &items);
+    let (order, gap) = rerank(&settings, "which one", "definition", &items);
     assert_eq!(order, Some(vec![1, 0]));
     assert!(gap.is_none());
     assert_eq!(*stub.hits.lock().unwrap(), 1);
     // Garbage keeps deterministic order with a named gap.
     let stub = stub_server("the second one looks best");
     let settings = chat_settings(&stub.url);
-    let (order, gap) = rerank(&settings, "which one", &items);
+    let (order, gap) = rerank(&settings, "which one", "definition", &items);
     assert_eq!(order, None);
     assert_eq!(gap.map(|g| g.kind), Some("rerank-ignored".to_string()));
     // A single row never dials: nothing to order.
     let stub = stub_server("1");
     let settings = chat_settings(&stub.url);
-    let (order, _) = rerank(&settings, "which one", &items[..1]);
+    let (order, _) = rerank(&settings, "which one", "definition", &items[..1]);
     assert_eq!(order, None);
     assert_eq!(*stub.hits.lock().unwrap(), 0);
 }
@@ -532,7 +670,7 @@ fn decision_explain_collect_resolves_single_symbol() {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8);
+    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
     assert!(!evidence.items.is_empty(), "fixture symbol resolves");
     assert_eq!(evidence.scope, "single-symbol");
     assert!(evidence.answer_keys.iter().any(|key| key == "multiply"));
@@ -552,7 +690,7 @@ fn decision_explain_collect_recovers_original_case() {
         ..Default::default()
     };
     // Steering lowercases the target; the original-case retry recovers it.
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is Rectangle", 8);
+    let evidence = collect(&indexer, &config, Intent::Definition, "what is Rectangle", 8, false);
     assert!(!evidence.items.is_empty(), "CamelCase symbol resolves");
     assert_eq!(evidence.scope, "single-symbol");
     assert_eq!(evidence.items[0].symbol, "Rectangle");
@@ -565,7 +703,7 @@ fn decision_explain_answer_renders_carry_citations() {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8);
+    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
     let answer = Answer {
         query: "what is multiply".to_string(),
         intent: "definition".to_string(),
@@ -585,6 +723,8 @@ fn decision_explain_answer_renders_carry_citations() {
             degraded: false,
             model: None,
             reranked: false,
+        followup: Vec::new(),
+        interpreted: false,
         },
     };
     let text = render_markdown(&answer, true);
@@ -646,6 +786,9 @@ fn decision_explain_synthesize_serves_cited_prose() {
     let synthesis = synthesize(
         &settings,
         "what is multiply",
+        "definition",
+        "single-symbol",
+        "general",
         "evidence",
         &["multiply".to_string()],
         "FALLBACK",
@@ -665,6 +808,9 @@ fn decision_explain_synthesize_falls_back_when_uncited() {
     let synthesis = synthesize(
         &settings,
         "what is multiply",
+        "definition",
+        "single-symbol",
+        "general",
         "evidence",
         &["multiply".to_string()],
         "FALLBACK",
@@ -676,9 +822,66 @@ fn decision_explain_synthesize_falls_back_when_uncited() {
 }
 
 #[test]
+fn decision_explain_synthesize_declines_tool_calls() {
+    use codanna::cli::commands::explain::synthesize::is_tool_call_hallucination;
+    assert!(is_tool_call_hallucination("[bash(command='grep -rn foo .')]"));
+    assert!(is_tool_call_hallucination("[tool(search='foo')]"));
+    assert!(!is_tool_call_hallucination("`multiply` in simple.rs scales."));
+    let stub = stub_server("[bash(command='grep -rn multiply .')]");
+    let settings = chat_settings(&stub.url);
+    let synthesis = synthesize(
+        &settings,
+        "who calls multiply",
+        "caller_seeking",
+        "multi-symbol",
+        "general",
+        "evidence",
+        &["multiply".to_string()],
+        "FALLBACK",
+    );
+    assert_eq!(synthesis.body, "FALLBACK", "tool calls never serve");
+    assert!(synthesis.model.is_none());
+    assert_eq!(synthesis.gap.map(|g| g.kind), Some("synthesis-toolcall".to_string()));
+}
+
+#[test]
 fn decision_explain_abstention_never_dials() {
     let stub = stub_server("`multiply` does things.");
     // Empty temp index: recall runs dry, so the stub must see nothing.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    let mut settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: None,
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    settings.models.chat.enabled = true;
+    settings.models.chat.base_url = stub.url.clone();
+    settings.models.chat.model = "probe-model".to_string();
+    settings.models.chat.timeout_ms = 5_000;
+    let indexer = facade_with(settings);
+    // --no-chat: the pool stays as recalled, nothing dials, abstention stands.
+    let code = run(
+        ExplainArgs {
+            query: words("xyzzy unseen thing"),
+            json: false,
+            plan_only: false,
+            limit: None,
+            no_chat: true,
+            trace: false,
+        },
+        &indexer,
+    );
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(*stub.hits.lock().unwrap(), 0, "abstention dials nothing");
+}
+
+#[test]
+fn decision_explain_abstention_allows_one_rescue_dial() {
+    let stub = stub_server("calculator, arithmetic");
+    // Empty temp index with chat on: at most the single interpretation
+    // call dials; the second recall still runs dry, so abstention stands.
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
     let mut settings = Settings {
@@ -704,5 +907,5 @@ fn decision_explain_abstention_never_dials() {
         &indexer,
     );
     assert_eq!(code, ExitCode::Success);
-    assert_eq!(*stub.hits.lock().unwrap(), 0, "abstention dials nothing");
+    assert_eq!(*stub.hits.lock().unwrap(), 1, "only the rescue attempt dials");
 }

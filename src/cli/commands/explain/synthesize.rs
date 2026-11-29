@@ -6,9 +6,16 @@
 
 use crate::config::Settings;
 use crate::decision::{ChatClient, ChatFault};
-use crate::query::Gap;
+use crate::query::{Gap, debug_emit};
 
 use super::evidence::{EvidenceItem, EXPLAIN_ITEM_CHARS};
+
+/// Redacted + capped prompt text for --debug triage. Stderr only, never
+/// persisted; audit records stay metadata-only. Single redaction hook.
+fn debug_prompt(text: &str, cap: usize) -> String {
+    let hook = fluent_llm::decision::anonymize_hook();
+    crate::decision::truncate_excerpt(&hook(text), cap)
+}
 
 /// Evidence block cap for one prompt; overflow is labelled, never cut silent.
 pub const EXPLAIN_EVIDENCE_BUDGET_CHARS: usize = 2_500;
@@ -40,6 +47,9 @@ pub struct Synthesis {
 }
 
 /// Compact one item for the prompt; headers carry the citation identity.
+/// Judge label and rung travel so prose focuses on relevant rows for the
+/// intent instead of treating every row as equal; numeric confidence is
+/// self-doubt display only and never enters the prompt.
 fn item_prompt_text(item: &EvidenceItem) -> String {
     let mut out = format!(
         "[{} :: {}] ({}, {})",
@@ -48,6 +58,9 @@ fn item_prompt_text(item: &EvidenceItem) -> String {
         item.kind,
         item.freshness.as_str()
     );
+    if let Some(mark) = &item.judge {
+        out.push_str(&format!("\njudge: {} ({})", mark.label, mark.rung));
+    }
     if !item.signature.is_empty() {
         out.push('\n');
         out.push_str(&item.signature);
@@ -92,6 +105,19 @@ pub fn reply_cites_evidence(reply: &str, keys: &[String]) -> bool {
     keys.iter()
         .filter(|key| !key.trim().is_empty())
         .any(|key| lower.contains(key.to_lowercase().as_str()))
+}
+
+/// True when the reply looks like a tool invocation rather than prose.
+/// Tool-tuned models emit `[bash(...)]`/`[tool(...)]` when asked "who
+/// calls"; the citation bar would still pass on the symbol substring,
+/// so this deterministic guard declines before any claim is served.
+#[must_use]
+pub fn is_tool_call_hallucination(reply: &str) -> bool {
+    let t = reply.trim_start().to_lowercase();
+    t.starts_with("[bash")
+        || t.starts_with("[tool")
+        || t.starts_with("[function")
+        || (t.starts_with("[") && (t.contains("command=") || t.contains("command =")))
 }
 
 /// Parse a ranking reply into zero-based positions. Valid only when the
@@ -141,10 +167,14 @@ pub fn parse_ranking(reply: &str, count: usize) -> Option<Vec<usize>> {
 /// Advisory rerank over served rows: the chat model orders positions,
 /// never content. A valid permutation reorders; anything else serves
 /// the deterministic order with a named gap. Keep-all by construction.
+/// The listing carries deterministic signals (judge label, rung,
+/// freshness) so the model orchestrates them instead of guessing from
+/// names alone; intent scopes the relevance criterion.
 #[must_use]
 pub fn rerank(
     config: &Settings,
     query: &str,
+    intent_label: &str,
     items: &[EvidenceItem],
 ) -> (Option<Vec<usize>>, Option<Gap>) {
     if items.len() < 2 {
@@ -168,7 +198,20 @@ pub fn rerank(
                     .map(str::trim)
                     .unwrap_or("(no summary indexed)")
             });
-        listing.push_str(&format!("{}. `{} :: {}` — {}\n", index + 1, item.file, item.symbol, head));
+        let (label, rung) = match &item.judge {
+            Some(mark) => (mark.label.as_str(), mark.rung.as_str()),
+            None => ("unjudged", "deterministic"),
+        };
+        listing.push_str(&format!(
+            "{}. `{} :: {}` — {} [judge: {}, rung: {}, {}]\n",
+            index + 1,
+            item.file,
+            item.symbol,
+            head,
+            label,
+            rung,
+            item.freshness.as_str()
+        ));
     }
     let messages = vec![
         fluent_llm::ChatMessage {
@@ -178,11 +221,22 @@ pub fn rerank(
         fluent_llm::ChatMessage {
             role: "user".to_string(),
             content: crate::decision::truncate_excerpt(
-                &format!("Question: {query}\nResults:\n{listing}\nRank all numbers by relevance."),
+                &format!("Question: {query}\nIntent: {intent_label}\nResults:\n{listing}\nRank all numbers by relevance to the intent."),
                 EXPLAIN_EVIDENCE_BUDGET_CHARS,
             ),
         },
     ];
+    if config.recall.debug_flow {
+        debug_emit(
+            true,
+            "chat.rerank.prompt",
+            query,
+            &[
+                ("system", debug_prompt(&messages[0].content, 500)),
+                ("user", debug_prompt(&messages[1].content, 1000)),
+            ],
+        );
+    }
     match client.send(&messages) {
         Ok((reply, _audit)) => match parse_ranking(&reply, items.len()) {
             Some(order) => (Some(order), None),
@@ -209,6 +263,89 @@ pub fn rerank(
         ),
     }
 }
+/// Interpret a thin result set through project docs: ask the chat model
+/// for search terms drawn verbatim from the supplied context. Returns the
+/// raw reply; grounding (verbatim containment) happens at the call site,
+/// which drops anything the retriever never showed the model.
+#[must_use]
+pub fn interpret_terms(
+    config: &Settings,
+    query: &str,
+    context: &str,
+) -> (String, Option<Gap>) {
+    if query.trim().is_empty() || context.trim().is_empty() {
+        return (String::new(), None);
+    }
+    let Some(client) = ChatClient::for_settings(config) else {
+        return (String::new(), None);
+    };
+    let messages = vec![
+        fluent_llm::ChatMessage {
+            role: "system".to_string(),
+            content: "You expand a failed code search. Reply with ONLY a comma-separated list of single code identifiers drawn VERBATIM from the Code context below. Ledger lines orient the choice and must never be emitted as terms. No other text.".to_string(),
+        },
+        fluent_llm::ChatMessage {
+            role: "user".to_string(),
+            content: crate::decision::truncate_excerpt(
+                &format!("Question: {query}\n\nContext:\n{context}\n\nList search terms."),
+                EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            ),
+        },
+    ];
+    if config.recall.debug_flow {
+        debug_emit(
+            true,
+            "chat.interpret.prompt",
+            query,
+            &[
+                ("system", debug_prompt(&messages[0].content, 500)),
+                ("user", debug_prompt(&messages[1].content, 1000)),
+            ],
+        );
+    }
+    match client.send(&messages) {
+        Ok((reply, _audit)) => (reply, None),
+        Err(fault) => (
+            String::new(),
+            Some(Gap {
+                kind: "chat-degraded".to_string(),
+                detail: match fault {
+                    ChatFault::Unavailable(_) => {
+                        "interpretation unavailable; serving first-pass results"
+                    }
+                    ChatFault::Rejected(_) => {
+                        "interpretation rejected; serving first-pass results"
+                    }
+                    ChatFault::Timeout(_) => {
+                        "interpretation timed out; serving first-pass results"
+                    }
+                }
+                .to_string(),
+            }),
+        ),
+    }
+}
+
+/// Split a comma-separated reply into cleaned single tokens.
+pub(crate) fn split_terms(reply: &str) -> Vec<String> {
+    reply
+        .split(',')
+        .map(|piece| {
+            piece
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|term| {
+            !term.is_empty()
+                && term.len() <= 64
+                && term
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+        })
+        .collect()
+}
+
 /// Deterministic digest over evidence; always available, never dials.
 #[must_use]
 pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
@@ -248,10 +385,15 @@ pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
 }
 
 /// Compose the answer: model prose when configured and cited, else digest.
+/// Intent/scope/domain scope the prose so claims stay relevant to what was
+/// asked; the citation bar still binds every claim to evidence keys.
 #[must_use]
 pub fn synthesize(
     config: &Settings,
     query: &str,
+    intent_label: &str,
+    scope: &str,
+    domain: &str,
     evidence_text: &str,
     keys: &[String],
     fallback: &str,
@@ -270,18 +412,29 @@ pub fn synthesize(
     let messages = vec![
         fluent_llm::ChatMessage {
             role: "system".to_string(),
-            content: "You explain code from the shown evidence only. Every claim cites `file :: symbol`. If evidence is thin, say what is missing. Never invent names, APIs, or behavior.".to_string(),
+            content: "You explain code from the shown evidence only. Reply in Markdown only. Every claim cites `file :: symbol`. Prefer judge: relevant rows for the stated intent; say what is missing when evidence is thin. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.".to_string(),
         },
         fluent_llm::ChatMessage {
             role: "user".to_string(),
             content: crate::decision::truncate_excerpt(
                 &format!(
-                    "Question: {query}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: a short summary, then key points with citations."
+                    "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: a short summary, then key points with citations."
                 ),
                 EXPLAIN_EVIDENCE_BUDGET_CHARS + EXPLAIN_ITEM_CHARS,
             ),
         },
     ];
+    if config.recall.debug_flow {
+        debug_emit(
+            true,
+            "chat.synthesize.prompt",
+            query,
+            &[
+                ("system", debug_prompt(&messages[0].content, 500)),
+                ("user", debug_prompt(&messages[1].content, 1500)),
+            ],
+        );
+    }
     match client.send(&messages) {
         Ok((reply, audit)) => {
             let model = ModelAudit {
@@ -291,7 +444,17 @@ pub fn synthesize(
                 sent_chars: audit.sent_chars,
                 redacted: audit.redacted,
             };
-            if reply_cites_evidence(&reply, keys) {
+            if is_tool_call_hallucination(&reply) {
+                Synthesis {
+                    body: fallback.to_string(),
+                    model: None,
+                    gap: Some(Gap {
+                        kind: "synthesis-toolcall".to_string(),
+                        detail: "model emitted tool-call syntax instead of prose; serving deterministic digest"
+                            .to_string(),
+                    }),
+                }
+            } else if reply_cites_evidence(&reply, keys) {
                 Synthesis { body: reply, model: Some(model), gap: None }
             } else {
                 Synthesis {

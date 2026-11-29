@@ -1,0 +1,380 @@
+{
+  "version": 1,
+  "notes": "Agent-natural benchmark corpus: questions a newcomer or external agent asks with little codebase context. Complements tests/fixtures/explain_corpus.json (routing pins) and src/query/goldens.json (synthetic excerpts). Every expectation below was verified against the live index; intent pins record actual classifier behavior (including misses like 'where is'->definition and 'what uses'->unknown). Semantic arms load persisted vectors via the same load_semantic_search path as the serving layer (ONNX local model). Harness: tests/decision_battery.rs (ignored live test, read-only). Conventions: no git writes, hermetic tests never dial; this corpus runs live+read-only and stays #[ignore]d.",
+  "cases": [
+    {
+      "id": "ori-newcomer-purpose",
+      "question": "what does this project do?",
+      "paraphrases": ["what is codanna for?", "describe this codebase to a newcomer"],
+      "class": "orientation-naive",
+      "expected_intent": "unknown",
+      "deterministic": [],
+      "expect": {"min_items": 1},
+      "aspirational_any_of": ["project card", "codanna"],
+      "note": "Newcomer opener routes unknown and serves lexical junk (projects/init.rs); orientation only fires on 'where does/who owns' phrasing. Contrast case for intent coverage."
+    },
+    {
+      "id": "howto-new-language",
+      "question": "how do I add support for a new language?",
+      "paraphrases": ["how are new languages onboarded?", "what do I implement to support another language?"],
+      "class": "conceptual-howto",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "add language support", "top": 8},
+        {"tool": "symbol", "name": "supports_traits"}
+      ],
+      "expect": {"any_of": ["language_behavior", "supports_traits"], "min_items": 1, "top_n": 32},
+      "note": "How-to phrased with 'how do I' still classifies conceptual. Explain top: supports_traits/language_behavior.rs (relevant)."
+    },
+    {
+      "id": "def-where-config",
+      "question": "where is configuration handled?",
+      "paraphrases": [],
+      "class": "definition-keyword",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "configuration handled", "top": 8},
+        {"tool": "symbol", "name": "Settings"}
+      ],
+      "expect": {"any_of": ["config/mod", "facade.rs"], "min_items": 1, "top_n": 32},
+      "note": "'where is' routes definition while 'where does' routes orientation (closed table). Explain top: check_init@config/mod.rs."
+    },
+    {
+      "id": "ori-cli-home",
+      "question": "where does the CLI live?",
+      "paraphrases": [],
+      "class": "orientation-naive",
+      "expected_intent": "orientation",
+      "deterministic": [],
+      "expect": {"scope": "project", "card": true, "min_items": 0},
+      "note": "Orientation serves the project card with zero code rows by design; deterministic file listing (dump/glob) is the complementary tool."
+    },
+    {
+      "id": "def-tantivy-use",
+      "question": "what is Tantivy used for here?",
+      "paraphrases": ["what does Tantivy do in this codebase?"],
+      "class": "definition-naive",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "tantivy", "top": 8},
+        {"tool": "symbol", "name": "Tantivy"}
+      ],
+      "expect": {"any_of": ["storage/tantivy", "documents/store", "storage/metadata"], "min_items": 1, "top_n": 32},
+      "note": "Explain-wins case: evidence serves Tantivy x3 (store/metadata/error) while deterministic search top-8 has no Tantivy symbol (used_by fields + steer_fused_search instead). All three hits judged irrelevant — judge calibration note."
+    },
+    {
+      "id": "def-settings-contains",
+      "question": "what does Settings contain?",
+      "paraphrases": ["what fields does Settings have?"],
+      "class": "definition-naive",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "symbol", "name": "Settings"}
+      ],
+      "expect": {"any_of": ["config/mod", "Settings"], "min_items": 1, "top_n": 32},
+      "note": "'what does X contain' misses definition intent (no 'what is'/caller pattern) yet recall still surfaces Settings@config/mod.rs at rank 4 behind fixture Settings. Intent-coverage gap, recall holds."
+    },
+    {
+      "id": "def-symbol-filler",
+      "question": "what is a symbol?",
+      "paraphrases": [],
+      "class": "definition-naive-adversarial",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "symbol", "top": 8}
+      ],
+      "expect": {"min_items": 1},
+      "note": "Filler 'a' dominates: top rows are 'a'@math_utils.h/comprehensive.lua. Adversarial recall-ordering probe; deterministic search has the same exposure."
+    },
+    {
+      "id": "caller-who-parser",
+      "question": "who calls the parser?",
+      "paraphrases": [],
+      "class": "caller-naive",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "search", "query": "calls parser", "top": 8}
+      ],
+      "expect": {"any_of": ["find_calls", "get_calls", "calls_for"], "min_items": 1, "top_n": 32},
+      "note": "Bare 'the parser' never resolves; pool is call-graph vocabulary (get_calls/find_calls). Resolved-arm needs a real symbol."
+    },
+    {
+      "id": "caller-what-uses-cache",
+      "question": "what uses the cache?",
+      "paraphrases": [],
+      "class": "caller-naive",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "search", "query": "uses cache", "top": 8}
+      ],
+      "expect": {"any_of": ["find_uses", "get_uses"], "min_items": 1, "top_n": 32},
+      "note": "'what uses' is not a caller signal (table has 'used by'/'usages'), so this routes unknown; recall still lands on find_uses/get_uses vocabulary."
+    },
+    {
+      "id": "caller-judge-choice-best",
+      "question": "who calls judge_choice_best?",
+      "paraphrases": [],
+      "class": "caller-seeking",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "search", "query": "judge_choice_best", "top": 8},
+        {"tool": "callers", "name": "judge_choice_best"}
+      ],
+      "expect": {"any_of": ["collect@src/cli/commands/explain/evidence.rs", "judge_choice_best@src/decision/endpoints.rs"], "min_items": 1, "top_n": 32},
+      "note": "Real caller `collect` present at rank 4 but judge marks the whole pool irrelevant (calibration finding). Deterministic search top-6 misses `collect`; deterministic callers arm should hit it."
+    },
+    {
+      "id": "con-file-watching",
+      "question": "how are files watched for changes?",
+      "paraphrases": ["how does file watching work?", "what watches the filesystem for edits?"],
+      "class": "conceptual-naive",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "files watched changes", "top": 8},
+        {"tool": "semantic", "query": "how are files watched for changes?", "top": 8}
+      ],
+      "expect": {"any_of": ["watcher/unified", "hot_reload", "fsops", "lockfile"], "min_items": 1, "top_n": 32},
+      "note": "Paraphrase-stability probe for the semantic rung (lexical always fires first, so semantic stays suppressed; paraphrases must still land nearby)."
+    },
+    {
+      "id": "con-code-search",
+      "question": "how does code search work?",
+      "paraphrases": ["how do I search for a function by name?"],
+      "class": "conceptual-naive",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "code search", "top": 8},
+        {"tool": "semantic", "query": "how does code search work?", "top": 8}
+      ],
+      "expect": {"any_of": ["semantic/simple", "storage/tantivy/query", "indexing/facade", "documents/store"], "min_items": 1, "top_n": 32},
+      "note": "Paired with con-search-function: same need, naive vs keyword phrasing. Both conceptual; compare top-1 stability."
+    },
+    {
+      "id": "con-errors-report",
+      "question": "how are errors reported?",
+      "paraphrases": [],
+      "class": "conceptual-naive",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "errors reported", "top": 8}
+      ],
+      "expect": {"min_items": 1},
+      "note": "Honest-miss probe: pool is all-irrelevant (progress.rs/errors, fixture tests). Dismiss-irrelevant behavior lives here; no file assertion."
+    },
+    {
+      "id": "con-word-meanings",
+      "question": "how does the tool learn word meanings?",
+      "paraphrases": ["how are embeddings used?", "what gives the tool word understanding?"],
+      "class": "conceptual-naive",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "tool learn word meanings", "top": 8},
+        {"tool": "semantic", "query": "how does the tool learn word meanings?", "top": 8}
+      ],
+      "expect": {"any_of": ["words", "semantic/", "embed"], "min_items": 1, "top_n": 32},
+      "note": "Naive phrasing of the embeddings need (never says 'embedding'/'semantic'). Lexical lands on words/tool rows; semantic arm should do better."
+    },
+    {
+      "id": "unk-relationships-origin",
+      "question": "where do code relationships come from?",
+      "paraphrases": [],
+      "class": "conceptual-naive",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "search", "query": "code relationships", "top": 8}
+      ],
+      "expect": {"any_of": ["extract_relationships", "get_relationships_from", "relationships"], "min_items": 1, "top_n": 32},
+      "note": "'where do' is not an orientation signal (table has 'where does'), so this routes unknown; rank-1 extract_relationships@parse.rs. Judge marks all irrelevant: second calibration finding alongside caller-judge-choice-best."
+    },
+    {
+      "id": "vague-cache",
+      "question": "cache",
+      "paraphrases": [],
+      "class": "vague",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "cache", "top": 8}
+      ],
+      "expect": {"min_items": 1},
+      "note": "Single-token vague query: definition arm, junk-prone pool. Abstain/decline behavior probe; no file assertion."
+    },
+    {
+      "id": "vague-errors",
+      "question": "errors",
+      "paraphrases": [],
+      "class": "vague",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "errors", "top": 8}
+      ],
+      "expect": {"min_items": 1},
+      "note": "Single-token vague query twin of vague-cache."
+    },
+    {
+      "id": "vague-fast",
+      "question": "fast",
+      "paraphrases": [],
+      "class": "vague",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "fast", "top": 8}
+      ],
+      "expect": {"any_of": ["fastembed", "benchmark", "cached_paths"], "min_items": 1, "top_n": 32},
+      "note": "Vague but lands near fastembed/benchmark rows; documents graceful handling of under-specified queries."
+    },
+    {
+      "id": "con-search-function",
+      "question": "how do I search for a function by name?",
+      "paraphrases": [],
+      "class": "conceptual-howto",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "search function by name", "top": 8}
+      ],
+      "expect": {"any_of": ["extract_function_name", "function_name_at_def", "current_function"], "min_items": 1, "top_n": 32},
+      "note": "How-to phrasing, keyword-rich. Paired paraphrase of con-code-search; compare intents (both conceptual) and top-1 overlap."
+    },
+    {
+      "id": "def-chat-model-config",
+      "question": "where is the chat model configured?",
+      "paraphrases": ["how do I change the chat model?"],
+      "class": "definition-keyword",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "chat model configured", "top": 8},
+        {"tool": "symbol", "name": "ChatClient", "want": ["ChatClient", "decision/chat"]}
+      ],
+      "expect": {"any_of": ["synthesize.rs", "compat.rs", "calibration.rs", "models"], "min_items": 1, "top_n": 32},
+      "note": "'where is' routes definition; pool lands on model-adjacent rows. Deterministic symbol arm (ChatClient) is the precise complement."
+    },
+    {
+      "id": "con-stale-index",
+      "question": "what happens when the index is stale?",
+      "paraphrases": [],
+      "class": "conceptual-howto",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "search", "query": "stale index", "top": 8},
+        {"tool": "symbol", "name": "StaleIndexServer"}
+      ],
+      "expect": {"any_of": ["stale_server", "emission_version_gate", "test_dump"], "min_items": 1, "top_n": 32},
+      "note": "'what happens when' has no conceptual signal, routes unknown; StaleIndexServer@stale_server.rs at rank 2."
+    },
+    {
+      "id": "unk-implementations",
+      "question": "who implements the LanguageParser trait?",
+      "paraphrases": ["which types implement LanguageParser?"],
+      "class": "caller-naive",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "symbol", "name": "LanguageParser"},
+        {"tool": "implementations", "name": "LanguageParser", "want": ["RustParser@src/parsing/rust/parser.rs"]}
+      ],
+      "expect": {"any_of": ["LanguageParser@src/parsing/parser.rs"], "min_items": 1, "top_n": 32},
+      "aspirational_any_of": ["RustParser@src/parsing/rust/parser.rs"],
+      "note": "'implements' is not a caller signal, routes unknown; explain rank-1 is the trait itself (relevant) but implementers need the deterministic implementations arm (19 implementers incl. RustParser, verified). Textbook explain-vs-deterministic complement."
+    },
+    {
+      "id": "caller-decision-model",
+      "question": "what calls the decision model?",
+      "paraphrases": [],
+      "class": "caller-naive",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "search", "query": "decision model", "top": 8}
+      ],
+      "expect": {"any_of": ["defaults", "decision/"], "min_items": 1, "top_n": 32},
+      "note": "Caller-seeking that lands on config defaults (default_decision_model) rather than call edges; probes definition-vs-caller disambiguation."
+    },
+    {
+      "id": "con-rerank-how",
+      "question": "how does reranking work?",
+      "paraphrases": ["how are search results reordered?"],
+      "class": "conceptual-naive",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "reranking", "top": 8},
+        {"tool": "symbol", "name": "rerank"}
+      ],
+      "expect": {"any_of": ["reranking_comparison", "synthesize"], "min_items": 1, "top_n": 32},
+      "note": "Explain top mixes test helper (test_reranking_improves_results, irrelevant) with the comparison doc (relevant rank 2); symbol arm on 'rerank' is the precise complement."
+    },
+    {
+      "id": "con-tests-for-explain",
+      "question": "where are tests for explain?",
+      "paraphrases": [],
+      "class": "orientation-miss",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "explain test", "top": 8}
+      ],
+      "expect": {"min_items": 1},
+      "note": "'where are' has no orientation signal; pool is junk (tests/main.rs, fixture tests). Explain cannot list files; deterministic dump/glob is the complementary tool. File-need probe."
+    },
+    {
+      "id": "def-gap-filler",
+      "question": "what is a Gap?",
+      "paraphrases": [],
+      "class": "definition-naive-adversarial",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "Gap", "top": 8},
+        {"tool": "symbol", "name": "Gap"}
+      ],
+      "expect": {"min_items": 1},
+      "aspirational_any_of": ["Gap@src/query"],
+      "note": "Twin of def-symbol-filler ('a' filler dominates). Real Gap type exists (query::Gap); both arms miss it. Adversarial recall-ordering probe."
+    },
+    {
+      "id": "con-disable-gate",
+      "question": "how do I disable the decision gate?",
+      "paraphrases": [],
+      "class": "conceptual-howto",
+      "expected_intent": "conceptual",
+      "deterministic": [
+        {"tool": "search", "query": "disable decision gate", "top": 8}
+      ],
+      "expect": {"any_of": ["decision_url", "decision/client", "to_decision", "map_decision"], "min_items": 1, "top_n": 32},
+      "note": "How-to with config answer; explain rank-1 decision_url@client.rs (relevant). Healthy-path case."
+    },
+    {
+      "id": "def-card-built",
+      "question": "where is the project card built?",
+      "paraphrases": [],
+      "class": "definition-keyword",
+      "expected_intent": "definition",
+      "deterministic": [
+        {"tool": "search", "query": "project card built", "top": 8},
+        {"tool": "symbol", "name": "build_card"}
+      ],
+      "expect": {"any_of": ["ProjectCard", "query/cards"], "min_items": 1, "top_n": 32},
+      "aspirational_any_of": ["build_card@src/query/cards.rs"],
+      "note": "'where is' routes definition; rank-1 ProjectCard/cards.rs but the exact builder build_card (find_symbol hits) never reaches evidence (name-supplement cap/top-4 ordering). Explain-vs-symbol complement case."
+    },
+    {
+      "id": "unk-watcher-does",
+      "question": "what does the watcher do?",
+      "paraphrases": ["how does the file watcher work?"],
+      "class": "conceptual-howto",
+      "expected_intent": "unknown",
+      "deterministic": [
+        {"tool": "search", "query": "watcher", "top": 8},
+        {"tool": "symbol", "name": "UnifiedWatcher"}
+      ],
+      "expect": {"any_of": ["UnifiedWatcher@src/watcher/unified.rs", "watcher/unified"], "min_items": 1, "top_n": 32},
+      "note": "'what does X do' without 'call' misses all intents yet recall lands UnifiedWatcher rank-1 (judge: irrelevant — third calibration-adjacent finding)."
+    },
+    {
+      "id": "caller-callers-found",
+      "question": "how are callers found?",
+      "paraphrases": [],
+      "class": "caller-naive",
+      "expected_intent": "caller_seeking",
+      "deterministic": [
+        {"tool": "search", "query": "callers found", "top": 8}
+      ],
+      "expect": {"min_items": 1},
+      "note": "Caller signal present but no symbol: ambiguity-list over three same-named 'found' rows (go/js fixtures). Ambiguity behavior probe; no file assertion."
+    }
+  ]
+}
