@@ -59,7 +59,7 @@
       "fn draw_all(items: &[Item]) {}"
     ],
     "model": "decision",
-    "sha256": "ea063e83be4636b22eaef4a07e3c3ea4eb4cdc8921535a29a8e0f538c7d5d828",
+    "sha256": "fd15d9592060388e434a0649d569ff79efb6ec707f73fec3d53bdd019bdd15ba",
     "state": "null pointer in render"
   },
   "version": 1,

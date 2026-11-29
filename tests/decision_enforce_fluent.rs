@@ -1,7 +1,7 @@
 //! Per-point enforcement: earned points judge, the rest hold.
 
 use codanna::cli::commands::fix::{render_report_json, render_report_text, report_rows};
-use codanna::config::DecisionConfig;
+use codanna::config::DecisionModelConfig;
 use codanna::decision::{
     AuditRecord, AuthOutcome, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, Ladder,
     LadderBackend, LadderCtx, RowKind, Rung, ScoreVerdict, authorize_point, decision_filter,
@@ -75,8 +75,8 @@ fn shadow() -> AuthOutcome {
     }
 }
 
-fn enforce_config() -> DecisionConfig {
-    DecisionConfig {
+fn enforce_config() -> DecisionModelConfig {
+    DecisionModelConfig {
         enabled: true,
         mode: "enforce".to_string(),
         threshold_act: 0.75,

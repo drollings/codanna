@@ -72,7 +72,7 @@ fn decision_calibration_controls_never_fire() {
 
 #[test]
 fn decision_calibration_defaults_unchanged_without_bars() {
-    let cfg = Settings::default().decision;
+    let cfg = Settings::default().models.decision;
     assert!((cfg.threshold_act - 0.75).abs() < f32::EPSILON);
     assert!((cfg.threshold_review - 0.45).abs() < f32::EPSILON);
     assert_eq!(BASELINE_RECALL, 1.0);

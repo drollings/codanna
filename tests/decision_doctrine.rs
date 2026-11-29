@@ -1,6 +1,6 @@
 //! Doctrine pins: one home per mechanism, probe/audit agreement.
 
-use codanna::config::DecisionConfig;
+use codanna::config::DecisionModelConfig;
 use codanna::decision::{
     AuthOutcome, DecideBackend, DecideClient, FluentBackend, decision_filter, effective_config,
     model_fingerprint,
@@ -78,7 +78,7 @@ fn probe_and_audit_agree_on_endpoint_identity() {
                     }
                 }
             }
-            // Probe (noul) and judges (score) share one shape here: the
+            // Probe and judges share the score shape here: the
             // probe only reads status, the judges read the answers.
             let payload = serde_json::json!({"answers": {"q1": {
                 "type": "score", "score": 100.0,
@@ -107,11 +107,11 @@ fn probe_and_audit_agree_on_endpoint_identity() {
 }
 
 #[test]
-fn authorized_with_shipped_thresholds_is_legacy_identical() {
+fn authorized_with_shipped_thresholds_is_identical() {
     let _g = lock();
     // Promoting exactly the shipped pair changes nothing: the effective
-    // config equals the legacy config field for field.
-    let base = DecisionConfig {
+    // config equals the base config field for field.
+    let base = DecisionModelConfig {
         enabled: true,
         mode: "enforce".to_string(),
         threshold_act: 0.75,

@@ -4,7 +4,7 @@
 //! dropping and degrades open with a labelled gap.
 
 use super::client::{AuditRecord, DecideBackend, DecisionFault};
-use crate::config::DecisionConfig;
+use crate::config::DecisionModelConfig;
 
 /// Per-row gate outcome; order is always input-relative within a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +144,7 @@ pub fn tally_line(
 
 pub fn decision_filter(
     backend: &dyn DecideBackend,
-    config: &DecisionConfig,
+    config: &DecisionModelConfig,
     state: &str,
     excerpts: &[String],
 ) -> FilterDecision {

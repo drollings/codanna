@@ -1371,7 +1371,9 @@ impl IndexFacade {
         }
     }
 
-    /// Probe the decision backend once; Unsupported disables with warning.
+    /// Probe the decision backend once; Unsupported skips shadow
+    /// measurement with a warning. Serving judgment never consults
+    /// the probe: it dials the score path directly.
     pub fn probe_decision_backend(&self) -> Option<crate::decision::ProbeOutcome> {
         use crate::decision::ProbeOutcome;
         if let Some(cached) = self.decision_probe.get() {
@@ -1382,7 +1384,7 @@ impl IndexFacade {
         }
         let outcome = crate::decision::probe_decision(&self.settings);
         if let Some(ProbeOutcome::Unsupported(detail)) = &outcome {
-            tracing::warn!(target: "decision", "decision backend unsupported, gate disabled: {detail}");
+            tracing::warn!(target: "decision", "decision probe unsupported; shadow measurement skipped (serving judgment unaffected): {detail}");
             let _ = self.decision_probe.set(ProbeOutcome::Unsupported(detail.clone()));
             return None;
         }
@@ -1396,7 +1398,7 @@ impl IndexFacade {
     /// Shadow honesty layer below both renders; never alters served bytes.
     fn shadow_measure(&self, query: &str, symbols: &[(Symbol, f32)]) {
         use crate::decision::ProbeOutcome;
-        let cfg = &self.settings.decision;
+        let cfg = &self.settings.models.decision;
         if !cfg.is_shadow() || symbols.is_empty() {
             return;
         }

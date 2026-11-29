@@ -1,6 +1,6 @@
 //! Static triage table plus the model rung through a stub backend.
 
-use codanna::config::DecisionConfig;
+use codanna::config::DecisionModelConfig;
 use codanna::decision::{AuditRecord, AuthOutcome, DecideBackend, DecisionFault, JudgeOutput};
 use codanna::maintain::triage_residual;
 use codanna::maintain::{TriageVerdict, fix_class_for_code, is_denied_code, static_classify};
@@ -70,7 +70,7 @@ fn authorized() -> AuthOutcome {
 #[test]
 fn maintain_triage_residual_keeps_on_confident_verdict() {
     let backend = StubBackend { confidence: 0.95 };
-    let config = DecisionConfig {
+    let config = DecisionModelConfig {
         enabled: true,
         mode: "enforce".to_string(),
         threshold_act: 0.75,
@@ -94,7 +94,7 @@ fn maintain_triage_residual_keeps_on_confident_verdict() {
 #[test]
 fn maintain_triage_residual_holds_on_weak_verdict() {
     let backend = StubBackend { confidence: 0.1 };
-    let config = DecisionConfig {
+    let config = DecisionModelConfig {
         enabled: true,
         mode: "enforce".to_string(),
         threshold_act: 0.75,
@@ -118,7 +118,7 @@ fn maintain_triage_residual_holds_on_weak_verdict() {
 #[test]
 fn maintain_triage_residual_needs_human_without_classes() {
     let backend = StubBackend { confidence: 0.95 };
-    let config = DecisionConfig::default();
+    let config = DecisionModelConfig::default();
     let shadow = AuthOutcome::Shadow { reason: "test hold".to_string() };
     let verdict = triage_residual(&backend, &config, "E0308", &[], None, &shadow);
     assert!(matches!(verdict, TriageVerdict::NeedsHuman));

@@ -1,20 +1,21 @@
 //! One endpoint record per model role plus per-point thresholds.
 //!
-//! The `[models]` table generalizes the scattered backend selection
-//! (`[decision]` keys, `[semantic_search]` remote keys, `CODANNA_EMBED_*`
-//! env) into a single record shape. Legacy keys stay as deprecated
-//! aliases: when a `[models.*]` record is untouched, resolution falls
-//! back to the legacy source so effective config is byte-identical
-//! either way (pinned by tests).
+//! The `[models]` table is the single home for backend selection: the
+//! decision role carries its full record here, and the embedding record
+//! falls back to the legacy `[semantic_search]` remote keys only while
+//! that record is untouched. There is no `[decision]` table.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use super::defaults::{
-    default_decision_model, default_decision_threshold_act, default_decision_threshold_review,
+    default_decision_backend, default_decision_base_url, default_decision_enabled,
+    default_decision_local_model, default_decision_max_candidates,
+    default_decision_max_excerpt_chars, default_decision_mode, default_decision_model,
+    default_decision_threshold_act, default_decision_threshold_review,
     default_decision_timeout_ms,
 };
-use super::{DecisionConfig, SemanticSearchConfig};
+use super::SemanticSearchConfig;
 
 /// Timeout for the chat role; no legacy value exists (chat is new here).
 /// Cold model loads on shared gateways routinely exceed ten seconds,
@@ -58,15 +59,163 @@ pub struct PointThresholds {
     pub review: f32,
 }
 
+/// `[models.decision]` table: the single home for the decision role.
+/// Every legacy `[decision]` key lives here now; no alias table is
+/// consulted. Serde fills absent keys from the shipped defaults, so a
+/// minimal record (`enabled` + `base_url` + `model`) is a complete one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionModelConfig {
+    /// Master kill switch; false preserves today's bytes exactly.
+    #[serde(default = "default_decision_enabled")]
+    pub enabled: bool,
+    /// Judge selector: "auto" (local-first), "local", or "remote".
+    #[serde(default = "default_decision_backend")]
+    pub backend: String,
+    /// Remote /v1/systemone base (loopback or https when set).
+    #[serde(default = "default_decision_base_url")]
+    pub base_url: String,
+    /// Local judge: dir with decoder + tokenizer.json, or HF id for the shared cache.
+    #[serde(default = "default_decision_local_model")]
+    pub local_model: String,
+    /// Judge model name sent to the backend.
+    #[serde(default = "default_decision_model")]
+    pub model: String,
+    /// Per-attempt backend timeout in milliseconds (cost control, not quality).
+    #[serde(default = "default_decision_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Gate posture: "shadow" measures only, "enforce" demotes/drops when earned.
+    #[serde(default = "default_decision_mode")]
+    pub mode: String,
+    /// Keep at or above this confidence (high-confidence relevance).
+    #[serde(default = "default_decision_threshold_act")]
+    pub threshold_act: f32,
+    /// Demote at or above, drop below (ordered: review <= act).
+    #[serde(default = "default_decision_threshold_review")]
+    pub threshold_review: f32,
+    /// Max candidates judged per call; rest pass unjudged.
+    #[serde(default = "default_decision_max_candidates")]
+    pub max_candidates: usize,
+    /// Max excerpt chars per candidate, identical for both backends.
+    #[serde(default = "default_decision_max_excerpt_chars")]
+    pub max_excerpt_chars: usize,
+}
+
+impl Default for DecisionModelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_decision_enabled(),
+            backend: default_decision_backend(),
+            base_url: default_decision_base_url(),
+            local_model: default_decision_local_model(),
+            model: default_decision_model(),
+            timeout_ms: default_decision_timeout_ms(),
+            mode: default_decision_mode(),
+            threshold_act: default_decision_threshold_act(),
+            threshold_review: default_decision_threshold_review(),
+            max_candidates: default_decision_max_candidates(),
+            max_excerpt_chars: default_decision_max_excerpt_chars(),
+        }
+    }
+}
+
+impl DecisionModelConfig {
+    /// Fail-closed validation; inert when disabled.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.backend != "auto" && self.backend != "local" && self.backend != "remote" {
+            return Err(format!(
+                "models.decision: backend must be 'auto', 'local', or 'remote', got {:?}",
+                self.backend
+            ));
+        }
+        if self.backend == "remote" && self.base_url.trim().is_empty() {
+            return Err(
+                "models.decision: base_url must be set when models.decision.enabled is true with backend 'remote'"
+                    .to_string(),
+            );
+        }
+        if self.backend == "local" && self.local_model.trim().is_empty() {
+            return Err(
+                "models.decision: local_model must be set when models.decision.enabled is true with backend 'local'"
+                    .to_string(),
+            );
+        }
+        if self.backend == "auto"
+            && self.base_url.trim().is_empty()
+            && self.local_model.trim().is_empty()
+        {
+            return Err(
+                "models.decision: one of base_url or local_model must be set when models.decision.enabled is true with backend 'auto'"
+                    .to_string(),
+            );
+        }
+        if self.model.trim().is_empty() {
+            return Err(
+                "models.decision: model must be set when models.decision.enabled is true".to_string(),
+            );
+        }
+        if !(0.0..=1.0).contains(&self.threshold_act)
+            || !(0.0..=1.0).contains(&self.threshold_review)
+        {
+            return Err(format!(
+                "models.decision: thresholds out of range (threshold_review={} threshold_act={}); need 0<=threshold_review<=threshold_act<=1",
+                self.threshold_review, self.threshold_act
+            ));
+        }
+        if self.threshold_review > self.threshold_act {
+            return Err(format!(
+                "models.decision: threshold_review ({}) must not exceed threshold_act ({}); need 0<=threshold_review<=threshold_act<=1",
+                self.threshold_review, self.threshold_act
+            ));
+        }
+        if self.mode != "shadow" && self.mode != "enforce" {
+            return Err(format!(
+                "models.decision: mode must be 'shadow' or 'enforce', got {:?}",
+                self.mode
+            ));
+        }
+        if self.timeout_ms == 0 {
+            return Err("models.decision: timeout_ms must be greater than zero".to_string());
+        }
+        if self.max_candidates == 0 {
+            return Err("models.decision: max_candidates must be greater than zero".to_string());
+        }
+        if self.max_excerpt_chars == 0 {
+            return Err(
+                "models.decision: max_excerpt_chars must be greater than zero".to_string(),
+            );
+        }
+        // Any set remote base validates, whatever the backend selects.
+        if !self.base_url.trim().is_empty() {
+            if let Err(reason) = check_endpoint_base_url(&self.base_url) {
+                return Err(format!("models.decision: base_url {reason}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// True when the gate may judge (enabled and valid).
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.validate().is_ok()
+    }
+
+    /// True when shadow measuring is selected.
+    pub fn is_shadow(&self) -> bool {
+        self.enabled && self.mode == "shadow" && self.validate().is_ok()
+    }
+}
+
 /// `[models]` table: one record per role plus per-point thresholds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelsConfig {
     /// Generative transport role (never a serving caller).
     #[serde(default = "default_chat_endpoint")]
     pub chat: ModelEndpoint,
-    /// Relevance-judge role.
-    #[serde(default = "default_models_decision_endpoint")]
-    pub decision: ModelEndpoint,
+    /// Relevance-judge role: the only decision home (no legacy alias).
+    #[serde(default)]
+    pub decision: DecisionModelConfig,
     /// Embedding role; disabled + empty base selects the local pool.
     #[serde(default = "default_embedding_endpoint")]
     pub embedding: ModelEndpoint,
@@ -81,15 +230,6 @@ fn default_chat_endpoint() -> ModelEndpoint {
         base_url: String::new(),
         model: String::new(),
         timeout_ms: default_chat_timeout_ms(),
-    }
-}
-
-fn default_models_decision_endpoint() -> ModelEndpoint {
-    ModelEndpoint {
-        enabled: false,
-        base_url: String::new(),
-        model: default_decision_model(),
-        timeout_ms: default_decision_timeout_ms(),
     }
 }
 
@@ -125,7 +265,7 @@ impl Default for ModelsConfig {
     fn default() -> Self {
         Self {
             chat: default_chat_endpoint(),
-            decision: default_models_decision_endpoint(),
+            decision: DecisionModelConfig::default(),
             embedding: default_embedding_endpoint(),
             points: default_points(),
         }
@@ -190,7 +330,7 @@ impl ModelsConfig {
     /// Fail-closed validation; inert records stay silent.
     pub fn validate(&self) -> Result<(), String> {
         self.chat.validate("chat")?;
-        self.decision.validate("decision")?;
+        self.decision.validate()?;
         self.embedding.validate("embedding")?;
         let mut names: Vec<&str> = Vec::with_capacity(self.points.len());
         for (name, pair) in &self.points {
@@ -206,34 +346,21 @@ impl ModelsConfig {
         Ok(())
     }
 
-    /// Merge explicit `[models]` records over legacy aliases. A record
-    /// left at its role default resolves from the matching legacy source
-    /// so old and new spellings produce byte-identical output.
+    /// Merge explicit `[models]` records over legacy aliases. The decision
+    /// record stands alone (no legacy alias); an untouched embedding
+    /// record resolves from the matching legacy source so old and new
+    /// spellings produce byte-identical output.
     #[must_use]
-    pub fn resolved(
-        &self,
-        decision: &DecisionConfig,
-        semantic: &SemanticSearchConfig,
-    ) -> ModelsConfig {
-        if legacy_in_play(decision, semantic) {
+    pub fn resolved(&self, semantic: &SemanticSearchConfig) -> ModelsConfig {
+        if legacy_in_play(semantic) {
             static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| {
                 tracing::warn!(
                     target: "config",
-                    "legacy [decision]/[semantic_search] keys are deprecated aliases; move them under [models.*]"
+                    "legacy [semantic_search] keys are deprecated aliases; move them under [models.embedding]"
                 );
             });
         }
-        let decision_record = if self.decision == default_models_decision_endpoint() {
-            ModelEndpoint {
-                enabled: decision.enabled,
-                base_url: decision.base_url.clone(),
-                model: decision.model.clone(),
-                timeout_ms: decision.timeout_ms,
-            }
-        } else {
-            self.decision.clone()
-        };
         let embedding_record = if self.embedding == default_embedding_endpoint() {
             ModelEndpoint {
                 enabled: semantic.remote_url.is_some(),
@@ -246,7 +373,7 @@ impl ModelsConfig {
         };
         ModelsConfig {
             chat: self.chat.clone(),
-            decision: decision_record,
+            decision: self.decision.clone(),
             embedding: embedding_record,
             points: self.points.clone(),
         }
@@ -254,12 +381,8 @@ impl ModelsConfig {
 }
 
 /// True when any legacy alias carries a non-default value.
-fn legacy_in_play(decision: &DecisionConfig, semantic: &SemanticSearchConfig) -> bool {
-    decision.enabled
-        || !decision.base_url.trim().is_empty()
-        || !decision.local_model.trim().is_empty()
-        || !decision.model.trim().is_empty()
-        || semantic.remote_url.is_some()
+fn legacy_in_play(semantic: &SemanticSearchConfig) -> bool {
+    semantic.remote_url.is_some()
         || semantic.remote_model.is_some()
         || semantic.remote_dim.is_some()
 }

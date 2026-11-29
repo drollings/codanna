@@ -1,6 +1,6 @@
 //! Calibration hooks: audit triple, per-version tallies, `--by-spec`.
 
-use codanna::config::{DecisionConfig, Settings};
+use codanna::config::{DecisionModelConfig, Settings};
 use codanna::decision::{
     AuditRecord, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, LocalDecideBackend,
     LocalRunner, PackedRow, ScoreVerdict, decision_filter, load_goldens, model_fingerprint,
@@ -119,8 +119,8 @@ impl DecideBackend for Stamped {
     }
 }
 
-fn shadow_config() -> DecisionConfig {
-    DecisionConfig::default()
+fn shadow_config() -> DecisionModelConfig {
+    DecisionModelConfig::default()
 }
 
 #[test]

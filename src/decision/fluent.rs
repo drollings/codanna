@@ -56,16 +56,14 @@ impl FluentBackend {
         if decision_selection(settings) != Some("remote") {
             return None;
         }
-        let resolved = settings
-            .models
-            .resolved(&settings.decision, &settings.semantic_search);
-        if resolved.decision.base_url.trim().is_empty() {
+        let decision = &settings.models.decision;
+        if decision.base_url.trim().is_empty() {
             return None;
         }
         Some(Self::new(
-            &resolved.decision.base_url,
-            &resolved.decision.model,
-            resolved.decision.timeout_ms,
+            &decision.base_url,
+            &decision.model,
+            decision.timeout_ms,
         ))
     }
 

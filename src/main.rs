@@ -603,11 +603,9 @@ async fn main() {
     // loudly at first use with a named gap.
     if explain_full_capability {
         let chat_usable = codanna::decision::ChatClient::for_settings(&config).is_some();
-        let resolved = config
-            .models
-            .resolved(&config.decision, &config.semantic_search);
-        let decision_usable = resolved.decision.enabled
-            && config.decision.validate().is_ok()
+        let decision = &config.models.decision;
+        let decision_usable = decision.enabled
+            && decision.validate().is_ok()
             && codanna::decision::backend_for(codanna::decision::ModelRole::Decision, &config)
                 .is_some();
         if !chat_usable || !decision_usable {
@@ -619,7 +617,7 @@ async fn main() {
             }
             if !decision_usable {
                 eprintln!(
-                    "  - decision: set [models.decision] enabled=true with base_url and model; the backend selector reads legacy [decision] (backend \"remote\", or \"auto\" with base_url set)."
+                    "  - decision: set [models.decision] enabled=true with base_url and model (plus backend/local_model as needed)."
                 );
             }
             eprintln!(

@@ -16,7 +16,7 @@ use fluent_llm::decision::{
 use super::calibration::{CalibrationReport, GOLDENS_JSON};
 use super::client::model_fingerprint;
 use super::points::DecisionPoint;
-use crate::config::{DecisionConfig, Settings};
+use crate::config::{DecisionModelConfig, Settings};
 
 /// Registry filename beside the index directory.
 const REGISTRY_FILENAME: &str = "decision-registry.json";
@@ -230,14 +230,14 @@ pub fn authorize_point(
 /// validity stays with the callers' pre-checks and the degraded-open
 /// fault path — this decides authority, not reachability.
 #[must_use]
-pub fn effective_config(base: &DecisionConfig, auth: &AuthOutcome) -> DecisionConfig {
+pub fn effective_config(base: &DecisionModelConfig, auth: &AuthOutcome) -> DecisionModelConfig {
     match auth {
-        AuthOutcome::Authorized { act, review } if base.enabled => DecisionConfig {
+        AuthOutcome::Authorized { act, review } if base.enabled => DecisionModelConfig {
             threshold_act: *act,
             threshold_review: *review,
             ..base.clone()
         },
-        _ => DecisionConfig {
+        _ => DecisionModelConfig {
             mode: "shadow".to_string(),
             ..base.clone()
         },

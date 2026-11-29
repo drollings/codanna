@@ -1,5 +1,5 @@
 //! Prompt goldens: pinned specs render byte-identical prompts, and the
-//! recall shim matches the legacy wire body byte for byte.
+//! recall shim carries each excerpt in the model-visible instructions.
 
 use codanna::config::Settings;
 use codanna::decision::{
@@ -46,7 +46,7 @@ fn rendered_prompts_match_goldens_byte_identical() {
 }
 
 #[test]
-fn recall_shim_matches_legacy_wire_bytes() {
+fn recall_shim_carries_excerpts_in_instructions() {
     let settings = Settings::default();
     let golden: serde_json::Value = serde_json::from_str(GOLDENS).unwrap();
     let compat = &golden["compat"];
@@ -60,9 +60,28 @@ fn recall_shim_matches_legacy_wire_bytes() {
     let model = compat["model"].as_str().unwrap();
     let shim = recall_batch_body(&settings, state, &excerpts);
     let legacy = batch_body(model, state, &excerpts);
+    // Same envelope and criteria contract as the frozen legacy body;
+    // the shim additionally surfaces each excerpt in the model-visible
+    // instructions (gateways score what instructions name).
+    assert_eq!(shim["model"], legacy["model"]);
+    assert_eq!(shim["state"], legacy["state"]);
+    let shim_questions = shim["questions"].as_object().unwrap();
+    assert_eq!(shim_questions.len(), excerpts.len());
+    for (index, excerpt) in excerpts.iter().enumerate() {
+        let key = format!("q{}", index + 1);
+        let entry = &shim_questions[key.as_str()];
+        assert_eq!(entry["type"], serde_json::json!("score"));
+        assert_eq!(entry["text"], serde_json::json!(excerpt));
+        let rendered = entry["instructions"].as_str().expect("q instructions");
+        assert!(
+            rendered.ends_with(&format!("Excerpt:\n{excerpt}")),
+            "excerpt model-visible: {rendered}"
+        );
+        assert_eq!(
+            entry["criteria"], legacy["questions"][key.as_str()]["criteria"]
+        );
+    }
     let shim_bytes = serde_json::to_string(&shim).unwrap();
-    let legacy_bytes = serde_json::to_string(&legacy).unwrap();
-    assert_eq!(shim_bytes, legacy_bytes, "shim must match legacy bytes");
     assert_eq!(sha(shim_bytes.as_bytes()), compat["sha256"].as_str().unwrap());
 }
 

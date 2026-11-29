@@ -373,10 +373,8 @@ fn judge_advisory(
     // Master kill switch plus validity: a disabled or invalid gate
     // measures nothing and dials nothing. Marks stay per-row so the
     // deterministic path keeps honest rung attribution.
-    let resolved = config
-        .models
-        .resolved(&config.decision, &config.semantic_search);
-    if !resolved.decision.enabled || config.decision.validate().is_err() {
+    let decision = &config.models.decision;
+    if !decision.enabled || decision.validate().is_err() {
         for item in items.iter_mut() {
             item.judge = Some(JudgeMark {
                 label: "unjudged".to_string(),
@@ -621,7 +619,7 @@ pub fn collect(
     limit: usize,
     allow_model: bool,
 ) -> Evidence {
-    let excerpt_cap = config.decision.max_excerpt_chars.max(1);
+    let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
     let mut evidence = Evidence {
         items: Vec::new(),
         citations: Vec::new(),

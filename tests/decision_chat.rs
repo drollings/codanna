@@ -215,6 +215,10 @@ fn no_serving_caller_depends_on_chat() {
         "src/decision/mod.rs",
         "src/cli/commands/benchmark.rs",
         "src/cli/commands/explain/synthesize.rs",
+        // main.rs gate-keeps `explain` on chat configurability only
+        // (`for_settings` presence check, never a send): a serving
+        // caller here would still fail this test on purpose.
+        "src/main.rs",
     ];
     let mut checked = 0;
     let mut offenders = Vec::new();

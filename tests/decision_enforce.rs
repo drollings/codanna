@@ -5,8 +5,8 @@ use codanna::decision::{
 };
 use std::sync::Mutex;
 
-fn enforce_config(cap: usize) -> codanna::config::DecisionConfig {
-    codanna::config::DecisionConfig {
+fn enforce_config(cap: usize) -> codanna::config::DecisionModelConfig {
+    codanna::config::DecisionModelConfig {
         enabled: true,
         backend: "auto".to_string(),
         base_url: String::new(),
@@ -210,5 +210,5 @@ fn decision_enforce_text_json_row_set_parity() {
 #[test]
 fn decision_enforce_shipped_mode_stays_shadow_until_earned() {
     // Revert documented in the handoff: serving defaults to measuring.
-    assert_eq!(Settings::default().decision.mode, "shadow");
+    assert_eq!(Settings::default().models.decision.mode, "shadow");
 }

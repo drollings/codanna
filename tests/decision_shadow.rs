@@ -1,12 +1,12 @@
-use codanna::config::DecisionConfig;
+use codanna::config::DecisionModelConfig;
 use codanna::decision::{
     DecideBackend, DecisionFault, JudgeOutput, RowKind, ScoreVerdict, build_excerpt,
     decision_filter, should_gate_query,
 };
 use std::sync::Mutex;
 
-fn shadow_config(cap: usize) -> DecisionConfig {
-    DecisionConfig {
+fn shadow_config(cap: usize) -> DecisionModelConfig {
+    DecisionModelConfig {
         enabled: true,
         backend: "remote".to_string(),
         base_url: "http://127.0.0.1:9".to_string(),

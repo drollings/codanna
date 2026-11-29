@@ -101,45 +101,36 @@ fn models_point_threshold_validation_pins() {
 }
 
 #[test]
-fn models_alias_resolves_to_identical_effective_config() {
+fn models_decision_record_resolves_directly_without_aliases() {
     let _g = lock();
-    let legacy = r#"
-[decision]
+    let modern = r#"
+[models.decision]
 enabled = true
 backend = "remote"
 base_url = "http://127.0.0.1:8100"
 model = "judge"
 timeout_ms = 1500
-
-[semantic_search]
-remote_url = "http://127.0.0.1:8200"
-remote_model = "embed"
-"#;
-    let modern = r#"
-[models.decision]
-enabled = true
-base_url = "http://127.0.0.1:8100"
-model = "judge"
-timeout_ms = 1500
+mode = "shadow"
 
 [models.embedding]
 enabled = true
 base_url = "http://127.0.0.1:8200"
 model = "embed"
-timeout_ms = 30000
 "#;
-    let (_d1, p1) = write_tmp(legacy);
-    let (_d2, p2) = write_tmp(modern);
-    let a = Settings::load_from(&p1).unwrap();
-    let b = Settings::load_from(&p2).unwrap();
-    let ra = a.models.resolved(&a.decision, &a.semantic_search);
-    let rb = b.models.resolved(&b.decision, &b.semantic_search);
-    let ta = toml::to_string(&ra).unwrap();
-    let tb = toml::to_string(&rb).unwrap();
-    assert_eq!(ta, tb, "legacy vs [models] must resolve byte-identical");
+    let (_d, p) = write_tmp(modern);
+    let settings = Settings::load_from(&p).unwrap();
+    assert!(settings.models.decision.enabled);
+    let resolved = settings.models.resolved(&settings.semantic_search);
+    assert_eq!(resolved.decision.base_url, "http://127.0.0.1:8100");
+    assert_eq!(resolved.decision.model, "judge");
+    assert_eq!(resolved.decision.timeout_ms, 1500);
+    assert_eq!(resolved.decision.mode, "shadow");
     // Repeated resolution never re-warns and never drifts.
-    let ra2 = a.models.resolved(&a.decision, &a.semantic_search);
-    assert_eq!(toml::to_string(&ra2).unwrap(), ta);
+    let ra2 = settings.models.resolved(&settings.semantic_search);
+    assert_eq!(
+        toml::to_string(&ra2).unwrap(),
+        toml::to_string(&resolved).unwrap()
+    );
 }
 
 #[test]
@@ -162,14 +153,12 @@ fn models_warns_at_most_once_for_legacy_aliases() {
     }
 
     let _g = lock();
-    let (_d, p) = write_tmp("[decision]\nenabled = true\nbase_url = \"http://127.0.0.1:8100\"\n");
+    let (_d, p) = write_tmp("[semantic_search]\nremote_url = \"http://127.0.0.1:8200\"\n");
     let settings = Settings::load_from(&p).unwrap();
     let before = COUNT.load(Ordering::SeqCst);
     let _guard = tracing_subscriber::registry().with(Counter).set_default();
     for _ in 0..3 {
-        let _ = settings
-            .models
-            .resolved(&settings.decision, &settings.semantic_search);
+        let _ = settings.models.resolved(&settings.semantic_search);
     }
     let delta = COUNT.load(Ordering::SeqCst) - before;
     assert!(

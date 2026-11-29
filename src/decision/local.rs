@@ -76,7 +76,7 @@ pub struct UnloadedRunner {
 impl LocalRunner for UnloadedRunner {
     fn run_rows(&self, _rows: &[PackedRow]) -> Result<Vec<ScoreVerdict>, DecisionFault> {
         Err(DecisionFault::Unavailable(format!(
-            "local model missing: {:?} (set decision.local_model)",
+            "local model missing: {:?} (set models.decision local_model)",
             self.local_model
         )))
     }

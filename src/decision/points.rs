@@ -84,11 +84,7 @@ impl DecisionPoint {
     #[must_use]
     pub fn spec(self, settings: &Settings) -> QuestionSpec {
         let thresholds = self.thresholds(settings);
-        let timeout_ms = settings
-            .models
-            .resolved(&settings.decision, &settings.semantic_search)
-            .decision
-            .timeout_ms;
+        let timeout_ms = settings.models.decision.timeout_ms;
         let (kind, template, options, rotation) = match self {
             Self::RecallRelevance => (
                 "score",
@@ -136,11 +132,7 @@ impl DecisionPoint {
     #[must_use]
     pub fn relevance_spec_v2(settings: &Settings) -> QuestionSpec {
         let thresholds = Self::RecallRelevance.thresholds(settings);
-        let timeout_ms = settings
-            .models
-            .resolved(&settings.decision, &settings.semantic_search)
-            .decision
-            .timeout_ms;
+        let timeout_ms = settings.models.decision.timeout_ms;
         QuestionSpec::new()
             .id(Self::RecallRelevance.id().to_string())
             .version(2)

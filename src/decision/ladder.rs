@@ -313,10 +313,8 @@ impl DecideBackend for LadderBackend<'_> {
 /// [`LadderCtx`] can borrow it for one call.
 #[must_use]
 pub fn recall_pair(settings: &Settings) -> (String, String) {
-    let resolved = settings
-        .models
-        .resolved(&settings.decision, &settings.semantic_search);
-    (resolved.decision.model, resolved.decision.base_url)
+    let decision = &settings.models.decision;
+    (decision.model.clone(), decision.base_url.clone())
 }
 
 /// Recall ladder context over borrowed model/endpoint legs.

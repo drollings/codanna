@@ -23,13 +23,13 @@ pub fn run_decision_report(
         backend_for_selection, decision_selection, load_goldens, probe_canary, run_report,
     };
 
-    let decision = &config.decision;
+    let decision = &config.models.decision;
     if let Err(e) = decision.validate() {
         eprintln!("decision config invalid: {e}");
         std::process::exit(2);
     }
     if !decision.enabled {
-        eprintln!("decision gate is disabled; enable [decision] to calibrate");
+        eprintln!("decision gate is disabled; enable [models.decision] to calibrate");
         std::process::exit(2);
     }
     let label = backend_override
@@ -63,11 +63,11 @@ pub fn run_decision_report(
     // surface, so a local report records unavailability, never green.
     let canary = match backend.kind() {
         "remote" => {
-            let resolved = config.models.resolved(&config.decision, &config.semantic_search);
+            let decision = &config.models.decision;
             probe_canary(
-                &resolved.decision.base_url,
-                &resolved.decision.model,
-                resolved.decision.timeout_ms,
+                &decision.base_url,
+                &decision.model,
+                decision.timeout_ms,
             )
         }
         _ => crate::decision::CanaryOutcome {

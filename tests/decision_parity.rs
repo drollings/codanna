@@ -1,4 +1,4 @@
-use codanna::config::{DecisionConfig, Settings};
+use codanna::config::{DecisionModelConfig, Settings};
 use codanna::decision::{
     AuditRecord, DecideBackend, DecisionFault, JudgeOutput, ScoreVerdict, decision_filter,
     should_gate_query, truncate_excerpt,
@@ -8,8 +8,8 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn shadow_config() -> DecisionConfig {
-    DecisionConfig {
+fn shadow_config() -> DecisionModelConfig {
+    DecisionModelConfig {
         enabled: true,
         backend: "remote".to_string(),
         base_url: "http://127.0.0.1:9".to_string(),
@@ -160,7 +160,7 @@ fn decision_parity_docs_cover_new_keys() {
         .expect("save with comments");
     let text = std::fs::read_to_string(&path).expect("read back");
     for key in [
-        "[decision]",
+        "[models.decision]",
         "backend",
         "base_url",
         "local_model",
@@ -218,21 +218,17 @@ fn stub_server(status: &str, body: String, requests: usize) -> (String, Arc<Atom
 }
 
 fn facade_with_remote(base_url: &str, dir: &tempfile::TempDir) -> codanna::indexing::facade::IndexFacade {
-    let settings = Settings {
+    let mut settings = Settings {
         index_path: dir.path().join("index"),
         workspace_root: None,
-        decision: DecisionConfig {
-            enabled: true,
-            backend: "remote".to_string(),
-            base_url: base_url.to_string(),
-            local_model: String::new(),
-            model: "decision".to_string(),
-            timeout_ms: 500,
-            mode: "shadow".to_string(),
-            ..Default::default()
-        },
         ..Default::default()
     };
+    settings.models.decision.enabled = true;
+    settings.models.decision.backend = "remote".to_string();
+    settings.models.decision.base_url = base_url.to_string();
+    settings.models.decision.model = "decision".to_string();
+    settings.models.decision.timeout_ms = 500;
+    settings.models.decision.mode = "shadow".to_string();
     codanna::indexing::facade::IndexFacade::new(Arc::new(settings)).expect("facade builds")
 }
 

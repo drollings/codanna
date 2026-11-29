@@ -1,6 +1,6 @@
 //! Ladder composition: rule → cache → judge → fallback, shadow-costed.
 
-use codanna::config::{DecisionConfig, Settings};
+use codanna::config::{DecisionModelConfig, Settings};
 use codanna::decision::{
     AuditRecord, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, Ladder,
     LadderBackend, LadderCtx, RowKind, Rung, ScoreVerdict, cache_key, decision_filter,
@@ -249,7 +249,7 @@ fn bulk_preserves_input_order_with_unjudged_tail() {
     assert_eq!(labels, vec!["relevant", "irrelevant", "relevant"]);
     assert_eq!(outcome.rungs, vec![Rung::Judged; 3]);
     // Through the filter: capped head judged, overflow passes unjudged.
-    let config = DecisionConfig {
+    let config = DecisionModelConfig {
         enabled: true,
         mode: "enforce".to_string(),
         max_candidates: 2,
@@ -320,7 +320,7 @@ fn shadow_served_bytes_identical_through_the_ladder() {
     let settings = Settings::default();
     let (model, endpoint) = recall_pair(&settings);
     for mode in ["shadow", "enforce"] {
-        let config = DecisionConfig {
+        let config = DecisionModelConfig {
             enabled: true,
             mode: mode.to_string(),
             ..Default::default()

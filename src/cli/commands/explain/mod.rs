@@ -144,10 +144,7 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
     }
     if !model_faults.is_empty() {
         let chat = &config.models.chat;
-        let decision = config
-            .models
-            .resolved(&config.decision, &config.semantic_search)
-            .decision;
+        let decision = &config.models.decision;
         eprintln!(
             "Error: explain expects full capability (first-resort oracle), but the model leg(s) failed to respond:"
         );

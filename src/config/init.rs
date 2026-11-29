@@ -94,7 +94,7 @@ impl Settings {
         );
 
         let mut in_languages_section = false;
-        let mut in_decision_section = false;
+        let mut in_models_decision_section = false;
         let mut in_recall_section = false;
         let mut in_maintain_section = false;
         let mut prev_line_was_section = false;
@@ -114,28 +114,28 @@ impl Settings {
                 result.push_str("\n# Path to the index directory (relative to workspace root)\n");
             } else if line.starts_with("workspace_root = ") {
                 result.push_str("\n# Workspace root directory (automatically detected)\n");
-            } else if line == "[decision]" {
-                result.push_str("\n[decision]\n");
-                result.push_str("# Decision relevance gate over semantic recall (default: off)\n");
+            } else if line == "[models.decision]" {
+                result.push_str("\n[models.decision]\n");
+                result.push_str("# Decision relevance gate: the single home for the judge (no legacy [decision] table)\n");
                 result.push_str("# Backend: \"auto\" prefers a configured local model, else the remote endpoint\n");
                 result.push_str("# Fail-closed: enabled-but-invalid refuses startup; invalid fields name themselves\n");
                 result.push_str("# Remote base must be loopback or https; excerpts never leave loopback except to that base\n");
-                in_decision_section = true;
+                in_models_decision_section = true;
                 prev_line_was_section = true;
                 continue;
-            } else if in_decision_section && line.starts_with("enabled = ") {
+            } else if in_models_decision_section && line.starts_with("enabled = ") {
                 result.push_str("# Master kill switch; false preserves today's bytes exactly\n");
-            } else if in_decision_section && line.starts_with("backend = ") {
+            } else if in_models_decision_section && line.starts_with("backend = ") {
                 result.push_str("\n# Judge selector: \"auto\" (local-first), \"local\", or \"remote\"\n");
             } else if line.starts_with("base_url = ") {
                 result.push_str("\n# Remote /v1/systemone base (loopback or https when set)\n");
             } else if line.starts_with("local_model = ") {
                 result.push_str("\n# Local judge: dir with decoder + tokenizer.json, or HF id for the shared cache\n");
-            } else if in_decision_section && line.starts_with("model = ") {
+            } else if in_models_decision_section && line.starts_with("model = ") {
                 result.push_str("\n# Judge model name sent to the backend\n");
             } else if line.starts_with("timeout_ms = ") {
                 result.push_str("\n# Per-attempt backend timeout in milliseconds (cost control, not quality)\n");
-            } else if in_decision_section && line.starts_with("mode = ") {
+            } else if in_models_decision_section && line.starts_with("mode = ") {
                 result.push_str("\n# Gate posture: \"shadow\" measures only, \"enforce\" demotes/drops when earned\n");
             } else if line.starts_with("threshold_act = ") {
                 result.push_str("\n# Keep at or above this confidence (high-confidence relevance)\n");
@@ -184,7 +184,7 @@ impl Settings {
                 result.push_str("# Waves: per-file rungs (rustfmt, clippy suggestions, triage) repeat to fixpoint\n");
                 result.push_str("# Journal: every kept edit is journaled with pre/post hashes and is revertible\n");
                 in_recall_section = false;
-                in_decision_section = false;
+                in_models_decision_section = false;
                 in_maintain_section = true;
                 prev_line_was_section = true;
                 continue;
@@ -264,9 +264,9 @@ impl Settings {
                 result.push_str("# Semantic search for natural language code queries\n");
                 prev_line_was_section = true;
                 continue;
-            } else if line.starts_with("enabled = ") && !in_languages_section && !in_decision_section && !in_recall_section && !in_maintain_section {
+            } else if line.starts_with("enabled = ") && !in_languages_section && !in_models_decision_section && !in_recall_section && !in_maintain_section {
                 // enabled field in semantic_search - comment already added above
-            } else if line.starts_with("model = ") && !in_decision_section {
+            } else if line.starts_with("model = ") && !in_models_decision_section {
                 result.push_str("\n# Model to use for embeddings\n");
                 result.push_str(
                     "# Note: Changing models requires re-indexing (codanna index --force)\n",

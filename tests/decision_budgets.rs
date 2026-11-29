@@ -23,11 +23,11 @@ fn budget_defaults_stay_sane() {
         assert!(LADDER_BREAKER_COOLDOWN_MS > 0);
     }
     let settings = Settings::default();
-    assert!(settings.decision.timeout_ms > 0);
+    assert!(settings.models.decision.timeout_ms > 0);
     assert!(settings.models.chat.timeout_ms > 0);
     assert!(settings.models.embedding.timeout_ms > 0);
-    assert!(settings.decision.max_candidates > 0);
-    assert!(settings.decision.max_excerpt_chars > 0);
+    assert!(settings.models.decision.max_candidates > 0);
+    assert!(settings.models.decision.max_excerpt_chars > 0);
 }
 
 #[test]
@@ -79,7 +79,7 @@ impl DecideBackend for Counting {
 #[test]
 fn judge_cap_bounds_every_call() {
     let _g = lock();
-    let config = codanna::config::DecisionConfig {
+    let config = codanna::config::DecisionModelConfig {
         enabled: true,
         mode: "shadow".to_string(),
         max_candidates: 5,

@@ -32,7 +32,9 @@ mod paths;
 
 use defaults::*;
 
-pub use models::{ModelEndpoint, ModelsConfig, PointThresholds};
+pub use models::{
+    DecisionModelConfig, ModelEndpoint, ModelsConfig, PointThresholds,
+};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Settings {
@@ -88,11 +90,8 @@ pub struct Settings {
     #[serde(default)]
     pub documents: crate::documents::DocumentsConfig,
 
-    /// Decision relevance gate (default off, local-first preserved)
-    #[serde(default)]
-    pub decision: DecisionConfig,
-
-    /// One endpoint record per model role (additive; legacy keys alias in)
+    /// One endpoint record per model role. The decision record stands
+    /// alone; the embedding record falls back to legacy remote keys.
     #[serde(default)]
     pub models: ModelsConfig,
 
@@ -255,53 +254,6 @@ pub struct SemanticSearchConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct DecisionConfig {
-    /// Enable the decision relevance gate (default: off)
-    #[serde(default = "default_decision_enabled")]
-    pub enabled: bool,
-
-    /// Backend selector: `auto` (local-first), `local`, or `remote`
-    #[serde(default = "default_decision_backend")]
-    pub backend: String,
-
-    /// Decision endpoint base URL (loopback or https, validated when enabled)
-    #[serde(default = "default_decision_base_url")]
-    pub base_url: String,
-
-    /// Local judge model: dir with decoder + tokenizer, or HF id
-    #[serde(default = "default_decision_local_model")]
-    pub local_model: String,
-
-    /// Model name sent to the decision endpoint
-    #[serde(default = "default_decision_model")]
-    pub model: String,
-
-    /// Per-attempt HTTP timeout in milliseconds
-    #[serde(default = "default_decision_timeout_ms")]
-    pub timeout_ms: u64,
-
-    /// Gate posture: `shadow` (measure only) or `enforce` (demote/drop)
-    #[serde(default = "default_decision_mode")]
-    pub mode: String,
-
-    /// High-confidence threshold: keep at or above
-    #[serde(default = "default_decision_threshold_act")]
-    pub threshold_act: f32,
-
-    /// Review threshold: demote at or above, drop below
-    #[serde(default = "default_decision_threshold_review")]
-    pub threshold_review: f32,
-
-    /// Max candidates judged per call; rest pass unjudged
-    #[serde(default = "default_decision_max_candidates")]
-    pub max_candidates: usize,
-
-    /// Max excerpt chars per candidate
-    #[serde(default = "default_decision_max_excerpt_chars")]
-    pub max_excerpt_chars: usize,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FileWatchConfig {
     /// Enable automatic file watching for indexed files
     #[serde(default = "default_true")]
@@ -448,7 +400,6 @@ impl Default for Settings {
             logging: LoggingConfig::default(),
             guidance: GuidanceConfig::default(),
             documents: crate::documents::DocumentsConfig::default(),
-            decision: DecisionConfig::default(),
             models: ModelsConfig::default(),
             recall: RecallConfig::default(),
             maintain: MaintainConfig::default(),
@@ -500,24 +451,6 @@ impl Default for FileWatchConfig {
         Self {
             enabled: true, // Default to enabled for better user experience
             debounce_ms: default_debounce_ms(),
-        }
-    }
-}
-
-impl Default for DecisionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_decision_enabled(),
-            backend: default_decision_backend(),
-            base_url: default_decision_base_url(),
-            local_model: default_decision_local_model(),
-            model: default_decision_model(),
-            timeout_ms: default_decision_timeout_ms(),
-            mode: default_decision_mode(),
-            threshold_act: default_decision_threshold_act(),
-            threshold_review: default_decision_threshold_review(),
-            max_candidates: default_decision_max_candidates(),
-            max_excerpt_chars: default_decision_max_excerpt_chars(),
         }
     }
 }
@@ -661,109 +594,6 @@ pub struct MaintainConfig {
     pub max_changed_lines: usize,
 }
 
-impl DecisionConfig {
-    /// Fail-closed validation; inert when disabled.
-    pub fn validate(&self) -> Result<(), String> {
-        if !self.enabled {
-            return Ok(());
-        }
-        if self.backend != "auto" && self.backend != "local" && self.backend != "remote" {
-            return Err(format!(
-                "decision: backend must be 'auto', 'local', or 'remote', got {:?}",
-                self.backend
-            ));
-        }
-        if self.backend == "remote" && self.base_url.trim().is_empty() {
-            return Err(
-                "decision: base_url must be set when decision.enabled is true with backend 'remote'"
-                    .to_string(),
-            );
-        }
-        if self.backend == "local" && self.local_model.trim().is_empty() {
-            return Err(
-                "decision: local_model must be set when decision.enabled is true with backend 'local'"
-                    .to_string(),
-            );
-        }
-        if self.backend == "auto"
-            && self.base_url.trim().is_empty()
-            && self.local_model.trim().is_empty()
-        {
-            return Err(
-                "decision: one of base_url or local_model must be set when decision.enabled is true with backend 'auto'"
-                    .to_string(),
-            );
-        }
-        if self.model.trim().is_empty() {
-            return Err("decision: model must be set when decision.enabled is true".to_string());
-        }
-        if !(0.0..=1.0).contains(&self.threshold_act)
-            || !(0.0..=1.0).contains(&self.threshold_review)
-        {
-            return Err(format!(
-                "decision: thresholds out of range (threshold_review={} threshold_act={}); need 0<=threshold_review<=threshold_act<=1",
-                self.threshold_review, self.threshold_act
-            ));
-        }
-        if self.threshold_review > self.threshold_act {
-            return Err(format!(
-                "decision: threshold_review ({}) must not exceed threshold_act ({}); need 0<=threshold_review<=threshold_act<=1",
-                self.threshold_review, self.threshold_act
-            ));
-        }
-        if self.mode != "shadow" && self.mode != "enforce" {
-            return Err(format!(
-                "decision: mode must be 'shadow' or 'enforce', got {:?}",
-                self.mode
-            ));
-        }
-        if self.timeout_ms == 0 {
-            return Err("decision: timeout_ms must be greater than zero".to_string());
-        }
-        if self.max_candidates == 0 {
-            return Err("decision: max_candidates must be greater than zero".to_string());
-        }
-        if self.max_excerpt_chars == 0 {
-            return Err("decision: max_excerpt_chars must be greater than zero".to_string());
-        }
-        // Any set remote base validates, whatever the backend selects.
-        if !self.base_url.trim().is_empty() {
-            if let Err(reason) = models::check_endpoint_base_url(&self.base_url) {
-                return Err(format!("decision: base_url {reason}"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Selected judge: local wins on `auto` when both are set.
-    pub fn selected_backend(&self) -> Option<&'static str> {
-        match self.backend.as_str() {
-            "local" => Some("local"),
-            "remote" => Some("remote"),
-            "auto" => {
-                if !self.local_model.trim().is_empty() {
-                    Some("local")
-                } else if !self.base_url.trim().is_empty() {
-                    Some("remote")
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// True when the gate may judge (enabled and valid).
-    pub fn is_active(&self) -> bool {
-        self.enabled && self.validate().is_ok()
-    }
-
-    /// True when shadow measuring is selected.
-    pub fn is_shadow(&self) -> bool {
-        self.enabled && self.mode == "shadow" && self.validate().is_ok()
-    }
-}
-
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -847,9 +677,9 @@ impl Settings {
 
     /// Fail-closed gate for the decision and recall tables.
     pub fn validate(&self) -> Result<(), String> {
-        self.decision.validate()?;
+        self.models.validate()?;
         self.recall.validate()?;
-        self.models.validate()
+        Ok(())
     }
 
     /// Find the workspace root by looking for .codanna directory

@@ -385,7 +385,7 @@ fn run_waves(
 /// uncalibrated or absent signal.
 fn build_decide_backend(config: &Settings) -> Option<crate::maintain::DecideCtx> {
     use std::sync::Arc;
-    let decision = &config.decision;
+    let decision = &config.models.decision;
     if !(decision.enabled && decision.mode == "enforce" && decision.validate().is_ok()) {
         return None;
     }

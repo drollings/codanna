@@ -78,6 +78,12 @@ pub fn batch_body(model: &str, state: &str, excerpts: &[String]) -> Value {
 /// Batch body with an explicit rubric; the served wire renders the pinned
 /// spec here while `batch_body` keeps the frozen legacy words for the
 /// hermetic battery. Same schema, same criteria — only words differ.
+///
+/// The excerpt rides in `instructions` (the model-visible channel), not
+/// just `text`: the serving gateway scores what instructions name, and
+/// a per-question `text` field alone leaves every verdict answering the
+/// bare state. `text` is still carried for shape-compat with readers
+/// that key excerpts off it.
 #[must_use]
 pub fn batch_body_with_instructions(
     model: &str,
@@ -95,7 +101,10 @@ pub fn batch_body_with_instructions(
                     ("type".to_string(), Value::String("score".to_string())),
                     ("text".to_string(), Value::String(text.clone())),
                     ("criteria".to_string(), score_criteria()),
-                    ("instructions".to_string(), Value::String(instructions.to_string())),
+                    (
+                        "instructions".to_string(),
+                        Value::String(format!("{instructions}\nExcerpt:\n{text}")),
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -587,12 +596,24 @@ impl DecideClient {
         self.post_once_with(&bytes, choice_from_answer)
     }
 
-    /// Minimal capability check with a single `noul` question.
+    /// Minimal capability check with a single `score` question.
+    ///
+    /// The probe exercises the same question shape the serving path
+    /// judges with: gateways that implement scoring answer it, and the
+    /// status alone carries the verdict (the answers are never decoded
+    /// here). A `noul`-shaped probe used to live here; strict gateways
+    /// reject the unknown type while judging fine, which darkened the
+    /// shadow telemetry the probe feeds.
     pub fn probe(&self) -> ProbeOutcome {
         let body = serde_json::json!({
             "model": self.model,
             "state": "probe",
-            "questions": {"q1": {"type": "noul", "text": "probe"}}
+            "questions": {"q1": {
+                "type": "score",
+                "text": "probe",
+                "criteria": score_criteria(),
+                "instructions": score_instructions(),
+            }}
         });
         let bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,

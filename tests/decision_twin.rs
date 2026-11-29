@@ -1,6 +1,6 @@
 //! Shadow verdict swap: adapter decode, twin agreement, degraded open.
 
-use codanna::config::{DecisionConfig, Settings};
+use codanna::config::{DecisionModelConfig, Settings};
 use codanna::decision::{
     DecideBackend, DecideClient, DecisionPoint, FluentBackend, RowKind, classify_verdict,
     decision_filter, load_goldens, should_gate_query, twin_agreement,
@@ -142,8 +142,8 @@ fn dead_stub(requests: usize) -> String {
     format!("http://{addr}")
 }
 
-fn enforce_config() -> DecisionConfig {
-    DecisionConfig {
+fn enforce_config() -> DecisionModelConfig {
+    DecisionModelConfig {
         enabled: true,
         mode: "enforce".to_string(),
         ..Default::default()
@@ -274,20 +274,20 @@ fn twin_degrades_open_on_fault() {
 #[test]
 fn fluent_candidate_only_on_remote_leg() {
     let mut remote = Settings::default();
-    remote.decision.enabled = true;
-    remote.decision.backend = "remote".to_string();
-    remote.decision.base_url = "http://127.0.0.1:8100".to_string();
+    remote.models.decision.enabled = true;
+    remote.models.decision.backend = "remote".to_string();
+    remote.models.decision.base_url = "http://127.0.0.1:8100".to_string();
     assert!(FluentBackend::for_settings(&remote).is_some());
 
     let mut blank = Settings::default();
-    blank.decision.enabled = true;
-    blank.decision.backend = "remote".to_string();
+    blank.models.decision.enabled = true;
+    blank.models.decision.backend = "remote".to_string();
     assert!(FluentBackend::for_settings(&blank).is_none());
 
     let mut local = Settings::default();
-    local.decision.enabled = true;
-    local.decision.backend = "local".to_string();
-    local.decision.local_model = "/models/d".to_string();
+    local.models.decision.enabled = true;
+    local.models.decision.backend = "local".to_string();
+    local.models.decision.local_model = "/models/d".to_string();
     assert!(FluentBackend::for_settings(&local).is_none());
 }
 
@@ -453,7 +453,7 @@ fn twin_v1_v2_live_on_frozen_goldens() {
     };
     let resolved = settings
         .models
-        .resolved(&settings.decision, &settings.semantic_search);
+        .resolved(&settings.semantic_search);
     if !resolved.decision.enabled {
         panic!("live twin needs an enabled [models.decision] record");
     }
@@ -587,7 +587,7 @@ fn twin_choice_vs_score_live_on_frozen_goldens() {
     };
     let resolved = settings
         .models
-        .resolved(&settings.decision, &settings.semantic_search);
+        .resolved(&settings.semantic_search);
     if !resolved.decision.enabled {
         panic!("live twin needs an enabled [models.decision] record");
     }
@@ -706,7 +706,7 @@ fn choice_goldens_live_agree_with_frozen_winners() {
     };
     let resolved = settings
         .models
-        .resolved(&settings.decision, &settings.semantic_search);
+        .resolved(&settings.semantic_search);
     if !resolved.decision.enabled {
         panic!("live twin needs an enabled [models.decision] record");
     }

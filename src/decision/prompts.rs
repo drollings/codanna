@@ -41,11 +41,7 @@ pub fn choice_batch_body(
         .into_iter()
         .zip(excerpts.iter().cloned())
         .collect();
-    let model = settings
-        .models
-        .resolved(&settings.decision, &settings.semantic_search)
-        .decision
-        .model;
+    let model = settings.models.decision.model.clone();
     super::client::choice_wire_body(&model, state, &candidates, &spec.prompt_template)
 }
 
@@ -57,10 +53,6 @@ pub fn choice_batch_body(
 pub fn recall_batch_body(settings: &Settings, state: &str, excerpts: &[String]) -> Value {
     let spec = DecisionPoint::RecallRelevance.spec(settings);
     debug_assert_eq!(spec.id, "recall.relevance");
-    let model = settings
-        .models
-        .resolved(&settings.decision, &settings.semantic_search)
-        .decision
-        .model;
+    let model = settings.models.decision.model.clone();
     super::client::batch_body_with_instructions(&model, state, excerpts, &spec.prompt_template)
 }

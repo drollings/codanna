@@ -15,11 +15,11 @@ fn settings_with(
     model: &str,
 ) -> Settings {
     let mut settings = Settings::default();
-    settings.decision.enabled = enabled;
-    settings.decision.backend = backend.to_string();
-    settings.decision.base_url = base_url.to_string();
-    settings.decision.local_model = local_model.to_string();
-    settings.decision.model = model.to_string();
+    settings.models.decision.enabled = enabled;
+    settings.models.decision.backend = backend.to_string();
+    settings.models.decision.base_url = base_url.to_string();
+    settings.models.decision.local_model = local_model.to_string();
+    settings.models.decision.model = model.to_string();
     settings
 }
 
@@ -69,11 +69,29 @@ fn factory_role_records_and_names() {
     assert_eq!(ModelRole::Chat.as_str(), "chat");
     assert_eq!(ModelRole::Decision.as_str(), "decision");
     assert_eq!(ModelRole::Embedding.as_str(), "embedding");
+    assert_eq!(settings.models.decision.model, "decision");
+    assert!(settings.models.embedding.base_url.is_empty());
+}
+
+#[test]
+fn factory_selection_uses_resolved_models_record() {
+    // New-style-only config (no legacy keys anywhere) enables the
+    // remote leg: the record, not the alias, decides.
+    let mut settings = Settings::default();
+    settings.models.decision.enabled = true;
+    settings.models.decision.backend = "auto".to_string();
+    settings.models.decision.base_url = "http://127.0.0.1:8100".to_string();
+    assert_eq!(decision_selection(&settings), Some("remote"));
     assert_eq!(
-        ModelRole::Decision.endpoint(&settings.models).model,
-        "decision"
+        backend_for(ModelRole::Decision, &settings)
+            .unwrap()
+            .kind(),
+        "remote"
     );
-    assert!(ModelRole::Embedding.endpoint(&settings.models).base_url.is_empty());
+    // Nothing configured anywhere stays unconfigured.
+    let settings = Settings::default();
+    assert_eq!(decision_selection(&settings), None);
+    assert!(backend_for(ModelRole::Decision, &settings).is_none());
 }
 
 #[test]
@@ -101,7 +119,7 @@ fn probe_faults_stay_typed_never_panic() {
 fn probe_inactive_or_unconfigured_is_none() {
     // Invalid config is inactive: no probe, no dial, no panic.
     let mut invalid = settings_with(true, "remote", "http://127.0.0.1:9", "", "m");
-    invalid.decision.timeout_ms = 0;
+    invalid.models.decision.timeout_ms = 0;
     assert_eq!(probe_decision(&invalid), None);
     // Unconfigured selection probes as none.
     let none = settings_with(true, "auto", "", "", "m");

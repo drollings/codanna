@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::config::{DecisionConfig, Settings};
+use crate::config::{DecisionModelConfig, Settings};
 use crate::decision::DecideBackend;
 use crate::maintain::breaker::{BreakerConfig, LoopBreaker};
 use crate::maintain::{ClippyReport, apply_journaled, fix_class_for_code, is_denied_code};
@@ -28,7 +28,7 @@ pub struct DecideCtx {
     /// Shadow twin for agreement diffs; never serves.
     pub twin: Option<Arc<dyn DecideBackend>>,
     /// Gate config (thresholds, caps, enforce posture).
-    pub config: Arc<DecisionConfig>,
+    pub config: Arc<DecisionModelConfig>,
 }
 
 /// Wave-loop inputs.
@@ -884,13 +884,7 @@ fn triage_hold(
     // Per-point authority: unregistered triples hold with the same reason
     // as an unconfigured gate, so served bytes stay legacy. Earned triples
     // judge under their authorized thresholds.
-    let fingerprint = {
-        let resolved = ctx
-            .settings
-            .models
-            .resolved(&decide.config, &ctx.settings.semantic_search);
-        crate::decision::model_fingerprint(&resolved.decision.model)
-    };
+    let fingerprint = crate::decision::model_fingerprint(&decide.config.model);
     let auth = crate::decision::authorize_point(
         crate::decision::load_registry(&ctx.settings).as_ref(),
         crate::decision::DecisionPoint::TriageClass,

@@ -8,7 +8,7 @@
 use super::client::{DecideBackend, DecideClient, ProbeOutcome};
 use super::local::LocalDecideBackend;
 use super::points::DecisionPoint;
-use crate::config::{ModelEndpoint, ModelsConfig, Settings};
+use crate::config::Settings;
 
 /// Model role selecting one `[models.*]` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,16 +29,6 @@ impl ModelRole {
             Self::Chat => "chat",
             Self::Decision => "decision",
             Self::Embedding => "embedding",
-        }
-    }
-
-    /// Borrow this role's record from the table.
-    #[must_use]
-    pub fn endpoint(self, models: &ModelsConfig) -> &ModelEndpoint {
-        match self {
-            Self::Chat => &models.chat,
-            Self::Decision => &models.decision,
-            Self::Embedding => &models.embedding,
         }
     }
 }
@@ -100,12 +90,26 @@ impl JudgeBackend {
 
 /// Resolve the decision selector to one kind: explicit `local`/`remote`
 /// wins, otherwise the `auto` local-first rule. `None` is unconfigured.
+///
+/// The auto arm reads `[models.decision]` directly: a local-model path
+/// wins local-first, else a set base URL selects remote. There is no
+/// legacy table to consult.
 #[must_use]
 pub fn decision_selection(settings: &Settings) -> Option<&'static str> {
-    match settings.decision.backend.as_str() {
+    let decision = &settings.models.decision;
+    match decision.backend.as_str() {
         "local" => Some("local"),
         "remote" => Some("remote"),
-        _ => settings.decision.selected_backend(),
+        "auto" => {
+            if !decision.local_model.trim().is_empty() {
+                return Some("local");
+            }
+            if !decision.base_url.trim().is_empty() {
+                return Some("remote");
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -116,30 +120,21 @@ pub fn backend_for_selection(
     kind: &str,
     settings: &Settings,
 ) -> Result<JudgeBackend, String> {
+    let decision = &settings.models.decision;
     match kind {
-        "local" => {
-            let resolved =
-                settings
-                    .models
-                    .resolved(&settings.decision, &settings.semantic_search);
-            Ok(JudgeBackend::Local(LocalDecideBackend::new(
-                &settings.decision.local_model,
-                &resolved.decision.model,
-                settings.decision.max_excerpt_chars,
-            )))
-        }
+        "local" => Ok(JudgeBackend::Local(LocalDecideBackend::new(
+            &decision.local_model,
+            &decision.model,
+            decision.max_excerpt_chars,
+        ))),
         _ => {
-            let resolved =
-                settings
-                    .models
-                    .resolved(&settings.decision, &settings.semantic_search);
             // Served wire renders the pinned spec; hermetic `new()` keeps
             // the frozen legacy words for the frozen battery.
             let template = DecisionPoint::RecallRelevance.spec(settings).prompt_template;
             DecideClient::new(
-                &resolved.decision.base_url,
-                &resolved.decision.model,
-                resolved.decision.timeout_ms,
+                &decision.base_url,
+                &decision.model,
+                decision.timeout_ms,
             )
             .map(|client| JudgeBackend::Remote(client.with_template(template)))
         }
@@ -232,9 +227,8 @@ fn choice_best_for_point(
 }
 
 /// Build this role's judge, if any. The decision leg follows
-/// `decision_selection` over the resolved record; the local leg still
-/// reads its model path from the legacy key until the table grows one.
-/// Chat and embedding have no judge construction path yet.
+/// `decision_selection` over `[models.decision]`.
+/// Chat and embedding have no judge construction path.
 #[must_use]
 pub fn backend_for(role: ModelRole, settings: &Settings) -> Option<JudgeBackend> {
     match role {
@@ -250,7 +244,7 @@ pub fn backend_for(role: ModelRole, settings: &Settings) -> Option<JudgeBackend>
 /// as `None`. Caching stays with the caller (facade `OnceLock`).
 #[must_use]
 pub fn probe_decision(settings: &Settings) -> Option<ProbeOutcome> {
-    if !settings.decision.is_active() {
+    if !settings.models.decision.is_active() {
         return None;
     }
     let kind = decision_selection(settings)?;

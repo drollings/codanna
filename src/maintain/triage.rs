@@ -4,7 +4,7 @@
 //! rest through closed verdicts. Every outcome escalates with a reason —
 //! triage never burns attempts and never authorizes a write by itself.
 
-use crate::config::DecisionConfig;
+use crate::config::DecisionModelConfig;
 use crate::decision::{AuthOutcome, DecideBackend, RowKind, effective_config};
 
 /// Triage outcome for one file's residual diagnostics.
@@ -84,7 +84,7 @@ pub fn static_classify(diagnostic: &str) -> Option<TriageVerdict> {
 /// serve. Without earned authority the rung holds without dialing.
 pub fn triage_residual(
     backend: &dyn DecideBackend,
-    decision: &DecisionConfig,
+    decision: &DecisionModelConfig,
     diagnostic: &str,
     classes: &[String],
     twin: Option<&dyn DecideBackend>,

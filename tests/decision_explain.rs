@@ -2712,7 +2712,7 @@ fn decision_explain_ambiguity_lists_route_disambiguate() {
     settings.models.decision.base_url = stub.url.clone();
     settings.models.decision.model = "probe-model".to_string();
     settings.models.decision.timeout_ms = 2000;
-    settings.decision.backend = "remote".to_string();
+    settings.models.decision.backend = "remote".to_string();
     let mut indexer =
         codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
             .expect("facade builds");
@@ -2770,7 +2770,7 @@ fn decision_explain_recall_pools_keep_rerank() {
     settings.models.decision.base_url = stub.url.clone();
     settings.models.decision.model = "probe-model".to_string();
     settings.models.decision.timeout_ms = 2000;
-    settings.decision.backend = "remote".to_string();
+    settings.models.decision.backend = "remote".to_string();
     let mut indexer =
         codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
             .expect("facade builds");

@@ -197,11 +197,22 @@ fn decision_wire_answer_unknown_type_faults() {
 fn decision_wire_batch_body_with_instructions_overrides_rubric() {
     let legacy = batch_body("decision", "s", &["e".to_string()]);
     let custom = batch_body_with_instructions("decision", "s", &["e".to_string()], "Rank it.");
-    // Same schema, only the rubric words differ.
+    // Same schema, same criteria; the rubric words differ and the
+    // excerpt rides in the model-visible instructions.
     assert_eq!(custom["model"], legacy["model"]);
     assert_eq!(custom["state"], legacy["state"]);
     assert_ne!(custom["questions"], legacy["questions"]);
-    assert_eq!(custom["questions"]["q1"]["instructions"], json!("Rank it."));
+    let rendered = custom["questions"]["q1"]["instructions"]
+        .as_str()
+        .expect("q1 instructions");
+    assert!(
+        rendered.starts_with("Rank it."),
+        "rubric leads: {rendered}"
+    );
+    assert!(
+        rendered.ends_with("Excerpt:\ne"),
+        "excerpt is model-visible: {rendered}"
+    );
     assert_eq!(
         custom["questions"]["q1"]["criteria"],
         legacy["questions"]["q1"]["criteria"]
