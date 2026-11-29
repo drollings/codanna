@@ -28,13 +28,16 @@ fn count_definitions(needle: &str) -> usize {
 fn single_home_per_mechanism() {
     let _g = lock();
     // One validator, one bridge, one truncation choke, one taxonomy, one
-    // wire builder, one trait: seconds are defects, not shortcuts.
+    // wire builder family, one trait: seconds are defects, not shortcuts.
+    // The batch_body needles carry their paren so the frozen entry point
+    // and its explicit-rubric generalization pin separately: one of each.
     for (needle, want) in [
         ("fn check_endpoint_base_url", 1),
         ("fn run_async", 1),
         ("fn truncate_excerpt", 1),
         ("enum RowKind", 1),
-        ("fn batch_body", 1),
+        ("fn batch_body(", 1),
+        ("fn batch_body_with_instructions(", 1),
         ("trait DecideBackend", 1),
         ("fn twin_agreement", 1),
         ("fn authorize_point", 1),

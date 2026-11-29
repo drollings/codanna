@@ -22,15 +22,16 @@ pub use calibration::{
 };
 pub use client::{
     AuditRecord, DecideBackend, DecideClient, DecisionFault, JudgeOutput, ProbeOutcome,
-    ScoreDecodeError, ScoreVerdict, batch_body, decision_url, estimate_tokens,
-    model_fingerprint, score_from_answer, truncate_excerpt,
+    ScoreDecodeError, ScoreVerdict, batch_body, batch_body_with_instructions, choice_from_answer,
+    choice_wire_body, decision_url, estimate_tokens, model_fingerprint, score_from_answer,
+    truncate_excerpt,
 };
 pub use endpoints::{
     JudgeBackend, ModelRole, TwinOutcome, backend_for, backend_for_selection, decision_selection,
-    probe_decision, twin_agreement,
+    judge_choice_best, probe_decision, twin_agreement,
 };
 pub use points::DecisionPoint;
-pub use prompts::{recall_batch_body, render_question};
+pub use prompts::{choice_batch_body, recall_batch_body, render_question};
 pub use cache::{VerdictCache, cache_key, from_decision, should_store, to_decision};
 pub use chat::{CHAT_MAX_CHARS, ChatAudit, ChatClient, ChatFault};
 pub use fluent::FluentBackend;

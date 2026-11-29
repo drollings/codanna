@@ -70,10 +70,28 @@ fn synthetic_item(symbol: &str) -> EvidenceItem {
         doc: format!("Does {symbol} things."),
         callers: vec!["caller_one".to_string()],
         callees: Vec::new(),
+        gaps: Vec::new(),
         freshness: Freshness::Fresh,
         judge: None,
         domain: None,
         excerpt: format!("fn {symbol}()"),
+    }
+}
+
+fn bare_item(symbol: &str) -> EvidenceItem {
+    let mut item = synthetic_item(symbol);
+    item.signature.clear();
+    item.doc.clear();
+    item
+}
+
+fn citation_for(symbol: &str) -> codanna::query::Citation {
+    codanna::query::Citation {
+        file: "src/demo.rs".to_string(),
+        symbol: symbol.to_string(),
+        symbol_id: 7,
+        kind: "Function".to_string(),
+        freshness: Freshness::Fresh,
     }
 }
 
@@ -258,6 +276,172 @@ fn decision_explain_prompt_budget_labels_overflow() {
 }
 
 #[test]
+fn decision_explain_order_prefers_content_and_trims() {
+    use codanna::cli::commands::explain::evidence::order_and_trim;
+    let mut items = vec![bare_item("b1"), synthetic_item("f1"), bare_item("b2")];
+    let mut cites = vec![citation_for("b1"), citation_for("f1"), citation_for("b2")];
+    order_and_trim(&mut items, &mut cites, 2, &["f".to_string(), "b".to_string()]);
+    // Contentful floats above bare names; the trim keeps citations aligned.
+    let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
+    assert_eq!(names, vec!["f1", "b1"]);
+    let cited: Vec<&str> = cites.iter().map(|cite| cite.symbol.as_str()).collect();
+    assert_eq!(cited, names);
+}
+
+#[test]
+fn decision_explain_order_prefers_wider_coverage() {
+    use codanna::cli::commands::explain::evidence::order_and_trim;
+    let mut narrow = synthetic_item("parser");
+    narrow.doc = "parses things".to_string();
+    let mut wide = synthetic_item("python_parser");
+    wide.doc = "python parser frontend".to_string();
+    let mut items = vec![narrow, wide];
+    let mut cites = vec![citation_for("parser"), citation_for("python_parser")];
+    order_and_trim(&mut items, &mut cites, 8, &["python".to_string(), "parser".to_string()]);
+    let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
+    assert_eq!(names, vec!["python_parser", "parser"]);
+    assert_eq!(cites[0].symbol, "python_parser");
+}
+
+#[test]
+fn decision_explain_order_floats_judged_relevant() {
+    use codanna::cli::commands::explain::evidence::{JudgeMark, order_and_trim};
+    let mut judged = bare_item("rel");
+    judged.judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let mut items = vec![synthetic_item("full"), judged];
+    let mut cites = vec![citation_for("full"), citation_for("rel")];
+    order_and_trim(&mut items, &mut cites, 8, &["rel".to_string(), "full".to_string()]);
+    // Advisory relevance outranks content; input order breaks remaining ties.
+    let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
+    assert_eq!(names, vec!["rel", "full"]);
+    assert_eq!(cites[0].symbol, "rel");
+}
+
+#[test]
+fn decision_explain_name_supplement_selects_and_dedups() {
+    use codanna::cli::commands::explain::evidence::supplement_names;
+    use std::collections::HashSet;
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    // Selection: names containing a subject term are recovered with excerpts.
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    let added = supplement_names(&indexer, &config, "what is Rectangle", &mut seen, 2000, &mut rows);
+    assert!(!added.is_empty(), "name matches serve");
+    assert_eq!(added.len(), rows.len(), "rows track ids");
+    for (item, citation) in &rows {
+        assert!(item.symbol.to_lowercase().contains("rectangle"), "name binds: {}", item.symbol);
+        assert_eq!(item.symbol_id, citation.symbol_id, "citation aligned");
+        assert!(!item.excerpt.is_empty(), "judge input built");
+    }
+    // Dedup: a second pass over the same pool adds nothing.
+    let mut again = Vec::new();
+    let redone = supplement_names(&indexer, &config, "what is Rectangle", &mut seen, 2000, &mut again);
+    assert!(redone.is_empty() && again.is_empty(), "seen rows never re-serve");
+}
+
+#[test]
+fn decision_explain_choice_floats_winner() {
+    use codanna::decision::{DecideClient, JudgeBackend, judge_choice_best};
+    use std::io::{Read, Write};
+    // Scripted choice endpoint: always picks the second candidate.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let hits = std::sync::Arc::new(Mutex::new(0usize));
+    let seen = std::sync::Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.expect("stub accept");
+            *seen.lock().unwrap() += 1;
+            let mut buf = vec![0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let payload = serde_json::json!({"answers": {"q1": {
+                "type": "choice", "choice": "second",
+                "probabilities": {"first": 0.2, "second": 0.8},
+                "confidence": 0.8,
+            }}})
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let backend = JudgeBackend::Remote(
+        DecideClient::new(&format!("http://{addr}"), "probe-model", 2000).unwrap(),
+    );
+    let choice = judge_choice_best(
+        &backend,
+        &Settings::default(),
+        "which candidate",
+        &["first one".to_string(), "second one".to_string()],
+    );
+    assert_eq!(choice, Some(1), "winner position serves");
+    assert_eq!(*hits.lock().unwrap(), 1, "one bulk call");
+    // A single candidate is not a choice: no dial, no winner.
+    let before = *hits.lock().unwrap();
+    let none = judge_choice_best(&backend, &Settings::default(), "q", &["only".to_string()]);
+    assert_eq!(none, None);
+    assert_eq!(*hits.lock().unwrap(), before, "never dials a non-choice");
+}
+
+#[test]
+fn decision_explain_collect_lists_file_members() {
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    let evidence = collect(&indexer, &config, Intent::Exact, "simple.rs", 8);
+    assert!(!evidence.items.is_empty(), "file members serve");
+    assert_eq!(evidence.scope, "file");
+    assert!(evidence.items.iter().all(|item| item.file.ends_with("simple.rs")));
+    assert!(evidence.items.iter().any(|item| item.symbol == "add"));
+    let missing = collect(&indexer, &config, Intent::Exact, "src/nope.rs", 8);
+    assert!(missing.items.is_empty());
+    assert_eq!(missing.scope, "none");
+    assert!(missing.gaps.iter().any(|gap| gap.detail.contains("not an indexed file")));
+}
+
+#[test]
+fn decision_explain_graph_expansion_reaches_callees() {
+    // Caller/callee pair sharing no other term: the callee is reachable
+    // only through the relationship graph, never through lexical overlap.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("mechanism.rs"),
+        "fn orchestrator() {\n    worker_step();\n    worker_step();\n}\nfn worker_step() {}\n",
+    )
+    .expect("write fixture");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8);
+    let names: Vec<&str> = evidence.items.iter().map(|item| item.symbol.as_str()).collect();
+    assert!(names.contains(&"orchestrator"), "seed serves: {names:?}");
+    assert!(names.contains(&"worker_step"), "graph expansion serves callees: {names:?}");
+    assert!(evidence.items.len() <= 8, "serving limit holds");
+}
+
+#[test]
 fn decision_explain_digest_serves_citations_without_dialing() {
     let items = vec![synthetic_item("multiply")];
     let digest = deterministic_digest(&items);
@@ -284,6 +468,61 @@ fn decision_explain_collect_abstains_honestly_on_empty_index() {
         &indexer,
     );
     assert_eq!(code, ExitCode::Success, "abstention is an honest answer");
+}
+
+#[test]
+fn decision_explain_ranking_reply_parses_positions_only() {
+    use codanna::cli::commands::explain::synthesize::parse_ranking;
+    assert_eq!(parse_ranking("3, 1, 2", 3), Some(vec![2, 0, 1]));
+    assert_eq!(parse_ranking("2,1", 2), Some(vec![1, 0]));
+    // Anything else declines: prose, gaps, dupes, out-of-range, empties.
+    assert_eq!(parse_ranking("the first one", 2), None);
+    assert_eq!(parse_ranking("1, 3", 3), None);
+    assert_eq!(parse_ranking("1, 1, 2", 3), None);
+    assert_eq!(parse_ranking("1, 5", 2), None);
+    assert_eq!(parse_ranking("", 2), None);
+    assert_eq!(parse_ranking("1", 0), None);
+}
+
+#[test]
+fn decision_explain_rerank_applies_valid_permutations() {
+    use codanna::cli::commands::explain::evidence::apply_permutation;
+    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
+    let mut cites = vec![citation_for("a"), citation_for("b")];
+    apply_permutation(&mut items, &mut cites, &[1, 0]);
+    assert_eq!(items[0].symbol, "b");
+    assert_eq!(cites[0].symbol, "b");
+    // Broken permutations never orphan citations.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
+    let mut cites = vec![citation_for("a"), citation_for("b")];
+    apply_permutation(&mut items, &mut cites, &[0, 0]);
+    assert_eq!(items[0].symbol, "a");
+    assert_eq!(cites[0].symbol, "a");
+}
+
+#[test]
+fn decision_explain_rerank_orders_and_falls_back() {
+    use codanna::cli::commands::explain::synthesize::rerank;
+    // Valid permutation reorders; the stub names positions, never content.
+    let stub = stub_server("2, 1");
+    let settings = chat_settings(&stub.url);
+    let items = vec![synthetic_item("alpha"), synthetic_item("beta")];
+    let (order, gap) = rerank(&settings, "which one", &items);
+    assert_eq!(order, Some(vec![1, 0]));
+    assert!(gap.is_none());
+    assert_eq!(*stub.hits.lock().unwrap(), 1);
+    // Garbage keeps deterministic order with a named gap.
+    let stub = stub_server("the second one looks best");
+    let settings = chat_settings(&stub.url);
+    let (order, gap) = rerank(&settings, "which one", &items);
+    assert_eq!(order, None);
+    assert_eq!(gap.map(|g| g.kind), Some("rerank-ignored".to_string()));
+    // A single row never dials: nothing to order.
+    let stub = stub_server("1");
+    let settings = chat_settings(&stub.url);
+    let (order, _) = rerank(&settings, "which one", &items[..1]);
+    assert_eq!(order, None);
+    assert_eq!(*stub.hits.lock().unwrap(), 0);
 }
 
 #[test]
@@ -345,6 +584,7 @@ fn decision_explain_answer_renders_carry_citations() {
             rungs: Vec::new(),
             degraded: false,
             model: None,
+            reranked: false,
         },
     };
     let text = render_markdown(&answer, true);

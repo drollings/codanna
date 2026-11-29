@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use fluent_llm::client::LlmClient;
 use fluent_llm::decision::anonymize_hook;
-use fluent_llm::{ChatMessage, LlmError};
+use fluent_llm::{ChatMessage, LlmConfig, LlmError};
 
 use super::client::{endpoint_host, model_fingerprint, next_call_id};
 use crate::config::Settings;
@@ -83,12 +83,20 @@ impl ChatClient {
             return Err(format!("chat: base_url {reason}"));
         }
         let host = endpoint_host(base_url);
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        // The inner client's per-attempt budget defaults to 2s; without
+        // this it fires before the configured transport timeout ever can.
+        let inner = LlmConfig::new()
+            .api_url(base_url.to_string())
+            .model(model.to_string())
+            .timeout(timeout)
+            .build();
         Ok(Self {
-            client: LlmClient::new(base_url, model),
+            client: LlmClient::with_config(inner),
             base_url: base_url.to_string(),
             model: model.to_string(),
             host,
-            timeout: Duration::from_millis(timeout_ms.max(1)),
+            timeout,
             max_chars: CHAT_MAX_CHARS,
         })
     }
@@ -104,6 +112,9 @@ impl ChatClient {
     }
 
     /// Send one capped, redacted turn; the reply returns with its audit.
+    /// Timeouts retry once: cold model loads are the dominant transient
+    /// here, and a second attempt usually lands warm. Rejections and
+    /// transport faults never retry; policy lives upstream.
     pub fn send(&self, messages: &[ChatMessage]) -> Result<(String, ChatAudit), ChatFault> {
         if messages.is_empty() {
             return Err(ChatFault::Rejected("no messages".to_string()));
@@ -127,19 +138,36 @@ impl ChatClient {
             redacted: true,
             model_fingerprint: model_fingerprint(&self.model),
         };
-        let client = self.client.clone();
-        let timeout = self.timeout;
-        let outcome = crate::semantic::remote::run_async(async move {
-            tokio::time::timeout(timeout, client.chat_complete_async(&redacted)).await
-        });
-        match outcome {
-            Err(_) => Err(ChatFault::Timeout(format!(
-                "chat exceeded {}ms",
-                self.timeout.as_millis()
-            ))),
-            Ok(Err(error)) => Err(map_error(&error)),
-            Ok(Ok(reply)) => Ok((reply, audit)),
+        for attempt in 1..=2 {
+            let client = self.client.clone();
+            let timeout = self.timeout;
+            let redacted = redacted.clone();
+            let outcome = crate::semantic::remote::run_async(async move {
+                tokio::time::timeout(timeout, client.chat_complete_async(&redacted)).await
+            });
+            match outcome {
+                Err(_) => {
+                    if attempt == 1 {
+                        tracing::debug!(target: "chat", "retrying after outer timeout");
+                        continue;
+                    }
+                    return Err(ChatFault::Timeout(format!(
+                        "chat exceeded {}ms twice; the model may still be loading",
+                        self.timeout.as_millis()
+                    )));
+                }
+                Ok(Err(error)) => {
+                    let fault = map_error(&error);
+                    if matches!(fault, ChatFault::Timeout(_)) && attempt == 1 {
+                        tracing::debug!(target: "chat", "retrying after inner timeout");
+                        continue;
+                    }
+                    return Err(fault);
+                }
+                Ok(Ok(reply)) => return Ok((reply, audit)),
+            }
         }
+        unreachable!("retry loop always returns");
     }
 
     /// Endpoint this client dials (probe output, never a secret).
@@ -150,8 +178,15 @@ impl ChatClient {
 }
 
 /// Llm errors cross unchanged in taxonomy: transport-like faults stay
-/// unavailable, everything else is a rejection.
+/// unavailable, everything else is a rejection — except timeouts, which
+/// stay timeouts no matter which layer (inner per-attempt budget or the
+/// outer call cap) fires first.
 fn map_error(error: &LlmError) -> ChatFault {
+    if let LlmError::Http(detail) = error {
+        if detail.contains("timed out") {
+            return ChatFault::Timeout(format!("chat timed out: {detail}"));
+        }
+    }
     if error.is_retryable() {
         ChatFault::Unavailable(error.to_string())
     } else {

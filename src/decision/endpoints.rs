@@ -133,14 +133,54 @@ pub fn backend_for_selection(
                 settings
                     .models
                     .resolved(&settings.decision, &settings.semantic_search);
+            // Served wire renders the pinned spec; hermetic `new()` keeps
+            // the frozen legacy words for the frozen battery.
+            let template = DecisionPoint::RecallRelevance.spec(settings).prompt_template;
             DecideClient::new(
                 &resolved.decision.base_url,
                 &resolved.decision.model,
                 resolved.decision.timeout_ms,
             )
-            .map(JudgeBackend::Remote)
+            .map(|client| JudgeBackend::Remote(client.with_template(template)))
         }
     }
+}
+
+/// Best-of-N choice over served candidates through the recall-rerank
+/// point. Returns the winner's served index, or `None` when the backend
+/// cannot choose (local judges pack score rows only), the pool is too
+/// small to choose from, or the judge faults. Never filters, never
+/// invents: the caller keeps every row and only reorders.
+#[must_use]
+pub fn judge_choice_best(
+    backend: &JudgeBackend,
+    settings: &Settings,
+    state: &str,
+    excerpts: &[String],
+) -> Option<usize> {
+    if excerpts.len() < 2 {
+        return None;
+    }
+    let JudgeBackend::Remote(client) = backend else {
+        return None;
+    };
+    let spec = DecisionPoint::RecallRerank.spec(settings);
+    let mut keys = spec.options();
+    keys.truncate(excerpts.len());
+    if keys.len() < 2 {
+        return None;
+    }
+    let candidates: Vec<(String, String)> = keys
+        .iter()
+        .zip(excerpts.iter())
+        .take(keys.len())
+        .map(|(key, text)| (key.clone(), text.clone()))
+        .collect();
+    let outcome = client
+        .judge_choice(state, &candidates, &spec.prompt_template)
+        .ok()?;
+    let winner = outcome.verdicts.first()?;
+    keys.iter().position(|key| key == &winner.label)
 }
 
 /// Build this role's judge, if any. The decision leg follows

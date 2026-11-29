@@ -16,6 +16,7 @@ fn sha(bytes: &[u8]) -> String {
 fn point_for(id: &str) -> DecisionPoint {
     match id {
         "recall.relevance" => DecisionPoint::RecallRelevance,
+        "recall.rerank" => DecisionPoint::RecallRerank,
         "triage.class" => DecisionPoint::TriageClass,
         "steer.disambiguate" => DecisionPoint::SteerDisambiguate,
         other => panic!("unknown golden point {other:?}"),
@@ -28,7 +29,7 @@ fn rendered_prompts_match_goldens_byte_identical() {
     let golden: serde_json::Value = serde_json::from_str(GOLDENS).unwrap();
     assert_eq!(golden["version"], 1);
     let cases = golden["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 3, "one golden per point");
+    assert_eq!(cases.len(), 4, "one golden per point");
     for case in cases {
         let point = point_for(case["point"].as_str().unwrap());
         let spec = point.spec(&settings);
@@ -63,6 +64,29 @@ fn recall_shim_matches_legacy_wire_bytes() {
     let legacy_bytes = serde_json::to_string(&legacy).unwrap();
     assert_eq!(shim_bytes, legacy_bytes, "shim must match legacy bytes");
     assert_eq!(sha(shim_bytes.as_bytes()), compat["sha256"].as_str().unwrap());
+}
+
+#[test]
+fn recall_choice_matches_pinned_wire_bytes() {
+    use codanna::decision::choice_batch_body;
+    let settings = Settings::default();
+    let golden: serde_json::Value = serde_json::from_str(GOLDENS).unwrap();
+    let compat = &golden["choice_compat"];
+    let excerpts: Vec<String> = compat["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["excerpt"].as_str().unwrap().to_string())
+        .collect();
+    let shim = choice_batch_body(&settings, compat["state"].as_str().unwrap(), &excerpts);
+    let shim_bytes = serde_json::to_string(&shim).unwrap();
+    assert_eq!(sha(shim_bytes.as_bytes()), compat["sha256"].as_str().unwrap());
+    // Positional keys in served order; the template owns the words.
+    let questions = shim["questions"]["q1"].as_object().unwrap();
+    assert_eq!(questions["type"], serde_json::json!("choice"));
+    let criteria = questions["criteria"].as_object().unwrap();
+    assert_eq!(criteria.len(), excerpts.len());
+    assert_eq!(criteria["first"], serde_json::json!("pub struct Ladder"));
 }
 
 #[test]

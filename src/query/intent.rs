@@ -143,8 +143,29 @@ fn is_single_identifier(query: &str) -> bool {
 }
 
 fn looks_like_path(query: &str) -> bool {
+    is_path_query(query)
+}
+
+/// True for file-shaped queries: slash paths or a lone `name.ext` token.
+/// Bare filenames resolve to their indexed members; dotted symbol names
+/// (`a.b`) stay lookups because they carry no code extension.
+#[must_use]
+pub fn is_path_query(query: &str) -> bool {
+    const CODE_EXTENSIONS: &[&str] = &[
+        "rs", "py", "ts", "js", "mjs", "go", "java", "c", "h", "cpp", "lua", "gd", "cs", "php",
+        "rb", "swift", "kt",
+    ];
     let q = query.trim();
-    q.contains('/') || q.contains('\\') || q.starts_with("./") || q.starts_with("src/")
+    if q.contains('/') || q.contains('\\') {
+        return true;
+    }
+    if q.contains(char::is_whitespace) {
+        return false;
+    }
+    match q.rsplit('.').next() {
+        Some(ext) => CODE_EXTENSIONS.contains(&ext.to_lowercase().as_str()),
+        None => false,
+    }
 }
 
 /// Classify a query with the closed rule table.

@@ -102,7 +102,12 @@ fn default_embedding_endpoint() -> ModelEndpoint {
 
 fn default_points() -> IndexMap<String, PointThresholds> {
     let mut points = IndexMap::new();
-    for name in ["recall_relevance", "triage_class", "steer_disambiguate"] {
+    for name in [
+        "recall_relevance",
+        "triage_class",
+        "steer_disambiguate",
+        "recall_rerank",
+    ] {
         points.insert(
             name.to_string(),
             PointThresholds {

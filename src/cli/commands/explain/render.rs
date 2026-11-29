@@ -23,6 +23,8 @@ pub struct Provenance {
     pub degraded: bool,
     /// Present only when the model composed the body.
     pub model: Option<ModelAudit>,
+    /// Chat rerank ordered the served rows (positions only, keep-all).
+    pub reranked: bool,
 }
 
 /// One fully composed answer.
@@ -95,10 +97,15 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
             out.push_str(&format!("  {}\n", row_detail(item)));
         }
     }
-    if !answer.gaps.is_empty() {
+    if !answer.gaps.is_empty() || answer.evidence.iter().any(|item| !item.gaps.is_empty()) {
         out.push_str("\n## Gaps\n\n");
         for gap in &answer.gaps {
             out.push_str(&format!("- {}\n", gap_line(gap)));
+        }
+        for item in &answer.evidence {
+            for gap in &item.gaps {
+                out.push_str(&format!("- {}\n", gap_line(gap)));
+            }
         }
     }
     if trace {
@@ -123,6 +130,9 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
                 model.model, model.host, model.sent_chars, model.redacted
             )),
             None => out.push_str("- model: deterministic digest (chat unconfigured or bypassed)\n"),
+        }
+        if provenance.reranked {
+            out.push_str("- reranked: chat ordered the served rows (positions only, keep-all)\n");
         }
     }
     out.push_str("\n---\n");
@@ -164,6 +174,17 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             })
         })
         .collect();
+    // Row gaps ride with their rows in Markdown; the twin folds them flat.
+    let mut all_gaps: Vec<serde_json::Value> = answer
+        .gaps
+        .iter()
+        .map(|gap| serde_json::json!({"kind": gap.kind, "detail": gap.detail}))
+        .collect();
+    for item in &answer.evidence {
+        for gap in &item.gaps {
+            all_gaps.push(serde_json::json!({"kind": gap.kind, "detail": gap.detail}));
+        }
+    }
     serde_json::json!({
         "query": answer.query,
         "intent": answer.intent,
@@ -174,7 +195,7 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
         "planned_searches": answer.planned_searches,
         "answer": answer.body,
         "evidence": evidence,
-        "gaps": answer.gaps.iter().map(|gap| serde_json::json!({"kind": gap.kind, "detail": gap.detail})).collect::<Vec<_>>(),
+        "gaps": all_gaps,
         "provenance": {
             "route": answer.provenance.route,
             "judge": answer.provenance.auth,
@@ -182,6 +203,7 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             "served": evidence.len(),
             "rungs": answer.provenance.rungs,
             "degraded": answer.provenance.degraded,
+            "reranked": answer.provenance.reranked,
             "model": answer.provenance.model.as_ref().map(|model| serde_json::json!({
                 "model": model.model,
                 "host": model.host,

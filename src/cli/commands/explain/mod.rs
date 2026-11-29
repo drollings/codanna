@@ -72,6 +72,26 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
         .clamp(1, EXPLAIN_MAX_ITEMS);
     let mut evidence = collect(indexer, config, verdict.intent, &query, limit);
     let route = route_of(verdict.intent, &evidence);
+    let mut reranked = false;
+    if !args.no_chat
+        && (evidence.recall_rung.is_some() || evidence.list_only)
+        && evidence.items.len() > 1
+    {
+        // Advisory rerank over the served set: positions only, keep-all
+        // by construction, deterministic fallback on any invalid reply.
+        let (order, gap) = synthesize::rerank(config, &query, &evidence.items);
+        if let Some(gap) = gap {
+            evidence.gaps.push(gap);
+        }
+        if let Some(permutation) = order {
+            evidence::apply_permutation(
+                &mut evidence.items,
+                &mut evidence.citations,
+                &permutation,
+            );
+            reranked = true;
+        }
+    }
     let (body, model, extra_gap) = compose(config, &query, &mut evidence, args.no_chat);
     if let Some(gap) = extra_gap {
         evidence.gaps.push(gap);
@@ -108,6 +128,7 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             rungs: evidence.rungs.clone(),
             degraded: evidence.degraded,
             model,
+            reranked,
         },
     };
     if args.json {
@@ -121,6 +142,9 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
 
 /// Routing label for provenance: how evidence was reached.
 fn route_of(intent: Intent, evidence: &Evidence) -> String {
+    if evidence.scope == "file" {
+        return "file scope".to_string();
+    }
     if intent == Intent::Orientation {
         return "card".to_string();
     }

@@ -1,4 +1,7 @@
-use codanna::decision::{batch_body, decision_url, score_from_answer};
+use codanna::decision::{
+    batch_body, batch_body_with_instructions, choice_from_answer, choice_wire_body, decision_url,
+    score_from_answer,
+};
 use serde_json::json;
 
 #[test]
@@ -188,4 +191,75 @@ fn decision_wire_answer_unknown_type_faults() {
     *ans.get_mut("type").expect("type") = json!("mystery");
     let err = score_from_answer(&ans).expect_err("unknown type faults");
     assert!(err.to_string().contains("type"), "names type: {err}");
+}
+
+#[test]
+fn decision_wire_batch_body_with_instructions_overrides_rubric() {
+    let legacy = batch_body("decision", "s", &["e".to_string()]);
+    let custom = batch_body_with_instructions("decision", "s", &["e".to_string()], "Rank it.");
+    // Same schema, only the rubric words differ.
+    assert_eq!(custom["model"], legacy["model"]);
+    assert_eq!(custom["state"], legacy["state"]);
+    assert_ne!(custom["questions"], legacy["questions"]);
+    assert_eq!(custom["questions"]["q1"]["instructions"], json!("Rank it."));
+    assert_eq!(
+        custom["questions"]["q1"]["criteria"],
+        legacy["questions"]["q1"]["criteria"]
+    );
+}
+
+#[test]
+fn decision_wire_choice_body_single_question_positional_keys() {
+    let body = choice_wire_body(
+        "decision",
+        "which candidate answers",
+        &[
+            ("first".to_string(), "excerpt one".to_string()),
+            ("second".to_string(), "excerpt two".to_string()),
+        ],
+        "Pick the best.",
+    );
+    assert_eq!(body["model"], json!("decision"));
+    assert_eq!(body["state"], json!("which candidate answers"));
+    let q = body["questions"]["q1"].as_object().expect("q1 object");
+    assert_eq!(q["type"], json!("choice"));
+    assert_eq!(q["instructions"], json!("Pick the best."));
+    let criteria = q["criteria"].as_object().expect("criteria object");
+    assert_eq!(criteria["first"], json!("excerpt one"));
+    assert_eq!(criteria["second"], json!("excerpt two"));
+}
+
+#[test]
+fn decision_wire_choice_answer_maps_winner() {
+    let ans = json!({
+        "type": "choice",
+        "choice": "second",
+        "probabilities": {"first": 0.3, "second": 0.7},
+        "confidence": 0.7,
+    });
+    let verdict = choice_from_answer(&ans).expect("choice decodes");
+    assert_eq!(verdict.label, "second");
+    assert!((verdict.confidence - 0.7).abs() < 1e-6);
+    assert_eq!(verdict.distribution[0].0, "second");
+}
+
+#[test]
+fn decision_wire_choice_answer_rejects_bad_shapes() {
+    // Wrong kind.
+    let err = choice_from_answer(&json!({"type": "score"})).expect_err("kind checked");
+    assert!(err.to_string().contains("type"), "names type: {err}");
+    // Winner outside the probability keys.
+    let err = choice_from_answer(&json!({
+        "type": "choice", "choice": "third", "probabilities": {"first": 0.5, "second": 0.5},
+    }))
+    .expect_err("unknown winner faults");
+    assert!(err.to_string().contains("third"), "names key: {err}");
+    // Empty distribution.
+    let err = choice_from_answer(&json!({"type": "choice", "choice": "first", "probabilities": {}}))
+        .expect_err("empty dist faults");
+    assert!(err.to_string().contains("distribution"), "names distribution: {err}");
+    // Non-finite mass.
+    let err = choice_from_answer(&json!({"type": "choice", "choice": "first", "probabilities": {"first": "NaN"}}))
+        .expect_err("non-finite mass faults");
+    assert!(err.to_string().contains("mass"), "names mass: {err}");
 }

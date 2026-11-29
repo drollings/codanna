@@ -94,6 +94,121 @@ pub fn reply_cites_evidence(reply: &str, keys: &[String]) -> bool {
         .any(|key| lower.contains(key.to_lowercase().as_str()))
 }
 
+/// Parse a ranking reply into zero-based positions. Valid only when the
+/// reply names exactly the positions 1..=count, each once, in some order.
+/// Anything else (prose, missing or duplicate positions) declines: an
+/// unconstrained reply must never move evidence.
+#[must_use]
+pub fn parse_ranking(reply: &str, count: usize) -> Option<Vec<usize>> {
+    if count == 0 {
+        return None;
+    }
+    let mut seen = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    let mut current = String::new();
+    let flush = |num: &str, seen: &mut [bool], order: &mut Vec<usize>| -> bool {
+        if num.is_empty() {
+            return true;
+        }
+        let Ok(position) = num.parse::<usize>() else {
+            return false;
+        };
+        if position < 1 || position > seen.len() || seen[position - 1] {
+            return false;
+        }
+        seen[position - 1] = true;
+        order.push(position - 1);
+        true
+    };
+    for ch in reply.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !flush(&current, &mut seen, &mut order) {
+            return None;
+        } else {
+            current.clear();
+        }
+    }
+    if !flush(&current, &mut seen, &mut order) {
+        return None;
+    }
+    if order.len() != count || seen.iter().any(|used| !used) {
+        return None;
+    }
+    Some(order)
+}
+
+/// Advisory rerank over served rows: the chat model orders positions,
+/// never content. A valid permutation reorders; anything else serves
+/// the deterministic order with a named gap. Keep-all by construction.
+#[must_use]
+pub fn rerank(
+    config: &Settings,
+    query: &str,
+    items: &[EvidenceItem],
+) -> (Option<Vec<usize>>, Option<Gap>) {
+    if items.len() < 2 {
+        return (None, None);
+    }
+    let Some(client) = ChatClient::for_settings(config) else {
+        return (None, None);
+    };
+    let mut listing = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let head = item
+            .signature
+            .lines()
+            .next()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or_else(|| {
+                item.doc
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("(no summary indexed)")
+            });
+        listing.push_str(&format!("{}. `{} :: {}` — {}\n", index + 1, item.file, item.symbol, head));
+    }
+    let messages = vec![
+        fluent_llm::ChatMessage {
+            role: "system".to_string(),
+            content: "You rank code search results. Reply with ONLY a comma-separated list of the given numbers, most relevant first. No other text.".to_string(),
+        },
+        fluent_llm::ChatMessage {
+            role: "user".to_string(),
+            content: crate::decision::truncate_excerpt(
+                &format!("Question: {query}\nResults:\n{listing}\nRank all numbers by relevance."),
+                EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            ),
+        },
+    ];
+    match client.send(&messages) {
+        Ok((reply, _audit)) => match parse_ranking(&reply, items.len()) {
+            Some(order) => (Some(order), None),
+            None => (
+                None,
+                Some(Gap {
+                    kind: "rerank-ignored".to_string(),
+                    detail: "model reply was not a valid ranking; serving deterministic order"
+                        .to_string(),
+                }),
+            ),
+        },
+        Err(fault) => (
+            None,
+            Some(Gap {
+                kind: "chat-degraded".to_string(),
+                detail: match fault {
+                    ChatFault::Unavailable(_) => "rerank unavailable; serving deterministic order",
+                    ChatFault::Rejected(_) => "rerank rejected; serving deterministic order",
+                    ChatFault::Timeout(_) => "rerank timed out; serving deterministic order",
+                }
+                .to_string(),
+            }),
+        ),
+    }
+}
 /// Deterministic digest over evidence; always available, never dials.
 #[must_use]
 pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
@@ -101,8 +216,11 @@ pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
     for item in items {
         out.push_str(&format!("### `{} :: {}`\n", item.file, item.symbol));
         out.push_str(&format!("*{}, {}*", item.kind, item.freshness.as_str()));
+        // Unjudged rows carry no verdict; display stays silent about them.
         if let Some(mark) = &item.judge {
-            out.push_str(&format!(", judge: {} {:.2}", mark.label, mark.confidence));
+            if mark.label != "unjudged" {
+                out.push_str(&format!(", judge: {} {:.2}", mark.label, mark.confidence));
+            }
         }
         if let Some(domain) = &item.domain {
             out.push_str(&format!(", domain: {domain}"));

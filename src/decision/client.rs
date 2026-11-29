@@ -72,6 +72,19 @@ pub fn decision_url(raw: &str) -> String {
 /// Build the logical batch body: one shared state, `q1..qN` score questions.
 #[must_use]
 pub fn batch_body(model: &str, state: &str, excerpts: &[String]) -> Value {
+    batch_body_with_instructions(model, state, excerpts, &score_instructions())
+}
+
+/// Batch body with an explicit rubric; the served wire renders the pinned
+/// spec here while `batch_body` keeps the frozen legacy words for the
+/// hermetic battery. Same schema, same criteria — only words differ.
+#[must_use]
+pub fn batch_body_with_instructions(
+    model: &str,
+    state: &str,
+    excerpts: &[String],
+    instructions: &str,
+) -> Value {
     let mut questions = Map::new();
     for (i, text) in excerpts.iter().enumerate() {
         let key = format!("q{}", i + 1);
@@ -82,7 +95,7 @@ pub fn batch_body(model: &str, state: &str, excerpts: &[String]) -> Value {
                     ("type".to_string(), Value::String("score".to_string())),
                     ("text".to_string(), Value::String(text.clone())),
                     ("criteria".to_string(), score_criteria()),
-                    ("instructions".to_string(), Value::String(score_instructions())),
+                    ("instructions".to_string(), Value::String(instructions.to_string())),
                 ]
                 .into_iter()
                 .collect(),
@@ -125,7 +138,110 @@ fn criteria_entry(value: i64, label: &str) -> Value {
     )
 }
 
+/// Build the choice wire body: one shared state, one question, positional
+/// keys over the candidate excerpts. Same envelope as the score body;
+/// only the question kind and criteria shape differ.
+#[must_use]
+pub fn choice_wire_body(
+    model: &str,
+    state: &str,
+    candidates: &[(String, String)],
+    instructions: &str,
+) -> Value {
+    let mut criteria = Map::new();
+    for (key, excerpt) in candidates {
+        criteria.insert(key.clone(), Value::String(excerpt.clone()));
+    }
+    let mut questions = Map::new();
+    questions.insert(
+        "q1".to_string(),
+        Value::Object(
+            [
+                ("type".to_string(), Value::String("choice".to_string())),
+                ("text".to_string(), Value::String(state.to_string())),
+                ("criteria".to_string(), Value::Object(criteria)),
+                (
+                    "instructions".to_string(),
+                    Value::String(instructions.to_string()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    );
+    Value::Object(
+        [
+            ("model".to_string(), Value::String(model.to_string())),
+            ("state".to_string(), Value::String(state.to_string())),
+            ("questions".to_string(), Value::Object(questions)),
+        ]
+        .into_iter()
+        .collect(),
+    )
+}
+
+/// Map one `choice` answer to a verdict; the winning key is the label.
+/// Decodes server-assembled systemone answers; fluent's `decode_choice`
+/// assembles from raw chat logprobs instead (different layer, not a duplicate).
+pub fn choice_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeError> {
+    let obj = answer.as_object().ok_or_else(|| {
+        ScoreDecodeError::BadType("answer must be a JSON object".to_string())
+    })?;
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ScoreDecodeError::BadType("missing answer type".to_string()))?;
+    if kind != "choice" {
+        return Err(ScoreDecodeError::UnknownType(kind.to_string()));
+    }
+    let winner = obj
+        .get("choice")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ScoreDecodeError::MissingLabel("missing choice key".to_string()))?;
+    let probs = obj
+        .get("probabilities")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ScoreDecodeError::BadDistribution("missing probabilities".to_string()))?;
+    if probs.is_empty() {
+        return Err(ScoreDecodeError::BadDistribution(
+            "empty distribution".to_string(),
+        ));
+    }
+    let mut distribution: Vec<(String, f32)> = Vec::with_capacity(probs.len());
+    for (k, v) in probs {
+        let mass = value_as_finite_f32(v).ok_or_else(|| {
+            ScoreDecodeError::BadDistribution(format!("non-numeric mass for {k:?}"))
+        })?;
+        distribution.push((k.clone(), mass));
+    }
+    distribution.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top1 = distribution[0].1;
+    if !top1.is_finite() {
+        return Err(ScoreDecodeError::BadConfidence(
+            "non-finite top-1 confidence".to_string(),
+        ));
+    }
+    if !distribution.iter().any(|(k, _)| k == winner) {
+        return Err(ScoreDecodeError::MissingLabel(format!(
+            "winner {winner:?} outside probability keys"
+        )));
+    }
+    if let Some(raw) = obj.get("confidence") {
+        let explicit = value_as_finite_f32(raw).ok_or_else(|| {
+            ScoreDecodeError::BadConfidence("non-finite confidence".to_string())
+        })?;
+        let _ = explicit;
+    }
+    Ok(ScoreVerdict {
+        label: winner.to_string(),
+        confidence: top1,
+        distribution,
+    })
+}
+
 /// Map one `score` answer to a verdict; labels come from the legend.
+/// Server-assembled systemone answers only; the twin leg keeps the
+/// hand-rolled wire byte-identical while fluent serves its own shape.
 pub fn score_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeError> {
     let obj = answer.as_object().ok_or_else(|| {
         ScoreDecodeError::BadType("answer must be a JSON object".to_string())
@@ -372,6 +488,8 @@ pub struct DecideClient {
     host: String,
     point: String,
     spec_version: u64,
+    /// Served rubric; `None` keeps the frozen legacy words (hermetic pins).
+    template: Option<String>,
 }
 
 impl DecideClient {
@@ -394,7 +512,16 @@ impl DecideClient {
             host,
             point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
             spec_version: super::points::DecisionPoint::RecallRelevance.version(),
+            template: None,
         })
+    }
+
+    /// Render the served wire through a pinned spec template (the v2
+    /// rubric); unset keeps the frozen legacy words byte-identical.
+    #[must_use]
+    pub fn with_template(mut self, template: String) -> Self {
+        self.template = Some(template);
+        self
     }
 
     /// Attribute subsequent judgments to another point; the default is
@@ -428,11 +555,36 @@ impl DecideClient {
                 audit: self.audit_skeleton(),
             });
         }
-        let body = batch_body(&self.model, state, excerpts);
+        let body = match &self.template {
+            Some(template) => batch_body_with_instructions(&self.model, state, excerpts, template),
+            None => batch_body(&self.model, state, excerpts),
+        };
         let bytes = serde_json::to_vec(&body).map_err(|e| {
             DecisionFault::Decode(format!("batch serialize failed: {e}"))
         })?;
         self.post_once(&bytes)
+    }
+
+    /// Judge one best-of-N choice over positional candidate excerpts.
+    /// One shared state, one question, N labeled options; the winner key
+    /// selects. Empty or single-candidate inputs judge nothing.
+    pub fn judge_choice(
+        &self,
+        state: &str,
+        candidates: &[(String, String)],
+        instructions: &str,
+    ) -> Result<JudgeOutput, DecisionFault> {
+        if candidates.len() < 2 {
+            return Ok(JudgeOutput {
+                verdicts: Vec::new(),
+                audit: self.audit_skeleton(),
+            });
+        }
+        let body = choice_wire_body(&self.model, state, candidates, instructions);
+        let bytes = serde_json::to_vec(&body).map_err(|e| {
+            DecisionFault::Decode(format!("batch serialize failed: {e}"))
+        })?;
+        self.post_once_with(&bytes, choice_from_answer)
     }
 
     /// Minimal capability check with a single `noul` question.
@@ -477,7 +629,12 @@ impl DecideClient {
     }
 
     /// Second and final attempt; transient only, never for reject/decode.
-    fn retry_once(&self, bytes: &[u8]) -> Result<JudgeOutput, DecisionFault> {
+    /// The decoder travels with the retry so choice calls decode as choice.
+    fn retry_once(
+        &self,
+        bytes: &[u8],
+        decode: fn(&Value) -> Result<ScoreVerdict, ScoreDecodeError>,
+    ) -> Result<JudgeOutput, DecisionFault> {
         let owned = bytes.to_vec();
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
@@ -515,15 +672,18 @@ impl DecideClient {
         if !status.is_success() {
             return Err(DecisionFault::Rejected(format!("rejected ({status})")));
         }
-        self.verdicts_from_answers(&raw, bytes.len(), next_call_id())
+        self.verdicts_from_answers(&raw, bytes.len(), next_call_id(), decode)
     }
 
     /// Map a success payload to ordered verdicts with a metadata-only audit.
+    /// The decoder selects the label contract (score vs choice); the fault
+    /// taxonomy and audit shape stay shared.
     fn verdicts_from_answers(
         &self,
         raw: &[u8],
         request_bytes: usize,
         call_id: u64,
+        decode: fn(&Value) -> Result<ScoreVerdict, ScoreDecodeError>,
     ) -> Result<JudgeOutput, DecisionFault> {
         let response_bytes = raw.len();
         let payload: Value = serde_json::from_slice(raw)
@@ -542,7 +702,7 @@ impl DecideClient {
                 }
                 return Err(DecisionFault::Decode(format!("missing {key}")));
             };
-            match score_from_answer(answer) {
+            match decode(answer) {
                 Ok(v) => verdicts.push(v),
                 Err(e) => return Err(DecisionFault::Decode(e.to_string())),
             }
@@ -566,6 +726,15 @@ impl DecideClient {
     }
 
     fn post_once(&self, bytes: &[u8]) -> Result<JudgeOutput, DecisionFault> {
+        self.post_once_with(bytes, score_from_answer)
+    }
+
+    /// Same send with a caller-chosen decoder; retry keeps the decoder.
+    fn post_once_with(
+        &self,
+        bytes: &[u8],
+        decode: fn(&Value) -> Result<ScoreVerdict, ScoreDecodeError>,
+    ) -> Result<JudgeOutput, DecisionFault> {
         let call_id = next_call_id();
         let request_bytes = bytes.len();
         let owned = bytes.to_vec();
@@ -595,7 +764,7 @@ impl DecideClient {
         });
         let (status, raw) = match outcome {
             Ok(v) => v,
-            Err(DecisionFault::Unavailable(_)) => return self.retry_once(bytes),
+            Err(DecisionFault::Unavailable(_)) => return self.retry_once(bytes, decode),
             Err(other) => return Err(other),
         };
         if status.as_u16() == 501 || status.as_u16() == 405 {
@@ -604,12 +773,12 @@ impl DecideClient {
             )));
         }
         if status.is_server_error() {
-            return self.retry_once(bytes);
+            return self.retry_once(bytes, decode);
         }
         if !status.is_success() {
             return Err(DecisionFault::Rejected(format!("rejected ({status})")));
         }
-        self.verdicts_from_answers(&raw, request_bytes, call_id)
+        self.verdicts_from_answers(&raw, request_bytes, call_id, decode)
     }
 }
 
@@ -635,10 +804,12 @@ pub fn truncate_excerpt(text: &str, cap: usize) -> String {
     text.chars().take(cap).collect()
 }
 
-/// Rough token estimate until the tokenizer pin lands.
+/// Rough token estimate shared with fluent-llm's script-density heuristic
+/// (ASCII-identical to chars/4; CJK/emoji-aware beyond that). A real
+/// tokenizer still waits on its pin; this is budgeting, never metering.
 #[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(4).max(1)
+    fluent_llm::tokens::estimate_tokens(text) as usize
 }
 
 /// Host tag for audit without leaking paths or queries.

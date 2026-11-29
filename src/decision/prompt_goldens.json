@@ -23,6 +23,14 @@
       "sha256": "bf9b51c6284b5aa6b23379a86fe02a6765f6260c196b2402a00301bb137c6800",
       "spec_version": 1,
       "state": "Widget"
+    },
+    {
+      "point": "recall.rerank",
+      "question": "1. Ladder struct at src/decision/ladder.rs\n2. worker variable at complex.go",
+      "rendered": "how does the ladder work\n\nWhich candidate best answers the question? Answer with the key.\nOptions: first,second,third,fourth,fifth,sixth\n\n1. Ladder struct at src/decision/ladder.rs\n2. worker variable at complex.go",
+      "sha256": "249dc0bde6de90c56f097d28212f1d7c465809d39ca40b1479eb6fe45992ae1d",
+      "spec_version": 1,
+      "state": "how does the ladder work"
     }
   ],
   "compat": {
@@ -34,5 +42,20 @@
     "sha256": "ea063e83be4636b22eaef4a07e3c3ea4eb4cdc8921535a29a8e0f538c7d5d828",
     "state": "null pointer in render"
   },
-  "version": 1
+  "version": 1,
+  "choice_compat": {
+    "model": "decision",
+    "state": "how does the ladder work",
+    "candidates": [
+      {
+        "key": "first",
+        "excerpt": "pub struct Ladder"
+      },
+      {
+        "key": "second",
+        "excerpt": "worker := ..."
+      }
+    ],
+    "sha256": "3a015a8f9906a81d426cc809584b8d0e0b1a652d0fea03638273216dade26714"
+  }
 }

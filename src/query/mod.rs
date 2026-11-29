@@ -40,7 +40,7 @@ pub use gate::{
     GateDecision, GatePolicy, GroundedHit, apply_gate, grounded_atoms, row_names_subject,
     subject_coverage, term_floor,
 };
-pub use intent::{Intent, IntentVerdict, STEER_THRESHOLD, classify, steering_target};
+pub use intent::{Intent, IntentVerdict, STEER_THRESHOLD, classify, is_path_query, steering_target};
 pub use recall::{
     DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, apply_rank_floor,
     recall_with, rrf_fuse,

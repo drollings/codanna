@@ -80,6 +80,44 @@ fn stub_server(reply: &str, requests: usize, delay_ms: u64) -> Stub {
 }
 
 #[test]
+fn timeout_retries_once_then_succeeds() {
+    use std::io::{Read, Write};
+    let _g = lock();
+    // First connection hangs past the client budget; the second answers.
+    // A cold model load heals exactly this way: one retry, then warm.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let hits = std::sync::Arc::new(Mutex::new(0usize));
+    let seen = std::sync::Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().take(2).enumerate() {
+            let mut stream = stream.expect("stub accept");
+            *seen.lock().unwrap() += 1;
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if index == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1_500));
+                }
+                let payload =
+                    serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "warm"}}]})
+                        .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    let client =
+        ChatClient::new(&format!("http://{addr}"), "probe-model", 300).unwrap();
+    let (reply, _) = client.send(&user("ping")).expect("retry heals");
+    assert_eq!(reply, "warm");
+    assert_eq!(*hits.lock().unwrap(), 2, "exactly one retry");
+}
+
+#[test]
 fn redaction_scrubs_before_send() {
     let _g = lock();
     let stub = stub_server("hi", 1, 0);

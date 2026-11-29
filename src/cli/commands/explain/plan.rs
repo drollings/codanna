@@ -52,15 +52,21 @@ pub fn plan(query_words: &[String]) -> Result<ExplainPlan, String> {
         return Err("explain requires a question".to_string());
     }
     let verdict = classify(&query);
+    // File-shaped questions list members; the search table never serves them.
+    let planned = if crate::query::is_path_query(&query) {
+        vec!["file-scope".to_string()]
+    } else {
+        planned_searches(verdict.intent)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
     Ok(ExplainPlan {
         query,
         intent: intent_label(verdict.intent).to_string(),
         confidence: verdict.confidence,
         subject: verdict.subject,
-        planned_searches: planned_searches(verdict.intent)
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+        planned_searches: planned,
     })
 }
 

@@ -270,7 +270,8 @@ pub enum Commands {
         #[arg(long)]
         limit: Option<usize>,
 
-        /// Skip the model even when configured; serve the digest
+        /// Skip the chat model (synthesis and rerank) even when configured;
+        /// closed decision verdicts still run; serve digest + deterministic order
         #[arg(long)]
         no_chat: bool,
 

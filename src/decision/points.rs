@@ -17,16 +17,19 @@ pub enum DecisionPoint {
     TriageClass,
     /// Referent choice among same-named candidates.
     SteerDisambiguate,
+    /// Best-of-recall choice over served candidates (positional keys).
+    RecallRerank,
 }
 
 impl DecisionPoint {
     /// All points in registry order.
     #[must_use]
-    pub fn all() -> [Self; 3] {
+    pub fn all() -> [Self; 4] {
         [
             Self::RecallRelevance,
             Self::TriageClass,
             Self::SteerDisambiguate,
+            Self::RecallRerank,
         ]
     }
 
@@ -37,6 +40,7 @@ impl DecisionPoint {
             Self::RecallRelevance => "recall.relevance",
             Self::TriageClass => "triage.class",
             Self::SteerDisambiguate => "steer.disambiguate",
+            Self::RecallRerank => "recall.rerank",
         }
     }
 
@@ -47,6 +51,7 @@ impl DecisionPoint {
             Self::RecallRelevance => "recall_relevance",
             Self::TriageClass => "triage_class",
             Self::SteerDisambiguate => "steer_disambiguate",
+            Self::RecallRerank => "recall_rerank",
         }
     }
 
@@ -82,6 +87,12 @@ impl DecisionPoint {
                 "score",
                 "Rate the relevance of the excerpt to the state on this scale: 0 = irrelevant, 50 = partial, 100 = relevant. Answer with a single score.",
                 "irrelevant,partial,relevant",
+                "none",
+            ),
+            Self::RecallRerank => (
+                "choice",
+                "Which candidate best answers the question? Answer with the key.",
+                "first,second,third,fourth,fifth,sixth",
                 "none",
             ),
             Self::TriageClass => (

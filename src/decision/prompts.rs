@@ -5,7 +5,7 @@
 //! identical while the spec owns the words.
 
 use fluent_llm::decision::{Question, QuestionSpec};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::points::DecisionPoint;
 use crate::config::Settings;
@@ -22,73 +22,45 @@ pub fn render_question(spec: &QuestionSpec, state: &str, question: &str) -> Stri
     .render()
 }
 
-/// Even score rungs for N labels: N=3 reproduces the legacy 0/50/100.
-fn score_for_rung(index: usize, count: usize) -> i64 {
-    if count < 2 {
-        return 0;
-    }
-    ((100 * index) / (count - 1)) as i64
-}
-
-/// Build the recall wire body from the pinned spec. The v1 spec carries
-/// the legacy words (instructions, labels, rung order), so the bytes
-/// match `batch_body` exactly; the golden proves it, not this comment.
+/// Build the recall choice body from the pinned spec: one question with
+/// positional keys over the candidate excerpts. Keys stay single-token
+/// letter forms would break on (`first` not `1`); the served order is
+/// the input order, so the bytes stay deterministic.
 #[must_use]
-pub fn recall_batch_body(settings: &Settings, state: &str, excerpts: &[String]) -> Value {
-    let spec = DecisionPoint::RecallRelevance.spec(settings);
-    debug_assert_eq!(spec.id, "recall.relevance");
-    debug_assert_eq!(spec.version, 1);
-    let options = spec.options();
-    let count = options.len().max(2);
-    let mut questions = Map::new();
-    for (i, text) in excerpts.iter().enumerate() {
-        let criteria: Vec<Value> = options
-            .iter()
-            .enumerate()
-            .map(|(rung, label)| {
-                Value::Object(
-                    [
-                        (
-                            "value".to_string(),
-                            Value::Number(score_for_rung(rung, count).into()),
-                        ),
-                        ("label".to_string(), Value::String(label.clone())),
-                    ]
-                    .into_iter()
-                    .collect(),
-                )
-            })
-            .collect();
-        questions.insert(
-            format!("q{}", i + 1),
-            Value::Object(
-                [
-                    ("type".to_string(), Value::String(spec.kind.clone())),
-                    ("text".to_string(), Value::String(text.clone())),
-                    ("criteria".to_string(), Value::Array(criteria)),
-                    (
-                        "instructions".to_string(),
-                        Value::String(spec.prompt_template.clone()),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-        );
-    }
-    // `model` names the configured judge, exactly as before.
+pub fn choice_batch_body(
+    settings: &Settings,
+    state: &str,
+    excerpts: &[String],
+) -> Value {
+    let spec = DecisionPoint::RecallRerank.spec(settings);
+    debug_assert_eq!(spec.id, "recall.rerank");
+    let keys: Vec<String> = spec.options();
+    // Zip stops at the shorter side: at most one entry per spec label,
+    // and empty excerpts yield no criteria (the server rejects those).
+    let candidates: Vec<(String, String)> = keys
+        .into_iter()
+        .zip(excerpts.iter().cloned())
+        .collect();
     let model = settings
         .models
         .resolved(&settings.decision, &settings.semantic_search)
         .decision
         .model;
-    Value::Object(
-        [
-            ("model".to_string(), Value::String(model)),
-            ("state".to_string(), Value::String(state.to_string())),
-            ("questions".to_string(), Value::Object(questions)),
-        ]
-        .into_iter()
-        .collect(),
-    )
+    super::client::choice_wire_body(&model, state, &candidates, &spec.prompt_template)
+}
+
+/// Build the recall wire body from the pinned spec. The spec owns the
+/// words (instructions, labels, rung order); goldens prove the bytes.
+/// Single schema home is `client::batch_body_with_instructions`; this
+/// derives the spec values into it.
+#[must_use]
+pub fn recall_batch_body(settings: &Settings, state: &str, excerpts: &[String]) -> Value {
+    let spec = DecisionPoint::RecallRelevance.spec(settings);
+    debug_assert_eq!(spec.id, "recall.relevance");
+    let model = settings
+        .models
+        .resolved(&settings.decision, &settings.semantic_search)
+        .decision
+        .model;
+    super::client::batch_body_with_instructions(&model, state, excerpts, &spec.prompt_template)
 }
