@@ -8,7 +8,7 @@ use crate::config::Settings;
 use crate::decision::{ChatClient, ChatFault};
 use crate::query::{Gap, debug_emit};
 
-use super::evidence::{EvidenceItem, EXPLAIN_ITEM_CHARS};
+use super::evidence::{EXPLAIN_ITEM_CHARS, EvidenceItem};
 
 /// Redacted + capped prompt text for --debug triage. Stderr only, never
 /// persisted; audit records stay metadata-only. Single redaction hook.
@@ -274,11 +274,7 @@ pub fn rerank(
 /// docs). Sections ground separately and merge downstream; a single
 /// dial preserves the one-dial-per-thin-run budget.
 #[must_use]
-pub fn interpret_terms(
-    config: &Settings,
-    query: &str,
-    context: &str,
-) -> (String, Option<Gap>) {
+pub fn interpret_terms(config: &Settings, query: &str, context: &str) -> (String, Option<Gap>) {
     if query.trim().is_empty() || context.trim().is_empty() {
         return (String::new(), None);
     }
@@ -319,12 +315,8 @@ pub fn interpret_terms(
                     ChatFault::Unavailable(_) => {
                         "interpretation unavailable; serving first-pass results"
                     }
-                    ChatFault::Rejected(_) => {
-                        "interpretation rejected; serving first-pass results"
-                    }
-                    ChatFault::Timeout(_) => {
-                        "interpretation timed out; serving first-pass results"
-                    }
+                    ChatFault::Rejected(_) => "interpretation rejected; serving first-pass results",
+                    ChatFault::Timeout(_) => "interpretation timed out; serving first-pass results",
                 }
                 .to_string(),
             }),
@@ -338,12 +330,7 @@ pub fn interpret_terms(
 pub(crate) fn split_terms(reply: &str) -> Vec<String> {
     reply
         .split(',')
-        .map(|piece| {
-            piece
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(|piece| piece.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|term| {
             !term.is_empty()
                 && term.len() <= 64
@@ -363,9 +350,7 @@ pub(crate) fn split_terms(reply: &str) -> Vec<String> {
 pub fn split_sections(reply: &str) -> (String, String) {
     fn label_rest<'a>(line: &'a str, label: &str) -> Option<&'a str> {
         let trimmed = line.trim_start();
-        if trimmed.len() < label.len()
-            || !trimmed[..label.len()].eq_ignore_ascii_case(label)
-        {
+        if trimmed.len() < label.len() || !trimmed[..label.len()].eq_ignore_ascii_case(label) {
             return None;
         }
         let rest = &trimmed[label.len()..];
@@ -546,14 +531,19 @@ pub fn synthesize(
                     }),
                 }
             } else if reply_cites_evidence(&reply, keys) {
-                Synthesis { body: reply, model: Some(model), gap: None }
+                Synthesis {
+                    body: reply,
+                    model: Some(model),
+                    gap: None,
+                }
             } else {
                 Synthesis {
                     body: fallback.to_string(),
                     model: None,
                     gap: Some(Gap {
                         kind: "synthesis-uncited".to_string(),
-                        detail: "model reply cited no evidence; serving deterministic digest".to_string(),
+                        detail: "model reply cited no evidence; serving deterministic digest"
+                            .to_string(),
                     }),
                 }
             }
@@ -565,7 +555,9 @@ pub fn synthesize(
                 kind: "chat-degraded".to_string(),
                 detail: match fault {
                     ChatFault::Unavailable(_) => "chat unavailable; serving deterministic digest",
-                    ChatFault::Rejected(_) => "chat rejected the prompt; serving deterministic digest",
+                    ChatFault::Rejected(_) => {
+                        "chat rejected the prompt; serving deterministic digest"
+                    }
                     ChatFault::Timeout(_) => "chat timed out; serving deterministic digest",
                 }
                 .to_string(),

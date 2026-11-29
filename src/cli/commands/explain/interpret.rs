@@ -80,15 +80,20 @@ pub fn cache_path(settings: &Settings) -> PathBuf {
         Some(root) => root.join(&settings.index_path),
         None => settings.index_path.clone(),
     };
-    index_dir
-        .parent()
-        .map_or_else(|| PathBuf::from(CACHE_FILENAME), |dir| dir.join(CACHE_FILENAME))
+    index_dir.parent().map_or_else(
+        || PathBuf::from(CACHE_FILENAME),
+        |dir| dir.join(CACHE_FILENAME),
+    )
 }
 
 /// Normalize a question for cache identity: case-folded, single-spaced.
 #[must_use]
 pub fn normalize_question(query: &str) -> String {
-    query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Related-question key: sorted significant terms, so phrasings that share
@@ -162,7 +167,10 @@ pub fn lookup_cached(config: &Settings, intent: &str, query: &str) -> Option<Vec
     let (_, card_hash) = card_context(config);
     let keys = [
         format!("{intent}::{query}", query = normalize_question(query)),
-        format!("{intent}::{query}", query = terms_key(&significant_terms(query))),
+        format!(
+            "{intent}::{query}",
+            query = terms_key(&significant_terms(query))
+        ),
     ];
     for key in keys {
         let hit = cache.entries.get(&key).cloned();
@@ -224,9 +232,9 @@ pub fn ground_phrases(reply: &str, context: &str) -> Vec<String> {
         let phrase = piece.split_whitespace().collect::<Vec<_>>().join(" ");
         if phrase.len() < 2
             || phrase.len() > 64
-            || !phrase.chars().all(|c| {
-                c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/')
-            })
+            || !phrase
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/'))
         {
             continue;
         }

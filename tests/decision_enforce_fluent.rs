@@ -241,13 +241,14 @@ fn fix_surfaces_share_row_sets() {
     // The text surface is lossy by design (counts plus the escalated
     // table); identity holds where it renders: escalated files named in
     // both, fixed counts agreeing with the JSON array.
-    let text = render_report_text(&report, 1);
+    let text = render_report_text(&report, 1, 0);
     for file in escalated.iter() {
         assert!(text.contains(file), "text names escalated {file}");
     }
     assert!(text.contains("1 fixed"), "text count agrees: {text}");
-    // Frozen legacy bytes: the refactor to shared builders changed no byte.
-    let frozen = "fix: 2 pass(es), 1 formatted, 1 fixed (0 compile), 1 reindexed\n\
+    // Frozen bytes: the refreshed count appended by the scope-convergence
+    // change; re-freeze deliberately, never by drift.
+    let frozen = "fix: 2 pass(es), 1 formatted, 1 fixed (0 compile), 1 reindexed, 0 refreshed\n\
 ╭──────────┬─────────────┬───────┬─────────────╮\n\
 │ file     ┆ reason      ┆ lines ┆ fingerprint │\n\
 ╞══════════╪═════════════╪═══════╪═════════════╡\n\
@@ -256,7 +257,7 @@ fn fix_surfaces_share_row_sets() {
 --- src/b.rs ---\n\
 detail";
     assert_eq!(text, frozen, "render bytes frozen");
-    let json = render_report_json(&report, 1, &[]);
+    let json = render_report_json(&report, 1, &[], 0);
     let json_fixed: Vec<String> = json["fixed_files"]
         .as_array()
         .unwrap()

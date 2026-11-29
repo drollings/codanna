@@ -2041,6 +2041,7 @@ fn trigger_state(marked: Vec<(EvidenceItem, &str)>) -> Evidence {
         rungs: Vec::new(),
         auth: String::new(),
         degraded: false,
+        choice_fault: false,
         list_only: false,
         card_text: None,
         recall_rung: Some("lexical".to_string()),

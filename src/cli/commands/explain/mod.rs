@@ -10,9 +10,7 @@ pub mod plan;
 pub mod render;
 pub mod synthesize;
 
-pub use plan::{
-    ExplainPlan, intent_label, plan, planned_searches, render_json, render_text,
-};
+pub use plan::{ExplainPlan, intent_label, plan, planned_searches, render_json, render_text};
 
 use crate::config::Settings;
 use crate::indexing::IndexFacade;
@@ -81,6 +79,12 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
     );
     let route = route_of(verdict.intent, &evidence);
     let mut reranked = false;
+    // Full capability expects every model leg to respond: a failed leg
+    // refuses below instead of serving a downgraded answer. (`--no-chat`
+    // explicitly accepts the digest; plan-only returns before any dial,
+    // and empty evidence abstains without dialing.)
+    let full_capability = !args.no_chat && !args.plan_only;
+    let mut model_faults: Vec<String> = Vec::new();
     if !args.no_chat
         && (evidence.recall_rung.is_some() || evidence.list_only)
         && evidence.items.len() > 1
@@ -95,14 +99,13 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             &evidence.items,
         );
         if let Some(gap) = gap {
+            if full_capability {
+                model_faults.push(format!("chat rerank failed to respond ({})", gap.detail));
+            }
             evidence.gaps.push(gap);
         }
         if let Some(permutation) = order {
-            evidence::apply_permutation(
-                &mut evidence.items,
-                &mut evidence.citations,
-                &permutation,
-            );
+            evidence::apply_permutation(&mut evidence.items, &mut evidence.citations, &permutation);
             reranked = true;
         }
     }
@@ -114,6 +117,9 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
         args.no_chat,
     );
     if let Some(gap) = extra_gap {
+        if full_capability {
+            model_faults.push(format!("chat synthesis failed to respond ({})", gap.detail));
+        }
         evidence.gaps.push(gap);
     }
     if evidence.doctrine_abstained && !evidence.doctrine_reasons.is_empty() {
@@ -121,6 +127,39 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             kind: "abstain".to_string(),
             detail: evidence.doctrine_reasons.join("; "),
         });
+    }
+    // Fail closed: on the full-capability path a model leg that failed
+    // to respond refuses instead of serving a silently downgraded
+    // answer. Judge degradation (faults, open breaker, short replies,
+    // unavailable ladder) and declined remote choices are recorded on
+    // the evidence; rerank/synthesis faults arrive as gaps above.
+    // Rescue-pass dials stay best-effort and never refuse.
+    if full_capability {
+        if evidence.degraded {
+            model_faults.push("decision judging degraded (no usable verdicts)".to_string());
+        }
+        if evidence.choice_fault {
+            model_faults.push("decision choice declined to choose".to_string());
+        }
+    }
+    if !model_faults.is_empty() {
+        let chat = &config.models.chat;
+        let decision = config
+            .models
+            .resolved(&config.decision, &config.semantic_search)
+            .decision;
+        eprintln!(
+            "Error: explain expects full capability (first-resort oracle), but the model leg(s) failed to respond:"
+        );
+        for fault in &model_faults {
+            eprintln!("  - {fault}");
+        }
+        eprintln!(
+            "Endpoints: chat {} model '{}' | decision {} model '{}'.",
+            chat.base_url, chat.model, decision.base_url, decision.model
+        );
+        eprintln!("Re-run with --no-chat for digest-only answers.");
+        return ExitCode::BlockingError;
     }
     let (body, budget_gap) = apply_budget(&body, verdict.intent);
     if let Some(gap) = budget_gap {
@@ -196,11 +235,7 @@ fn compose(
     no_chat: bool,
 ) -> (String, Option<ModelAudit>, Option<Gap>) {
     if evidence.items.is_empty() && evidence.card_text.is_none() {
-        return (
-            "No evidence met this question.".to_string(),
-            None,
-            None,
-        );
+        return ("No evidence met this question.".to_string(), None, None);
     }
     let fallback = match &evidence.card_text {
         Some(card) => card.clone(),

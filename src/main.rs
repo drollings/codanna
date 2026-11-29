@@ -371,9 +371,27 @@ async fn main() {
             // Only these MCP tools need semantic search
             ["semantic_search_docs", "semantic_search_with_context"].contains(&tool.as_str())
         }
-        Commands::Index { .. } | Commands::Serve { .. } => true,
+        Commands::Index { .. } | Commands::Serve { .. } | Commands::Explain { .. } => true,
         _ => false,
     };
+
+    // `explain` answers from fused lexical+vector recall. A missing or
+    // incompatible embedding backend would silently reduce it to a
+    // lexical-only pool, so the dispatch below fails closed for it.
+    // Plan-only is exempt: it classifies and reports searches without
+    // collecting evidence.
+    let explain_needs_vectors = matches!(&cli.command, Commands::Explain { plan: false, .. });
+    // `explain` is the first-resort oracle: it answers at full
+    // capability by default. Digest-only answers need an explicit
+    // opt-out (`--no-chat`); plan-only collects no evidence at all.
+    let explain_full_capability = matches!(
+        &cli.command,
+        Commands::Explain {
+            plan: false,
+            no_chat: false,
+            ..
+        }
+    );
 
     // Emission-semantics gate: an index stamped with a different (or no)
     // emission version must not be read or incrementally extended -- a
@@ -555,6 +573,59 @@ async fn main() {
                 let status = format_semantic_status(&config, idx.get_semantic_metadata().as_ref());
                 eprintln!("{status}");
             }
+        }
+        // Fail closed: without a usable embedding backend `explain` would
+        // silently answer from a lexical-only pool, so refuse instead.
+        if explain_needs_vectors && idx.is_semantic_incompatible() {
+            eprintln!(
+                "Error: explain requires working embeddings, but the persisted semantic index is incompatible with the configured embedding backend."
+            );
+            eprintln!("Re-index embeddings with: codanna index <path> --force");
+            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
+        }
+        if explain_needs_vectors && !idx.has_semantic_search() {
+            eprintln!(
+                "Error: explain requires working embeddings, but no semantic vectors are loaded."
+            );
+            eprintln!(
+                "Enable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors."
+            );
+            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
+        }
+    }
+    // Fail closed: `explain` answers at full capability by default.
+    // Without a chat endpoint the synthesis leg silently serves the
+    // digest; without a decision backend the judge leg silently serves
+    // the deterministic order. Refuse unless digest mode was explicitly
+    // requested (`--no-chat`) or no evidence is collected (`--plan`).
+    // The checks mirror the legs exactly (same constructors, no
+    // network): a configured-but-unreachable endpoint still fails
+    // loudly at first use with a named gap.
+    if explain_full_capability {
+        let chat_usable = codanna::decision::ChatClient::for_settings(&config).is_some();
+        let resolved = config
+            .models
+            .resolved(&config.decision, &config.semantic_search);
+        let decision_usable = resolved.decision.enabled
+            && config.decision.validate().is_ok()
+            && codanna::decision::backend_for(codanna::decision::ModelRole::Decision, &config)
+                .is_some();
+        if !chat_usable || !decision_usable {
+            eprintln!(
+                "Error: explain expects full capability (first-resort oracle), but the following model role(s) are not configured or unusable:"
+            );
+            if !chat_usable {
+                eprintln!("  - chat: set [models.chat] enabled=true with base_url and model.");
+            }
+            if !decision_usable {
+                eprintln!(
+                    "  - decision: set [models.decision] enabled=true with base_url and model; the backend selector reads legacy [decision] (backend \"remote\", or \"auto\" with base_url set)."
+                );
+            }
+            eprintln!(
+                "Re-run with --no-chat for digest-only answers, or configure the endpoint(s) above."
+            );
+            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
         }
     }
 

@@ -131,7 +131,7 @@ pub fn run(args: CheckArgs, indexer: &IndexFacade, config: &Settings) -> ExitCod
         }
     };
     if files.is_empty() {
-        let message = "check: no Rust files in scope (nothing changed since the last index; pass explicit paths to check specific files)";
+        let message = "check: no Rust files in scope changed since the last index; pass explicit paths to check specific files)";
         if args.json {
             println!("{}", serde_json::json!({"files": 0, "findings": []}));
         } else {

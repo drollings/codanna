@@ -112,6 +112,10 @@ pub struct Evidence {
     pub auth: String,
     /// Any rung fell back; order stays deterministic.
     pub degraded: bool,
+    /// A remote choice judgment declined to choose; order stays
+    /// deterministic. Local judges and short pools abstain by design,
+    /// never faults.
+    pub choice_fault: bool,
     /// Ambiguity lists candidates instead of composing prose.
     pub list_only: bool,
     /// Rendered project card for orientation answers.
@@ -630,6 +634,7 @@ pub fn collect(
         rungs: Vec::new(),
         auth: "unconfigured: no decision backend".to_string(),
         degraded: false,
+        choice_fault: false,
         list_only: false,
         card_text: None,
         recall_rung: None,
@@ -822,6 +827,11 @@ pub fn collect(
             };
             if let Some(position) = winner {
                 choice_winner = evidence.items.get(position).map(|item| item.symbol_id);
+            } else if backend.kind() == "remote" {
+                // A remote backend that declines to choose did not
+                // respond (transport fault, unknown label, degenerate
+                // spec); local judges and short pools abstain by design.
+                evidence.choice_fault = true;
             }
         }
     }

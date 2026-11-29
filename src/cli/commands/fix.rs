@@ -228,10 +228,7 @@ fn run_waves(
         unindexed.sort();
         unindexed.dedup();
     }
-    let unindexed_names: Vec<String> = unindexed
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
+    let unindexed_names: Vec<String> = unindexed.iter().map(|p| p.display().to_string()).collect();
     if !unindexed.is_empty() && !args.json {
         eprintln!(
             "fix: skipping {} file(s) not in the index (run `codanna index` first to include them): {}",
@@ -241,7 +238,7 @@ fn run_waves(
     }
     if files.is_empty() {
         if unindexed.is_empty() {
-            let message = "fix: no Rust files in scope (nothing changed since the last index; pass explicit paths to fix specific files)";
+            let message = "fix: no Rust files in scope changed since the last index; pass explicit paths to fix specific files)";
             if args.json {
                 println!("{}", serde_json::json!({"waves_run": 0, "fixed": []}));
             } else {
@@ -340,15 +337,45 @@ fn run_waves(
                 }
             }
         }
-        if reindexed > 0 {
-            if let Err(e) = persistence.save_facade(indexer) {
-                eprintln!("Error: could not save index: {e}");
-                return ExitCode::GeneralError;
+    }
+    // Refresh every other checked file: a dirty file with nothing
+    // fixable keeps a stale receipt (and stale index rows) unless it
+    // is reindexed, so it would resurface in every future scope.
+    // Force-reindexing converges the scope honestly; the embed cost
+    // is bounded by the scope itself. Escalated and residual files
+    // refresh the same way: held fixes still deserve fresh rows.
+    let mut refreshed = 0usize;
+    {
+        let fixed: std::collections::HashSet<PathBuf> =
+            report.fixed_files.iter().map(PathBuf::from).collect();
+        let pending: Vec<&PathBuf> = files.iter().filter(|path| !fixed.contains(*path)).collect();
+        if !pending.is_empty() {
+            eprintln!("fix: refreshing {} unchanged file(s)...", pending.len());
+            for path in pending {
+                match indexer.index_file_with_force(path, true) {
+                    Ok(result) => {
+                        if !result.is_cached() {
+                            refreshed += 1;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: refresh reindex failed for {}: {e}",
+                            path.display()
+                        );
+                    }
+                }
             }
         }
     }
+    if reindexed + refreshed > 0 {
+        if let Err(e) = persistence.save_facade(indexer) {
+            eprintln!("Error: could not save index: {e}");
+            return ExitCode::GeneralError;
+        }
+    }
 
-    render_report(&report, reindexed, &unindexed_names, args.json);
+    render_report(&report, reindexed, refreshed, &unindexed_names, args.json);
     report.exit_code()
 }
 
@@ -428,10 +455,19 @@ pub fn report_rows(report: &crate::maintain::WaveReport) -> (Vec<String>, Vec<St
 }
 
 /// Text render of the wave report, newline-joined.
-pub fn render_report_text(report: &crate::maintain::WaveReport, reindexed: usize) -> String {
+pub fn render_report_text(
+    report: &crate::maintain::WaveReport,
+    reindexed: usize,
+    refreshed: usize,
+) -> String {
     let mut out = format!(
-        "fix: {} pass(es), {} formatted, {} fixed ({} compile), {} reindexed",
-        report.waves_run, report.formatted, report.fixed, report.compile_fixed, reindexed
+        "fix: {} pass(es), {} formatted, {} fixed ({} compile), {} reindexed, {} refreshed",
+        report.waves_run,
+        report.formatted,
+        report.fixed,
+        report.compile_fixed,
+        reindexed,
+        refreshed
     );
     if !report.escalated.is_empty() {
         let mut table =
@@ -476,6 +512,7 @@ pub fn render_report_json(
     report: &crate::maintain::WaveReport,
     reindexed: usize,
     unindexed_skipped: &[String],
+    refreshed: usize,
 ) -> serde_json::Value {
     serde_json::json!({
         "waves_run": report.waves_run,
@@ -484,6 +521,7 @@ pub fn render_report_json(
         "compile_fixed": report.compile_fixed,
         "clippy_invocations": report.clippy_invocations,
         "reindexed": reindexed,
+        "refreshed": refreshed,
         "unindexed_skipped": unindexed_skipped,
         "fixed_files": report.fixed_files,
         "stopped": report.stopped,
@@ -507,15 +545,16 @@ pub fn render_report_json(
 fn render_report(
     report: &crate::maintain::WaveReport,
     reindexed: usize,
+    refreshed: usize,
     unindexed_skipped: &[String],
     json: bool,
 ) {
     if json {
         println!(
             "{}",
-            render_report_json(report, reindexed, unindexed_skipped)
+            render_report_json(report, reindexed, unindexed_skipped, refreshed)
         );
         return;
     }
-    println!("{}", render_report_text(report, reindexed));
+    println!("{}", render_report_text(report, reindexed, refreshed));
 }
