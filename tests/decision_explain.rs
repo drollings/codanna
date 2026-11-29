@@ -2,14 +2,14 @@ use codanna::cli::commands::explain::evidence::{
     Evidence, EvidenceItem, JudgeMark, collect, domain_of, is_thin, scope_of,
 };
 use codanna::cli::commands::explain::interpret::{ground_phrases, ground_terms};
+use codanna::cli::commands::explain::render::{
+    Answer, Provenance, render_answer_json, render_markdown,
+};
 use codanna::cli::commands::explain::synthesize::{
     deterministic_digest, prompt_evidence, reply_cites_evidence, split_sections, synthesize,
 };
 use codanna::cli::commands::explain::{
     ExplainArgs, intent_label, plan, planned_searches, render_json, render_text, run,
-};
-use codanna::cli::commands::explain::render::{
-    Answer, Provenance, render_answer_json, render_markdown,
 };
 use codanna::config::{RecallConfig, Settings};
 use codanna::io::ExitCode;
@@ -41,20 +41,15 @@ fn facade_with(settings: Settings) -> codanna::indexing::facade::IndexFacade {
 fn workspace_fixture() -> (std::path::PathBuf, codanna::indexing::facade::IndexFacade) {
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
-    std::fs::copy(
-        "tests/fixtures/simple.rs",
-        dir.path().join("simple.rs"),
-    )
-    .expect("copy fixture");
+    std::fs::copy("tests/fixtures/simple.rs", dir.path().join("simple.rs")).expect("copy fixture");
     let settings = Settings {
         index_path: dir.path().join("index"),
         workspace_root: Some(dir.path().to_path_buf()),
         recall: RecallConfig::default(),
         ..Default::default()
     };
-    let mut indexer =
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
+    let mut indexer = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+        .expect("facade builds");
     indexer
         .index_file(dir.path().join("simple.rs").to_str().expect("utf8"))
         .expect("index fixture");
@@ -102,10 +97,26 @@ fn citation_for(symbol: &str) -> codanna::query::Citation {
 fn decision_explain_plans_route_each_intent() {
     let cases: &[(&str, Intent, &[&str])] = &[
         ("symbol_id:42", Intent::Exact, &["find_symbol"]),
-        ("what is IndexFacade", Intent::Definition, &["find_symbol", "search_symbols"]),
-        ("who calls process_file", Intent::CallerSeeking, &["find_callers", "get_calls"]),
-        ("how does the ladder work", Intent::Conceptual, &["semantic_search_with_context"]),
-        ("where does auth live", Intent::Orientation, &["project_card"]),
+        (
+            "what is IndexFacade",
+            Intent::Definition,
+            &["find_symbol", "search_symbols"],
+        ),
+        (
+            "who calls process_file",
+            Intent::CallerSeeking,
+            &["find_callers", "get_calls"],
+        ),
+        (
+            "how does the ladder work",
+            Intent::Conceptual,
+            &["semantic_search_with_context"],
+        ),
+        (
+            "where does auth live",
+            Intent::Orientation,
+            &["project_card"],
+        ),
         (
             "flibbertigibbet wobble quark",
             Intent::Unknown,
@@ -114,7 +125,11 @@ fn decision_explain_plans_route_each_intent() {
     ];
     for (question, intent, searches) in cases {
         let planned = plan(&words(question)).expect("question plans");
-        assert_eq!(planned.intent, intent_label(*intent), "intent: {question:?}");
+        assert_eq!(
+            planned.intent,
+            intent_label(*intent),
+            "intent: {question:?}"
+        );
         let expected: Vec<String> = searches.iter().map(|s| s.to_string()).collect();
         assert_eq!(planned.planned_searches, expected, "searches: {question:?}");
         assert!(!planned.planned_searches.is_empty(), "never plans nothing");
@@ -140,15 +155,18 @@ fn decision_explain_corpus_routes_frozen_questions() {
         version: u32,
         cases: Vec<Case>,
     }
-    let body = std::fs::read_to_string("tests/fixtures/explain_corpus.json")
-        .expect("corpus reads");
+    let body = std::fs::read_to_string("tests/fixtures/explain_corpus.json").expect("corpus reads");
     let corpus: Corpus = serde_json::from_str(&body).expect("corpus parses");
     assert_eq!(corpus.version, 1);
     assert!(!corpus.cases.is_empty(), "corpus is never empty");
     for case in &corpus.cases {
         let planned = plan(&words(&case.question)).expect("case plans");
         assert_eq!(planned.intent, case.intent, "intent: {}", case.id);
-        assert_eq!(planned.planned_searches, case.searches, "searches: {}", case.id);
+        assert_eq!(
+            planned.planned_searches, case.searches,
+            "searches: {}",
+            case.id
+        );
     }
 }
 
@@ -179,9 +197,15 @@ fn decision_explain_blank_question_is_a_usage_error() {
 fn decision_explain_renders_are_twins() {
     let planned = plan(&words("who calls process_file")).expect("plans");
     let text = render_text(&planned);
-    assert!(text.contains("caller_seeking"), "text names intent:\n{text}");
+    assert!(
+        text.contains("caller_seeking"),
+        "text names intent:\n{text}"
+    );
     for search in &planned.planned_searches {
-        assert!(text.contains(search.as_str()), "text names {search}:\n{text}");
+        assert!(
+            text.contains(search.as_str()),
+            "text names {search}:\n{text}"
+        );
     }
     let json = render_json(&planned);
     assert_eq!(json["intent"], serde_json::json!("caller_seeking"));
@@ -219,20 +243,36 @@ fn decision_explain_run_succeeds_without_dialing() {
 
 #[test]
 fn decision_explain_flag_parses() {
-    use codanna::cli::args::Commands;
     use clap::Parser;
+    use codanna::cli::args::Commands;
     #[derive(clap::Parser)]
     struct Probe {
         #[command(subcommand)]
         command: Commands,
     }
     let probe = Probe::try_parse_from([
-        "codanna", "explain", "who", "calls", "foo", "--json", "--no-chat", "--trace",
-        "--limit", "4", "--plan",
+        "codanna",
+        "explain",
+        "who",
+        "calls",
+        "foo",
+        "--json",
+        "--no-chat",
+        "--trace",
+        "--limit",
+        "4",
+        "--plan",
     ])
     .expect("flag parses");
     match probe.command {
-        Commands::Explain { query, json, plan, limit, no_chat, trace } => {
+        Commands::Explain {
+            query,
+            json,
+            plan,
+            limit,
+            no_chat,
+            trace,
+        } => {
             assert_eq!(query, vec!["who", "calls", "foo"]);
             assert!(json && plan && no_chat && trace);
             assert_eq!(limit, Some(4));
@@ -257,16 +297,27 @@ fn decision_explain_scope_and_domain_rank_deterministically() {
 
 #[test]
 fn decision_explain_evidence_bar_binds_claims() {
-    assert!(reply_cites_evidence("See `process_file` for details.", &["process_file".to_string()]));
-    assert!(reply_cites_evidence("PROCESS_FILE scaled.", &["process_file".to_string()]));
-    assert!(!reply_cites_evidence("The code is fine.", &["process_file".to_string()]));
+    assert!(reply_cites_evidence(
+        "See `process_file` for details.",
+        &["process_file".to_string()]
+    ));
+    assert!(reply_cites_evidence(
+        "PROCESS_FILE scaled.",
+        &["process_file".to_string()]
+    ));
+    assert!(!reply_cites_evidence(
+        "The code is fine.",
+        &["process_file".to_string()]
+    ));
     assert!(!reply_cites_evidence("Anything.", &[]));
     assert!(!reply_cites_evidence("Anything.", &["".to_string()]));
 }
 
 #[test]
 fn decision_explain_prompt_budget_labels_overflow() {
-    let items: Vec<EvidenceItem> = (0..60).map(|i| synthetic_item(&format!("symbol_{i}"))).collect();
+    let items: Vec<EvidenceItem> = (0..60)
+        .map(|i| synthetic_item(&format!("symbol_{i}")))
+        .collect();
     let (text, dropped) = prompt_evidence(&items);
     assert!(text.len() <= 2_500 + 600, "budget holds: {}", text.len());
     assert!(dropped > 0, "overflow is labelled, never silent");
@@ -283,7 +334,12 @@ fn decision_explain_order_prefers_content_and_trims() {
     use codanna::cli::commands::explain::evidence::order_and_trim;
     let mut items = vec![bare_item("b1"), synthetic_item("f1"), bare_item("b2")];
     let mut cites = vec![citation_for("b1"), citation_for("f1"), citation_for("b2")];
-    order_and_trim(&mut items, &mut cites, 2, &["f".to_string(), "b".to_string()]);
+    order_and_trim(
+        &mut items,
+        &mut cites,
+        2,
+        &["f".to_string(), "b".to_string()],
+    );
     // Contentful floats above bare names; the trim keeps citations aligned.
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
     assert_eq!(names, vec!["f1", "b1"]);
@@ -300,7 +356,12 @@ fn decision_explain_order_prefers_wider_coverage() {
     wide.doc = "python parser frontend".to_string();
     let mut items = vec![narrow, wide];
     let mut cites = vec![citation_for("parser"), citation_for("python_parser")];
-    order_and_trim(&mut items, &mut cites, 8, &["python".to_string(), "parser".to_string()]);
+    order_and_trim(
+        &mut items,
+        &mut cites,
+        8,
+        &["python".to_string(), "parser".to_string()],
+    );
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
     assert_eq!(names, vec!["python_parser", "parser"]);
     assert_eq!(cites[0].symbol, "python_parser");
@@ -317,7 +378,12 @@ fn decision_explain_order_floats_judged_relevant() {
     });
     let mut items = vec![synthetic_item("full"), judged];
     let mut cites = vec![citation_for("full"), citation_for("rel")];
-    order_and_trim(&mut items, &mut cites, 8, &["rel".to_string(), "full".to_string()]);
+    order_and_trim(
+        &mut items,
+        &mut cites,
+        8,
+        &["rel".to_string(), "full".to_string()],
+    );
     // Advisory relevance outranks content; input order breaks remaining ties.
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
     assert_eq!(names, vec!["rel", "full"]);
@@ -336,18 +402,41 @@ fn decision_explain_name_supplement_selects_and_dedups() {
     // Selection: names containing a subject term are recovered with excerpts.
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
-    let added = supplement_names(&indexer, &config, "what is Rectangle", &[], &mut seen, 2000, &mut rows);
+    let added = supplement_names(
+        &indexer,
+        &config,
+        "what is Rectangle",
+        &[],
+        &mut seen,
+        2000,
+        &mut rows,
+    );
     assert!(!added.is_empty(), "name matches serve");
     assert_eq!(added.len(), rows.len(), "rows track ids");
     for (item, citation) in &rows {
-        assert!(item.symbol.to_lowercase().contains("rectangle"), "name binds: {}", item.symbol);
+        assert!(
+            item.symbol.to_lowercase().contains("rectangle"),
+            "name binds: {}",
+            item.symbol
+        );
         assert_eq!(item.symbol_id, citation.symbol_id, "citation aligned");
         assert!(!item.excerpt.is_empty(), "judge input built");
     }
     // Dedup: a second pass over the same pool adds nothing.
     let mut again = Vec::new();
-    let redone = supplement_names(&indexer, &config, "what is Rectangle", &[], &mut seen, 2000, &mut again);
-    assert!(redone.is_empty() && again.is_empty(), "seen rows never re-serve");
+    let redone = supplement_names(
+        &indexer,
+        &config,
+        "what is Rectangle",
+        &[],
+        &mut seen,
+        2000,
+        &mut again,
+    );
+    assert!(
+        redone.is_empty() && again.is_empty(),
+        "seen rows never re-serve"
+    );
 }
 
 #[test]
@@ -398,7 +487,8 @@ fn decision_explain_choice_floats_winner() {
 
 #[test]
 fn decision_explain_grounding_keeps_only_cited_terms() {
-    let context = "Project: calc\ncalculator arithmetic tools\ncalc.py :: calculator — calculate numbers";
+    let context =
+        "Project: calc\ncalculator arithmetic tools\ncalc.py :: calculator — calculate numbers";
     // Verbatim terms survive, in sorted order; the rest is dropped.
     assert_eq!(
         ground_terms("calculator, arithmetic, zebra", context),
@@ -439,10 +529,23 @@ fn decision_explain_followup_rescues_thin_evidence() {
     indexer
         .index_file(dir.path().join("calc.py").to_str().expect("utf8"))
         .expect("index fixture");
-    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
-    assert_eq!(evidence.followup_terms, vec!["arithmetic".to_string(), "calculator".to_string()]);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
+    );
+    assert_eq!(
+        evidence.followup_terms,
+        vec!["arithmetic".to_string(), "calculator".to_string()]
+    );
     assert!(
-        evidence.items.iter().any(|item| item.symbol == "calculator"),
+        evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "calculator"),
         "second recall serves the grounded term"
     );
     assert!(!evidence.doctrine_abstained || !evidence.items.is_empty());
@@ -458,11 +561,24 @@ fn decision_explain_followup_drops_uncited_terms() {
     settings.index_path = dir.path().join("index");
     settings.workspace_root = Some(dir.path().to_path_buf());
     let indexer = facade_with(settings.clone());
-    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
-    assert!(evidence.followup_terms.is_empty(), "nothing cited, nothing kept");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
+    );
+    assert!(
+        evidence.followup_terms.is_empty(),
+        "nothing cited, nothing kept"
+    );
     assert!(evidence.items.is_empty(), "still abstains");
     assert!(
-        evidence.gaps.iter().any(|gap| gap.kind == "followup-uncited"),
+        evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "followup-uncited"),
         "names the refusal"
     );
 }
@@ -477,7 +593,14 @@ fn decision_explain_followup_respects_no_chat() {
     settings.workspace_root = Some(dir.path().to_path_buf());
     let indexer = facade_with(settings.clone());
     // allow_model=false: the pool stays as recalled, no dial, no terms.
-    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, false);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        false,
+    );
     assert!(evidence.followup_terms.is_empty());
     assert_eq!(*stub.hits.lock().unwrap(), 0, "never dials");
 }
@@ -524,13 +647,35 @@ fn decision_explain_interpretation_caches_across_runs() {
     // lands beside the index.
     assert_eq!(run(&indexer), ExitCode::Success);
     assert_eq!(*stub.hits.lock().unwrap(), 2);
-    assert!(cache_path(&settings).is_file(), "cache persists beside the index");
+    assert!(
+        cache_path(&settings).is_file(),
+        "cache persists beside the index"
+    );
     // A direct collect reuses the cached interpretation with no new dial.
     let before = *stub.hits.lock().unwrap();
-    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
-    assert_eq!(*stub.hits.lock().unwrap(), before, "cached interpretation redials nothing");
-    assert_eq!(evidence.followup_terms, vec!["arithmetic".to_string(), "calculator".to_string()]);
-    assert!(evidence.items.iter().any(|item| item.symbol == "calculator"));
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
+    );
+    assert_eq!(
+        *stub.hits.lock().unwrap(),
+        before,
+        "cached interpretation redials nothing"
+    );
+    assert_eq!(
+        evidence.followup_terms,
+        vec!["arithmetic".to_string(), "calculator".to_string()]
+    );
+    assert!(
+        evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "calculator")
+    );
 }
 
 #[test]
@@ -543,12 +688,22 @@ fn decision_explain_collect_lists_file_members() {
     let evidence = collect(&indexer, &config, Intent::Exact, "simple.rs", 8, false);
     assert!(!evidence.items.is_empty(), "file members serve");
     assert_eq!(evidence.scope, "file");
-    assert!(evidence.items.iter().all(|item| item.file.ends_with("simple.rs")));
+    assert!(
+        evidence
+            .items
+            .iter()
+            .all(|item| item.file.ends_with("simple.rs"))
+    );
     assert!(evidence.items.iter().any(|item| item.symbol == "add"));
     let missing = collect(&indexer, &config, Intent::Exact, "src/nope.rs", 8, false);
     assert!(missing.items.is_empty());
     assert_eq!(missing.scope, "none");
-    assert!(missing.gaps.iter().any(|gap| gap.detail.contains("not an indexed file")));
+    assert!(
+        missing
+            .gaps
+            .iter()
+            .any(|gap| gap.detail.contains("not an indexed file"))
+    );
 }
 
 #[test]
@@ -574,10 +729,24 @@ fn decision_explain_graph_expansion_reaches_callees() {
     indexer
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
-    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
-    let names: Vec<&str> = evidence.items.iter().map(|item| item.symbol.as_str()).collect();
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
+    let names: Vec<&str> = evidence
+        .items
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
     assert!(names.contains(&"orchestrator"), "seed serves: {names:?}");
-    assert!(names.contains(&"worker_step"), "graph expansion serves callees: {names:?}");
+    assert!(
+        names.contains(&"worker_step"),
+        "graph expansion serves callees: {names:?}"
+    );
     assert!(evidence.items.len() <= 8, "serving limit holds");
 }
 
@@ -585,15 +754,28 @@ fn decision_explain_graph_expansion_reaches_callees() {
 fn decision_explain_digest_serves_citations_without_dialing() {
     let items = vec![synthetic_item("multiply")];
     let digest = deterministic_digest(&items);
-    assert!(digest.contains("`src/demo.rs :: multiply`"), "cites file and symbol:\n{digest}");
-    assert!(digest.contains("fn multiply()"), "carries the signature:\n{digest}");
+    assert!(
+        digest.contains("`src/demo.rs :: multiply`"),
+        "cites file and symbol:\n{digest}"
+    );
+    assert!(
+        digest.contains("fn multiply()"),
+        "carries the signature:\n{digest}"
+    );
     assert!(digest.contains("caller_one"), "names callers:\n{digest}");
 }
 
 #[test]
 fn decision_explain_collect_abstains_honestly_on_empty_index() {
     let indexer = facade();
-    let evidence = collect(&indexer, &Settings::default(), Intent::Unknown, "xyzzy unseen", 8, false);
+    let evidence = collect(
+        &indexer,
+        &Settings::default(),
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        false,
+    );
     assert!(evidence.items.is_empty());
     assert_eq!(evidence.scope, "none");
     let code = run(
@@ -672,7 +854,14 @@ fn decision_explain_collect_resolves_single_symbol() {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is multiply",
+        8,
+        false,
+    );
     assert!(!evidence.items.is_empty(), "fixture symbol resolves");
     assert_eq!(evidence.scope, "single-symbol");
     assert!(evidence.answer_keys.iter().any(|key| key == "multiply"));
@@ -692,7 +881,14 @@ fn decision_explain_collect_recovers_original_case() {
         ..Default::default()
     };
     // Steering lowercases the target; the original-case retry recovers it.
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is Rectangle", 8, false);
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is Rectangle",
+        8,
+        false,
+    );
     assert!(!evidence.items.is_empty(), "CamelCase symbol resolves");
     assert_eq!(evidence.scope, "single-symbol");
     assert_eq!(evidence.items[0].symbol, "Rectangle");
@@ -705,7 +901,14 @@ fn decision_explain_answer_renders_carry_citations() {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is multiply",
+        8,
+        false,
+    );
     let answer = Answer {
         query: "what is multiply".to_string(),
         intent: "definition".to_string(),
@@ -725,15 +928,24 @@ fn decision_explain_answer_renders_carry_citations() {
             degraded: false,
             model: None,
             reranked: false,
-        followup: Vec::new(),
-        interpreted: false,
+            followup: Vec::new(),
+            interpreted: false,
         },
     };
     let text = render_markdown(&answer, true);
-    assert!(text.starts_with("# explain: what is multiply"), "markdown header:\n{text}");
-    assert!(text.contains("simple.rs :: multiply"), "cites evidence:\n{text}");
+    assert!(
+        text.starts_with("# explain: what is multiply"),
+        "markdown header:\n{text}"
+    );
+    assert!(
+        text.contains("simple.rs :: multiply"),
+        "cites evidence:\n{text}"
+    );
     assert!(text.contains("multiply"), "names the symbol:\n{text}");
-    assert!(text.contains("## Provenance"), "trace renders provenance:\n{text}");
+    assert!(
+        text.contains("## Provenance"),
+        "trace renders provenance:\n{text}"
+    );
     let json = render_answer_json(&answer);
     assert_eq!(json["scope"], serde_json::json!("single-symbol"));
     let rows = json["evidence"].as_array().expect("array");
@@ -769,7 +981,10 @@ fn stub_server(reply: &'static str) -> Stub {
             let _ = stream.write_all(response.as_bytes());
         }
     });
-    Stub { url: format!("http://{addr}"), hits }
+    Stub {
+        url: format!("http://{addr}"),
+        hits,
+    }
 }
 
 fn chat_settings(url: &str) -> Settings {
@@ -826,9 +1041,13 @@ fn decision_explain_synthesize_falls_back_when_uncited() {
 #[test]
 fn decision_explain_synthesize_declines_tool_calls() {
     use codanna::cli::commands::explain::synthesize::is_tool_call_hallucination;
-    assert!(is_tool_call_hallucination("[bash(command='grep -rn foo .')]"));
+    assert!(is_tool_call_hallucination(
+        "[bash(command='grep -rn foo .')]"
+    ));
     assert!(is_tool_call_hallucination("[tool(search='foo')]"));
-    assert!(!is_tool_call_hallucination("`multiply` in simple.rs scales."));
+    assert!(!is_tool_call_hallucination(
+        "`multiply` in simple.rs scales."
+    ));
     let stub = stub_server("[bash(command='grep -rn multiply .')]");
     let settings = chat_settings(&stub.url);
     let synthesis = synthesize(
@@ -843,7 +1062,10 @@ fn decision_explain_synthesize_declines_tool_calls() {
     );
     assert_eq!(synthesis.body, "FALLBACK", "tool calls never serve");
     assert!(synthesis.model.is_none());
-    assert_eq!(synthesis.gap.map(|g| g.kind), Some("synthesis-toolcall".to_string()));
+    assert_eq!(
+        synthesis.gap.map(|g| g.kind),
+        Some("synthesis-toolcall".to_string())
+    );
 }
 
 #[test]
@@ -909,7 +1131,11 @@ fn decision_explain_abstention_allows_one_rescue_dial() {
         &indexer,
     );
     assert_eq!(code, ExitCode::Success);
-    assert_eq!(*stub.hits.lock().unwrap(), 1, "only the rescue attempt dials");
+    assert_eq!(
+        *stub.hits.lock().unwrap(),
+        1,
+        "only the rescue attempt dials"
+    );
 }
 
 #[test]
@@ -936,15 +1162,33 @@ fn decision_explain_recall_attempts_both_legs_serves_lexical() {
         .expect("index fixture");
     // Hermetic temp index has no semantic vectors: the semantic leg runs
     // dry (or errors), but it must still be attempted and recorded.
-    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
     assert!(!evidence.items.is_empty(), "lexical pool serves");
     assert_eq!(evidence.recall_rung.as_deref(), Some("lexical"));
-    let audit: &RecallAudit =
-        evidence.recall_audit.as_ref().expect("both legs recorded");
-    assert!(audit.attempted.contains(&Rung::Precise), "lexical ran: {:?}", audit.attempted);
-    assert!(audit.attempted.contains(&Rung::Vector), "semantic ran: {:?}", audit.attempted);
+    let audit: &RecallAudit = evidence.recall_audit.as_ref().expect("both legs recorded");
+    assert!(
+        audit.attempted.contains(&Rung::Precise),
+        "lexical ran: {:?}",
+        audit.attempted
+    );
+    assert!(
+        audit.attempted.contains(&Rung::Vector),
+        "semantic ran: {:?}",
+        audit.attempted
+    );
     assert_eq!(audit.fired, Some(Rung::Precise), "lexical fired");
-    assert!(audit.suppressed.is_empty(), "nothing suppressed: {:?}", audit.suppressed);
+    assert!(
+        audit.suppressed.is_empty(),
+        "nothing suppressed: {:?}",
+        audit.suppressed
+    );
 }
 
 #[test]
@@ -968,8 +1212,22 @@ fn decision_explain_recall_twin_identical_with_second_leg() {
     indexer
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
-    let first = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
-    let second = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
+    let first = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
+    let second = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
     let first_rows: Vec<String> = first
         .items
         .iter()
@@ -980,8 +1238,15 @@ fn decision_explain_recall_twin_identical_with_second_leg() {
         .iter()
         .map(|item| format!("{} :: {}", item.file, item.symbol))
         .collect();
-    assert_eq!(first_rows, second_rows, "served bytes identical with both legs on");
-    assert_eq!(first.citations.len(), first.items.len(), "citations track rows");
+    assert_eq!(
+        first_rows, second_rows,
+        "served bytes identical with both legs on"
+    );
+    assert_eq!(
+        first.citations.len(),
+        first.items.len(),
+        "citations track rows"
+    );
 }
 
 #[test]
@@ -1025,11 +1290,22 @@ fn decision_explain_fused_pool_has_no_duplicates_and_tracks_citations() {
     indexer
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
-    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
     // No duplicates by identity; citations track rows one for one.
     let mut seen = std::collections::HashSet::new();
     for item in &evidence.items {
-        assert!(seen.insert(item.symbol_id), "duplicate served: {}", item.symbol);
+        assert!(
+            seen.insert(item.symbol_id),
+            "duplicate served: {}",
+            item.symbol
+        );
     }
     assert_eq!(evidence.citations.len(), evidence.items.len());
     // Every recall arrival names the legs that voted for it; graph and
@@ -1069,7 +1345,10 @@ fn decision_explain_fusion_skips_exact_id_bypass() {
     assert!(evidence.recall_audit.is_none(), "exact paths never fuse");
     assert!(evidence.recall_rung.is_none(), "no recall rung on resolve");
     assert!(
-        !evidence.items.iter().any(|item| !item.recall_rungs.is_empty()),
+        !evidence
+            .items
+            .iter()
+            .any(|item| !item.recall_rungs.is_empty()),
         "resolved rows carry no leg tags"
     );
     let _ = Rung::Precise;
@@ -1139,9 +1418,16 @@ fn decision_explain_choice_ablation_keeps_all() {
     use codanna::cli::commands::explain::evidence::{apply_permutation, order_and_trim};
     use codanna::decision::judge_choice_best;
     // Deterministic order without choice.
-    let mut plain = vec![synthetic_item("alpha"), synthetic_item("beta"), synthetic_item("gamma")];
-    let mut plain_cites =
-        vec![citation_for("alpha"), citation_for("beta"), citation_for("gamma")];
+    let mut plain = vec![
+        synthetic_item("alpha"),
+        synthetic_item("beta"),
+        synthetic_item("gamma"),
+    ];
+    let mut plain_cites = vec![
+        citation_for("alpha"),
+        citation_for("beta"),
+        citation_for("gamma"),
+    ];
     order_and_trim(&mut plain, &mut plain_cites, 8, &["alpha".to_string()]);
     let plain_names: Vec<&str> = plain.iter().map(|item| item.symbol.as_str()).collect();
     // Same pool with a stubbed choice backend picking the second candidate.
@@ -1188,13 +1474,17 @@ fn decision_explain_choice_ablation_keeps_all() {
     let mut after: Vec<&str> = floated.iter().map(|item| item.symbol.as_str()).collect();
     after.sort();
     assert_eq!(before, after, "choice never drops rows");
-    assert_eq!(floated_cites.len(), floated.len(), "citations track the float");
+    assert_eq!(
+        floated_cites.len(),
+        floated.len(),
+        "citations track the float"
+    );
     assert_eq!(*hits.lock().unwrap(), 1, "one bulk choice call");
 }
 
 #[test]
 fn decision_explain_tiebreak_variant_stays_candidate_only() {
-    use codanna::query::{RRF_K, rrf_fuse};    // Candidate: exact-name matches float above id-asc on fused ties.
+    use codanna::query::{RRF_K, rrf_fuse}; // Candidate: exact-name matches float above id-asc on fused ties.
     // Lives in the test only — the default stays the frozen kernel.
     fn exact_first(ids: &[(String, f32)], exact: &str) -> Vec<String> {
         let mut ranked: Vec<(String, f32)> = ids.to_vec();
@@ -1219,7 +1509,10 @@ fn decision_explain_tiebreak_variant_stays_candidate_only() {
     variant.sort();
     let mut kernel: Vec<String> = frozen.into_iter().map(|(id, _)| id).collect();
     kernel.sort();
-    assert_eq!(variant, kernel, "variant reorders ties only, never membership");
+    assert_eq!(
+        variant, kernel,
+        "variant reorders ties only, never membership"
+    );
 }
 
 fn floor_item(id: u32, symbol: &str) -> EvidenceItem {
@@ -1258,7 +1551,11 @@ fn decision_explain_graph_expansion_reaches_implementers() {
         .index_file(dir.path().join("greet.rs").to_str().expect("utf8"))
         .expect("index fixture");
     let evidence = collect(&indexer, &settings, Intent::Conceptual, "greet", 8, false);
-    let names: Vec<&str> = evidence.items.iter().map(|item| item.symbol.as_str()).collect();
+    let names: Vec<&str> = evidence
+        .items
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
     assert!(names.contains(&"Greet"), "seed serves: {names:?}");
     assert!(
         names.contains(&"Greeter"),
@@ -1321,7 +1618,11 @@ fn decision_explain_supplement_prefers_type_kinds() {
     );
     assert!(added.len() >= 2, "both shapes serve: {added:?}");
     let first = &rows[0].0;
-    assert_eq!(first.symbol, "RustParser", "type kind wins the tie: {}", first.symbol);
+    assert_eq!(
+        first.symbol, "RustParser",
+        "type kind wins the tie: {}",
+        first.symbol
+    );
 }
 
 #[test]
@@ -1351,7 +1652,14 @@ fn decision_explain_ambiguous_lists_stay_stable() {
         workspace_root: Some(dir.path().to_path_buf()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is dup_fn", 8, false);
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is dup_fn",
+        8,
+        false,
+    );
     assert!(evidence.list_only, "ambiguity lists, never prose");
     assert_eq!(evidence.scope, "multi-symbol");
     assert_eq!(evidence.items.len(), 2, "membership unchanged");
@@ -1371,8 +1679,22 @@ fn decision_explain_resolved_answers_are_byte_identical() {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let first = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
-    let second = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
+    let first = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is multiply",
+        8,
+        false,
+    );
+    let second = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is multiply",
+        8,
+        false,
+    );
     let rows = |evidence: &codanna::cli::commands::explain::evidence::Evidence| {
         evidence
             .items
@@ -1393,8 +1715,11 @@ fn decision_explain_test_penalty_still_dominates_kind() {
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
     std::fs::create_dir(dir.path().join("src")).expect("src dir");
     std::fs::create_dir(dir.path().join("tests")).expect("tests dir");
-    std::fs::write(dir.path().join("src").join("shapes.go"), "package shapes\n\ntype TargetShape struct{}\n")
-        .expect("write src");
+    std::fs::write(
+        dir.path().join("src").join("shapes.go"),
+        "package shapes\n\ntype TargetShape struct{}\n",
+    )
+    .expect("write src");
     std::fs::write(
         dir.path().join("tests").join("shapes_test.go"),
         "package shapes\n\nfunc CheckShape(targetShape int) int {\n\treturn targetShape\n}\n",
@@ -1413,7 +1738,12 @@ fn decision_explain_test_penalty_still_dominates_kind() {
         .index_file(dir.path().join("src/shapes.go").to_str().expect("utf8"))
         .expect("index src");
     indexer
-        .index_file(dir.path().join("tests/shapes_test.go").to_str().expect("utf8"))
+        .index_file(
+            dir.path()
+                .join("tests/shapes_test.go")
+                .to_str()
+                .expect("utf8"),
+        )
         .expect("index test");
     let config = Settings {
         workspace_root: Some(dir.path().to_path_buf()),
@@ -1451,11 +1781,21 @@ fn decision_explain_floor_never_touches_resolved_rows() {
         workspace_root: Some(_root.clone()),
         ..Default::default()
     };
-    let evidence = collect(&indexer, &config, Intent::Definition, "what is multiply", 8, false);
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "what is multiply",
+        8,
+        false,
+    );
     assert_eq!(evidence.scope, "single-symbol");
     assert!(evidence.recall_audit.is_none(), "resolve path never fuses");
     assert!(
-        evidence.items.iter().all(|item| item.recall_rungs.is_empty()),
+        evidence
+            .items
+            .iter()
+            .all(|item| item.recall_rungs.is_empty()),
         "resolved rows carry no leg tags, floor never ran"
     );
 }
@@ -1465,7 +1805,12 @@ fn decision_explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
     use codanna::cli::commands::explain::evidence::fuse_pools;
     // Lexical backing for ids 1..=3.
     let lexical: Vec<(EvidenceItem, codanna::query::Citation)> = (1..=3)
-        .map(|id| (floor_item(id, &format!("lex{id}")), floor_cite(id, &format!("lex{id}"))))
+        .map(|id| {
+            (
+                floor_item(id, &format!("lex{id}")),
+                floor_cite(id, &format!("lex{id}")),
+            )
+        })
         .collect();
     // Semantic rank order: 60 rows. Id 2 (backed) sits deep at rank 55
     // and must leave; id 100 (lone deep, rank 60) must stay.
@@ -1474,25 +1819,46 @@ fn decision_explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
     semantic_ids[59] = 100;
     let semantic: Vec<(EvidenceItem, codanna::query::Citation)> = semantic_ids
         .into_iter()
-        .map(|id| (floor_item(id, &format!("sem{id}")), floor_cite(id, &format!("sem{id}"))))
+        .map(|id| {
+            (
+                floor_item(id, &format!("sem{id}")),
+                floor_cite(id, &format!("sem{id}")),
+            )
+        })
         .collect();
     let fused = fuse_pools(lexical, semantic);
     let ids: std::collections::HashSet<u32> =
         fused.iter().map(|(item, _)| item.symbol_id).collect();
     assert_eq!(ids.len(), fused.len(), "no duplicates after the floor");
-    assert!(!ids.contains(&2), "deep vector id with lexical backing leaves");
+    assert!(
+        !ids.contains(&2),
+        "deep vector id with lexical backing leaves"
+    );
     assert!(ids.contains(&100), "lone deep vector id stays");
-    assert!(ids.contains(&1) && ids.contains(&3), "shallow backed ids stay");
+    assert!(
+        ids.contains(&1) && ids.contains(&3),
+        "shallow backed ids stay"
+    );
     // Deterministic: same pools fuse to the same order.
     let lexical2: Vec<(EvidenceItem, codanna::query::Citation)> = (1..=3)
-        .map(|id| (floor_item(id, &format!("lex{id}")), floor_cite(id, &format!("lex{id}"))))
+        .map(|id| {
+            (
+                floor_item(id, &format!("lex{id}")),
+                floor_cite(id, &format!("lex{id}")),
+            )
+        })
         .collect();
     let mut semantic_ids2: Vec<u32> = (10..70).collect();
     semantic_ids2[54] = 2;
     semantic_ids2[59] = 100;
     let semantic2: Vec<(EvidenceItem, codanna::query::Citation)> = semantic_ids2
         .into_iter()
-        .map(|id| (floor_item(id, &format!("sem{id}")), floor_cite(id, &format!("sem{id}"))))
+        .map(|id| {
+            (
+                floor_item(id, &format!("sem{id}")),
+                floor_cite(id, &format!("sem{id}")),
+            )
+        })
         .collect();
     let again = fuse_pools(lexical2, semantic2);
     let order: Vec<u32> = fused.iter().map(|(item, _)| item.symbol_id).collect();
@@ -1542,7 +1908,10 @@ fn decision_explain_weak_top_fires_one_rescue_dial() {
         vec!["arithmetic".to_string(), "calculator".to_string()]
     );
     assert!(
-        evidence.items.iter().any(|item| item.symbol == "calculator"),
+        evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "calculator"),
         "second recall serves the grounded term"
     );
 }
@@ -1583,7 +1952,10 @@ fn decision_explain_strong_top_fires_no_rescue() {
     assert_eq!(*stub.hits.lock().unwrap(), 0, "strong top never dials");
     assert!(evidence.followup_terms.is_empty());
     assert!(
-        evidence.items.iter().any(|item| item.symbol == "calculator"),
+        evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "calculator"),
         "first recall already serves it"
     );
 }
@@ -1597,8 +1969,14 @@ fn decision_explain_resolved_arms_never_dial() {
     let stub = stub_server("calculator");
     let mut settings = chat_settings(&stub.url);
     settings.workspace_root = Some(_root.clone());
-    let definition =
-        collect(&indexer, &settings, Intent::Definition, "what is multiply", 8, true);
+    let definition = collect(
+        &indexer,
+        &settings,
+        Intent::Definition,
+        "what is multiply",
+        8,
+        true,
+    );
     assert!(!definition.items.is_empty());
     let file = collect(&indexer, &settings, Intent::Exact, "simple.rs", 8, true);
     assert_eq!(file.scope, "file");
@@ -1624,7 +2002,14 @@ fn decision_explain_orientation_arm_never_dials() {
     let stub = stub_server("project card");
     let settings = chat_settings(&stub.url);
     let indexer = facade_with(settings.clone());
-    let evidence = collect(&indexer, &settings, Intent::Orientation, "where does auth live", 8, true);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Orientation,
+        "where does auth live",
+        8,
+        true,
+    );
     assert!(evidence.card_text.is_some(), "card serves");
     assert_eq!(*stub.hits.lock().unwrap(), 0, "orientation dials nothing");
 }
@@ -1679,9 +2064,10 @@ fn emptiness_only(evidence: &Evidence) -> bool {
     if contentful {
         return false;
     }
-    !evidence.items.iter().any(|item| {
-        matches!(&item.judge, Some(mark) if mark.label == "relevant")
-    })
+    !evidence
+        .items
+        .iter()
+        .any(|item| matches!(&item.judge, Some(mark) if mark.label == "relevant"))
 }
 
 /// Candidate: quality trigger AND top-1 grounded-term overlap at floor.
@@ -1713,14 +2099,24 @@ fn decision_explain_trigger_twin_vs_emptiness_only() {
     weak.file = "tests/t_calc.py".to_string();
     let states: &[(&str, Evidence, bool, bool)] = &[
         ("empty", trigger_state(vec![]), true, true),
-        ("weak-fixture", trigger_state(vec![(weak, "unjudged")]), false, true),
+        (
+            "weak-fixture",
+            trigger_state(vec![(weak, "unjudged")]),
+            false,
+            true,
+        ),
         (
             "strong-src",
             trigger_state(vec![(synthetic_item("calculator"), "unjudged")]),
             false,
             false,
         ),
-        ("bare-src", trigger_state(vec![(bare_item("b1"), "unjudged")]), true, true),
+        (
+            "bare-src",
+            trigger_state(vec![(bare_item("b1"), "unjudged")]),
+            true,
+            true,
+        ),
         (
             "relevant",
             trigger_state(vec![(synthetic_item("calculator"), "relevant")]),
@@ -1739,7 +2135,10 @@ fn decision_explain_trigger_twin_vs_emptiness_only() {
     let terms = vec!["calculator".to_string()];
     for (name, evidence, _, new) in states {
         let candidate = coverage_gated(evidence, &terms);
-        assert!(!candidate || *new, "candidate never exceeds the default: {name}");
+        assert!(
+            !candidate || *new,
+            "candidate never exceeds the default: {name}"
+        );
         if *name == "empty" {
             assert!(!candidate, "candidate strands empty-pool rescue");
         }
@@ -1751,7 +2150,10 @@ fn decision_explain_split_sections_parses_labeled_replies() {
     // Two labeled sections split; unlabeled replies stay identifiers
     // (pre-section stubs keep working); unknown labels never surface.
     let (ident, phrases) = split_sections("IDENTIFIERS: foo_bar, Baz\nPHRASES: hot reload, x");
-    assert!(ident.contains("foo_bar") && ident.contains("Baz"), "identifiers: {ident:?}");
+    assert!(
+        ident.contains("foo_bar") && ident.contains("Baz"),
+        "identifiers: {ident:?}"
+    );
     assert!(phrases.contains("hot reload"), "phrases: {phrases:?}");
     assert!(!phrases.contains("foo_bar"), "sections do not leak");
     let (legacy, empty) = split_sections("calculator, arithmetic");
@@ -1759,7 +2161,10 @@ fn decision_explain_split_sections_parses_labeled_replies() {
     assert!(empty.trim().is_empty(), "no phrases without a label");
     let (ident_only, dropped) = split_sections("NOISE: zebra\nIDENTIFIERS: ok_term");
     assert!(ident_only.contains("ok_term"));
-    assert!(!ident_only.contains("zebra") && !dropped.contains("zebra"), "unknown labels dropped");
+    assert!(
+        !ident_only.contains("zebra") && !dropped.contains("zebra"),
+        "unknown labels dropped"
+    );
 }
 
 #[test]
@@ -1770,9 +2175,15 @@ fn decision_explain_phrase_grounding_is_corpus_specific() {
     let code = "calc.py :: calculator — def calculator(x): calculate\n";
     let phrases = ground_phrases("hot reload, zebra quantum", docs);
     assert!(phrases.contains(&"hot".to_string()) && phrases.contains(&"reload".to_string()));
-    assert!(!phrases.iter().any(|term| term.contains("zebra")), "ungrounded phrases dropped");
+    assert!(
+        !phrases.iter().any(|term| term.contains("zebra")),
+        "ungrounded phrases dropped"
+    );
     assert!(ground_phrases("calculator", docs).contains(&"calculator".to_string()));
-    assert!(ground_phrases("hot reload", code).is_empty(), "code lacks the phrase");
+    assert!(
+        ground_phrases("hot reload", code).is_empty(),
+        "code lacks the phrase"
+    );
 }
 
 #[test]
@@ -1811,10 +2222,19 @@ fn decision_explain_two_term_sets_share_one_dial() {
         true,
     );
     assert_eq!(*stub.hits.lock().unwrap(), 1, "two sections, one dial");
-    assert!(evidence.followup_terms.contains(&"calculator".to_string()), "identifiers feed");
-    assert!(evidence.followup_terms.contains(&"arithmetic".to_string()), "phrases feed");
     assert!(
-        evidence.items.iter().any(|item| item.symbol == "calculator"),
+        evidence.followup_terms.contains(&"calculator".to_string()),
+        "identifiers feed"
+    );
+    assert!(
+        evidence.followup_terms.contains(&"arithmetic".to_string()),
+        "phrases feed"
+    );
+    assert!(
+        evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "calculator"),
         "merged terms serve"
     );
 }
@@ -1830,14 +2250,31 @@ fn decision_explain_ungrounded_sections_yield_gap_never_rows() {
     settings.index_path = dir.path().join("index");
     settings.workspace_root = Some(dir.path().to_path_buf());
     let indexer = facade_with(settings.clone());
-    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
-    assert!(evidence.followup_terms.is_empty(), "nothing cited, nothing kept");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
+    );
+    assert!(
+        evidence.followup_terms.is_empty(),
+        "nothing cited, nothing kept"
+    );
     assert!(evidence.items.is_empty(), "still abstains");
     assert!(
-        evidence.gaps.iter().any(|gap| gap.kind == "followup-uncited"),
+        evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "followup-uncited"),
         "names the refusal"
     );
-    assert_eq!(*stub.hits.lock().unwrap(), 1, "one dial even when nothing grounds");
+    assert_eq!(
+        *stub.hits.lock().unwrap(),
+        1,
+        "one dial even when nothing grounds"
+    );
 }
 
 #[test]
@@ -1877,7 +2314,10 @@ fn decision_explain_partial_grounding_serves_without_gap() {
     );
     assert_eq!(evidence.followup_terms, vec!["calculator".to_string()]);
     assert!(
-        !evidence.gaps.iter().any(|gap| gap.kind == "followup-uncited"),
+        !evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "followup-uncited"),
         "partial grounding is not a refusal"
     );
     assert_eq!(*stub.hits.lock().unwrap(), 1);
@@ -1888,15 +2328,14 @@ fn decision_explain_partial_grounding_serves_without_gap() {
 fn rescue_fixture(
     reply: &'static str,
     nested: bool,
-) -> (
-    Stub,
-    Settings,
-    codanna::indexing::facade::IndexFacade,
-) {
+) -> (Stub, Settings, codanna::indexing::facade::IndexFacade) {
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
-    std::fs::write(dir.path().join("README.md"), "# Calc\ncalculator arithmetic tools\n")
-        .expect("readme");
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Calc\ncalculator arithmetic tools\n",
+    )
+    .expect("readme");
     let target = if nested {
         std::fs::create_dir(dir.path().join("tests")).expect("tests dir");
         dir.path().join("tests/t_calc.py")
@@ -1927,8 +2366,7 @@ fn decision_explain_two_set_uncited_parity_with_single_set() {
     // shape on the same weak-top pool. Both dial exactly once, both
     // serve grounded terms, neither gaps — the uncited rate does not
     // rise with sections.
-    let (old_stub, old_settings, old_indexer) =
-        rescue_fixture("calculator, arithmetic", true);
+    let (old_stub, old_settings, old_indexer) = rescue_fixture("calculator, arithmetic", true);
     let old = collect(
         &old_indexer,
         &old_settings,
@@ -1937,10 +2375,8 @@ fn decision_explain_two_set_uncited_parity_with_single_set() {
         8,
         true,
     );
-    let (new_stub, new_settings, new_indexer) = rescue_fixture(
-        "IDENTIFIERS: calculator\nPHRASES: arithmetic tools",
-        true,
-    );
+    let (new_stub, new_settings, new_indexer) =
+        rescue_fixture("IDENTIFIERS: calculator\nPHRASES: arithmetic tools", true);
     let new = collect(
         &new_indexer,
         &new_settings,
@@ -1949,26 +2385,50 @@ fn decision_explain_two_set_uncited_parity_with_single_set() {
         8,
         true,
     );
-    for (name, evidence, stub) in
-        [("single-set", &old, &old_stub), ("two-set", &new, &new_stub)]
-    {
+    for (name, evidence, stub) in [
+        ("single-set", &old, &old_stub),
+        ("two-set", &new, &new_stub),
+    ] {
         assert_eq!(*stub.hits.lock().unwrap(), 1, "{name}: one dial");
         assert!(!evidence.followup_terms.is_empty(), "{name}: serves terms");
         assert!(
-            !evidence.gaps.iter().any(|gap| gap.kind == "followup-uncited"),
+            !evidence
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == "followup-uncited"),
             "{name}: no uncited gap on grounded replies"
         );
     }
     // Ungrounded pair: both shapes gap identically, neither serves rows.
     let (old_stub, old_settings, old_indexer) = rescue_fixture("zebra, quantum", false);
-    let _ = collect(&old_indexer, &old_settings, Intent::Unknown, "xyzzy unseen", 8, true);
-    let (new_stub, new_settings, new_indexer) = rescue_fixture(
-        "IDENTIFIERS: zebra\nPHRASES: quantum flux",
-        false,
+    let _ = collect(
+        &old_indexer,
+        &old_settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
     );
-    let new = collect(&new_indexer, &new_settings, Intent::Unknown, "xyzzy unseen", 8, true);
-    assert_eq!(*old_stub.hits.lock().unwrap(), 1, "single-set ungrounded: one dial");
-    assert_eq!(*new_stub.hits.lock().unwrap(), 1, "two-set ungrounded: one dial");
+    let (new_stub, new_settings, new_indexer) =
+        rescue_fixture("IDENTIFIERS: zebra\nPHRASES: quantum flux", false);
+    let new = collect(
+        &new_indexer,
+        &new_settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
+    );
+    assert_eq!(
+        *old_stub.hits.lock().unwrap(),
+        1,
+        "single-set ungrounded: one dial"
+    );
+    assert_eq!(
+        *new_stub.hits.lock().unwrap(),
+        1,
+        "two-set ungrounded: one dial"
+    );
     assert!(new.followup_terms.is_empty());
     assert!(
         new.gaps.iter().any(|gap| gap.kind == "followup-uncited"),
@@ -1982,10 +2442,8 @@ fn decision_explain_rescue_dial_emits_debug_prompt() {
     // still fires exactly once and grounds identically — every dial
     // travels with its prompt event (interpret path emits
     // `chat.interpret.prompt`; rerank/synthesize emit theirs).
-    let (stub, mut settings, indexer) = rescue_fixture(
-        "IDENTIFIERS: calculator\nPHRASES: arithmetic tools",
-        true,
-    );
+    let (stub, mut settings, indexer) =
+        rescue_fixture("IDENTIFIERS: calculator\nPHRASES: arithmetic tools", true);
     settings.recall.debug_flow = true;
     let evidence = collect(
         &indexer,
@@ -2006,10 +2464,20 @@ fn decision_explain_ground_terms_keep_verbatim_paths() {
     // containment still gates, and atoms still serve recall alongside.
     let context = "tests/t_calc.py :: calculator — def calculator(x):\nProject: calc\n";
     let terms = ground_terms("tests/t_calc.py, zebra", context);
-    assert!(terms.contains(&"tests/t_calc.py".to_string()), "whole path kept: {terms:?}");
-    assert!(!terms.iter().any(|term| term.contains("zebra")), "ungrounded dropped");
-    assert!(ground_terms("src/ghost.rs", context).iter().all(|term| !term.contains('/')),
-        "non-verbatim paths never survive whole");
+    assert!(
+        terms.contains(&"tests/t_calc.py".to_string()),
+        "whole path kept: {terms:?}"
+    );
+    assert!(
+        !terms.iter().any(|term| term.contains("zebra")),
+        "ungrounded dropped"
+    );
+    assert!(
+        ground_terms("src/ghost.rs", context)
+            .iter()
+            .all(|term| !term.contains('/')),
+        "non-verbatim paths never survive whole"
+    );
 }
 
 #[test]
@@ -2026,16 +2494,30 @@ fn decision_explain_path_term_routes_file_scope_rescue() {
         8,
         true,
     );
-    assert_eq!(*stub.hits.lock().unwrap(), 1, "single rescue round, no redial");
+    assert_eq!(
+        *stub.hits.lock().unwrap(),
+        1,
+        "single rescue round, no redial"
+    );
     assert_eq!(evidence.scope, "file", "rule table chose the method");
     assert!(!evidence.items.is_empty(), "file members serve");
     assert!(
-        evidence.items.iter().all(|item| item.file == "tests/t_calc.py"),
+        evidence
+            .items
+            .iter()
+            .all(|item| item.file == "tests/t_calc.py"),
         "members of the routed file"
     );
-    assert_eq!(evidence.citations.len(), evidence.items.len(), "citations aligned");
+    assert_eq!(
+        evidence.citations.len(),
+        evidence.items.len(),
+        "citations aligned"
+    );
     assert!(
-        evidence.followup_terms.iter().any(|term| term.contains('/')),
+        evidence
+            .followup_terms
+            .iter()
+            .any(|term| term.contains('/')),
         "path term grounded: {:?}",
         evidence.followup_terms
     );
@@ -2057,7 +2539,10 @@ fn decision_explain_rescue_without_file_evidence_never_file_scopes() {
     assert_eq!(*stub.hits.lock().unwrap(), 1);
     assert_ne!(evidence.scope, "file", "no path term, no file lane");
     assert!(
-        evidence.items.iter().any(|item| item.symbol == "calculator"),
+        evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "calculator"),
         "recall serves the term"
     );
 }
@@ -2078,7 +2563,10 @@ fn decision_explain_plausible_absent_paths_never_ground() {
     );
     assert_eq!(*stub.hits.lock().unwrap(), 1, "one dial, still no loop");
     assert!(
-        !evidence.followup_terms.iter().any(|term| term.contains('/')),
+        !evidence
+            .followup_terms
+            .iter()
+            .any(|term| term.contains('/')),
         "absent path never grounds: {:?}",
         evidence.followup_terms
     );
@@ -2096,7 +2584,14 @@ fn decision_explain_empty_pool_without_paths_never_file_scopes() {
     settings.index_path = dir.path().join("index");
     settings.workspace_root = Some(dir.path().to_path_buf());
     let indexer = facade_with(settings.clone());
-    let evidence = collect(&indexer, &settings, Intent::Unknown, "xyzzy unseen", 8, true);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Unknown,
+        "xyzzy unseen",
+        8,
+        true,
+    );
     assert_ne!(evidence.scope, "file");
     assert!(evidence.items.is_empty(), "nothing shown, nothing served");
     assert_eq!(*stub.hits.lock().unwrap(), 1, "one dial, no loop");
@@ -2146,7 +2641,11 @@ fn stub_choice_capture(choice: &'static str) -> ChoiceStub {
             let _ = stream.write_all(response.as_bytes());
         }
     });
-    ChoiceStub { url: format!("http://{addr}"), hits, bodies }
+    ChoiceStub {
+        url: format!("http://{addr}"),
+        hits,
+        bodies,
+    }
 }
 
 #[test]
@@ -2157,15 +2656,20 @@ fn decision_explain_disambiguate_twin_records_not_asserts() {
     // asserted — the paths answer different questions over different
     // orderings, so divergence is legal; structure is what pins.
     let stub = stub_choice_capture("second");
-    let backend = JudgeBackend::Remote(
-        DecideClient::new(&stub.url, "probe-model", 2000).unwrap(),
-    );
-    let pool = vec!["first one".to_string(), "second one".to_string(), "third one".to_string()];
+    let backend = JudgeBackend::Remote(DecideClient::new(&stub.url, "probe-model", 2000).unwrap());
+    let pool = vec![
+        "first one".to_string(),
+        "second one".to_string(),
+        "third one".to_string(),
+    ];
     let rerank = judge_choice_best(&backend, &Settings::default(), "which candidate", &pool);
     let disambiguated = disambiguate_best(&backend, &Settings::default(), "which candidate", &pool);
     let rerun = disambiguate_best(&backend, &Settings::default(), "which candidate", &pool);
     eprintln!("twin rerank={rerank:?} disambiguate={disambiguated:?}");
-    assert!(rerank.is_some() && disambiguated.is_some(), "both paths choose on pools");
+    assert!(
+        rerank.is_some() && disambiguated.is_some(),
+        "both paths choose on pools"
+    );
     assert_eq!(disambiguated, rerun, "identical pools rotate identically");
     assert_eq!(*stub.hits.lock().unwrap(), 3, "one bulk call per choice");
     // A single candidate is not a choice on either path: no dial.
@@ -2182,7 +2686,10 @@ fn decision_explain_disambiguate_twin_records_not_asserts() {
     // Same wire schema, different specs.
     let bodies = stub.bodies.lock().unwrap().join("\n");
     assert!(bodies.contains("best answers"), "rerank renders its spec");
-    assert!(bodies.contains("intended referent"), "disambiguate renders its spec");
+    assert!(
+        bodies.contains("intended referent"),
+        "disambiguate renders its spec"
+    );
 }
 
 #[test]
@@ -2214,13 +2721,30 @@ fn decision_explain_ambiguity_lists_route_disambiguate() {
     indexer
         .index_file(dir.path().join("b.rs").to_str().expect("utf8"))
         .expect("index b");
-    let evidence = collect(&indexer, &settings, Intent::Definition, "what is dup_fn", 8, false);
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Definition,
+        "what is dup_fn",
+        8,
+        false,
+    );
     assert!(evidence.list_only, "ambiguity lists, never prose");
     assert_eq!(evidence.items.len(), 2, "keep-all across the choice");
-    assert_eq!(evidence.rungs.first().map(String::as_str), Some("choice"), "winner floats first");
+    assert_eq!(
+        evidence.rungs.first().map(String::as_str),
+        Some("choice"),
+        "winner floats first"
+    );
     let bodies = stub.bodies.lock().unwrap().join("\n");
-    assert!(bodies.contains("intended referent"), "ambiguity pool renders disambiguate spec");
-    assert!(!bodies.contains("best answers"), "recall spec never serves ambiguity lists");
+    assert!(
+        bodies.contains("intended referent"),
+        "ambiguity pool renders disambiguate spec"
+    );
+    assert!(
+        !bodies.contains("best answers"),
+        "recall spec never serves ambiguity lists"
+    );
 }
 
 #[test]
@@ -2253,24 +2777,51 @@ fn decision_explain_recall_pools_keep_rerank() {
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
     let before: Vec<String> = {
-        let plain = collect(&indexer, &Settings {
-            index_path: dir.path().join("index"),
-            workspace_root: Some(dir.path().to_path_buf()),
-            recall: RecallConfig::default(),
-            ..Default::default()
-        }, Intent::Conceptual, "orchestrator", 8, false);
+        let plain = collect(
+            &indexer,
+            &Settings {
+                index_path: dir.path().join("index"),
+                workspace_root: Some(dir.path().to_path_buf()),
+                recall: RecallConfig::default(),
+                ..Default::default()
+            },
+            Intent::Conceptual,
+            "orchestrator",
+            8,
+            false,
+        );
         plain.items.iter().map(|item| item.symbol.clone()).collect()
     };
-    let evidence = collect(&indexer, &settings, Intent::Conceptual, "orchestrator", 8, false);
-    let after: Vec<String> = evidence.items.iter().map(|item| item.symbol.clone()).collect();
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
+    let after: Vec<String> = evidence
+        .items
+        .iter()
+        .map(|item| item.symbol.clone())
+        .collect();
     let mut sorted_before = before.clone();
     let mut sorted_after = after.clone();
     sorted_before.sort();
     sorted_after.sort();
-    assert_eq!(sorted_before, sorted_after, "recall keep-all across the choice");
+    assert_eq!(
+        sorted_before, sorted_after,
+        "recall keep-all across the choice"
+    );
     let bodies = stub.bodies.lock().unwrap().join("\n");
-    assert!(bodies.contains("best answers"), "recall pool renders rerank spec");
-    assert!(!bodies.contains("intended referent"), "disambiguate never serves recall pools");
+    assert!(
+        bodies.contains("best answers"),
+        "recall pool renders rerank spec"
+    );
+    assert!(
+        !bodies.contains("intended referent"),
+        "disambiguate never serves recall pools"
+    );
 }
 
 #[test]
@@ -2329,9 +2880,18 @@ fn decision_explain_order_floats_implements_arrivals() {
     implementer.judge = None;
     let mut items = vec![vocab, implementer];
     let mut cites = vec![citation_for("implements_trait"), citation_for("Tiny")];
-    order_and_trim(&mut items, &mut cites, 8, &["trait".to_string(), "impl".to_string()]);
+    order_and_trim(
+        &mut items,
+        &mut cites,
+        8,
+        &["trait".to_string(), "impl".to_string()],
+    );
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
-    assert_eq!(names, vec!["Tiny", "implements_trait"], "arrival beats coverage: {names:?}");
+    assert_eq!(
+        names,
+        vec!["Tiny", "implements_trait"],
+        "arrival beats coverage: {names:?}"
+    );
     assert_eq!(cites[0].symbol, "Tiny", "citations track the float");
 }
 
@@ -2349,5 +2909,9 @@ fn decision_explain_order_keeps_other_graph_rows_unfloated() {
     let mut cites = vec![citation_for("orchestrator"), citation_for("worker")];
     order_and_trim(&mut items, &mut cites, 8, &["orchestrator".to_string()]);
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
-    assert_eq!(names, vec!["orchestrator", "worker"], "seeds keep top-1: {names:?}");
+    assert_eq!(
+        names,
+        vec!["orchestrator", "worker"],
+        "seeds keep top-1: {names:?}"
+    );
 }

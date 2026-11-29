@@ -494,7 +494,7 @@ async fn main() {
                 match load_result {
                     Ok(loaded) => {
                         tracing::debug!(target: "cli", "successfully loaded index from disk");
-                        if cli.info {
+                        if cli.debug {
                             eprintln!(
                                 "Loaded existing index (total: {} symbols)",
                                 loaded.symbol_count()

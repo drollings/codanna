@@ -156,7 +156,11 @@ fn maintain_waves_breaker_stops_dead_waves() {
         &ctx(&mechanical, clippy, &dir, 10, 100, 10),
     );
     assert_eq!(report.waves_run, 3, "breaker trips at three dead waves");
-    assert!(report.stopped.is_some_and(|stop| stop.contains("breaker")));
+    assert!(
+        report
+            .stopped
+            .is_some_and(|stop| stop.contains("repeated passes with no progress"))
+    );
 }
 
 #[test]

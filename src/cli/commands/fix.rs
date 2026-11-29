@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::config::Settings;
-use crate::display::progress::{create_progress_bar, create_spinner};
 use crate::display::tables::TableBuilder;
 use crate::indexing::IndexFacade;
 use crate::io::ExitCode;
@@ -59,11 +58,104 @@ pub fn run(
         );
         if !args.json {
             let max_waves = args.waves.unwrap_or(config.maintain.max_waves);
-            println!("fix: plan ready (wave budget {max_waves}); re-run without --check to apply");
+            println!("fix: plan ready (up to {max_waves} passes); re-run without --check to apply");
         }
         return code;
     }
     run_waves(args, indexer, config, persistence)
+}
+
+/// Canonical absolute paths of every indexed file, for membership
+/// tests. One scan instead of per-file index lookups.
+fn indexed_set(indexer: &IndexFacade, config: &Settings) -> std::collections::HashSet<PathBuf> {
+    let root = config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    indexer
+        .get_all_indexed_paths()
+        .into_iter()
+        .map(|p| {
+            let abs = if p.is_absolute() { p } else { root.join(p) };
+            abs.canonicalize().unwrap_or(abs)
+        })
+        .collect()
+}
+
+/// Split resolved files into indexed (fixable) and unindexed.
+/// The wave loop, the judges, and the import resolver all read the
+/// index, so files it has never seen are reported, never fixed.
+fn partition_indexed(
+    files: Vec<PathBuf>,
+    indexed: &std::collections::HashSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut keep = Vec::new();
+    let mut unindexed = Vec::new();
+    for path in files {
+        if indexed.contains(&path) {
+            keep.push(path);
+        } else {
+            unindexed.push(path);
+        }
+    }
+    (keep, unindexed)
+}
+
+/// Unindexed Rust files under the indexed roots: classify_all only
+/// walks receipt keys, so brand-new files never enter the dirty set.
+/// The wave loop must not fix them, but it must not swallow them
+/// silently either — they join the notice, never the fix list.
+fn discover_unindexed(
+    indexer: &IndexFacade,
+    config: &Settings,
+    indexed: &std::collections::HashSet<PathBuf>,
+    known: &std::collections::HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    use crate::indexing::FileWalker;
+    let walker_settings = std::sync::Arc::new(config.clone());
+    let walker = FileWalker::new(walker_settings);
+    let mut found = Vec::new();
+    for base in indexer.get_indexed_paths() {
+        let base = if base.is_absolute() {
+            base.clone()
+        } else if let Some(root) = config.workspace_root.as_deref() {
+            root.join(base)
+        } else {
+            base.clone()
+        };
+        let mut candidates = Vec::new();
+        if base.is_file() {
+            candidates.push(base);
+        } else if base.is_dir() {
+            candidates.extend(walker.walk(&base));
+        }
+        for path in candidates {
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") || !path.is_file() {
+                continue;
+            }
+            let abs = super::check::canonical_or(&path);
+            if !indexed.contains(&abs) && !known.contains(&abs) {
+                found.push(abs);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Names for the unindexed notice, capped so a fresh checkout does
+/// not dump hundreds of lines; the count is always exact.
+fn notice_names(unindexed: &[PathBuf], cap: usize) -> String {
+    let mut names: Vec<String> = unindexed
+        .iter()
+        .take(cap)
+        .map(|p| p.display().to_string())
+        .collect();
+    if unindexed.len() > names.len() {
+        names.push(format!("and {} more", unindexed.len() - names.len()));
+    }
+    names.join(", ")
 }
 
 /// Revert one kept edit: restores the pre-edit text unless live bytes
@@ -117,25 +209,57 @@ fn run_waves(
     config: &Settings,
     persistence: &IndexPersistence,
 ) -> ExitCode {
-    let files = match super::check::resolve_scope(&args.paths, indexer, config) {
+    let resolved = match super::check::resolve_scope(&args.paths, indexer, config) {
         Ok(files) => files,
         Err(e) => {
             eprintln!("Error: {e}");
             return ExitCode::GeneralError;
         }
     };
+    // One membership test for every path decision below.
+    let indexed = indexed_set(indexer, config);
+    let known: std::collections::HashSet<PathBuf> = resolved.iter().cloned().collect();
+    let (files, mut unindexed) = partition_indexed(resolved, &indexed);
+    // Brand-new files never enter the dirty set (receipts only walk
+    // known keys), so discover them by walking the indexed roots —
+    // but only when the user did not name an explicit scope.
+    if args.paths.is_empty() {
+        unindexed.extend(discover_unindexed(indexer, config, &indexed, &known));
+        unindexed.sort();
+        unindexed.dedup();
+    }
+    let unindexed_names: Vec<String> = unindexed
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    if !unindexed.is_empty() && !args.json {
+        eprintln!(
+            "fix: skipping {} file(s) not in the index (run `codanna index` first to include them): {}",
+            unindexed.len(),
+            notice_names(&unindexed, 10)
+        );
+    }
     if files.is_empty() {
-        let message = "fix: no Rust files in scope (nothing changed since the last index; pass explicit paths to fix specific files)";
-        if args.json {
-            println!("{}", serde_json::json!({"waves_run": 0, "fixed": []}));
+        if unindexed.is_empty() {
+            let message = "fix: no Rust files in scope (nothing changed since the last index; pass explicit paths to fix specific files)";
+            if args.json {
+                println!("{}", serde_json::json!({"waves_run": 0, "fixed": []}));
+            } else {
+                println!("{message}");
+            }
+        } else if args.json {
+            println!(
+                "{}",
+                serde_json::json!({"waves_run": 0, "fixed": [], "unindexed_skipped": unindexed_names})
+            );
         } else {
-            println!("{message}");
+            println!("fix: no indexed files to fix");
         }
         return ExitCode::Success;
     }
     let max_waves = args.waves.unwrap_or(config.maintain.max_waves);
     if max_waves == 0 {
-        eprintln!("Error: wave budget must be greater than zero");
+        eprintln!("Error: --waves must be greater than zero");
         return ExitCode::ConfigError;
     }
 
@@ -177,16 +301,17 @@ fn run_waves(
             resolve_import: Some(resolve_import),
         };
 
-        let spinner = create_spinner("fix: running waves...");
-        let report = crate::maintain::run_fix_waves(&files, &ctx);
-        spinner.finish_and_clear();
-        report
+        eprintln!("fix: checking and fixing {} file(s)...", files.len());
+        crate::maintain::run_fix_waves(&files, &ctx)
     };
 
     // Format every kept file on success, then reindex what changed.
     let mut reindexed = 0usize;
     if !report.fixed_files.is_empty() {
-        let bar = create_progress_bar(report.fixed_files.len() as u64, "fix: finalize");
+        eprintln!(
+            "fix: formatting and reindexing {} file(s)...",
+            report.fixed_files.len()
+        );
         for file in &report.fixed_files {
             let path = PathBuf::from(file);
             match crate::maintain::rustfmt_file(&path) {
@@ -214,9 +339,7 @@ fn run_waves(
                     eprintln!("warning: reindex failed for {}: {e}", path.display());
                 }
             }
-            bar.inc(1);
         }
-        bar.finish_with_message("fix: finalize done");
         if reindexed > 0 {
             if let Err(e) = persistence.save_facade(indexer) {
                 eprintln!("Error: could not save index: {e}");
@@ -225,7 +348,7 @@ fn run_waves(
         }
     }
 
-    render_report(&report, reindexed, args.json);
+    render_report(&report, reindexed, &unindexed_names, args.json);
     report.exit_code()
 }
 
@@ -307,7 +430,7 @@ pub fn report_rows(report: &crate::maintain::WaveReport) -> (Vec<String>, Vec<St
 /// Text render of the wave report, newline-joined.
 pub fn render_report_text(report: &crate::maintain::WaveReport, reindexed: usize) -> String {
     let mut out = format!(
-        "fix: {} wave(s), {} formatted, {} fixed ({} compile), {} reindexed",
+        "fix: {} pass(es), {} formatted, {} fixed ({} compile), {} reindexed",
         report.waves_run, report.formatted, report.fixed, report.compile_fixed, reindexed
     );
     if !report.escalated.is_empty() {
@@ -343,7 +466,7 @@ pub fn render_report_text(report: &crate::maintain::WaveReport, reindexed: usize
         out.push_str(&format!("\nfix: stopped: {stop}"));
     }
     if report.witness_clean {
-        out.push_str("\nfix: witness clean");
+        out.push_str("\nfix: final check clean");
     }
     out
 }
@@ -352,6 +475,7 @@ pub fn render_report_text(report: &crate::maintain::WaveReport, reindexed: usize
 pub fn render_report_json(
     report: &crate::maintain::WaveReport,
     reindexed: usize,
+    unindexed_skipped: &[String],
 ) -> serde_json::Value {
     serde_json::json!({
         "waves_run": report.waves_run,
@@ -360,6 +484,7 @@ pub fn render_report_json(
         "compile_fixed": report.compile_fixed,
         "clippy_invocations": report.clippy_invocations,
         "reindexed": reindexed,
+        "unindexed_skipped": unindexed_skipped,
         "fixed_files": report.fixed_files,
         "stopped": report.stopped,
         "witness_clean": report.witness_clean,
@@ -379,9 +504,17 @@ pub fn render_report_json(
 }
 
 /// Render the wave report: text table or structured JSON, same rows.
-fn render_report(report: &crate::maintain::WaveReport, reindexed: usize, json: bool) {
+fn render_report(
+    report: &crate::maintain::WaveReport,
+    reindexed: usize,
+    unindexed_skipped: &[String],
+    json: bool,
+) {
     if json {
-        println!("{}", render_report_json(report, reindexed));
+        println!(
+            "{}",
+            render_report_json(report, reindexed, unindexed_skipped)
+        );
         return;
     }
     println!("{}", render_report_text(report, reindexed));

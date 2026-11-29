@@ -6,18 +6,17 @@
 
 use crate::config::Settings;
 use crate::decision::{
-    AuthOutcome, Ladder, ModelRole, authorize_point, backend_for, build_excerpt,
-    disambiguate_best, fingerprint_for, judge_choice_best, load_registry, recall_ctx, recall_pair,
-    truncate_excerpt,
+    AuthOutcome, Ladder, ModelRole, authorize_point, backend_for, build_excerpt, disambiguate_best,
+    fingerprint_for, judge_choice_best, load_registry, recall_ctx, recall_pair, truncate_excerpt,
 };
 use crate::indexing::IndexFacade;
+use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 use crate::query::{
     Citation, Freshness, Gap, Intent, RecallAudit, Rung, ambiguity_gap, apply_rank_floor,
-    build_card, capability_of_query, capability_table, classify_symbol, cite_row, debug_emit,
+    build_card, capability_of_query, capability_table, cite_row, classify_symbol, debug_emit,
     is_path_query, live_bytes_for, render_card, rrf_fuse, significant_terms, steering_target,
     workspace_dir,
 };
-use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 
 /// Default evidence items served per answer; `--limit` overrides.
 pub const EXPLAIN_DEFAULT_LIMIT: usize = 8;
@@ -153,9 +152,10 @@ pub fn is_thin(evidence: &Evidence) -> bool {
     if evidence.items.is_empty() {
         return true;
     }
-    let relevant = evidence.items.iter().any(|item| {
-        matches!(&item.judge, Some(mark) if mark.label == "relevant")
-    });
+    let relevant = evidence
+        .items
+        .iter()
+        .any(|item| matches!(&item.judge, Some(mark) if mark.label == "relevant"));
     if relevant {
         return false;
     }
@@ -223,10 +223,8 @@ fn followup_context(
         code.push_str(&crate::query::gap_line(gap));
         code.push('\n');
     }
-    let code = crate::decision::truncate_excerpt(
-        &code,
-        super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
-    );
+    let code =
+        crate::decision::truncate_excerpt(&code, super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS);
     // Deterministic ledger: what was asked, tried, and measured. Cheap,
     // local, never a model verdict; orients term choice without routing.
     let mut judged_dist = std::collections::BTreeMap::new();
@@ -254,13 +252,9 @@ fn followup_context(
         evidence.scope,
         evidence.domain,
     );
-    let full = format!(
-        "{ledger}\nCode context (emit terms verbatim from here only):\n{code}"
-    );
-    let full = crate::decision::truncate_excerpt(
-        &full,
-        super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
-    );
+    let full = format!("{ledger}\nCode context (emit terms verbatim from here only):\n{code}");
+    let full =
+        crate::decision::truncate_excerpt(&full, super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS);
     (full, code, docs)
 }
 
@@ -320,7 +314,12 @@ fn item_from_symbol(
     let kind = format!("{:?}", symbol.kind);
     let module = symbol.module_path.as_deref().unwrap_or("");
     let signature = symbol.signature.as_deref().unwrap_or("").trim().to_string();
-    let doc = symbol.doc_comment.as_deref().unwrap_or("").trim().to_string();
+    let doc = symbol
+        .doc_comment
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let root = config.workspace_root.as_deref();
     let live = live_bytes_for(root, &file);
     // Stale rows keep their gaps; the citation only borrows trust.
@@ -370,7 +369,9 @@ fn judge_advisory(
     // Master kill switch plus validity: a disabled or invalid gate
     // measures nothing and dials nothing. Marks stay per-row so the
     // deterministic path keeps honest rung attribution.
-    let resolved = config.models.resolved(&config.decision, &config.semantic_search);
+    let resolved = config
+        .models
+        .resolved(&config.decision, &config.semantic_search);
     if !resolved.decision.enabled || config.decision.validate().is_err() {
         for item in items.iter_mut() {
             item.judge = Some(JudgeMark {
@@ -436,8 +437,7 @@ fn judge_advisory(
     // channel for mis-constructed prompts.
     if config.recall.debug_flow {
         let hook = fluent_llm::decision::anonymize_hook();
-        let redacted_state =
-            crate::decision::truncate_excerpt(&hook(state), 500);
+        let redacted_state = crate::decision::truncate_excerpt(&hook(state), 500);
         let mut heads = Vec::new();
         for excerpt in excerpts.iter().take(3) {
             heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
@@ -573,7 +573,12 @@ fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, u8, usize) {
         edge_names: [item.callers.clone(), item.callees.clone()].concat(),
     };
     let coverage = crate::query::grounded_atoms(terms, &hit);
-    (relevant, content, u8::from(item.implements_arrival), coverage)
+    (
+        relevant,
+        content,
+        u8::from(item.implements_arrival),
+        coverage,
+    )
 }
 
 /// Apply a caller-provided permutation to rows and their citations in
@@ -635,7 +640,15 @@ pub fn collect(
     };
     match intent {
         Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
-            collect_resolved(facade, config, query, intent, limit, excerpt_cap, &mut evidence);
+            collect_resolved(
+                facade,
+                config,
+                query,
+                intent,
+                limit,
+                excerpt_cap,
+                &mut evidence,
+            );
         }
         Intent::Orientation => collect_card(config, &mut evidence),
         Intent::Conceptual | Intent::Unknown => {
@@ -704,8 +717,7 @@ pub fn collect(
     // the generic rubric here; intent-aware judging needs a v2 rubric
     // with frozen goldens, not a state prefix. Template untouched.
     let state = truncate_excerpt(query, excerpt_cap);
-    let (judged, _, auth, degraded) =
-        judge_advisory(config, &state, &mut evidence.items);
+    let (judged, _, auth, degraded) = judge_advisory(config, &state, &mut evidence.items);
     evidence.judged = judged;
     evidence.auth = auth;
     evidence.degraded = degraded;
@@ -714,16 +726,12 @@ pub fn collect(
     // Early terms are reused without redialing; only an empty early
     // result triggers one rescue dial with the richer post-recall context.
     // Ungrounded terms never reach recall.
-    if allow_model
-        && matches!(intent, Intent::Conceptual | Intent::Unknown)
-        && is_thin(&evidence)
-    {
+    if allow_model && matches!(intent, Intent::Conceptual | Intent::Unknown) && is_thin(&evidence) {
         if !evidence.followup_terms.is_empty() {
             let cached = evidence.followup_terms.clone();
             rescue_recall(facade, config, &cached, limit, excerpt_cap, &mut evidence);
             dedup_rows(&mut evidence);
-            let (judged, _, _, degraded) =
-                judge_advisory(config, &state, &mut evidence.items);
+            let (judged, _, _, degraded) = judge_advisory(config, &state, &mut evidence.items);
             evidence.judged += judged;
             evidence.degraded = evidence.degraded || degraded;
         } else {
@@ -749,8 +757,7 @@ pub fn collect(
                 dedup_rows(&mut evidence);
                 // The new rows need marks before ordering; re-judging the pool
                 // is one bounded batch, never an open loop.
-                let (judged, _, _, degraded) =
-                    judge_advisory(config, &state, &mut evidence.items);
+                let (judged, _, _, degraded) = judge_advisory(config, &state, &mut evidence.items);
                 evidence.judged += judged;
                 evidence.degraded = evidence.degraded || degraded;
             }
@@ -822,12 +829,9 @@ pub fn collect(
     // judged: the mark says how it ranked, the rung says how it arrived.
     // The choice winner floats first (everyone else keeps order); a
     // winner always has a mark, since judging precedes choosing.
-    if let Some(winner) = choice_winner.and_then(|id| {
-        evidence
-            .items
-            .iter()
-            .position(|item| item.symbol_id == id)
-    }) {
+    if let Some(winner) =
+        choice_winner.and_then(|id| evidence.items.iter().position(|item| item.symbol_id == id))
+    {
         if winner > 0 {
             let mut order: Vec<usize> = (0..evidence.items.len()).collect();
             order.remove(winner);
@@ -848,7 +852,10 @@ pub fn collect(
                 None
             };
             if let (Some(rung), Some(mark)) = (arrival, &mut item.judge) {
-                if matches!(mark.rung.as_str(), "fallback" | "unjudged" | "deterministic") {
+                if matches!(
+                    mark.rung.as_str(),
+                    "fallback" | "unjudged" | "deterministic"
+                ) {
                     mark.rung = rung.to_string();
                 }
             }
@@ -931,7 +938,10 @@ fn expand_graph(
         let lanes = [
             (
                 true,
-                dents.get(&RelationKind::Implements).cloned().unwrap_or_default(),
+                dents
+                    .get(&RelationKind::Implements)
+                    .cloned()
+                    .unwrap_or_default(),
             ),
             (
                 false,
@@ -939,7 +949,9 @@ fn expand_graph(
             ),
             (
                 false,
-                deps.get(&RelationKind::Defines).cloned().unwrap_or_default(),
+                deps.get(&RelationKind::Defines)
+                    .cloned()
+                    .unwrap_or_default(),
             ),
             (
                 false,
@@ -1036,7 +1048,10 @@ pub fn supplement_names(
     // interpreted terms join the query's own atoms; all grounded upstream.
     // First-seen order wins the budget cut (question order is salience).
     let mut ordered: Vec<String> = Vec::new();
-    for term in significant_terms(query).into_iter().chain(extra.iter().cloned()) {
+    for term in significant_terms(query)
+        .into_iter()
+        .chain(extra.iter().cloned())
+    {
         if term.len() >= 2 && !ordered.contains(&term) {
             ordered.push(term);
         }
@@ -1051,7 +1066,9 @@ pub fn supplement_names(
     // so the pool needs the full matching set, not the serving top-N.
     // Reads are indexed and local; only four rows ever serve.
     let probe = terms.join(" ");
-    let hits = facade.search(&probe, 1000, None, None, None).unwrap_or_default();
+    let hits = facade
+        .search(&probe, 1000, None, None, None)
+        .unwrap_or_default();
     // Merge BM25 candidates with a deterministic name scan. BM25 buries
     // component matches (RustParser beyond top 383 for "rust parser
     // work"); the scan guarantees coverage-2+ rows. Merged, ranked,
@@ -1095,30 +1112,32 @@ pub fn supplement_names(
             kind: format!("{:?}", hit.kind),
         });
     }
-    let _ = facade.for_each_symbol(|symbol: crate::Symbol| -> Result<(), crate::storage::StorageError> {
-        let id = symbol.id.value();
-        if seen.contains(&id) {
-            return Ok(());
-        }
-        if pool.iter().any(|c| c.id == id) {
-            return Ok(());
-        }
-        let name = symbol.name.to_string();
-        let lower = name.to_lowercase();
-        let cov = terms.iter().filter(|t| lower.contains(t.as_str())).count();
-        if cov >= 2 {
-            let case_hit = cased.iter().any(|term| name.contains(term.as_str()));
-            pool.push(Candidate {
-                id,
-                name,
-                file: symbol.file_path.to_string(),
-                cov,
-                case_hit,
-                kind: format!("{:?}", symbol.kind),
-            });
-        }
-        Ok(())
-    });
+    let _ = facade.for_each_symbol(
+        |symbol: crate::Symbol| -> Result<(), crate::storage::StorageError> {
+            let id = symbol.id.value();
+            if seen.contains(&id) {
+                return Ok(());
+            }
+            if pool.iter().any(|c| c.id == id) {
+                return Ok(());
+            }
+            let name = symbol.name.to_string();
+            let lower = name.to_lowercase();
+            let cov = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+            if cov >= 2 {
+                let case_hit = cased.iter().any(|term| name.contains(term.as_str()));
+                pool.push(Candidate {
+                    id,
+                    name,
+                    file: symbol.file_path.to_string(),
+                    cov,
+                    case_hit,
+                    kind: format!("{:?}", symbol.kind),
+                });
+            }
+            Ok(())
+        },
+    );
     pool.sort_by(|a, b| {
         b.cov
             .cmp(&a.cov)
@@ -1316,7 +1335,8 @@ fn original_case_token(query: &str, target: &str) -> Option<String> {
 fn single_identifier(query: &str) -> Option<String> {
     let q = query.trim();
     if !q.contains(char::is_whitespace)
-        && q.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.')
+        && q.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.')
         && q.chars().any(|c| c.is_alphanumeric())
     {
         return Some(q.to_string());
@@ -1335,10 +1355,14 @@ pub fn fuse_pools(
     semantic_pooled: Vec<(EvidenceItem, Citation)>,
 ) -> Vec<(EvidenceItem, Citation)> {
     type Row = (EvidenceItem, Citation);
-    let lexical_ids: Vec<String> =
-        lexical_pooled.iter().map(|(item, _)| item.symbol_id.to_string()).collect();
-    let semantic_ids: Vec<String> =
-        semantic_pooled.iter().map(|(item, _)| item.symbol_id.to_string()).collect();
+    let lexical_ids: Vec<String> = lexical_pooled
+        .iter()
+        .map(|(item, _)| item.symbol_id.to_string())
+        .collect();
+    let semantic_ids: Vec<String> = semantic_pooled
+        .iter()
+        .map(|(item, _)| item.symbol_id.to_string())
+        .collect();
     let lexical_set: std::collections::HashSet<String> = lexical_ids.iter().cloned().collect();
     let semantic_set: std::collections::HashSet<String> = semantic_ids.iter().cloned().collect();
     // Relative admission first: the rank floor drops deep vector votes
@@ -1431,10 +1455,7 @@ fn collect_recall(
     type Row = (EvidenceItem, Citation);
     let mut serve = |rows: Vec<Row>, rung: &str| {
         evidence.recall_rung = Some(rung.to_string());
-        evidence.answer_keys = rows
-            .iter()
-            .map(|(item, _)| item.symbol.clone())
-            .collect();
+        evidence.answer_keys = rows.iter().map(|(item, _)| item.symbol.clone()).collect();
         for (item, citation) in rows {
             evidence.items.push(item);
             evidence.citations.push(citation);
@@ -1446,10 +1467,14 @@ fn collect_recall(
     let mut lexical_err: Option<String> = None;
     match facade.search_gated(query, depth, None, None, None) {
         Ok(rows) => {
-            lexical_doctrine =
-                Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
+            lexical_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
             let mut seen = std::collections::HashSet::new();
-            for hit in rows.kept.into_iter().chain(rows.demoted).chain(rows.unjudged) {
+            for hit in rows
+                .kept
+                .into_iter()
+                .chain(rows.demoted)
+                .chain(rows.unjudged)
+            {
                 if !seen.insert(hit.symbol_id.value()) {
                     continue;
                 }
@@ -1476,10 +1501,13 @@ fn collect_recall(
         None,
     ) {
         Ok(rows) => {
-            semantic_doctrine =
-                Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
+            semantic_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
             let mut seen = std::collections::HashSet::new();
-            for (symbol, _score) in rows.kept.into_iter().chain(rows.demoted).chain(rows.unjudged)
+            for (symbol, _score) in rows
+                .kept
+                .into_iter()
+                .chain(rows.demoted)
+                .chain(rows.unjudged)
             {
                 if !seen.insert(symbol.id.value()) {
                     continue;
@@ -1614,7 +1642,11 @@ fn item_from_search(
         gaps,
         freshness,
         judge: None,
-        domain: row_domain(&hit.name, &hit.module_path, hit.doc_comment.as_deref().unwrap_or("")),
+        domain: row_domain(
+            &hit.name,
+            &hit.module_path,
+            hit.doc_comment.as_deref().unwrap_or(""),
+        ),
         excerpt,
         recall_rungs: Vec::new(),
         implements_arrival: false,

@@ -11,6 +11,7 @@ use crate::config::{DecisionConfig, Settings};
 use crate::decision::DecideBackend;
 use crate::maintain::breaker::{BreakerConfig, LoopBreaker};
 use crate::maintain::{ClippyReport, apply_journaled, fix_class_for_code, is_denied_code};
+use crate::query::debug_emit;
 
 /// Runner: one clippy invocation per package directory per wave.
 pub type ClippyRunner = Arc<dyn Fn(&Path) -> std::io::Result<ClippyReport> + Send + Sync>;
@@ -190,7 +191,7 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
         // reads as a freeze without this line. One line per wave, not
         // per package; stderr keeps machine-readable stdout parseable.
         eprintln!(
-            "fix: wave {}/{} ({} files)...",
+            "fix: pass {}/{} ({} files)...",
             report.waves_run,
             ctx.max_waves,
             dirty.len()
@@ -292,6 +293,12 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
                                 report.fixed += 1;
                                 kept_this_wave = true;
                                 kept_patch.insert(path.clone(), text);
+                                debug_emit(
+                                    ctx.settings.recall.debug_flow,
+                                    "fix.keep",
+                                    &path.to_string_lossy(),
+                                    &[("class", "rustfmt".to_string())],
+                                );
                                 continue;
                             }
                             Some(reason) => {
@@ -304,7 +311,7 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
                                         path,
                                         &codes,
                                         &lines,
-                                        format!("fmt_gate_conflict: {reason}"),
+                                        format!("held for review: {reason}"),
                                     );
                                     attempts.insert(path.clone(), ctx.max_attempts);
                                     continue;
@@ -364,6 +371,12 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
                         }
                         kept_this_wave = true;
                         kept_patch.insert(path.clone(), text);
+                        debug_emit(
+                            ctx.settings.recall.debug_flow,
+                            "fix.keep",
+                            &path.to_string_lossy(),
+                            &[("class", class.to_string())],
+                        );
                     }
                 }
                 Act::None => {
@@ -381,6 +394,12 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
                                 }
                                 kept_this_wave = true;
                                 kept_patch.insert(path.clone(), text);
+                                debug_emit(
+                                    ctx.settings.recall.debug_flow,
+                                    "fix.keep",
+                                    &path.to_string_lossy(),
+                                    &[("class", class)],
+                                );
                             }
                         }
                     }
@@ -413,6 +432,26 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
         // trip wires even when it keeps nothing. Only a wave with no
         // keeps AND no convergences counts toward "repeat failure".
         let certified_this_wave = kept_this_wave || converged.len() > converged_before_wave;
+        for esc in &report.escalated[escalated_at_wave_start..] {
+            debug_emit(
+                ctx.settings.recall.debug_flow,
+                "fix.hold",
+                &esc.file,
+                &[("reason", esc.reason.clone())],
+            );
+        }
+        debug_emit(
+            ctx.settings.recall.debug_flow,
+            "fix.pass",
+            "",
+            &[
+                ("pass", report.waves_run.to_string()),
+                ("files", dirty.len().to_string()),
+                ("kept_this_wave", kept_this_wave.to_string()),
+                ("converged", converged.len().to_string()),
+                ("escalated", report.escalated.len().to_string()),
+            ],
+        );
         if let Some(stop) = breaker.observe(certified_this_wave, &failing) {
             report.stopped = Some(stop);
             break;
@@ -423,7 +462,7 @@ pub fn run_fix_waves(files: &[PathBuf], ctx: &WaveCtx) -> WaveReport {
             attempts.get(path).copied().unwrap_or(0) < ctx.max_attempts && !converged.contains(path)
         })
     {
-        report.stopped = Some("max waves reached".to_string());
+        report.stopped = Some("pass limit reached".to_string());
     }
     // A stop must name its stranded files: anything neither converged nor
     // already escalated re-enters as an owned escalation, never a silent
@@ -867,7 +906,14 @@ fn triage_hold(
         );
         return TriageOutcome::Escalated;
     }
-    match crate::maintain::triage_residual(&*decide.backend, &decide.config, &joined, &shaped, decide.twin.as_deref(), &auth) {
+    match crate::maintain::triage_residual(
+        &*decide.backend,
+        &decide.config,
+        &joined,
+        &shaped,
+        decide.twin.as_deref(),
+        &auth,
+    ) {
         TriageVerdict::Mechanical { fix_class } => {
             run_recipe_or_escalate(report, path, live, &fix_class, codes, diags, reports, ctx)
         }

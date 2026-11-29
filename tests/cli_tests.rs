@@ -49,6 +49,9 @@ mod test_mcp_test_client_generation;
 mod test_version_stamp;
 
 /// `--help` lists every subcommand (hand-rolled string must not drift).
+#[path = "cli/test_fix_unindexed_skipped.rs"]
+mod test_fix_unindexed_skipped;
+
 #[path = "cli/test_help_lists_all_subcommands.rs"]
 mod test_help_lists_all_subcommands;
 

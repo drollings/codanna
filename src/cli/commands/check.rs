@@ -69,7 +69,7 @@ pub(crate) fn resolve_scope(
     Ok(files)
 }
 
-fn canonical_or(path: &Path) -> PathBuf {
+pub(crate) fn canonical_or(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 

@@ -3,8 +3,8 @@
 use codanna::cli::commands::fix::{render_report_json, render_report_text, report_rows};
 use codanna::config::DecisionConfig;
 use codanna::decision::{
-    AuditRecord, AuthOutcome, DecideBackend, DecisionFault, DecisionPoint,
-    JudgeOutput, Ladder, LadderBackend, LadderCtx, RowKind, Rung, ScoreVerdict, authorize_point, decision_filter,
+    AuditRecord, AuthOutcome, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, Ladder,
+    LadderBackend, LadderCtx, RowKind, Rung, ScoreVerdict, authorize_point, decision_filter,
     effective_config, model_fingerprint, recall_ctx, recall_pair,
 };
 use codanna::maintain::{Escalation, WaveReport, triage_residual};
@@ -48,7 +48,12 @@ impl DecideBackend for Counting {
     fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
         self.sends.fetch_add(1, Ordering::SeqCst);
         Ok(JudgeOutput {
-            verdicts: self.labels.iter().take(excerpts.len()).map(|(l, c)| verdict(l, *c)).collect(),
+            verdicts: self
+                .labels
+                .iter()
+                .take(excerpts.len())
+                .map(|(l, c)| verdict(l, *c))
+                .collect(),
             audit: audit(),
         })
     }
@@ -58,11 +63,16 @@ impl DecideBackend for Counting {
 }
 
 fn authorized() -> AuthOutcome {
-    AuthOutcome::Authorized { act: 0.75, review: 0.45 }
+    AuthOutcome::Authorized {
+        act: 0.75,
+        review: 0.45,
+    }
 }
 
 fn shadow() -> AuthOutcome {
-    AuthOutcome::Shadow { reason: "test hold".to_string() }
+    AuthOutcome::Shadow {
+        reason: "test hold".to_string(),
+    }
 }
 
 fn enforce_config() -> DecisionConfig {
@@ -86,7 +96,10 @@ fn authorized_point_enforces_while_sibling_shadows() {
     let triage = effective_config(&enforce_config(), &shadow());
     assert_eq!(triage.mode, "shadow", "unregistered points stay shadow");
     // Thresholds ride the entry, never the config, when authorized.
-    let hot = AuthOutcome::Authorized { act: 0.9, review: 0.8 };
+    let hot = AuthOutcome::Authorized {
+        act: 0.9,
+        review: 0.8,
+    };
     let strict = effective_config(&enforce_config(), &hot);
     assert!((strict.threshold_act - 0.9).abs() < f32::EPSILON);
     assert!((strict.threshold_review - 0.8).abs() < f32::EPSILON);
@@ -123,7 +136,10 @@ fn triage_serves_judged_verdicts_only_when_earned() {
         labels: vec![("relevant".to_string(), 0.95)],
         sends: AtomicUsize::new(0),
     };
-    let twin = Counting { labels: vec![("relevant".to_string(), 0.95)], sends: AtomicUsize::new(0) };
+    let twin = Counting {
+        labels: vec![("relevant".to_string(), 0.95)],
+        sends: AtomicUsize::new(0),
+    };
     let held = triage_residual(
         &backend,
         &enforce_config(),
@@ -136,15 +152,26 @@ fn triage_serves_judged_verdicts_only_when_earned() {
         matches!(held, codanna::maintain::TriageVerdict::NeedsHuman),
         "{held:?}"
     );
-    assert_eq!(backend.sends.load(Ordering::SeqCst), 0, "hold dials nothing");
-    assert_eq!(twin.sends.load(Ordering::SeqCst), 0, "twin stays silent too");
+    assert_eq!(
+        backend.sends.load(Ordering::SeqCst),
+        0,
+        "hold dials nothing"
+    );
+    assert_eq!(
+        twin.sends.load(Ordering::SeqCst),
+        0,
+        "twin stays silent too"
+    );
 }
 
 #[test]
 fn demote_markers_and_gaps_survive_enforcement() {
     let _g = lock();
     // Mid verdicts demote with their marker instead of vanishing.
-    let backend = Counting { labels: vec![("relevant".to_string(), 0.5)], sends: AtomicUsize::new(0) };
+    let backend = Counting {
+        labels: vec![("relevant".to_string(), 0.5)],
+        sends: AtomicUsize::new(0),
+    };
     let filtered = decision_filter(&backend, &enforce_config(), "s", &["fn f() {}".to_string()]);
     assert_eq!(filtered.demoted, 1);
     assert_eq!(filtered.actions[0].action, RowKind::Demote);
@@ -168,7 +195,10 @@ fn demote_markers_and_gaps_survive_enforcement() {
 fn exact_paths_bypass_the_ladder_without_sends() {
     let _g = lock();
     let ladder = Ladder::new().unwrap();
-    let backend = Counting { labels: vec![], sends: AtomicUsize::new(0) };
+    let backend = Counting {
+        labels: vec![],
+        sends: AtomicUsize::new(0),
+    };
     let bypass = LadderCtx {
         point: DecisionPoint::RecallRelevance,
         model: "m",
@@ -217,7 +247,7 @@ fn fix_surfaces_share_row_sets() {
     }
     assert!(text.contains("1 fixed"), "text count agrees: {text}");
     // Frozen legacy bytes: the refactor to shared builders changed no byte.
-    let frozen = "fix: 2 wave(s), 1 formatted, 1 fixed (0 compile), 1 reindexed\n\
+    let frozen = "fix: 2 pass(es), 1 formatted, 1 fixed (0 compile), 1 reindexed\n\
 ╭──────────┬─────────────┬───────┬─────────────╮\n\
 │ file     ┆ reason      ┆ lines ┆ fingerprint │\n\
 ╞══════════╪═════════════╪═══════╪═════════════╡\n\
@@ -226,7 +256,7 @@ fn fix_surfaces_share_row_sets() {
 --- src/b.rs ---\n\
 detail";
     assert_eq!(text, frozen, "render bytes frozen");
-    let json = render_report_json(&report, 1);
+    let json = render_report_json(&report, 1, &[]);
     let json_fixed: Vec<String> = json["fixed_files"]
         .as_array()
         .unwrap()

@@ -62,7 +62,7 @@ fn create_custom_help() -> String {
     help.push_str("  list-dirs     List all directories that are being indexed\n");
     help.push_str("  retrieve      Query symbols, relationships, and dependencies\n");
     help.push_str("  check         Check Rust sources for findings (read-only)\n");
-    help.push_str("  fix           Fix Rust sources in gated waves (explicit opt-in)\n");
+    help.push_str("  fix           Fix Rust sources in gated passes (explicit opt-in)\n");
     help.push_str("  explain       Explain a codebase question with cited evidence\n");
     help.push_str("  dump          Dump all symbols and relationships as JSON Lines\n");
     help.push_str("  serve         Start MCP server\n");
@@ -85,7 +85,7 @@ fn create_custom_help() -> String {
         help.push_str(&format!("{}\n", style("Options:").cyan().bold()));
     }
     help.push_str("  -c, --config <CONFIG>  Path to custom settings.toml file\n");
-    help.push_str("      --info             Show detailed loading information\n");
+    help.push_str("      --debug            Show detailed diagnostics (loading info plus JSONL events on stderr)\n");
     help.push_str("  -h, --help             Print help\n");
     help.push_str("  -V, --version          Print version\n\n");
 
@@ -116,10 +116,6 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Show detailed loading information
-    #[arg(long, global = true)]
-    pub info: bool,
-
     /// Disable intent routing (control for recall comparisons)
     #[arg(long, global = true)]
     pub no_intent: bool,
@@ -132,8 +128,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_gate: bool,
 
-    /// Emit JSONL recall-flow diagnostics to stderr for troubleshooting
-    #[arg(long, global = true)]
+    /// Show detailed diagnostics: loading info plus JSONL events on stderr
+    #[arg(long, global = true, alias = "info")]
     pub debug: bool,
 
     #[command(subcommand)]
@@ -224,14 +220,14 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Fix Rust sources through the gated wave loop (writes files)
+    /// Fix Rust sources through the gated pass loop (writes files)
     #[command(
-        about = "Fix Rust sources in gated waves (explicit opt-in)",
-        long_about = "Run the mechanical fix loop: per-file rungs (rustfmt, clippy suggestions, triage) repeat to fixpoint within the wave budget. Every keep is journaled with its revert pre-image; fixed files are formatted and reindexed. Never exposed over MCP.",
+        about = "Fix Rust sources in gated passes (explicit opt-in)",
+        long_about = "Run the mechanical fix loop: per-file rungs (rustfmt, clippy suggestions, triage) repeat to fixpoint within the pass budget. Every keep is journaled with its revert pre-image; fixed files are formatted and reindexed. Never exposed over MCP.",
         after_help = "Examples:\n  codanna fix src/maintain\n  codanna fix --check src/lib.rs\n  codanna fix --waves 3 src/\n  codanna fix --revert abc123"
     )]
     Fix {
-        /// Paths to files or directories (empty = dirty set from receipts)
+        /// Paths to files or directories (empty = files changed since the last index)
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
 
@@ -243,11 +239,11 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
 
-        /// Wave budget override (default from settings)
+        /// Pass budget override (default from settings)
         #[arg(long)]
         waves: Option<usize>,
 
-        /// Revert a kept edit by journal id (refuses if live moved)
+        /// Revert a kept edit by journal id (refuses if the file changed since)
         #[arg(long)]
         revert: Option<String>,
     },

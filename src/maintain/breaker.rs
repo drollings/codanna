@@ -67,14 +67,14 @@ impl LoopBreaker {
                 .insert(file.clone());
         }
         if self.consecutive_failures >= self.config.max_consecutive_failures {
-            return Some("breaker: repeated dead waves".to_string());
+            return Some("repeated passes with no progress".to_string());
         }
         if self.stagnant >= self.config.max_stagnant_passes {
-            return Some("breaker: no verified outcome".to_string());
+            return Some("no verified outcome".to_string());
         }
         for (cause, files) in &self.systemic {
             if files.len() >= self.config.max_systemic_items {
-                return Some(format!("breaker: systemic cause {cause}"));
+                return Some(format!("systemic cause {cause}"));
             }
         }
         None
