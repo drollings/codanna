@@ -16,5 +16,6 @@ pub mod mcp;
 pub mod parse;
 pub mod plugin;
 pub mod profile;
+pub mod prune;
 pub mod retrieve;
 pub mod serve;

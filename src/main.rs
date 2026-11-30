@@ -1034,6 +1034,32 @@ async fn main() {
             std::process::exit(exit_code as i32);
         }
 
+        Commands::Prune { deadcode, dep, json, paths } => {
+            // Union CLI `--dep` (repeatable, alias `--dependent`) with
+            // `[dead-code] dependents` from settings; canonicalize before
+            // dedupe so `<ws>/../dep` and `<ws>/dep` count once, and never
+            // fail on missing sidecars (gaps, not errors, per report contract).
+            let mut dependents = dep;
+            dependents.extend(config.dead_code.dependents.clone());
+            dependents = dependents
+                .into_iter()
+                .map(|p| p.canonicalize().unwrap_or(p))
+                .collect();
+            dependents.sort();
+            dependents.dedup();
+            let code = codanna::cli::commands::prune::run(
+                codanna::cli::commands::prune::PruneArgs {
+                    deadcode,
+                    dependents,
+                    json,
+                    paths,
+                    crate_name: config.dead_code.crate_name.clone(),
+                },
+                indexer.as_ref().expect("prune requires indexer"),
+            );
+            std::process::exit(code as i32);
+        }
+
         Commands::Dump {
             symbols,
             edges,

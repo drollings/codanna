@@ -30,6 +30,7 @@ pub struct RawSymbol {
     pub doc_comment: Option<CompactString>,
     pub visibility: Visibility,
     pub scope_context: Option<ScopeContext>,
+    pub is_test: Option<bool>,
 }
 
 impl RawSymbol {
@@ -42,6 +43,7 @@ impl RawSymbol {
             doc_comment: None,
             visibility: Visibility::Public,
             scope_context: None,
+            is_test: None,
         }
     }
 
@@ -62,6 +64,11 @@ impl RawSymbol {
 
     pub fn with_scope_context(mut self, ctx: ScopeContext) -> Self {
         self.scope_context = Some(ctx);
+        self
+    }
+
+    pub fn with_is_test(mut self, is_test: bool) -> Self {
+        self.is_test = Some(is_test);
         self
     }
 }

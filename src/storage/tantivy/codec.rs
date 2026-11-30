@@ -141,6 +141,11 @@ impl DocumentIndex {
                 .unwrap_or(""),
         );
 
+        // Additive optional: absent on old indexes reads as unknown.
+        if let Some(is_test) = symbol.is_test {
+            doc.add_u64(self.schema.is_test, u64::from(is_test));
+        }
+
         writer.add_document(doc)?;
 
         Ok(())
@@ -279,6 +284,10 @@ impl DocumentIndex {
                             .and_then(|registry| registry.find_language_id(lang_str))
                     })
             },
+            is_test: doc
+                .get_first(self.schema.is_test)
+                .and_then(|v| v.as_u64())
+                .map(|v| v != 0),
         })
     }
 

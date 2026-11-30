@@ -425,6 +425,9 @@ fn create_symbol(
     if let Some(scope) = raw.scope_context {
         symbol = symbol.with_scope(scope);
     }
+    if let Some(is_test) = raw.is_test {
+        symbol = symbol.with_is_test(is_test);
+    }
 
     symbol
 }

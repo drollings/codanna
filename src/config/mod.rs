@@ -102,6 +102,10 @@ pub struct Settings {
     /// Mechanical fix loop (explicit `fix` command only, never MCP)
     #[serde(default)]
     pub maintain: MaintainConfig,
+
+    /// Dead-code report dependents (`prune --deadcode --dep …`).
+    #[serde(rename = "dead-code", default)]
+    pub dead_code: DeadCodeConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -403,6 +407,7 @@ impl Default for Settings {
             models: ModelsConfig::default(),
             recall: RecallConfig::default(),
             maintain: MaintainConfig::default(),
+            dead_code: DeadCodeConfig::default(),
         }
     }
 }
@@ -594,6 +599,31 @@ pub struct MaintainConfig {
     pub max_changed_lines: usize,
 }
 
+/// Dead-code report dependents (`prune --deadcode`).
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct DeadCodeConfig {
+    /// Dependent workspace roots or index dirs (unioned with `--dep`).
+    #[serde(default)]
+    pub dependents: Vec<PathBuf>,
+
+    /// Override for the local crate name (else `Cargo.toml` name, else dir).
+    #[serde(default)]
+    pub crate_name: Option<String>,
+}
+
+impl DeadCodeConfig {
+    /// Fail-closed validation; missing dependents are gaps, never errors.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(name) = &self.crate_name {
+            if name.trim().is_empty() {
+                return Err("dead-code: crate-name must not be blank".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -679,6 +709,7 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         self.models.validate()?;
         self.recall.validate()?;
+        self.dead_code.validate()?;
         Ok(())
     }
 

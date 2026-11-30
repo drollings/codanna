@@ -97,6 +97,7 @@ impl Settings {
         let mut in_models_decision_section = false;
         let mut in_recall_section = false;
         let mut in_maintain_section = false;
+        let mut in_dead_code_section = false;
         let mut prev_line_was_section = false;
 
         for line in toml.lines() {
@@ -204,6 +205,24 @@ impl Settings {
                 result.push_str("\n# Patch byte cap per file\n");
             } else if line.starts_with("max_changed_lines = ") {
                 result.push_str("\n# Changed-line cap per file\n");
+            } else if line == "[dead-code]" {
+                result.push_str("\n[dead-code]\n");
+                result.push_str("# Dead-code report dependents for `prune --deadcode --dep …`\n");
+                result.push_str("# Unioned with repeatable --dep paths and deduped; missing sidecars become\n");
+                result.push_str("# named gaps, never errors. Fail-closed: a blank crate-name refuses startup.\n");
+                in_recall_section = false;
+                in_models_decision_section = false;
+                in_maintain_section = false;
+                in_dead_code_section = true;
+                prev_line_was_section = true;
+                continue;
+            } else if in_dead_code_section && line.starts_with("dependents = ") {
+                result.push_str("# Dependent workspace roots or index dirs (repeatable `--dep` union)\n");
+                result.push_str(line);
+                result.push('\n');
+                result.push_str("# Override for the local crate (else Cargo.toml name, else directory name).\n");
+                result.push_str("# crate-name = \"mylib\"\n");
+                continue;
             } else if line == "[indexing]" {
                 result.push_str("\n[indexing]\n");
                 prev_line_was_section = true;
@@ -613,5 +632,44 @@ __pycache__/
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_code_section_documents_every_key() {
+        let settings = Settings::for_init().expect("init settings");
+        let toml_string =
+            toml::to_string_pretty(&settings).expect("default settings serialize");
+        let commented = Settings::add_config_comments(toml_string);
+
+        // Section header present with its purpose.
+        assert!(
+            commented.contains("[dead-code]"),
+            "generated config must carry the dead-code section"
+        );
+        // Every key of the table documented: dependents …
+        let dependents_pos = commented
+            .find("dependents = []")
+            .expect("dependents key emitted");
+        let dependents_doc = &commented[..dependents_pos];
+        assert!(
+            dependents_doc.contains("Dependent workspace roots or index dirs"),
+            "dependents key must be documented"
+        );
+        // … and crate-name (absent by default, shown as a commented example).
+        assert!(
+            commented.contains("crate-name"),
+            "crate-name key must be documented"
+        );
+        // The commented output still parses with defaults intact.
+        let reloaded: Settings =
+            toml::from_str(&commented).expect("commented config parses");
+        assert!(reloaded.dead_code.dependents.is_empty());
+        assert!(reloaded.dead_code.crate_name.is_none());
+        assert!(reloaded.validate().is_ok());
     }
 }

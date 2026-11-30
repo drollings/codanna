@@ -25,7 +25,8 @@ pub struct IndexSchema {
     pub context: Field,
     pub visibility: Field,
     pub scope_context: Field,
-    pub language: Field, // Language identifier for the symbol
+    pub language: Field,
+    pub is_test: Field, // Test attribution: 1 = test, 0 = production, absent = unknown
 
     // Relationship fields
     pub from_symbol_id: Field,
@@ -154,6 +155,9 @@ impl IndexSchema {
         // Appended after every pre-existing field: field ids are positional,
         // so inserting earlier would shift the ids an older index stored.
         let import_name = builder.add_text_field("import_name", STRING | STORED);
+        // Test attribution: 1 = test, 0 = production, absent = unknown.
+        // Appended last for the same positional-id reason.
+        let is_test = builder.add_u64_field("is_test", STORED);
 
         let schema = builder.build();
         let index_schema = IndexSchema {
@@ -198,6 +202,7 @@ impl IndexSchema {
             import_name,
             import_is_glob,
             import_is_type_only,
+            is_test,
         };
 
         (schema, index_schema)

@@ -76,6 +76,14 @@ pub struct Symbol {
     /// This field enables language-specific filtering in searches.
     /// It's Optional for backward compatibility - existing indexes will have None.
     pub language_id: Option<LanguageId>,
+    /// Test attribution harvested at parse time (Rust-only).
+    ///
+    /// `Some(true)` = test-attributed (`#[test]` / `#[cfg(test)]` / test-module
+    /// membership); `Some(false)` = production; `None` = unknown (old index,
+    /// non-Rust, or undecided). Old indexes read as `None` and fall back to
+    /// the path heuristic. Additive: `dump` gains one optional member.
+    #[serde(default)]
+    pub is_test: Option<bool>,
 }
 
 #[repr(C, align(32))]
@@ -114,6 +122,7 @@ impl Symbol {
             visibility: Visibility::Private,
             scope_context: None, // Default to None for backward compatibility
             language_id: None,   // Default to None for backward compatibility
+            is_test: None,        // Unknown until the parser harvests it
         }
     }
 
@@ -163,6 +172,11 @@ impl Symbol {
 
     pub fn with_language_id(mut self, language_id: LanguageId) -> Self {
         self.language_id = Some(language_id);
+        self
+    }
+
+    pub fn with_is_test(mut self, is_test: bool) -> Self {
+        self.is_test = Some(is_test);
         self
     }
 
@@ -343,6 +357,7 @@ impl CompactSymbol {
             visibility: Visibility::Private,
             scope_context: None, // CompactSymbol doesn't store scope info yet
             language_id: None,   // CompactSymbol doesn't store language info yet
+            is_test: None,       // CompactSymbol doesn't store test info yet
         })
     }
 }

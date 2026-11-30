@@ -217,6 +217,9 @@ fn parse_with_parser(
             if let Some(ctx) = sym.scope_context {
                 raw = raw.with_scope_context(ctx);
             }
+            if let Some(is_test) = sym.is_test {
+                raw = raw.with_is_test(is_test);
+            }
             raw
         })
         .collect();

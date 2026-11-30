@@ -315,6 +315,11 @@ fn index_directories(
 }
 
 fn save_index(indexer: &mut IndexFacade, persistence: &IndexPersistence, config: &Settings) {
+    // Sidecar record at index time (best-effort, never fails the index):
+    // unresolved crate-rooted imports per indexed root.
+    for root in indexer.get_indexed_paths().clone() {
+        crate::dead_code::record_external_uses(&config.index_path, &root);
+    }
     // Save the index
     eprintln!(
         "\nSaving index with {} total symbols, {} total relationships...",

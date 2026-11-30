@@ -686,6 +686,7 @@ mod tests {
             visibility: Visibility::Private, // Will be updated by configure_symbol
             scope_context: None,
             language_id: Some(LanguageId::new("go")),
+            is_test: None,
         };
 
         behavior.configure_symbol(&mut symbol, Some("pkg/utils"));
@@ -715,6 +716,7 @@ mod tests {
             visibility: Visibility::Public, // Will be updated by configure_symbol
             scope_context: None,
             language_id: Some(LanguageId::new("go")),
+            is_test: None,
         };
 
         behavior.configure_symbol(&mut symbol, None);

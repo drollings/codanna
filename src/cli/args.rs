@@ -64,6 +64,7 @@ fn create_custom_help() -> String {
     help.push_str("  check         Check Rust sources for findings (read-only)\n");
     help.push_str("  fix           Fix Rust sources in gated passes (explicit opt-in)\n");
     help.push_str("  explain       Explain a codebase question with cited evidence\n");
+    help.push_str("  prune         Report dead code with no callers (read-only)\n");
     help.push_str("  dump          Dump all symbols and relationships as JSON Lines\n");
     help.push_str("  serve         Start MCP server\n");
     help.push_str("  config        Display active settings\n");
@@ -279,6 +280,30 @@ pub enum Commands {
         /// Include routing and judge provenance
         #[arg(long)]
         trace: bool,
+    },
+
+    /// Prune dead code (read-only dead-code report)
+    #[command(
+        about = "Report dead code with no callers outside tests (read-only)",
+        long_about = "Enumerate functions/methods with no callers outside tests, plus unused public API and dispatched-unknown buckets, over the whole index. Repeatable --dep registers dependent codebases whose cross-crate uses rescue candidates. Never writes; exits nonzero when actionable dead remains.",
+        after_help = "Examples:\n  codanna prune --deadcode\n  codanna prune --deadcode --dep ../other-crate\n  codanna prune --deadcode --dep ../a --dep ../b --json"
+    )]
+    Prune {
+        /// Enable dead-code reporting (the only prune mode today)
+        #[arg(long)]
+        deadcode: bool,
+
+        /// Dependent workspace root or index dir (repeatable)
+        #[arg(long = "dep", alias = "dependent", value_name = "PATH")]
+        dep: Vec<PathBuf>,
+
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+
+        /// Optional path filter (empty = whole index)
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
     },
 
     /// Dump the resolved graph as JSON Lines

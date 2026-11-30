@@ -50,6 +50,64 @@ enum DocCommentType {
     NotDocComment, // Regular comment
 }
 
+/// Narrow test-attribute predicate (exact shapes only, whitespace-insensitive).
+///
+/// Only `#[test]` and `#[cfg(test)]` count. Runner macros (`#[tokio::test]`,
+/// `#[rstest]`, …) parse as `scoped_identifier` or other shapes and are
+/// deliberately *not* matched: unknown dispatch stays gap-annotated rather
+/// than silently classified.
+fn is_test_attribute(text: &str) -> bool {
+    let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    normalized == "#[test]" || normalized == "#[cfg(test)]"
+}
+
+/// Direct test attribute on one item: contiguous preceding `attribute_item`
+/// siblings (same parent, so same-line `#[cfg(test)] mod foo` counts).
+/// Comments and doc comments are skipped, never matched; the walk stops at
+/// the first non-attribute, non-comment sibling, so one item's attribute can
+/// never bleed into the next item the way a line window does.
+fn direct_test_attribute(node: tree_sitter::Node, code: &str) -> bool {
+    let mut current = node.prev_sibling();
+    while let Some(sibling) = current {
+        match sibling.kind() {
+            "attribute_item" => {
+                if is_test_attribute(&code[sibling.byte_range()]) {
+                    return true;
+                }
+                current = sibling.prev_sibling();
+            }
+            "line_comment" | "block_comment" => {
+                current = sibling.prev_sibling();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Rows (0-based) of items carrying a direct test attribute, plus ranges of
+/// test-scoped containers (`mod` / `impl`) whose own attribute covers their
+/// members (nested helpers inherit membership with no attribute of their own).
+fn test_attribution(tree: &tree_sitter::Tree, code: &str) -> (std::collections::HashSet<usize>, Vec<(usize, usize)>) {
+    let mut rows = std::collections::HashSet::new();
+    let mut scopes = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kind.ends_with("_item") && kind != "attribute_item" && direct_test_attribute(node, code) {
+            rows.insert(node.start_position().row);
+            if kind == "mod_item" || kind == "impl_item" {
+                scopes.push((node.start_position().row, node.end_position().row));
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    (rows, scopes)
+}
+
 pub struct RustParser {
     parser: Parser,
     context: ParserContext,
@@ -294,6 +352,24 @@ impl RustParser {
 
         // Walk the tree manually to find symbols
         self.extract_symbols_from_node(root_node, code, file_id, &mut symbols, symbol_counter, 0);
+
+        // Attribute-based test detection (Rust-only, behind the parser seam;
+        // the query itself never branches on language). Precedence: attribute
+        // beats module beats path (path lives in the query). Structural
+        // sibling attribution harvested here so the index carries it; old
+        // indexes read as unknown and fall back.
+        let (test_rows, test_scopes) = test_attribution(&tree, code);
+        for symbol in &mut symbols {
+            let start = symbol.range.start_line as usize;
+            if test_rows.contains(&start) {
+                symbol.is_test = Some(true);
+                continue;
+            }
+            let in_test_scope = test_scopes
+                .iter()
+                .any(|(s, e)| start >= *s && start <= *e);
+            symbol.is_test = Some(in_test_scope);
+        }
 
         symbols
     }
