@@ -112,9 +112,10 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 # Layout assumption (checked by scripts/check-decision-deps.sh): fluent-llm
 # lives at ../monorepo/src/llm relative to this crate, resolves its
 # `workspace = true` deps from the monorepo workspace, and is used with
-# default features only (`live-ai` and `local-inference` stay off so no
-# weight runtime or bundled SQLite enters this graph).
-fluent-llm = { path = "../monorepo/src/llm" }
+# default features OFF (`live-ai`, `local-inference`, and `sqlite` all stay
+# off so no weight runtime or bundled SQLite enters this graph; the decision
+# and chat surface codanna composes needs neither).
+fluent-llm = { path = "../monorepo/src/llm", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
