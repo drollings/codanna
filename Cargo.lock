@@ -799,7 +799,6 @@ dependencies = [
  "blake3",
  "crc32fast",
  "fastrand",
- "http",
  "internment",
  "lru 0.13.0",
  "regex",
@@ -1440,7 +1439,6 @@ dependencies = [
  "futures-util",
  "internment",
  "lru 0.13.0",
- "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror",
@@ -1456,7 +1454,6 @@ dependencies = [
  "bon",
  "common-core",
  "fluent-types",
- "fluent-wvr",
  "internment",
  "serde",
  "serde_json",
@@ -1486,11 +1483,9 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "bitvec",
  "bon",
  "common-core",
  "fluent-concurrency",
- "fluent-dag",
  "fluent-wvr",
  "futures-util",
  "getrandom 0.2.17",
@@ -1498,13 +1493,13 @@ dependencies = [
  "lru 0.13.0",
  "regex",
  "reqwest 0.13.5",
- "search-vector",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
  "tracing",
+ "vector-search",
 ]
 
 [[package]]
@@ -4099,22 +4094,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "search-vector"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "common-core",
- "fluent-db",
- "fluent-types",
- "lru 0.13.0",
- "serde",
- "serde_json",
- "thiserror",
- "vector-math",
- "vector-seam",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5582,6 +5561,22 @@ version = "0.2.0"
 [[package]]
 name = "vector-seam"
 version = "0.2.0"
+
+[[package]]
+name = "vector-search"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "common-core",
+ "fluent-db",
+ "fluent-types",
+ "lru 0.13.0",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vector-math",
+ "vector-seam",
+]
 
 [[package]]
 name = "version_check"

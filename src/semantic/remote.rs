@@ -12,44 +12,13 @@ use std::time::Duration;
 use reqwest::Client;
 
 /// Run an async future from a sync context.
-///
-/// `block_in_place` requires a multi-thread Tokio runtime. If the current
-/// runtime is single-threaded (or there is no runtime), we fall back to
-/// spawning a temporary `current_thread` runtime on this thread instead.
+/// Delegates to the shared workspace bridge; never builds a per-call runtime.
 pub(crate) fn run_async<F, T>(f: F) -> T
 where
     F: Future<Output = T> + Send + 'static,
     T: Send,
 {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            // block_in_place is valid only on multi-thread schedulers.
-            // Detect single-thread by attempting a spawn; if it would block,
-            // we have a multi-thread runtime and can use block_in_place.
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(f))
-            } else {
-                // Current-thread runtime: we cannot block_in_place.
-                // Spawn a sibling thread with its own runtime instead.
-                std::thread::scope(|s| {
-                    s.spawn(|| {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .expect("failed to build tokio runtime")
-                            .block_on(f)
-                    })
-                    .join()
-                    .expect("async worker thread panicked")
-                })
-            }
-        }
-        Err(_) => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build tokio runtime")
-            .block_on(f),
-    }
+    fluent_llm::client::block_on(f)
 }
 use serde::{Deserialize, Serialize};
 

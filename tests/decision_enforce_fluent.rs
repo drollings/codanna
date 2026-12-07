@@ -293,3 +293,212 @@ fn recall_stays_shadow_by_architecture_until_a_serving_caller_exists() {
     assert!(matches!(auth, AuthOutcome::Shadow { .. }));
     let _ = authorize(&CalibrationRegistry::empty(), "recall.relevance", "fp", 1);
 }
+
+// M09 parity pins: wire, fault, audit, and golden behavior shared with
+// the monorepo native backend. Verdict parity alone never earns a
+// serving switch (see the retention note at the end of this file).
+#[test]
+fn fluent_empty_excerpts_judge_nothing_without_dialing() {
+    use codanna::decision::FluentBackend;
+    // No server exists at this URL; empty input must return before any send.
+    let fluent = FluentBackend::new("http://127.0.0.1:9", "decision", 500);
+    let out = fluent
+        .judge("state", &[])
+        .expect("empty judges nothing");
+    assert!(out.verdicts.is_empty());
+    assert_eq!(out.audit.request_bytes, 0);
+    assert_eq!(out.audit.response_bytes, 0);
+}
+
+#[test]
+fn fluent_mixed_outcomes_fail_whole_batch_like_legacy() {
+    use codanna::decision::{DecideClient, FluentBackend};
+    // One good answer, one decodeless body: both backends fail the whole
+    // batch with Decode (per-item outcomes never partially zip).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.expect("accept");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| raw.len() < total) {
+                let n = std::io::Read::read(&mut stream, &mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none()
+                    && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                    expected = Some(end + 4 + length);
+                }
+            }
+            let payload = serde_json::json!({
+                "answers": {
+                    "q1": {"type": "score", "score": 100.0,
+                           "probabilities": {"2": 0.9}, "legend": {"2": {"score": 100}},
+                           "confidence": 0.9},
+                    "q2": {"oops": true},
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    let url = format!("http://{addr}");
+    let fluent = FluentBackend::new(&url, "decision", 2000);
+    let err = fluent
+        .judge("s", &["a".to_string(), "b".to_string()])
+        .expect_err("q2 decodeless faults the batch");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Decode(_)),
+        "whole-batch Decode, got {err:?}"
+    );
+    // Legacy decodes the same payload the same way.
+    let legacy = DecideClient::new(&url, "decision", 2000).expect("client");
+    let err = legacy
+        .judge_batch("s", &["a".to_string(), "b".to_string()])
+        .expect_err("legacy agrees: whole-batch Decode");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Decode(_)),
+        "legacy parity, got {err:?}"
+    );
+}
+
+#[test]
+fn fluent_rejection_taxonomy_matches_legacy_without_retry() {
+    use codanna::decision::{DecideClient, FluentBackend};
+    // 400 is a permanent rejection on both legs: no retry, one POST each.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_c = std::sync::Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.expect("accept");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| raw.len() < total) {
+                let n = std::io::Read::read(&mut stream, &mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none()
+                    && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                    expected = Some(end + 4 + length);
+                }
+            }
+            hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let response =
+                "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    let url = format!("http://{addr}");
+    let fluent = FluentBackend::new(&url, "decision", 2000);
+    let err = fluent
+        .judge("s", &["a".to_string()])
+        .expect_err("400 rejects");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Rejected(_)),
+        "fluent rejects, got {err:?}"
+    );
+    let legacy = DecideClient::new(&url, "decision", 2000).expect("client");
+    let err = legacy
+        .judge_batch("s", &["a".to_string()])
+        .expect_err("legacy rejects");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Rejected(_)),
+        "legacy parity, got {err:?}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "no retries");
+}
+
+#[test]
+fn fluent_audit_bytes_are_redacted_actuals() {
+    use codanna::decision::FluentBackend;
+    // Secret-shaped state: no raw secret may appear on the wire or in
+    // the audit record. Loopback sends are silent by boundary design
+    // (no log spam on the trusted path), so the served audit carries
+    // zeroed lengths — actual transport metadata (silent), never
+    // shaped-length estimates of raw secrets. Remote redaction plus
+    // per-send audit is pinned on the monorepo boundary itself
+    // (`decision_boundary::remote_with_flag_redacts_and_audits`).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.expect("accept");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| raw.len() < total) {
+                let n = std::io::Read::read(&mut stream, &mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none()
+                    && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                    expected = Some(end + 4 + length);
+                }
+            }
+            // No raw secret may arrive on the wire.
+            let body_start = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(raw.len(), |i| i + 4);
+            let body = String::from_utf8_lossy(&raw[body_start..]).to_string();
+            assert!(!body.contains("192.168.1.1"), "raw secret sent: {body}");
+            let payload = serde_json::json!({
+                "answers": {
+                    "q1": {"type": "score", "score": 100.0,
+                           "probabilities": {"2": 0.9}, "legend": {"2": {"score": 100}},
+                           "confidence": 0.9},
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    let url = format!("http://{addr}");
+    let fluent = FluentBackend::new(&url, "decision", 2000);
+    let out = fluent
+        .judge("server 192.168.1.1 down", &["excerpt".to_string()])
+        .expect("judges");
+    assert_eq!(out.verdicts.len(), 1);
+    // Loopback silence: zeroed lengths are the actual transport
+    // metadata for the trusted path, not estimates.
+    assert_eq!(out.audit.request_bytes, 0);
+    let encoded = serde_json::to_string(&out.audit).expect("encode audit");
+    assert!(!encoded.contains("192.168.1.1"), "audit leaks secret: {encoded}");
+}

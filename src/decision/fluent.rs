@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use fluent_llm::decision::{
-    DecideBackend as FluentDecide, DecideRequest, Decision, DecisionError, DecisionKind,
-    DecisionTransport, SystemOneBackend, anonymize_hook,
+    DecideRequest, Decision, DecisionAudit, DecisionError, DecisionKind, DecisionTransport,
+    SyncJudge, SystemOneBackend, anonymize_hook,
 };
 
 use super::client::{
@@ -20,13 +20,22 @@ use super::endpoints::decision_selection;
 use crate::config::Settings;
 
 /// Adapter over the shared judge; remote-only like the legacy client.
+///
+/// The sync seam (`SyncJudge`) bridges the async decide backend without a
+/// per-call runtime: one native multi-question round trip per shared-state
+/// batch, redacted through the transport hook. Backend-only, so no pool
+/// workers are spawned and none can strand on a short-lived runtime.
 pub struct FluentBackend {
-    inner: SystemOneBackend,
+    judge: SyncJudge,
     base_url: String,
     model: String,
     timeout: Duration,
     point: String,
     spec_version: u64,
+    /// Actual per-send metadata from the shared transport (one record per
+    /// POST, redacted lengths): request bytes come from here, never from
+    /// shaped-length estimates.
+    audits: std::sync::Arc<std::sync::Mutex<Vec<DecisionAudit>>>,
 }
 
 impl FluentBackend {
@@ -34,17 +43,32 @@ impl FluentBackend {
     pub fn new(base_url: &str, model: &str, timeout_ms: u64) -> Self {
         // Explicit remote opt-in with the single redaction hook: privacy
         // holds on every send, and the loopback fast path stays silent
-        // only when nothing secret-shaped is present.
+        // only when nothing secret-shaped is present. The audit sink
+        // captures the transport's own per-send metadata (redacted
+        // lengths) so the served audit reuses it instead of estimating.
+        let audits: std::sync::Arc<std::sync::Mutex<Vec<DecisionAudit>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_audits = std::sync::Arc::clone(&audits);
         let transport = DecisionTransport::local_only()
             .with_allow_remote(true)
-            .with_redact(anonymize_hook());
+            .with_redact(anonymize_hook())
+            .with_audit(std::sync::Arc::new(move |record| {
+                sink_audits.lock().expect("audit lock").push(record);
+            }));
+        let backend = SystemOneBackend::new(base_url.to_string(), transport);
+        let client = fluent_llm::client::LlmClient::deciding(
+            base_url,
+            model,
+            std::sync::Arc::new(backend),
+        );
         Self {
-            inner: SystemOneBackend::new(base_url.to_string(), transport),
+            judge: SyncJudge::for_backend(client),
             base_url: base_url.to_string(),
             model: model.to_string(),
             timeout: Duration::from_millis(timeout_ms.max(1)),
             point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
             spec_version: super::points::DecisionPoint::RecallRelevance.version(),
+            audits,
         }
     }
 
@@ -150,6 +174,9 @@ impl DecideBackend for FluentBackend {
                 prompt: String::new(),
                 state: state.to_string(),
                 question: excerpt.clone(),
+                instructions: String::new(),
+                redacted_policy: None,
+                question_id: self.point.clone(),
                 options: Vec::new(),
                 kind: DecisionKind::Score,
                 version: self.spec_version,
@@ -157,16 +184,19 @@ impl DecideBackend for FluentBackend {
                 model: self.model.clone(),
             })
             .collect();
-        // Shaped bytes, not wire bytes: the shared backend owns the exact
-        // body. Response accounting follows the local-backend convention.
-        let request_bytes: usize = requests
+        // Actual transport metadata, not shaped estimates: the shared
+        // backend owns the exact body, and its audit sink recorded the
+        // redacted per-send lengths. Response accounting follows the
+        // local-backend convention (fixed per-verdict cost).
+        self.audits.lock().expect("audit lock").clear();
+        let outcomes = self.judge.decide_batch(requests);
+        let request_bytes: usize = self
+            .audits
+            .lock()
+            .expect("audit lock")
             .iter()
-            .map(|r| r.prompt.len() + r.state.len() + r.question.len() + r.model.len())
+            .map(|record| record.sent_bytes)
             .sum();
-        let inner = self.inner.clone();
-        let outcomes = crate::semantic::remote::run_async(async move {
-            inner.decide_batch(requests).await
-        });
         let mut verdicts = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             match outcome {

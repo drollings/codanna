@@ -57,21 +57,66 @@ pub fn package_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Package edition from its manifest; detached files default to 2021.
+/// Package edition from its manifest, resolving workspace inheritance.
+/// An `edition.workspace = true` member (or `edition = { workspace =
+/// true }`) reads the workspace root's `[workspace.package] edition`.
+/// Detached files and unresolvable manifests default to 2021.
 #[must_use]
 pub fn package_edition(package: &Path) -> String {
-    std::fs::read_to_string(package.join("Cargo.toml"))
-        .ok()
-        .and_then(|body| {
-            body.lines().find_map(|line| {
-                let line = line.trim();
-                line.strip_prefix("edition")
-                    .and_then(|rest| rest.trim().strip_prefix('='))
-                    .map(|value| value.trim().trim_matches(['"', '\'']).to_string())
-            })
-        })
-        .filter(|edition| !edition.is_empty())
-        .unwrap_or_else(|| "2021".to_string())
+    let body = std::fs::read_to_string(package.join("Cargo.toml")).unwrap_or_default();
+    let mut inherits_workspace = false;
+    for line in body.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("edition") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(value) = rest.strip_prefix('=') {
+            let value = value.trim();
+            if value.starts_with('{') {
+                inherits_workspace = true;
+            } else {
+                let literal = value.trim_matches(['"', '\'']);
+                if !literal.is_empty() {
+                    return literal.to_string();
+                }
+            }
+        } else if rest.starts_with(".workspace") {
+            inherits_workspace = true;
+        }
+    }
+    if inherits_workspace {
+        workspace_edition(package).unwrap_or_else(|| "2021".to_string())
+    } else {
+        "2021".to_string()
+    }
+}
+
+/// Workspace root edition for one member: nearest ancestor manifest
+/// declaring `[workspace]`, read for its `edition` literal.
+fn workspace_edition(package: &Path) -> Option<String> {
+    let mut dir = package.to_path_buf();
+    loop {
+        if let Ok(body) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+            if body.lines().any(|line| line.trim() == "[workspace]") {
+                for line in body.lines() {
+                    let line = line.trim();
+                    if let Some(rest) = line.strip_prefix("edition") {
+                        if let Some(value) = rest.trim().strip_prefix('=') {
+                            let literal = value.trim().trim_matches(['"', '\'']);
+                            if !literal.is_empty() && !literal.starts_with('{') {
+                                return Some(literal.to_string());
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
 }
 
 /// Walk up from a source file to the rustfmt config owner.
@@ -269,4 +314,85 @@ pub fn attribute_diagnostics(report: &ClippyReport, package: &Path) -> Vec<(Path
         // failures through the witness instead of misattribution.
     }
     by_file.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture_root() -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("codanna-edition-test-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture root");
+        dir
+    }
+
+    fn write_file(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, body).expect("write");
+    }
+
+    fn workspace_root_with(root: &Path, edition: &str) {
+        write_file(
+            &root.join("Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"{edition}\"\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn dotted_workspace_inheritance_resolves_from_root() {
+        let root = fixture_root();
+        workspace_root_with(&root, "2024");
+        let member = root.join("crates/member");
+        write_file(
+            &member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nedition.workspace = true\n",
+        );
+        let src = member.join("src/lib.rs");
+        write_file(&src, "");
+        assert_eq!(package_edition(&member), "2024");
+        assert_eq!(rustfmt_edition_for(&src), "2024");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_table_inheritance_resolves_from_root() {
+        let root = fixture_root();
+        workspace_root_with(&root, "2021");
+        let member = root.join("member");
+        write_file(
+            &member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nedition = { workspace = true }\n",
+        );
+        assert_eq!(package_edition(&member), "2021");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_edition_literal_wins_over_workspace() {
+        let root = fixture_root();
+        workspace_root_with(&root, "2024");
+        let member = root.join("member");
+        write_file(
+            &member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nedition = \"2021\"\n",
+        );
+        assert_eq!(package_edition(&member), "2021");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_manifest_defaults_to_detached() {
+        let root = fixture_root();
+        let missing = root.join("no-such-crate");
+        assert_eq!(package_edition(&missing), "2021");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

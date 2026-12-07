@@ -64,6 +64,9 @@ pub fn probe_canary(base_url: &str, model: &str, timeout_ms: u64) -> CanaryOutco
             prompt: case.prompt.clone(),
             state: String::new(),
             question: String::new(),
+            instructions: String::new(),
+            redacted_policy: None,
+            question_id: case.id.to_string(),
             options: case
                 .options
                 .iter()

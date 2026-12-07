@@ -5,7 +5,7 @@
 //! measured verdicts are stored, never faults and never degraded rows.
 //! The admission rule lives in one place: [`should_store`].
 
-use fluent_llm::decision::{CacheKeyInput, Decision, DecisionCache};
+use fluent_llm::decision::{CacheKeyInput, Decision, DecisionCache, DecisionKind};
 
 use super::client::ScoreVerdict;
 
@@ -25,13 +25,22 @@ pub fn cache_key(
     CacheKeyInput {
         state: state.to_string(),
         question: excerpt.to_string(),
+        prompt: excerpt.to_string(),
+        instructions: String::new(),
         question_id: point_id.to_string(),
         version,
         model: model.to_string(),
         endpoint: endpoint.to_string(),
         extras: serde_json::Value::Null,
         think: None,
+        redaction_policy: 0,
         fingerprint: Some(fingerprint.to_string()),
+        descriptions: Vec::new(),
+        kind: DecisionKind::Score,
+        options: ["0", "50", "100"]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     }
     .key()
 }
