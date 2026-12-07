@@ -76,7 +76,10 @@ pub struct ChatClient {
 impl ChatClient {
     /// Build against a base URL, validating loopback-or-https fail-closed.
     pub fn new(base_url: &str, model: &str, timeout_ms: u64) -> Result<Self, String> {
+        // `ring::default_provider()` deprecated since rustls 0.23.48 (no PQ);
+        // kept to match the workspace `ring` feature (no OpenSSL).
         if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         if let Err(reason) = crate::config::models::check_endpoint_base_url(base_url) {

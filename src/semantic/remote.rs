@@ -73,7 +73,10 @@ impl RemoteEmbedder {
     ) -> Result<Self, SemanticSearchError> {
         // reqwest reads the process-default rustls provider and panics without
         // one. A lost install race means another thread set one; either serves.
+        // `ring::default_provider()` deprecated since rustls 0.23.48 (no PQ);
+        // kept to match the workspace `ring` feature (no OpenSSL).
         if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         // Bundled roots merged into the platform store: a host with no system

@@ -505,7 +505,10 @@ impl DecideClient {
     /// Build against a base URL; normalizes to the systemone path.
     pub fn new(base_url: &str, model: &str, timeout_ms: u64) -> Result<Self, String> {
         // Same provider setup as the remote embedder: no caller setup needed.
+        // `ring::default_provider()` is deprecated since rustls 0.23.48 (no
+        // PQ); kept to match the workspace `ring` feature (no OpenSSL).
         if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let endpoint = decision_url(base_url);
