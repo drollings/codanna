@@ -922,6 +922,7 @@ fn decision_explain_answer_renders_carry_citations() {
         gaps: evidence.gaps.clone(),
         provenance: Provenance {
             route: "steer single-symbol".to_string(),
+            body_source: "deterministic digest".to_string(),
             auth: evidence.auth.clone(),
             judged: 0,
             rungs: Vec::new(),
@@ -2915,4 +2916,367 @@ fn decision_explain_order_keeps_other_graph_rows_unfloated() {
         vec!["orchestrator", "worker"],
         "seeds keep top-1: {names:?}"
     );
+}
+
+fn answer_with(
+    body: String,
+    items: Vec<EvidenceItem>,
+    gaps: Vec<codanna::query::Gap>,
+) -> Answer {
+    Answer {
+        query: "what is multiply".to_string(),
+        intent: "definition".to_string(),
+        confidence: 0.85,
+        subject: vec!["multiply".to_string()],
+        domain: "general".to_string(),
+        scope: "multi-symbol".to_string(),
+        planned_searches: vec!["find_symbol".to_string()],
+        body,
+        evidence: items,
+        gaps,
+        provenance: Provenance {
+            route: "ladder recall (lexical)".to_string(),
+            body_source: "deterministic digest".to_string(),
+            auth: "shadow: no registry promoted".to_string(),
+            judged: 0,
+            rungs: Vec::new(),
+            degraded: false,
+            model: None,
+            reranked: false,
+            followup: vec!["followup_term".to_string()],
+            interpreted: false,
+        },
+    }
+}
+
+#[test]
+fn decision_explain_digest_tiers_primary_and_tail() {
+    use codanna::cli::commands::explain::synthesize::file_digest;
+    let mut primary = synthetic_item("primary_fn");
+    primary.signature = "fn primary_fn(\n    deep: Arg,\n) -> Out".to_string();
+    primary.doc = "Primary doc first line.\nPrimary doc tail line.".to_string();
+    let mut tail = synthetic_item("tail_fn");
+    tail.signature = "fn tail_fn(\n    hidden: Arg,\n)".to_string();
+    tail.doc = "Tail doc first line.\nTail doc hidden line.".to_string();
+    let digest = deterministic_digest(&[primary, tail]);
+    assert!(digest.contains("Primary doc first line."), "primary doc:\n{digest}");
+    assert!(digest.contains("callers: caller_one"), "primary edges:\n{digest}");
+    assert!(digest.contains("`src/demo.rs :: tail_fn`"), "tail cited:\n{digest}");
+    assert!(
+        digest.contains("- `src/demo.rs :: tail_fn` — fn tail_fn("),
+        "tail signature head serves:\n{digest}"
+    );
+    assert!(!digest.contains("Tail doc first line."), "tail doc hidden:\n{digest}");
+    assert!(!digest.contains("Tail doc hidden line."), "tail stays one line:\n{digest}");
+    assert!(!digest.contains("hidden: Arg"), "tail signature head only:\n{digest}");
+    let listing = file_digest(&[synthetic_item("listed")]);
+    assert!(listing.contains("- `src/demo.rs :: listed`"), "file one-liner:\n{listing}");
+    assert!(!listing.contains("###"), "no primary block in listings:\n{listing}");
+}
+
+#[test]
+fn decision_explain_markdown_skips_cited_evidence_and_internal_gaps() {
+    let items = vec![synthetic_item("multiply")];
+    let body = deterministic_digest(&items);
+    let gaps = vec![
+        codanna::query::Gap {
+            kind: "no-docstring".to_string(),
+            detail: "symbol 'multiply' has no docstring".to_string(),
+        },
+        codanna::query::Gap {
+            kind: "ambiguity".to_string(),
+            detail: "'multiply' matches 2 symbol(s): symbol_id:1, symbol_id:2".to_string(),
+        },
+    ];
+    let answer = answer_with(body, items, gaps);
+    let text = render_markdown(&answer, false);
+    assert!(!text.contains("## Evidence"), "cited rows never re-list:\n{text}");
+    assert!(!text.contains("intent:"), "routing metadata is trace-only:\n{text}");
+    assert!(!text.contains("Guidance:"), "no footer without abstention:\n{text}");
+    assert!(!text.contains("no-docstring"), "noise gaps stay in JSON only:\n{text}");
+    // One served location named multiply: the ambiguity caveat needs
+    // two distinct locations, so nothing inlines and no section renders.
+    assert!(!text.contains("Caveat:"), "single location is not ambiguous:\n{text}");
+    assert!(!text.contains("## Gaps"), "no Gaps section:\n{text}");
+    let json = render_answer_json(&answer);
+    let kinds: Vec<&str> = json["gaps"]
+        .as_array()
+        .expect("gaps array")
+        .iter()
+        .filter_map(|gap| gap["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"no-docstring"), "JSON twin stays complete: {kinds:?}");
+    assert!(kinds.contains(&"ambiguity"), "JSON twin keeps ambiguity: {kinds:?}");
+    assert_eq!(json["provenance"]["body"], serde_json::json!("deterministic digest"));
+}
+
+#[test]
+fn decision_explain_markdown_lists_only_uncited_evidence() {
+    let cited = synthetic_item("alpha_cited");
+    let uncited = synthetic_item("beta_uncited");
+    let body = format!("`src/demo.rs :: {}` does the cited work.\n", cited.symbol);
+    let answer = answer_with(body, vec![cited, uncited], Vec::new());
+    let text = render_markdown(&answer, false);
+    let section = text.split("## Evidence").nth(1).unwrap_or("");
+    assert!(section.contains("beta_uncited"), "uncited rows list:\n{text}");
+    assert!(!section.contains("alpha_cited"), "cited rows never repeat:\n{text}");
+}
+
+#[test]
+fn decision_explain_trace_attributes_source_once() {
+    let answer = answer_with("body".to_string(), Vec::new(), Vec::new());
+    let text = render_markdown(&answer, true);
+    assert_eq!(text.matches("followup terms").count(), 1, "no duplicate line:\n{text}");
+    assert!(text.contains("- body: deterministic digest"), "source named:\n{text}");
+    assert!(text.contains("- planned: find_symbol"), "searches named:\n{text}");
+    assert!(text.contains("- intent: definition"), "routing in trace:\n{text}");
+}
+
+#[test]
+fn decision_explain_orientation_covers_this_project() {
+    let current = plan(&words("what is this project about")).expect("plan");
+    assert_eq!(current.intent, "orientation");
+    let other = plan(&words("describe this codebase")).expect("plan");
+    assert_eq!(other.intent, "orientation");
+}
+
+#[test]
+fn decision_explain_file_scope_skips_judging_and_names_truncation() {
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    let evidence = collect(&indexer, &config, Intent::Exact, "simple.rs", 2, false);
+    assert_eq!(evidence.scope, "file");
+    assert_eq!(evidence.auth, "file scope lists members; nothing judged");
+    assert!(evidence.items.iter().all(|item| item.judge.is_none()), "listing unjudged");
+    assert!(
+        evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "budget-truncated" && gap.detail.contains("showing 2 of")),
+        "truncation named: {:?}",
+        evidence.gaps
+    );
+}
+
+#[test]
+fn decision_explain_recall_top_rows_carry_usage_edges() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("mechanism.rs"),
+        "fn orchestrator() {\n    worker_step();\n}\nfn worker_step() {}\n",
+    )
+    .expect("write fixture");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
+    let seed = evidence
+        .items
+        .iter()
+        .find(|item| item.symbol == "orchestrator")
+        .expect("seed serves");
+    assert!(
+        seed.callees.iter().any(|name| name == "worker_step"),
+        "usage edges enriched: {:?}",
+        seed.callees
+    );
+}
+
+#[test]
+fn decision_explain_partial_ranking_accepts_pure_subsets_only() {
+    use codanna::cli::commands::explain::synthesize::parse_ranking_partial;
+    // Model omits rows it judges irrelevant: mentioned order leads,
+    // unmentioned tail keeps deterministic relative order.
+    assert_eq!(
+        parse_ranking_partial("1,2,3,5,6", 8),
+        Some(vec![0, 1, 2, 4, 5, 3, 6, 7])
+    );
+    assert_eq!(parse_ranking_partial("2, 1", 3), Some(vec![1, 0, 2]));
+    assert_eq!(parse_ranking_partial("3,1,2.", 3), Some(vec![2, 0, 1]));
+    // Prose mentioning numbers is not a ranking; dupes/out-of-range decline.
+    assert_eq!(parse_ranking_partial("items 1 and 3 look best", 3), None);
+    assert_eq!(parse_ranking_partial("1,1,2", 3), None);
+    assert_eq!(parse_ranking_partial("9", 3), None);
+    assert_eq!(parse_ranking_partial("", 3), None);
+}
+
+#[test]
+fn decision_explain_rerank_accepts_partial_rankings() {
+    use codanna::cli::commands::explain::synthesize::rerank;
+    let stub = stub_server("2, 1");
+    let settings = chat_settings(&stub.url);
+    let items = vec![
+        synthetic_item("alpha"),
+        synthetic_item("beta"),
+        synthetic_item("gamma"),
+    ];
+    let (order, gap) = rerank(&settings, "which one", "definition", &items);
+    assert_eq!(order, Some(vec![1, 0, 2]), "partial order + deterministic tail");
+    assert!(gap.is_none(), "partial ranking is a response, not a fault");
+}
+
+fn gap(kind: &str, detail: &str) -> codanna::query::Gap {
+    codanna::query::Gap {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+fn judged_item(symbol: &str, label: &str) -> EvidenceItem {
+    let mut item = synthetic_item(symbol);
+    item.judge = Some(JudgeMark {
+        label: label.to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    item
+}
+
+#[test]
+fn decision_explain_inline_caveats_fire_only_when_confident() {
+    // Ambiguity over two distinct locations inlines, simplified wording.
+    let mut a = synthetic_item("collect");
+    a.file = "src/a.rs".to_string();
+    let mut b = synthetic_item("collect");
+    b.file = "src/b.rs".to_string();
+    b.signature = "fn collect_other()".to_string();
+    let answer = answer_with(
+        "body text".to_string(),
+        vec![a, b],
+        vec![gap(
+            "ambiguity",
+            "'collect' matches 2 symbol(s): symbol_id:1, symbol_id:2",
+        )],
+    );
+    let text = render_markdown(&answer, false);
+    assert!(
+        text.contains("> Caveat: Ambiguous name `collect`: 2 distinct locations"),
+        "ambiguity inlines:\n{text}"
+    );
+    assert!(!text.contains("## Gaps"), "no Gaps section:\n{text}");
+    assert!(text.find("Caveat:").unwrap() < text.find("body text").unwrap(), "before body:\n{text}");
+
+    // Abstention inlines without internal gate jargon.
+    let answer = answer_with(
+        "body text".to_string(),
+        vec![synthetic_item("alpha")],
+        vec![gap(
+            "abstain",
+            "no kept rows after grounding (floor 2, margin 0.2); attempted rungs: Precise",
+        )],
+    );
+    let text = render_markdown(&answer, false);
+    assert!(text.contains("Grounding abstained"), "abstain inlines:\n{text}");
+    assert!(!text.contains("floor"), "jargon stays out:\n{text}");
+
+    // No-relevant-hit inlines only on a unanimous irrelevant pool.
+    let answer = answer_with(
+        "body text".to_string(),
+        vec![judged_item("alpha", "irrelevant"), judged_item("beta", "irrelevant")],
+        vec![gap("no-relevant-hit", "no served row was judged relevant")],
+    );
+    let text = render_markdown(&answer, false);
+    assert!(text.contains("No served row was judged relevant"), "unanimous inlines:\n{text}");
+
+    // Mixed pool: the same gap must not inline (not highly confident).
+    let answer = answer_with(
+        "body text".to_string(),
+        vec![judged_item("alpha", "irrelevant"), judged_item("beta", "relevant")],
+        vec![gap("no-relevant-hit", "no served row was judged relevant")],
+    );
+    let text = render_markdown(&answer, false);
+    assert!(!text.contains("Caveat:"), "mixed pool never inlines:\n{text}");
+
+    // Provenance kinds never inline; trace keeps their tally instead.
+    let answer = answer_with(
+        "body text".to_string(),
+        vec![synthetic_item("alpha")],
+        vec![
+            gap("judge-degraded", "relevance judging unavailable"),
+            gap("no-docstring", "symbol 'alpha' has no docstring"),
+        ],
+    );
+    let text = render_markdown(&answer, true);
+    assert!(!text.contains("Caveat:"), "internal kinds stay out:\n{text}");
+    assert!(
+        text.contains("- gaps: judge-degraded×1, no-docstring×1"),
+        "trace tallies every kind:\n{text}"
+    );
+}
+
+#[test]
+fn decision_explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
+    // Same file/symbol/kind/signature/doc, distinct ids: merged into
+    // one representative row — edges union, count annotated, nothing
+    // silently vanishes.
+    let first = synthetic_item("used_by");
+    let mut dup = synthetic_item("used_by");
+    dup.symbol_id = 99;
+    dup.callers = vec!["caller_two".to_string()];
+    dup.callees = vec!["callee_x".to_string()];
+    let answer = answer_with("plain body, no citations".to_string(), vec![first, dup], Vec::new());
+    let text = render_markdown(&answer, false);
+    assert_eq!(
+        text.matches("`src/demo.rs :: used_by`").count(),
+        1,
+        "exact duplicates merge to one row:\n{text}"
+    );
+    assert!(
+        text.contains("[×2 identical rows merged]"),
+        "merge is annotated, not silent:\n{text}"
+    );
+    assert!(text.contains("caller_one"), "first row edges survive:\n{text}");
+    assert!(text.contains("caller_two"), "duplicate row edges union in:\n{text}");
+    assert!(text.contains("callee_x"), "duplicate callees union in:\n{text}");
+    // JSON twin keeps every served row; merging is presentation-side.
+    let json = render_answer_json(&answer);
+    assert_eq!(json["evidence"].as_array().expect("array").len(), 2, "JSON keeps both rows");
+
+    // Digest tiering merges the same way, primary annotated.
+    let first = synthetic_item("used_by");
+    let mut dup = synthetic_item("used_by");
+    dup.symbol_id = 99;
+    let digest = deterministic_digest(&[first, dup]);
+    assert_eq!(
+        digest.matches("`src/demo.rs :: used_by`").count(),
+        1,
+        "digest merges tail rows:\n{digest}"
+    );
+    assert!(
+        digest.contains("×2 identical rows merged"),
+        "digest merge annotated:\n{digest}"
+    );
+
+    // Backticked bare symbol, unique across rows, counts as cited.
+    let cited = synthetic_item("alpha_cited");
+    let uncited = synthetic_item("beta_uncited");
+    let answer = answer_with(
+        "The `alpha_cited` helper does the work.".to_string(),
+        vec![cited, uncited],
+        Vec::new(),
+    );
+    let text = render_markdown(&answer, false);
+    let section = text.split("## Evidence").nth(1).unwrap_or("");
+    assert!(section.contains("beta_uncited"), "uncited still lists:\n{text}");
+    assert!(!section.contains("alpha_cited"), "backticked unique symbol is cited:\n{text}");
 }

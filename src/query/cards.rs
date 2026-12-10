@@ -1,6 +1,6 @@
 use super::cite::{
-    Freshness, Gap, GAP_NO_DEFINITION, GAP_NO_MANIFEST, GAP_NO_README, GAP_STALE_EXCERPT,
-    GAP_TRUNCATED, gap_line, rollup, verify_excerpt,
+    Freshness, GAP_NO_DEFINITION, GAP_NO_MANIFEST, GAP_NO_README, GAP_STALE_EXCERPT, GAP_TRUNCATED,
+    Gap, gap_line, rollup, verify_excerpt,
 };
 use super::intent::{Intent, classify};
 use crate::config::RecallConfig;
@@ -43,10 +43,7 @@ pub fn apply_budget(text: &str, intent: Intent) -> (String, Option<Gap>) {
     if cut.chars().count() < text.chars().count() {
         let gap = Gap {
             kind: GAP_TRUNCATED.to_string(),
-            detail: format!(
-                "output capped at {cap} chars for {:?}",
-                intent
-            ),
+            detail: format!("output capped at {cap} chars for {:?}", intent),
         };
         (cut, Some(gap))
     } else {
@@ -108,7 +105,14 @@ fn cargo_identity(body: &str) -> (Option<String>, Option<String>) {
     (name, version)
 }
 
-fn manifest_identity(root: &Path) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+fn manifest_identity(
+    root: &Path,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     if let Some(body) = read_file(root, "Cargo.toml") {
         let (name, version) = cargo_identity(&body);
         if name.is_some() {
@@ -145,11 +149,33 @@ fn manifest_identity(root: &Path) -> (Option<String>, Option<String>, Option<Str
     (None, None, None, None)
 }
 
+/// README lead as verbatim prose lines: markup/badge/image lines
+/// (`<div`, shields, `![`) carry no orientation value and cost the most
+/// tokens, so they drop; blank lines stay. Kept lines verify verbatim
+/// against live bytes in `build_card`, so freshness stays honest.
 fn readme_lead(root: &Path) -> Option<(String, String)> {
     for name in ["README.md", "README", "readme.md", "Readme.md"] {
         if let Some(body) = read_file(root, name) {
-            let lead: String = body.lines().take(30).collect::<Vec<_>>().join("\n");
-            return Some((lead, body));
+            let mut kept: Vec<&str> = Vec::new();
+            for line in body.lines().take(120) {
+                if kept.len() >= 30 {
+                    break;
+                }
+                if line.contains('<') || line.contains("![") {
+                    continue;
+                }
+                let trimmed = line.trim();
+                // Separator-only lines (`·`, `---`) left behind by dropped
+                // markup carry nothing; blank runs collapse to one.
+                if !trimmed.is_empty() && trimmed.chars().all(|c| !c.is_alphanumeric()) {
+                    continue;
+                }
+                if trimmed.is_empty() && kept.last().is_some_and(|last| last.trim().is_empty()) {
+                    continue;
+                }
+                kept.push(line);
+            }
+            return Some((kept.join("\n"), body));
         }
     }
     None
@@ -185,8 +211,10 @@ pub fn build_card(root: &Path) -> ProjectCard {
         parts.push(verify_excerpt(Some(live), Some(want)));
     }
     if let Some((lead, live)) = readme.as_ref() {
-        if !lead.trim().is_empty() {
-            parts.push(verify_excerpt(Some(live), Some(lead)));
+        // The lead is a line-filtered extract, so verification is
+        // per-line: every kept line must occur verbatim in live bytes.
+        for line in lead.lines().filter(|line| !line.trim().is_empty()) {
+            parts.push(verify_excerpt(Some(live), Some(line)));
         }
     }
     if manifest.is_none() {

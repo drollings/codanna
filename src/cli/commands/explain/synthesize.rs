@@ -164,6 +164,46 @@ pub fn parse_ranking(reply: &str, count: usize) -> Option<Vec<usize>> {
     Some(order)
 }
 
+/// Partial ranking: a shape-pure reply (digits, commas, whitespace
+/// only) naming a distinct in-range subset, in order. Models commonly
+/// omit rows they judge irrelevant; the unmentioned tail keeps its
+/// deterministic order. Prose-shaped replies never qualify — a number
+/// mentioned in a sentence is not a ranking.
+#[must_use]
+pub fn parse_ranking_partial(reply: &str, count: usize) -> Option<Vec<usize>> {
+    if count == 0 {
+        return None;
+    }
+    let trimmed = reply.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace())
+    {
+        return None;
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut seen = vec![false; count];
+    for piece in trimmed.split(',') {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let position: usize = piece.parse().ok()?;
+        if position < 1 || position > count || seen[position - 1] {
+            return None;
+        }
+        seen[position - 1] = true;
+        order.push(position - 1);
+    }
+    if order.is_empty() {
+        return None;
+    }
+    // Unmentioned rows keep deterministic relative order at the tail.
+    order.extend((0..count).filter(|index| !seen[*index]));
+    Some(order)
+}
+
 /// Advisory rerank over served rows: the chat model orders positions,
 /// never content. A valid permutation reorders; anything else serves
 /// the deterministic order with a named gap. Keep-all by construction.
@@ -238,17 +278,30 @@ pub fn rerank(
         );
     }
     match client.send(&messages) {
-        Ok((reply, _audit)) => match parse_ranking(&reply, items.len()) {
-            Some(order) => (Some(order), None),
-            None => (
-                None,
-                Some(Gap {
-                    kind: "rerank-ignored".to_string(),
-                    detail: "model reply was not a valid ranking; serving deterministic order"
-                        .to_string(),
-                }),
-            ),
-        },
+        Ok((reply, _audit)) => {
+            if config.recall.debug_flow {
+                debug_emit(
+                    true,
+                    "chat.rerank.reply",
+                    query,
+                    &[("reply_head", debug_prompt(&reply, 300))],
+                );
+            }
+            match parse_ranking(&reply, items.len())
+                .or_else(|| parse_ranking_partial(&reply, items.len()))
+            {
+                Some(order) => (Some(order), None),
+                None => (
+                    None,
+                    Some(Gap {
+                        kind: "rerank-ignored".to_string(),
+                        detail:
+                            "model reply was not a valid ranking; serving deterministic order"
+                                .to_string(),
+                    }),
+                ),
+            }
+        }
         Err(fault) => (
             None,
             Some(Gap {
@@ -422,31 +475,147 @@ fn is_unknown_label(line: &str) -> bool {
     trimmed[word_len..].trim_start().starts_with(':')
 }
 
+/// One-line row summary: citation, head line, edges when present.
+/// Shared by the digest tail, the file listing, and uncited-evidence
+/// rendering so the one-line shape exists exactly once.
+#[must_use]
+pub fn one_line(item: &EvidenceItem) -> String {
+    let citation = format!("{} :: {}", item.file, item.symbol);
+    let head = item
+        .signature
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .or_else(|| {
+            item.doc
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+        })
+        .unwrap_or("(no summary indexed)");
+    let head = crate::decision::truncate_excerpt(head, 140);
+    let mut line = format!("- `{citation}` — {head}");
+    // Stale is verified against live bytes (high confidence); fresh and
+    // unverified stay silent on one-liners.
+    if item.freshness.as_str() == "stale" {
+        line.push_str(" [stale excerpt]");
+    }
+    if !item.callers.is_empty() {
+        line.push_str(&format!(" [callers: {}]", item.callers.join(", ")));
+    }
+    if !item.callees.is_empty() {
+        line.push_str(&format!(" [callees: {}]", item.callees.join(", ")));
+    }
+    line
+}
+
+/// Merge exact-content duplicate rows (same file, symbol, kind,
+/// signature, and doc under distinct index ids — a re-index artifact)
+/// into one representative row: first occurrence wins the position and
+/// identity, caller/callee edges union (sorted, deduped), and staleness
+/// wins over fresh. The returned count is how many rows merged into the
+/// representative, rendered as an explicit annotation — duplicates are
+/// de-duplicated, never silently vanished. Distinct overloads sharing
+/// a name carry different signatures/docs and survive unmerged.
+/// Presentation-side only: the JSON twin keeps every served row.
+#[must_use]
+pub fn dedup_evidence(items: &[EvidenceItem]) -> Vec<(EvidenceItem, usize)> {
+    type Key<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
+    let mut keys: Vec<Key<'_>> = Vec::new();
+    let mut out: Vec<(EvidenceItem, usize)> = Vec::new();
+    for item in items {
+        let key = (
+            item.file.as_str(),
+            item.symbol.as_str(),
+            item.kind.as_str(),
+            item.signature.as_str(),
+            item.doc.as_str(),
+        );
+        match keys.iter().position(|seen| *seen == key) {
+            Some(index) => {
+                let (merged, count) = &mut out[index];
+                *count += 1;
+                let mut callers = merged.callers.clone();
+                callers.extend(item.callers.iter().cloned());
+                callers.sort();
+                callers.dedup();
+                merged.callers = callers;
+                let mut callees = merged.callees.clone();
+                callees.extend(item.callees.iter().cloned());
+                callees.sort();
+                callees.dedup();
+                merged.callees = callees;
+                if item.freshness.as_str() == "stale" {
+                    merged.freshness = crate::query::Freshness::Stale;
+                }
+            }
+            None => {
+                keys.push(key);
+                out.push((item.clone(), 1));
+            }
+        }
+    }
+    out
+}
+
+/// One-line row with merge annotation when `count` identical rows
+/// collapsed into it; plain [`one_line`] otherwise.
+#[must_use]
+pub fn one_line_merged(item: &EvidenceItem, count: usize) -> String {
+    let line = one_line(item);
+    if count > 1 {
+        format!("{line} [×{count} identical rows merged]")
+    } else {
+        line
+    }
+}
+
 /// Deterministic digest over evidence; always available, never dials.
+/// Tiered for token efficiency: the first (best-ranked) row carries the
+/// snippet — signature head, doc head, and usage edges — while the rest
+/// serve as one-line candidates. Judge/domain/confidence metadata stays
+/// in the JSON twin and `--trace` provenance, never in prose rows.
 #[must_use]
 pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
     let mut out = String::new();
-    for item in items {
+    let deduped = dedup_evidence(items);
+    for (index, (item, count)) in deduped.iter().enumerate() {
+        if index > 0 {
+            out.push_str(&one_line_merged(item, *count));
+            out.push('\n');
+            continue;
+        }
         out.push_str(&format!("### `{} :: {}`\n", item.file, item.symbol));
-        out.push_str(&format!("*{}, {}*", item.kind, item.freshness.as_str()));
-        // Unjudged rows carry no verdict; display stays silent about them.
-        if let Some(mark) = &item.judge {
-            if mark.label != "unjudged" {
-                out.push_str(&format!(", judge: {} {:.2}", mark.label, mark.confidence));
-            }
+        // Only non-fresh rows pay for a freshness label; fresh is default.
+        // Merged duplicates are annotated, never silently dropped.
+        let merged_note = if *count > 1 {
+            format!(", ×{count} identical rows merged")
+        } else {
+            String::new()
+        };
+        if item.freshness.as_str() == "fresh" {
+            out.push_str(&format!("*{kind}{merged_note}*\n", kind = item.kind));
+        } else {
+            out.push_str(&format!(
+                "*{}, {}{merged_note}*\n",
+                item.kind,
+                item.freshness.as_str()
+            ));
         }
-        if let Some(domain) = &item.domain {
-            out.push_str(&format!(", domain: {domain}"));
-        }
-        out.push('\n');
         if item.signature.is_empty() && item.doc.is_empty() {
             out.push_str("(no signature or docstring indexed)\n");
         } else {
             if !item.signature.is_empty() {
-                out.push_str(&format!("```\n{}\n```\n", item.signature));
+                let sig: Vec<&str> = item.signature.lines().take(8).collect();
+                let sig = crate::decision::truncate_excerpt(&sig.join("\n"), 400);
+                out.push_str(&format!("```\n{sig}\n```\n"));
             }
             if !item.doc.is_empty() {
-                out.push_str(&format!("{}\n", item.doc));
+                let doc: Vec<&str> = item.doc.lines().take(4).collect();
+                let doc = crate::decision::truncate_excerpt(&doc.join("\n"), 320);
+                out.push_str(&format!("{doc}\n"));
             }
         }
         if !item.callers.is_empty() {
@@ -455,6 +624,18 @@ pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
         if !item.callees.is_empty() {
             out.push_str(&format!("callees: {}\n", item.callees.join(", ")));
         }
+        out.push('\n');
+    }
+    out
+}
+
+/// File-scope listing: every member as one line. A listing is an index,
+/// not a narrative — no primary row, no prose, no per-member blocks.
+#[must_use]
+pub fn file_digest(items: &[EvidenceItem]) -> String {
+    let mut out = String::new();
+    for (item, count) in dedup_evidence(items) {
+        out.push_str(&one_line_merged(&item, count));
         out.push('\n');
     }
     out
@@ -488,13 +669,13 @@ pub fn synthesize(
     let messages = vec![
         fluent_llm::ChatMessage {
             role: "system".to_string(),
-            content: "You explain code from the shown evidence only. Reply in Markdown only. Every claim cites `file :: symbol`. Prefer judge: relevant rows for the stated intent; say what is missing when evidence is thin. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.".to_string(),
+            content: "You explain code from the shown evidence only. Reply in Markdown only, concisely (at most ~150 words): lead with the direct answer, then only supporting points. Omit rows that do not answer the question. Every claim cites `file :: symbol`. Prefer judge: relevant rows for the stated intent; say what is missing in one line when evidence is thin. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.".to_string(),
         },
         fluent_llm::ChatMessage {
             role: "user".to_string(),
             content: crate::decision::truncate_excerpt(
                 &format!(
-                    "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: a short summary, then key points with citations."
+                    "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown, at most ~150 words: lead with the direct answer, then key points with citations. One line on missing evidence if thin."
                 ),
                 EXPLAIN_EVIDENCE_BUDGET_CHARS + EXPLAIN_ITEM_CHARS,
             ),

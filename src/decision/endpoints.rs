@@ -141,6 +141,9 @@ pub fn backend_for_selection(
     }
 }
 
+/// Per-candidate char cap on the choice wire; heads decide best-of-N.
+pub const CHOICE_EXCERPT_CHARS: usize = 384;
+
 /// Best-of-N choice over served candidates through the recall-rerank
 /// point. Returns the winner's served index, or `None` when the backend
 /// cannot choose (local judges pack score rows only), the pool is too
@@ -213,10 +216,18 @@ fn choice_best_for_point(
         };
         order.push(index);
     }
+    // Choice compares heads: signature + doc lead decide best-of-N, and
+    // six full 2000-char excerpts blow the server's physical token batch
+    // (6 × ~450 tok ≫ 1024) even though each scores fine alone.
     let candidates: Vec<(String, String)> = keys
         .iter()
         .zip(order.iter())
-        .map(|(key, &index)| (key.clone(), excerpts[index].clone()))
+        .map(|(key, &index)| {
+            (
+                key.clone(),
+                super::client::truncate_excerpt(&excerpts[index], CHOICE_EXCERPT_CHARS),
+            )
+        })
         .collect();
     let outcome = client
         .judge_choice(state, &candidates, &spec.prompt_template)

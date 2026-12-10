@@ -93,6 +93,10 @@ const ORIENTATION_PHRASES: &[&str] = &[
     "live in",
     "who owns",
     "project structure",
+    "this project",
+    "this codebase",
+    "this repository",
+    "this repo",
 ];
 const CONCEPTUAL_SIGNALS: &[&str] = &[
     "how does",
@@ -154,6 +158,9 @@ pub fn steering_target(query: &str) -> Option<String> {
                 && piece.chars().any(|c| c.is_alphanumeric())
                 && !piece.contains('/')
                 && !piece.contains("symbol_id:")
+                // Articles/demonstratives (`what is the parser`, `what is
+                // this project`) are not names; skip to the real token.
+                && !super::vocabulary::FILLER.contains(piece)
         })?;
     Some(token.to_string())
 }
@@ -161,7 +168,8 @@ pub fn steering_target(query: &str) -> Option<String> {
 fn is_single_identifier(query: &str) -> bool {
     let q = query.trim();
     !q.contains(char::is_whitespace)
-        && q.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.')
+        && q.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.')
         && q.chars().any(|c| c.is_alphanumeric())
 }
 
@@ -217,9 +225,9 @@ pub fn classify(query: &str) -> IntentVerdict {
         };
     }
     if contains_signal(trimmed, CALLER_SIGNALS)
-        || (trimmed.to_lowercase().contains("what does")
-            && trimmed.to_lowercase().contains("call"))
-    {        return IntentVerdict {
+        || (trimmed.to_lowercase().contains("what does") && trimmed.to_lowercase().contains("call"))
+    {
+        return IntentVerdict {
             intent: Intent::CallerSeeking,
             confidence: 0.9,
             subject: strip_signal_words(significant_terms(trimmed)),

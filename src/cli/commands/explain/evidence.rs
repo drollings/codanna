@@ -37,6 +37,10 @@ pub const EXPLAIN_GRAPH_SEEDS: usize = 3;
 pub const EXPLAIN_NAME_ROWS: usize = 4;
 /// Subject terms probed for name-component matches.
 pub const EXPLAIN_NAME_TERMS: usize = 4;
+/// Served rows enriched with caller/callee usage edges, best-ranked first.
+pub const EXPLAIN_ENRICH_ROWS: usize = 3;
+/// Judge authority line for file listings: members serve unjudged.
+const FILE_SCOPE_AUTH: &str = "file scope lists members; nothing judged";
 
 /// One judged row: what was shown plus why it ranks there.
 #[derive(Debug, Clone)]
@@ -295,6 +299,31 @@ fn row_domain(name: &str, module: &str, doc: &str) -> Option<String> {
         .map(|(id, _)| id.clone())
 }
 
+/// Judge label of one row, when marked.
+fn judge_label(item: &EvidenceItem) -> Option<&str> {
+    item.judge.as_ref().map(|mark| mark.label.as_str())
+}
+
+/// Fill missing caller/callee names on the best-ranked rows from the
+/// relationship graph. Already-populated edges (resolved rows) stand;
+/// genuinely empty results stay empty — the lookup is the truth.
+fn enrich_top_edges(facade: &IndexFacade, items: &mut [EvidenceItem]) {
+    for item in items.iter_mut().take(EXPLAIN_ENRICH_ROWS) {
+        if !item.callers.is_empty() && !item.callees.is_empty() {
+            continue;
+        }
+        let Some(id) = crate::SymbolId::new(item.symbol_id) else {
+            continue;
+        };
+        if item.callers.is_empty() {
+            item.callers = edge_names(facade.get_calling_functions(id));
+        }
+        if item.callees.is_empty() {
+            item.callees = edge_names(facade.get_called_functions(id));
+        }
+    }
+}
+
 /// Names of related symbols, capped for the prompt.
 fn edge_names(symbols: Vec<crate::Symbol>) -> Vec<String> {
     let mut names: Vec<String> = symbols.into_iter().map(|s| s.name.to_string()).collect();
@@ -365,11 +394,18 @@ fn item_from_symbol(
 }
 
 /// Advisory judge over collected excerpts: reorders, never withholds.
+/// File listings skip judging entirely (member relevance to a path
+/// query is meaningless, and `irrelevant` marks on a listing are noise):
+/// rows keep `judge: None` and the file-scope auth line.
 fn judge_advisory(
     config: &Settings,
     state: &str,
     items: &mut [EvidenceItem],
+    file_scope: bool,
 ) -> (usize, Vec<String>, String, bool) {
+    if file_scope {
+        return (0, Vec::new(), FILE_SCOPE_AUTH.to_string(), false);
+    }
     // Master kill switch plus validity: a disabled or invalid gate
     // measures nothing and dials nothing. Marks stay per-row so the
     // deterministic path keeps honest rung attribution.
@@ -720,7 +756,12 @@ pub fn collect(
     // the generic rubric here; intent-aware judging needs a v2 rubric
     // with frozen goldens, not a state prefix. Template untouched.
     let state = truncate_excerpt(query, excerpt_cap);
-    let (judged, _, auth, degraded) = judge_advisory(config, &state, &mut evidence.items);
+    let (judged, _, auth, degraded) = judge_advisory(
+        config,
+        &state,
+        &mut evidence.items,
+        evidence.scope == "file",
+    );
     evidence.judged = judged;
     evidence.auth = auth;
     evidence.degraded = degraded;
@@ -734,7 +775,12 @@ pub fn collect(
             let cached = evidence.followup_terms.clone();
             rescue_recall(facade, config, &cached, limit, excerpt_cap, &mut evidence);
             dedup_rows(&mut evidence);
-            let (judged, _, _, degraded) = judge_advisory(config, &state, &mut evidence.items);
+            let (judged, _, _, degraded) = judge_advisory(
+                config,
+                &state,
+                &mut evidence.items,
+                evidence.scope == "file",
+            );
             evidence.judged += judged;
             evidence.degraded = evidence.degraded || degraded;
         } else {
@@ -760,7 +806,12 @@ pub fn collect(
                 dedup_rows(&mut evidence);
                 // The new rows need marks before ordering; re-judging the pool
                 // is one bounded batch, never an open loop.
-                let (judged, _, _, degraded) = judge_advisory(config, &state, &mut evidence.items);
+                let (judged, _, _, degraded) = judge_advisory(
+                    config,
+                    &state,
+                    &mut evidence.items,
+                    evidence.scope == "file",
+                );
                 evidence.judged += judged;
                 evidence.degraded = evidence.degraded || degraded;
             }
@@ -867,6 +918,35 @@ pub fn collect(
                     mark.rung = rung.to_string();
                 }
             }
+        }
+    }
+    // Usage edges for the best-ranked rows: recall rows arrive edgeless,
+    // so the answer shows their callers/callees from the graph. Resolved
+    // rows already carry edges; ambiguity lists carry their own (above)
+    // and never gain a winner's edges; file listings stay bare indexes.
+    if !evidence.list_only && evidence.scope != "file" {
+        enrich_top_edges(facade, &mut evidence.items);
+    }
+    // Honest thin-evidence signal for recall pools: judged marks exist,
+    // every one says irrelevant, and nothing relevant or partial served.
+    // The candidates still list (keep-all), but the gap names the miss
+    // instead of letting the digest read as an answer.
+    if evidence.recall_rung.is_some() && !evidence.items.is_empty() {
+        let any_usable = evidence
+            .items
+            .iter()
+            .any(|item| matches!(judge_label(item), Some("relevant" | "partial")));
+        let any_irrelevant = evidence
+            .items
+            .iter()
+            .any(|item| judge_label(item) == Some("irrelevant"));
+        if !any_usable && any_irrelevant {
+            evidence.gaps.push(Gap {
+                kind: "no-relevant-hit".to_string(),
+                detail:
+                    "no served row was judged relevant; candidates below are best recall matches only"
+                        .to_string(),
+            });
         }
     }
     evidence.rungs = evidence
@@ -1005,6 +1085,7 @@ fn collect_file(
     };
     let mut members = facade.get_symbols_by_file(file_id);
     members.sort_by_key(|symbol| symbol.range.start_line);
+    let total = members.len();
     for symbol in members.into_iter().take(limit.max(1)) {
         let (item, citation) =
             item_from_symbol(config, &symbol, Vec::new(), Vec::new(), excerpt_cap);
@@ -1023,8 +1104,17 @@ fn collect_file(
         .iter()
         .map(|item| item.symbol.clone())
         .collect();
-    evidence.auth = "file scope lists members; nothing judged".to_string();
+    evidence.auth = FILE_SCOPE_AUTH.to_string();
     evidence.scope = "file".to_string();
+    if total > evidence.items.len() {
+        evidence.gaps.push(Gap {
+            kind: crate::query::GAP_TRUNCATED.to_string(),
+            detail: format!(
+                "showing {} of {total} symbols in {path}; re-run with --limit {total} for the rest",
+                evidence.items.len()
+            ),
+        });
+    }
 }
 
 /// Supplement tiebreak weight: type-defining kinds outrank the rest;
@@ -1253,7 +1343,15 @@ fn collect_resolved(
                 return;
             }
             SymbolResolution::Ambiguous { candidates, .. } => {
-                collect_ambiguous(limit, excerpt_cap, config, evidence, candidates);
+                collect_ambiguous(
+                    facade,
+                    intent,
+                    limit,
+                    excerpt_cap,
+                    config,
+                    evidence,
+                    candidates,
+                );
                 return;
             }
             SymbolResolution::NotFoundByName(missing) => missed = Some(missing),
@@ -1305,7 +1403,11 @@ fn collect_single(
 }
 
 /// Ambiguity lists instead of guessing; prose would pick a winner.
+/// Caller-seeking ambiguity carries each candidate's callers: the
+/// question was "who calls", so every candidate answers it for itself.
 fn collect_ambiguous(
+    facade: &IndexFacade,
+    intent: Intent,
     limit: usize,
     excerpt_cap: usize,
     config: &Settings,
@@ -1317,8 +1419,13 @@ fn collect_ambiguous(
     candidates.truncate(limit.max(1));
     let names: Vec<String> = candidates.iter().map(|s| s.name.to_string()).collect();
     for candidate in &candidates {
+        let callers = if intent == Intent::CallerSeeking {
+            edge_names(facade.get_calling_functions(candidate.id))
+        } else {
+            Vec::new()
+        };
         let (item, citation) =
-            item_from_symbol(config, candidate, Vec::new(), Vec::new(), excerpt_cap);
+            item_from_symbol(config, candidate, callers, Vec::new(), excerpt_cap);
         evidence.citations.push(citation);
         evidence.items.push(item);
     }

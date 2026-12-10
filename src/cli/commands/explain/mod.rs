@@ -20,8 +20,8 @@ use crate::query::{GAP_TRUNCATED, Gap, Intent, apply_budget, classify};
 use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_ITEM_CHARS, EXPLAIN_MAX_ITEMS, Evidence, collect};
 use render::{Answer, Provenance, render_answer_json, render_markdown};
 use synthesize::{
-    EXPLAIN_EVIDENCE_BUDGET_CHARS, ModelAudit, Synthesis, deterministic_digest, prompt_evidence,
-    synthesize,
+    EXPLAIN_EVIDENCE_BUDGET_CHARS, ModelAudit, Synthesis, deterministic_digest, file_digest,
+    prompt_evidence, synthesize,
 };
 
 /// Arguments for the explain command.
@@ -128,6 +128,14 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             detail: evidence.doctrine_reasons.join("; "),
         });
     }
+    // Degraded judging on a digest-served answer (the `--no-chat` path)
+    // is named, never silent: order is deterministic, not judged.
+    if evidence.degraded && !evidence.items.is_empty() {
+        evidence.gaps.push(Gap {
+            kind: "judge-degraded".to_string(),
+            detail: "relevance judging unavailable; serving deterministic order".to_string(),
+        });
+    }
     // Fail closed: on the full-capability path a model leg that failed
     // to respond refuses instead of serving a silently downgraded
     // answer. Judge degradation (faults, open breaker, short replies,
@@ -166,6 +174,18 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
         .into_iter()
         .map(str::to_string)
         .collect();
+    // Body source is derivable here exactly once: card wins, then a
+    // served model audit, then abstention, else the offline digest.
+    let body_source = if evidence.card_text.is_some() {
+        "project card"
+    } else if model.is_some() {
+        "chat synthesis"
+    } else if evidence.items.is_empty() {
+        "abstain"
+    } else {
+        "deterministic digest"
+    }
+    .to_string();
     let answer = Answer {
         query: query.clone(),
         intent: intent_label(verdict.intent).to_string(),
@@ -179,6 +199,7 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
         gaps: evidence.gaps.clone(),
         provenance: Provenance {
             route,
+            body_source,
             auth: evidence.auth.clone(),
             judged: evidence.judged,
             rungs: evidence.rungs.clone(),
@@ -236,9 +257,12 @@ fn compose(
     }
     let fallback = match &evidence.card_text {
         Some(card) => card.clone(),
+        None if evidence.scope == "file" => file_digest(&evidence.items),
         None => deterministic_digest(&evidence.items),
     };
-    if evidence.list_only || no_chat {
+    // Listings and file indexes are indexes, not narratives: the
+    // deterministic listing serves directly, no model turn earns them.
+    if evidence.list_only || evidence.scope == "file" || no_chat {
         return (fallback, None, None);
     }
     let (mut evidence_text, dropped) = match &evidence.card_text {

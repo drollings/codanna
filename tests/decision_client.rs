@@ -211,3 +211,111 @@ fn decision_client_audit_redacts_prompt_bytes() {
     let wire = stub.raw.lock().expect("raw lock").join("\n");
     assert!(wire.contains(secret), "stub must have received the excerpt");
 }
+
+/// Dynamic stub: answers q1..qN per request, records questions-per-POST.
+/// Simulates the physical-batch servers that reject oversized prompts.
+struct DynStub {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    questions_per_post: Arc<Mutex<Vec<usize>>>,
+}
+
+fn dyn_stub_server(max_questions: usize) -> DynStub {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_c = Arc::clone(&hits);
+    let counts_c = Arc::clone(&counts);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| seen.len() < total) {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                seen.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        expected = Some(end + 4 + length);
+                    }
+                }
+            }
+            let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let body: serde_json::Value =
+                serde_json::from_slice(&seen[end + 4..]).unwrap_or(serde_json::Value::Null);
+            let n = body
+                .get("questions")
+                .and_then(serde_json::Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            counts_c.lock().expect("counts lock").push(n);
+            let (status, payload) = if n > max_questions {
+                (
+                    "500 Internal Server Error",
+                    "{\"error\":\"input too large\"}".to_string(),
+                )
+            } else {
+                let pairs: Vec<(String, serde_json::Value)> = (1..=n)
+                    .map(|i| (format!("q{i}"), score_answer("relevant", 0.9)))
+                    .collect();
+                let refs: Vec<(&str, serde_json::Value)> =
+                    pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                ("200 OK", answers_body(&refs))
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    DynStub {
+        url: format!("http://{addr}"),
+        hits,
+        questions_per_post: counts,
+    }
+}
+
+#[test]
+fn decision_client_judge_batch_chunks_under_token_budget() {
+    // Realistic excerpt: ~800 chars of prose/code (~200 estimated tokens).
+    // One POST with all of them blows the stub's physical batch (like
+    // llama-server -b 1024); chunked POSTs must all land and stay ordered.
+    let excerpt = "DependencyGraph stores symbol relationships for traversal. ".repeat(14);
+    let excerpts: Vec<String> = (0..12).map(|_| excerpt.clone()).collect();
+    let stub = dyn_stub_server(3);
+    let client = DecideClient::new(&stub.url, "decision", 5_000).expect("client");
+    let out = client.judge("state", &excerpts).expect("chunked judge succeeds");
+    assert_eq!(out.verdicts.len(), excerpts.len(), "every row judged, in order");
+    assert!(
+        out.verdicts.iter().all(|v| v.label == "relevant"),
+        "stub verdicts land per chunk"
+    );
+    let hits = stub.hits.load(Ordering::SeqCst);
+    assert!(hits > 1, "oversized batch must split into multiple POSTs, got {hits}");
+    let counts = stub.questions_per_post.lock().expect("counts lock");
+    assert!(
+        counts.iter().all(|n| *n <= 3),
+        "no POST exceeds the physical batch: {counts:?}"
+    );
+    assert_eq!(
+        counts.iter().sum::<usize>(),
+        excerpts.len(),
+        "chunks partition the batch exactly: {counts:?}"
+    );
+}

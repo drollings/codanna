@@ -178,3 +178,25 @@ async fn decision_cards_serve_without_semantic_search() {
     assert!(text.contains("demo"), "card serves the project: {text}");
     assert!(!text.contains("Semantic search is not enabled"));
 }
+
+#[test]
+fn decision_cards_readme_lead_drops_markup_keeps_prose_fresh() {
+    let dir = fixture_root(&[
+        ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+        (
+            "README.md",
+            "<div align=\"center\">\n\n[![badge](https://img.shields.io/x)](#)\n\n# Demo\n\nA demo workspace for card tests.\n",
+        ),
+        ("src/lib.rs", "pub fn help() {}\n"),
+    ]);
+    let card = build_card(dir.path());
+    assert!(card.readme_lead.contains("# Demo"), "title prose kept: {}", card.readme_lead);
+    assert!(
+        card.readme_lead.contains("A demo workspace"),
+        "lead prose kept: {}",
+        card.readme_lead
+    );
+    assert!(!card.readme_lead.contains("<div"), "markup dropped: {}", card.readme_lead);
+    assert!(!card.readme_lead.contains("shields.io"), "badges dropped: {}", card.readme_lead);
+    assert_eq!(card.freshness.as_str(), "fresh", "kept lines verify verbatim");
+}

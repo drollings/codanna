@@ -560,6 +560,14 @@ impl DecideClient {
     }
 
     /// Judge one shared-state batch with a single retry on transient only.
+    ///
+    /// The batch is packed into POSTs under [`JUDGE_CHUNK_TOKEN_BUDGET`]
+    /// estimated tokens: systemone servers process one physical batch
+    /// (llama-server `-b 1024` by default) and reject whole prompts over
+    /// it, so one POST carrying every pooled excerpt (44 × ~2000 chars)
+    /// faults wholesale even though each excerpt alone judges fine.
+    /// Chunk verdicts concatenate in input order; any chunk fault fails
+    /// the batch exactly as a single-POST fault did.
     pub fn judge_batch(&self, state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
         if excerpts.is_empty() {
             return Ok(JudgeOutput {
@@ -567,6 +575,32 @@ impl DecideClient {
                 audit: self.audit_skeleton(),
             });
         }
+        let ranges = self.chunk_ranges(state, excerpts);
+        if ranges.len() == 1 {
+            return self.judge_chunk(state, excerpts);
+        }
+        let mut verdicts = Vec::with_capacity(excerpts.len());
+        let mut request_bytes = 0usize;
+        let mut response_bytes = 0usize;
+        let mut first_audit: Option<AuditRecord> = None;
+        for range in ranges {
+            let out = self.judge_chunk(state, &excerpts[range])?;
+            request_bytes += out.audit.request_bytes;
+            response_bytes += out.audit.response_bytes;
+            if first_audit.is_none() {
+                first_audit = Some(out.audit);
+            }
+            verdicts.extend(out.verdicts);
+        }
+        let mut audit = first_audit.unwrap_or_else(|| self.audit_skeleton());
+        audit.request_bytes = request_bytes;
+        audit.response_bytes = response_bytes;
+        Ok(JudgeOutput { verdicts, audit })
+    }
+
+    /// One chunk POST over a slice of the batch, through the served
+    /// template when present (frozen legacy words otherwise).
+    fn judge_chunk(&self, state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
         let body = match &self.template {
             Some(template) => batch_body_with_instructions(&self.model, state, excerpts, template),
             None => batch_body(&self.model, state, excerpts),
@@ -575,6 +609,35 @@ impl DecideClient {
             DecisionFault::Decode(format!("batch serialize failed: {e}"))
         })?;
         self.post_once(&bytes)
+    }
+
+    /// Greedy contiguous ranges whose estimated prompt cost fits the
+    /// chunk budget. Cost per excerpt: template tokens (repeated per
+    /// question on the wire) + excerpt tokens + fixed overhead. A single
+    /// excerpt over budget travels alone — splitting cannot shrink it.
+    fn chunk_ranges(&self, state: &str, excerpts: &[String]) -> Vec<std::ops::Range<usize>> {
+        let template_text: String = match &self.template {
+            Some(template) => template.clone(),
+            None => score_instructions(),
+        };
+        let template_cost = estimate_tokens(&template_text) + JUDGE_QUESTION_OVERHEAD_TOKENS;
+        let state_cost = estimate_tokens(state);
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        let mut cost = state_cost;
+        for (index, excerpt) in excerpts.iter().enumerate() {
+            let question_cost = template_cost + estimate_tokens(excerpt);
+            if index > start && cost + question_cost > JUDGE_CHUNK_TOKEN_BUDGET {
+                ranges.push(start..index);
+                start = index;
+                cost = state_cost;
+            }
+            cost += question_cost;
+        }
+        if start < excerpts.len() {
+            ranges.push(start..excerpts.len());
+        }
+        ranges
     }
 
     /// Judge one best-of-N choice over positional candidate excerpts.
@@ -827,6 +890,18 @@ pub fn truncate_excerpt(text: &str, cap: usize) -> String {
     }
     text.chars().take(cap).collect()
 }
+
+/// Estimated-token budget per systemone POST in [`DecideClient::judge_batch`].
+/// Under the llama-server physical batch default (1024 tokens) with
+/// headroom for state and server-side prompt assembly. The shared
+/// script-density estimate undercounts BPE-dense code (whitespace at
+/// 0.1/char, identifiers splitting), so the budget sits at roughly a
+/// third of the physical limit — budgeting, never metering.
+pub const JUDGE_CHUNK_TOKEN_BUDGET: usize = 384;
+
+/// Per-question prompt overhead beyond template+excerpt (criteria, keys,
+/// separators), in estimated tokens.
+const JUDGE_QUESTION_OVERHEAD_TOKENS: usize = 24;
 
 /// Rough token estimate shared with fluent-llm's script-density heuristic
 /// (ASCII-identical to chars/4; CJK/emoji-aware beyond that). A real

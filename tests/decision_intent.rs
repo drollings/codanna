@@ -229,3 +229,27 @@ fn decision_intent_steering_target_extracts_name() {
     assert_eq!(steering_target(""), None);
     assert_eq!(steering_target("who calls"), None);
 }
+
+#[test]
+fn decision_intent_steering_target_skips_articles_and_demonstratives() {
+    use codanna::query::steering_target;
+    assert_eq!(
+        steering_target("what is the parser"),
+        Some("parser".to_string())
+    );
+    assert_eq!(
+        steering_target("what is this project about"),
+        Some("project".to_string())
+    );
+}
+
+#[test]
+fn decision_intent_this_project_orients_to_card() {
+    for query in ["what is this project about", "what does this project do?"] {
+        assert_eq!(
+            classify(query).intent,
+            Intent::Orientation,
+            "card plane: {query}"
+        );
+    }
+}

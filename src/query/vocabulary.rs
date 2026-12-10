@@ -3,11 +3,12 @@
 //! Significant terms ignore filler; camel subtokens ground identifiers.
 
 /// Filler atoms carry no grounding: articles, forms of question, light verbs.
-const FILLER: &[&str] = &[
+/// `pub(super)`: the one filler list serves intent steering too.
+pub(super) const FILLER: &[&str] = &[
     "the", "a", "an", "to", "of", "in", "on", "for", "with", "and", "or", "is", "are", "was",
     "were", "be", "do", "does", "did", "how", "what", "where", "which", "who", "whom", "whose",
-    "why", "when", "me", "my", "you", "your", "it", "its", "this", "that", "those", "show",
-    "find", "get", "give", "list", "see", "tell", "code", "repo", "please", "kind",
+    "why", "when", "me", "my", "you", "your", "it", "its", "this", "that", "those", "show", "find",
+    "get", "give", "list", "see", "tell", "code", "repo", "please", "kind",
 ];
 
 /// Cap to bound downstream matching work.
@@ -55,10 +56,7 @@ pub fn split_camel_token(token: &str) -> Vec<String> {
         }
     }
     parts.push(chars[start..].iter().collect::<String>());
-    parts
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect()
+    parts.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
 /// Lowercase word tokens plus camel subtoken parts, in first-seen order.
