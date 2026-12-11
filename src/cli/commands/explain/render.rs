@@ -573,6 +573,24 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
 pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
     // Round at the choke point: f32 widens to nine digits in JSON.
     let confidence = (f64::from(answer.confidence) * 100.0).round() / 100.0;
+    // A JSON consumer never sees the Markdown caveats, and the gaps array
+    // is metadata most orchestrators never read. When model prose is
+    // served over an abstained pool on the strength of documentation
+    // alone, the measured doubt travels in the answer text itself, in the
+    // scorer's own abstention vocabulary. Digest, card, and listing bodies
+    // need no marker: their abstention verdict follows from `body` alone.
+    // Pure rendering: no I/O, no model, nothing persisted.
+    let body = if answer.provenance.doctrine.abstained
+        && !answer.docs.is_empty()
+        && answer.provenance.body_source == "chat synthesis"
+    {
+        format!(
+            "> Caveat: code grounding abstained for this question; the answer below rests on documentation alone, which is unconfirmed.\n\n{}",
+            answer.body
+        )
+    } else {
+        answer.body.clone()
+    };
     let evidence: Vec<serde_json::Value> = answer
         .evidence
         .iter()
@@ -632,7 +650,7 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
         "domain": answer.domain,
         "scope": answer.scope,
         "planned_searches": answer.planned_searches,
-        "answer": answer.body,
+        "answer": body,
         "evidence": evidence,
         "docs": answer
             .docs

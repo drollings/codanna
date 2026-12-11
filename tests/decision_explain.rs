@@ -4279,6 +4279,54 @@ fn decision_explain_docs_admit_category_heading_with_full_body() {
 }
 
 #[test]
+fn decision_explain_json_names_measured_doubt_on_docs_prose() {
+    use codanna::cli::commands::explain::docs::DocSection;
+    use codanna::cli::commands::explain::render::DoctrineProvenance;
+    fn docs_answer(doctrine_abstained: bool, body_source: &str) -> Answer {
+        let mut answer = answer_with(
+            "Some prose.".to_string(),
+            vec![synthetic_item("alpha")],
+            Vec::new(),
+        );
+        answer.docs = vec![DocSection {
+            file: "README.md".to_string(),
+            heading: "Integration".to_string(),
+            start_line: 1,
+            end_line: 5,
+            total_lines: 5,
+            text: "# Integration\nUse the tool.".to_string(),
+            truncated: false,
+            coverage: 2,
+            heading_hit: false,
+            heading_focus: 0.0,
+        }];
+        answer.provenance.doctrine = DoctrineProvenance {
+            abstained: doctrine_abstained,
+            reasons: vec!["grounding abstained".to_string()],
+        };
+        answer.provenance.body_source = body_source.to_string();
+        answer
+    }
+    // Abstained pool answered from docs in chat prose: the doubt travels
+    // in the answer text a JSON consumer actually reads.
+    let json = render_answer_json(&docs_answer(true, "chat synthesis"));
+    assert!(
+        json["answer"]
+            .as_str()
+            .expect("string")
+            .starts_with("> Caveat: code grounding abstained"),
+        "measured doubt is named: {}",
+        json["answer"]
+    );
+    // No abstention, no caveat: nothing measured to name.
+    let json = render_answer_json(&docs_answer(false, "chat synthesis"));
+    assert_eq!(json["answer"], serde_json::json!("Some prose."));
+    // Digest bodies already read as caveats; only chat prose is marked.
+    let json = render_answer_json(&docs_answer(true, "deterministic digest"));
+    assert_eq!(json["answer"], serde_json::json!("Some prose."));
+}
+
+#[test]
 fn decision_explain_docs_keep_one_runner_up_only_when_it_is_on_topic() {
     let root = docs_workspace(&[(
         "GUIDE.md",
