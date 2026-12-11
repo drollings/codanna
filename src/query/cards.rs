@@ -12,6 +12,8 @@ pub struct ProjectCard {
     pub name: String,
     pub version: Option<String>,
     pub manifest: Option<String>,
+    /// Readme file the lead was read from; the card's citation identity.
+    pub readme: Option<String>,
     pub readme_lead: String,
     pub layout: Vec<String>,
     pub gaps: Vec<Gap>,
@@ -153,7 +155,7 @@ fn manifest_identity(
 /// (`<div`, shields, `![`) carry no orientation value and cost the most
 /// tokens, so they drop; blank lines stay. Kept lines verify verbatim
 /// against live bytes in `build_card`, so freshness stays honest.
-fn readme_lead(root: &Path) -> Option<(String, String)> {
+fn readme_lead(root: &Path) -> Option<(String, String, String)> {
     for name in ["README.md", "README", "readme.md", "Readme.md"] {
         if let Some(body) = read_file(root, name) {
             let mut kept: Vec<&str> = Vec::new();
@@ -175,7 +177,7 @@ fn readme_lead(root: &Path) -> Option<(String, String)> {
                 }
                 kept.push(line);
             }
-            return Some((kept.join("\n"), body));
+            return Some((kept.join("\n"), body, name.to_string()));
         }
     }
     None
@@ -210,7 +212,7 @@ pub fn build_card(root: &Path) -> ProjectCard {
     if let (Some(want), Some(live)) = (name.as_deref(), manifest_body.as_deref()) {
         parts.push(verify_excerpt(Some(live), Some(want)));
     }
-    if let Some((lead, live)) = readme.as_ref() {
+    if let Some((lead, live, _)) = readme.as_ref() {
         // The lead is a line-filtered extract, so verification is
         // per-line: every kept line must occur verbatim in live bytes.
         for line in lead.lines().filter(|line| !line.trim().is_empty()) {
@@ -250,7 +252,8 @@ pub fn build_card(root: &Path) -> ProjectCard {
         name: display_name,
         version,
         manifest,
-        readme_lead: readme.map(|(lead, _)| lead).unwrap_or_default(),
+        readme: readme.as_ref().map(|(_, _, file)| file.clone()),
+        readme_lead: readme.map(|(lead, _, _)| lead).unwrap_or_default(),
         layout,
         gaps,
         freshness,

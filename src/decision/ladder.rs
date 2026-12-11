@@ -25,6 +25,21 @@ pub const LADDER_CACHE_CAPACITY: usize = 256;
 pub const LADDER_BREAKER_THRESHOLD: u32 = 3;
 /// Breaker open window before the single half-open trial.
 pub const LADDER_BREAKER_COOLDOWN_MS: u64 = 30_000;
+/// Environment override for the breaker cooldown, in milliseconds.
+pub const LADDER_BREAKER_COOLDOWN_ENV: &str = "CODANNA_DECISION_BREAKER_COOLDOWN_MS";
+
+/// The cooldown this process runs with: the environment override when it
+/// names a positive budget, else [`LADDER_BREAKER_COOLDOWN_MS`]. A slow
+/// endpoint that trips the breaker must not stay open for a fixed window
+/// an operator cannot shorten.
+#[must_use]
+pub fn ladder_breaker_cooldown_ms() -> u64 {
+    std::env::var(LADDER_BREAKER_COOLDOWN_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(LADDER_BREAKER_COOLDOWN_MS)
+}
 
 /// How one row was served by the ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +84,13 @@ pub struct Ladder {
 }
 
 impl Ladder {
-    /// Build with the strict defaults.
+    /// Build with the strict defaults; the cooldown resolves from the
+    /// environment when one is set.
     pub fn new() -> Result<Self, String> {
         Self::with_bounds(
             LADDER_CACHE_CAPACITY,
             LADDER_BREAKER_THRESHOLD,
-            LADDER_BREAKER_COOLDOWN_MS,
+            ladder_breaker_cooldown_ms(),
         )
     }
 

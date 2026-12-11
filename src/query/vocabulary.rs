@@ -100,3 +100,60 @@ pub fn is_exact_id_query(query: &str) -> bool {
     let q = query.trim();
     !q.is_empty() && q.starts_with("symbol_id:")
 }
+
+/// Suffixes stripped to reach a root, longest first. Deliberately small:
+/// these are the inflections and derivations English questions put on a
+/// verb or noun that code spells in its root form (`reranking` → `rerank`,
+/// `configuration` → `config`, `implementations` → `implement`).
+const STEM_SUFFIXES: &[&str] = &[
+    "izations", "izations", "isations", "isation", "ization", "urations", "uration", "ations",
+    "ation", "ings", "ing", "ments", "ment", "ers", "er", "ors", "or", "ies", "ied", "es", "ed",
+    "s",
+];
+
+/// Root forms of one term, shortest useful first, excluding the term.
+///
+/// A morphological bridge between how a question is phrased and how code
+/// is named; recall probes names with the roots so a question about
+/// "reranking" can reach `rerank`. Two rounds at most, and the second
+/// round keeps roots of four characters or more, so the cascade reaches
+/// `implement` from `implementations` without shredding `parser` into
+/// `par`. Never a tokenizer, never a second vocabulary: callers keep
+/// counting one term once, however many roots matched.
+#[must_use]
+pub fn stem_variants(term: &str) -> Vec<String> {
+    fn strip_once(term: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for suffix in STEM_SUFFIXES {
+            let Some(root) = term.strip_suffix(suffix) else {
+                continue;
+            };
+            if root.len() < 3 {
+                continue;
+            }
+            let root = if *suffix == "ies" {
+                format!("{root}y")
+            } else {
+                root.to_string()
+            };
+            if !out.contains(&root) {
+                out.push(root);
+            }
+        }
+        out
+    }
+    let lower = term.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for first in strip_once(&lower) {
+        if !out.contains(&first) {
+            out.push(first.clone());
+        }
+        for second in strip_once(&first) {
+            if second.len() >= 4 && !out.contains(&second) {
+                out.push(second);
+            }
+        }
+    }
+    out
+}
+

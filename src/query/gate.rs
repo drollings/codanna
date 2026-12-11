@@ -73,6 +73,27 @@ pub fn grounded_atoms(query_terms: &[String], hit: &GroundedHit) -> usize {
         .count()
 }
 
+/// Query atoms that match a whole word of the row, both sides stemmed.
+///
+/// Stricter than [`grounded_atoms`], which also counts a term buried
+/// inside a longer word (`work` inside `workspace`). Ordering and the
+/// listing gate read this one: a row that only shares a fragment of a
+/// long word is noise, not evidence. Stems on both sides keep `rerank`
+/// and `reranking` equivalent without reintroducing substring matches.
+#[must_use]
+pub fn word_grounded_atoms(query_terms: &[String], hit: &GroundedHit) -> usize {
+    let haystack = format!("{} {} {}", hit.name, hit.content, hit.doc).to_lowercase();
+    let base: Vec<String> = super::vocabulary::tokens_with_camel_subtokens(&haystack);
+    let mut tokens: HashSet<String> = base.iter().cloned().collect();
+    for token in &base {
+        tokens.extend(super::vocabulary::stem_variants(token));
+    }
+    query_terms
+        .iter()
+        .filter(|term| tokens.contains(term.as_str()))
+        .count()
+}
+
 /// True when one row names the subject in name, edges, or doc.
 #[must_use]
 pub fn row_names_subject(terms: &[String], hit: &GroundedHit) -> bool {

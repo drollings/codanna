@@ -159,7 +159,7 @@ impl Settings {
                 result.push_str("# Bypass: symbol_id: probes never enter the ladder or gate on any surface\n");
                 result.push_str("# Degraded: every fault serves pre-gate bytes plus a labelled gap, never an empty success\n");
                 result.push_str("# Budgets: per-intent char caps at the render choke point; truncation is cost, never relevance\n");
-                result.push_str("# Cards: orientation questions answer from a model-free project card, never from code recall\n");
+                result.push_str("# Cards: orientation questions answer from a model-free project card, never from code recall unless the question names a code artefact\n");
                 result.push_str("# Calibration: steering 14/14 on frozen goldens; strict gating held recall 0.5 with 2 control drops, so drops stay unwired\n");
                 in_recall_section = true;
                 prev_line_was_section = true;

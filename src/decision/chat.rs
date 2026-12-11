@@ -184,7 +184,15 @@ impl ChatClient {
 /// unavailable, everything else is a rejection — except timeouts, which
 /// stay timeouts no matter which layer (inner per-attempt budget or the
 /// outer call cap) fires first.
+///
+/// The inner client and the outer cap carry the same configured budget,
+/// so either can fire first. A timeout that arrived as an opaque HTTP
+/// fault would skip the retry and read as a dead endpoint; the typed
+/// variant is what makes the configured budget govern.
 fn map_error(error: &LlmError) -> ChatFault {
+    if error.is_timeout() {
+        return ChatFault::Timeout(format!("chat timed out: {error}"));
+    }
     if let LlmError::Http(detail) = error {
         if detail.contains("timed out") {
             return ChatFault::Timeout(format!("chat timed out: {detail}"));

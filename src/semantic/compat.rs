@@ -217,8 +217,10 @@ pub fn build_from_source(
             let url_owned = base_url.clone();
             let model_owned = model.clone();
             let dim_owned = *dim;
+            let timeout_ms = settings.models.embedding.timeout_ms;
             let embedder = run_async(async move {
-                RemoteEmbedder::new(&url_owned, &model_owned, dim_owned, api_key).await
+                RemoteEmbedder::new(&url_owned, &model_owned, dim_owned, api_key, Some(timeout_ms))
+                    .await
             })
             .map_err(|e| IndexError::General(format!("Remote embedder init failed: {e}")))?;
             let backend = super::EmbeddingBackend::Remote(std::sync::Arc::new(embedder));

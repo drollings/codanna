@@ -113,6 +113,20 @@ fn decision_intent_vocabulary_pins() {
 }
 
 #[test]
+fn decision_intent_stems_reach_code_roots() {
+    use codanna::query::stem_variants;
+    // Question inflections reach the roots code is named in.
+    assert!(stem_variants("reranking").contains(&"rerank".to_string()));
+    assert!(stem_variants("configuration").contains(&"config".to_string()));
+    assert!(stem_variants("implementations").contains(&"implement".to_string()));
+    assert!(stem_variants("callers").contains(&"caller".to_string()));
+    assert!(stem_variants("queries").contains(&"query".to_string()));
+    // The cascade stops before shredding a word into noise.
+    assert!(!stem_variants("parser").contains(&"par".to_string()));
+    assert!(stem_variants("index").iter().all(|stem| stem != "ind"));
+}
+
+#[test]
 fn decision_intent_env_overrides_pin() {
     let _guard = RECALL_ENV_LOCK.lock().expect("env lock");
     clear_recall_env();
@@ -250,6 +264,142 @@ fn decision_intent_this_project_orients_to_card() {
             classify(query).intent,
             Intent::Orientation,
             "card plane: {query}"
+        );
+    }
+}
+
+#[test]
+fn decision_intent_steer_subject_separates_bare_names_from_incidental_mentions() {
+    use codanna::query::steer_is_subject;
+    let control = [
+        ("what does walk do?", true),
+        ("what is dup_fn", true),
+        ("collect", true),
+        ("IndexFacade", true),
+        // A snake_case steered token counts by its identifier parts, not
+        // its glued length: this whole question is about that symbol.
+        ("who calls resolve_symbol_or_id?", true),
+    ];
+    for (query, expected) in control {
+        assert_eq!(
+            steer_is_subject(query),
+            expected,
+            "control (list must stay): {query}"
+        );
+    }
+    let positive = [
+        ("where is the settings file parsed?", false),
+        ("which module reads the toml configuration?", false),
+        ("where is the index stored on disk and what writes it?", false),
+        ("which module persists the search index?", false),
+        // One incidental snake_case mention in five terms stays incidental.
+        ("how does the module handle dup_fn errors", false),
+    ];
+    for (query, expected) in positive {
+        assert_eq!(
+            steer_is_subject(query),
+            expected,
+            "positive (must fall through to recall): {query}"
+        );
+    }
+}
+
+#[test]
+fn decision_intent_task_shape_separates_code_location_from_orientation() {
+    use codanna::query::task_shape_with;
+    use std::collections::HashMap;
+    // Candidate-count snapshot from the workspace index at calibration time.
+    // Only existence matters (`Some` resolves, `None` does not): counts
+    // drift on every rebuild, so the rule never reads them. The subject
+    // check carries the decision — genuine orientation revolves around
+    // its steered token, code-location questions merely mention theirs.
+    let counts: HashMap<&str, Option<usize>> = [
+        ("auth", Some(2)),
+        ("live", Some(2)),
+        ("project", Some(4)),
+        ("cli", Some(4)),
+        ("decision", Some(4)),
+        ("owns", None),
+        ("fix", Some(2)),
+        ("loop", None),
+        ("decide", Some(2)),
+        ("between", None),
+        ("local", Some(6)),
+        ("remote", Some(2)),
+        ("embeddings", Some(4)),
+        ("error", Some(24)),
+        ("handling", None),
+        ("convention", None),
+        ("codebase", None),
+        ("use", None),
+        ("module", Some(6)),
+        ("writes", None),
+        ("index", Some(21)),
+        ("disk", None),
+    ]
+    .into_iter()
+    .collect();
+    let resolve = |term: &str| counts.get(term).copied().flatten();
+    let control = [
+        "where does auth live",
+        "what does this project do?",
+        "where does the CLI live?",
+        "where does the decision code live?",
+        "who owns the fix loop?",
+    ];
+    for query in control {
+        assert!(
+            !task_shape_with(query, resolve),
+            "genuine orientation must not fire: {query}"
+        );
+    }
+    let positive = [
+        "where does it decide between local and remote embeddings?",
+        "what error-handling convention does this codebase use?",
+        "which module writes the index to disk?",
+    ];
+    for query in positive {
+        assert!(
+            task_shape_with(query, resolve),
+            "code-location orientation must fire: {query}"
+        );
+    }
+    // Text-only signals in isolation: no identifier-shaped token in any of
+    // these queries; the code-noun alone covers only the module question.
+    assert!(!codanna::query::task_shape("where does auth live"));
+    assert!(codanna::query::task_shape(
+        "which module writes the index to disk?"
+    ));
+}
+
+#[test]
+fn decision_intent_caller_ask_phrases_route_but_topic_nouns_do_not() {
+    use codanna::query::{Intent, classify};
+    for query in [
+        "who calls process_file",
+        "what calls process_file",
+        "callers of process_file",
+        "process_file called by main",
+        "used by process_file",
+        "usages of process_file",
+    ] {
+        assert_eq!(
+            classify(query).intent,
+            Intent::CallerSeeking,
+            "ask phrase routes: {query}"
+        );
+    }
+    for query in [
+        "explain the call graph",
+        "show the call-graph layout",
+        "what is a callee",
+        "list the callees",
+        "why does codanna store the call graph in a graph database?",
+    ] {
+        assert_ne!(
+            classify(query).intent,
+            Intent::CallerSeeking,
+            "topic noun never routes alone: {query}"
         );
     }
 }

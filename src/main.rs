@@ -593,14 +593,12 @@ async fn main() {
             std::process::exit(codanna::io::ExitCode::BlockingError as i32);
         }
     }
-    // Fail closed: `explain` answers at full capability by default.
-    // Without a chat endpoint the synthesis leg silently serves the
-    // digest; without a decision backend the judge leg silently serves
-    // the deterministic order. Refuse unless digest mode was explicitly
-    // requested (`--no-chat`) or no evidence is collected (`--plan`).
-    // The checks mirror the legs exactly (same constructors, no
-    // network): a configured-but-unreachable endpoint still fails
-    // loudly at first use with a named gap.
+    // `explain` answers at full capability by default, and degrades with
+    // narration when a model leg is missing or unusable: the deterministic
+    // path (recall, ranking, citations, snippets) does not depend on any
+    // model, and refusing would trade a usable cited answer for nothing.
+    // The checks below mirror the legs (same constructors, no network) and
+    // only decide what to say; the run itself names every leg that failed.
     if explain_full_capability {
         let chat_usable = codanna::decision::ChatClient::for_settings(&config).is_some();
         let decision = &config.models.decision;
@@ -609,21 +607,15 @@ async fn main() {
             && codanna::decision::backend_for(codanna::decision::ModelRole::Decision, &config)
                 .is_some();
         if !chat_usable || !decision_usable {
-            eprintln!(
-                "Error: explain expects full capability (first-resort oracle), but the following model role(s) are not configured or unusable:"
-            );
+            eprintln!("Note: explain is answering without full model capability:");
             if !chat_usable {
-                eprintln!("  - chat: set [models.chat] enabled=true with base_url and model.");
+                eprintln!("  - chat: no usable [models.chat] endpoint; the digest serves instead of prose.");
             }
             if !decision_usable {
                 eprintln!(
-                    "  - decision: set [models.decision] enabled=true with base_url and model (plus backend/local_model as needed)."
+                    "  - decision: no usable [models.decision] backend; rows serve in deterministic order."
                 );
             }
-            eprintln!(
-                "Re-run with --no-chat for digest-only answers, or configure the endpoint(s) above."
-            );
-            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
         }
     }
 

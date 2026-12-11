@@ -4,17 +4,64 @@
 //! construction. Citations stay `file :: symbol`, never line numbers.
 //!
 //! Markdown is the token-efficient view: the body carries cited rows,
-//! Evidence lists only rows the body never cited (exact-content
-//! duplicates merged into one annotated row), high-confidence caveats
-//! ride inline at the
-//! head of the answer, and everything else — full gap kinds, routing,
-//! judge metadata — lives behind `--trace`. The JSON twin stays
-//! complete for machines.
+//! `Code` shows the primary row's own source and the places that call it,
+//! `Related` lists only rows the body never cited and the evidence
+//! supports, high-confidence caveats ride inline at the head of the
+//! answer, and everything else — full gap kinds, routing, judge
+//! metadata — lives behind `--trace`. A section that carries nothing new
+//! does not render, and rows left out of a section are counted where the
+//! reader can see them. The JSON twin stays complete for machines.
 
 use crate::query::{GAP_AMBIGUITY, GAP_NO_DEFINITION, GAP_TRUNCATED, Gap};
 
-use super::evidence::EvidenceItem;
+use super::docs::DocSection;
+use super::evidence::{EvidenceItem, worth_serving};
+use super::snippet::fence_language;
 use super::synthesize::{ModelAudit, dedup_evidence, one_line_merged};
+
+/// Routing and judge provenance behind one answer.
+#[derive(Debug, Clone)]
+pub struct DoctrineProvenance {
+    /// The grounding gate's own uncertainty about its work.
+    pub abstained: bool,
+    /// Checkable refusal reasons when abstaining.
+    pub reasons: Vec<String>,
+}
+
+/// Why prose was or was not written over the served pool.
+#[derive(Debug, Clone)]
+pub enum Substantiation {
+    /// The pool earns a narrative: a relevant or partial row, or an
+    /// unjudged pool whose top row carries content.
+    Grounded,
+    /// The pool earns no narrative: the grounding gate abstained or the
+    /// judge dismissed every row.
+    Ungrounded { reasons: Vec<String> },
+    /// Documentation sections answer on their own; the code pool is not
+    /// the basis for prose.
+    DocsOnly,
+}
+
+impl Substantiation {
+    /// Stable machine-readable variant name for the JSON twin.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Grounded => "grounded",
+            Self::Ungrounded { .. } => "ungrounded",
+            Self::DocsOnly => "docs-only",
+        }
+    }
+
+    /// Checkable reasons when ungrounded; empty otherwise.
+    #[must_use]
+    pub fn reasons(&self) -> &[String] {
+        match self {
+            Self::Ungrounded { reasons } => reasons,
+            _ => &[],
+        }
+    }
+}
 
 /// Routing and judge provenance behind one answer.
 #[derive(Debug, Clone)]
@@ -40,6 +87,13 @@ pub struct Provenance {
     pub followup: Vec<String>,
     /// A fresh chat interpretation dialed this run (vs cache hit or none).
     pub interpreted: bool,
+    /// The grounding gate's own uncertainty, as measured.
+    pub doctrine: DoctrineProvenance,
+    /// Count of served rows per judge label (`relevant`, `partial`,
+    /// `irrelevant`, `unjudged`).
+    pub row_labels: std::collections::BTreeMap<String, usize>,
+    /// Why prose was or was not written.
+    pub substantiation: Substantiation,
 }
 
 /// One fully composed answer.
@@ -53,6 +107,8 @@ pub struct Answer {
     pub confidence: f32,
     /// Significant terms minus routing signal words.
     pub subject: Vec<String>,
+    /// Ordering and listing terms: subject plus case tokens and stems.
+    pub terms: Vec<String>,
     /// Top query domain, or general.
     pub domain: String,
     /// single-symbol, multi-symbol, project, or none.
@@ -63,6 +119,8 @@ pub struct Answer {
     pub body: String,
     /// Served evidence rows.
     pub evidence: Vec<EvidenceItem>,
+    /// Documentation sections served beside the code rows.
+    pub docs: Vec<DocSection>,
     /// Named reasons where evidence runs thin.
     pub gaps: Vec<Gap>,
     /// Routing and judge provenance.
@@ -105,6 +163,9 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
         return Vec::new();
     }
     let has = |kind: &str| answer.gaps.iter().any(|gap| gap.kind == kind);
+    // Documentation sections clear a deterministic coverage bar, so a
+    // code pool the judge dismissed no longer makes the whole answer thin.
+    let has_docs = !answer.docs.is_empty();
     let first = |kind: &str| {
         answer
             .gaps
@@ -127,13 +188,14 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
             }
         }
     }
-    if has("abstain") {
+    if has("abstain") && !has_docs {
         out.push(
             "Grounding abstained: the rows are recall candidates, not confirmed matches."
                 .to_string(),
         );
     }
     if has("no-relevant-hit")
+        && !has_docs
         && deduped
             .iter()
             .all(|item| matches!(&item.judge, Some(mark) if mark.label == "irrelevant"))
@@ -144,7 +206,11 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
         );
     }
     if let Some(detail) = first(GAP_NO_DEFINITION) {
-        out.push(format!("Not found: {}", sentence(detail)));
+        // A steer that missed and fell back to recall still answered; the
+        // miss belongs in provenance, not as a caveat over a real answer.
+        if !answer.provenance.route.starts_with("ladder recall") {
+            out.push(format!("Not found: {}", sentence(detail)));
+        }
     }
     if let Some(detail) = first("recall-degraded") {
         out.push(sentence(detail));
@@ -186,10 +252,175 @@ fn rung_tally(rungs: &[String]) -> String {
         .join(", ")
 }
 
-/// Markdown render: answer (with inline high-confidence caveats),
-/// uncited evidence, optional provenance. Sections appear only when
-/// they carry new information; there is no Gaps section — caveats ride
-/// inline and every other gap kind stays in `--trace`/JSON.
+/// True when a row earns a line in the listing: it explains something,
+/// the judge did not dismiss it, and it shares a term with the question.
+/// Rows that fail are counted where the reader sees them, never dropped
+/// in silence.
+fn worth_listing(item: &EvidenceItem, terms: &[String]) -> bool {
+    worth_serving(item, terms)
+}
+
+/// `Code` section: the primary row's own source plus the places that
+/// call it. The citation identity leads; the line span is a live-bytes
+/// convenience for opening the file, never the citation itself. A short
+/// body nobody calls — a two-field struct, a one-line accessor — teaches
+/// nothing the citation and signature did not already say, so it earns no
+/// section and the tokens go to the answer instead.
+fn code_section(item: &EvidenceItem) -> Option<String> {
+    let snippet = item.snippet.as_ref()?;
+    let lines = snippet.text.lines().count();
+    if lines < CODE_SECTION_MIN_LINES && item.usage.is_empty() {
+        return None;
+    }
+    let mut out = String::from("\n## Code\n\n");
+    let mut head = format!("**`{} :: {}`** · {}", item.file, item.symbol, item.kind);
+    head.push_str(&format!(
+        " · lines {}-{}",
+        snippet.start_line, snippet.end_line
+    ));
+    if item.freshness.as_str() != "fresh" {
+        head.push_str(&format!(" · {}", item.freshness.as_str()));
+    }
+    out.push_str(&head);
+    out.push('\n');
+    let fence = fence_language(&item.file);
+    out.push_str(&format!("```{fence}\n{}\n```\n", snippet.text));
+    if snippet.focused {
+        let spans: Vec<String> = snippet
+            .spans
+            .iter()
+            .map(|(start, end)| format!("{start}-{end}"))
+            .collect();
+        out.push_str(&format!(
+            "Query-focused window: lines {} of a {}-line body; open the file for the rest.\n",
+            spans.join(", "),
+            snippet.total_lines
+        ));
+    } else if snippet.truncated {
+        out.push_str(&format!(
+            "Showing {} of {} lines; open the file for the rest.\n",
+            snippet.end_line.saturating_sub(snippet.start_line) + 1,
+            snippet.total_lines
+        ));
+    }
+    if !item.usage.is_empty() {
+        out.push_str("\nUsed by:\n");
+        for site in &item.usage {
+            let location = if site.line > 0 {
+                format!(" (line {})", site.line)
+            } else {
+                String::new()
+            };
+            if site.text.is_empty() {
+                out.push_str(&format!(
+                    "- `{} :: {}`{location}\n",
+                    site.file, site.symbol
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- `{} :: {}`{location} — `{}`\n",
+                    site.file, site.symbol, site.text
+                ));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `Docs` section: one cited excerpt per documentation section that
+/// grounded the question. The heading is the citation identity, so the
+/// quote below it drops the heading line and keeps the prose that answers.
+/// Quoted lines are the ones carrying the question's terms, in document
+/// order: a section's opening sentence is often scene-setting, not the
+/// answer. A section with no prose beyond its heading renders as the
+/// citation alone.
+fn docs_section(docs: &[DocSection], terms: &[String]) -> Option<String> {
+    if docs.is_empty() {
+        return None;
+    }
+    let mut out = String::from("\n## Docs\n\n");
+    for doc in docs {
+        let mut head = format!(
+            "**`{}`** · lines {}-{}",
+            doc.citation(),
+            doc.start_line,
+            doc.end_line
+        );
+        if doc.truncated {
+            head.push_str(&format!(" of {}", doc.total_lines));
+        }
+        out.push_str(&head);
+        out.push('\n');
+        for line in quote_lines(&doc.text, terms) {
+            out.push_str(&format!("> {line}\n"));
+        }
+        out.push('\n');
+    }
+    Some(out.trim_end().to_string() + "\n")
+}
+
+/// Lines a snippet needs before it earns a `Code` section on its own.
+const CODE_SECTION_MIN_LINES: usize = 6;
+/// Quoted lines per doc section; enough to read the answer, not the essay.
+const DOC_QUOTE_LINES: usize = 4;
+/// Chars per quoted line; a wrapped paragraph line is one sentence's worth.
+const DOC_QUOTE_CHARS: usize = 180;
+
+/// The prose lines of one section that carry the question, best first by
+/// term count and then in document order.
+fn quote_lines(text: &str, terms: &[String]) -> Vec<String> {
+    let candidates: Vec<(usize, usize, String)> = text
+        .lines()
+        .skip(1) // the heading is the citation
+        .filter(|line| prose_line(line))
+        .enumerate()
+        .map(|(index, line)| (term_hits(line, terms), index, cap_line(line.trim())))
+        .collect();
+    let mut best: Vec<&(usize, usize, String)> = candidates.iter().collect();
+    best.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    best.truncate(DOC_QUOTE_LINES);
+    best.sort_by_key(|(_, index, _)| *index);
+    best.into_iter().map(|(_, _, line)| line.clone()).collect()
+}
+
+/// Query terms one line carries, lowercased containment. Presentation
+/// only: admission already ran the shared coverage measure.
+fn term_hits(line: &str, terms: &[String]) -> usize {
+    let lower = line.to_lowercase();
+    terms
+        .iter()
+        .filter(|term| term.len() >= 3 && lower.contains(term.as_str()))
+        .count()
+}
+
+/// True when a line reads as prose rather than markup scaffolding: table
+/// rows, ASCII trees, fences, and separators carry structure the citation
+/// already implies and cost the most tokens. Bullets are content.
+fn prose_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("```") {
+        return false;
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        return true;
+    }
+    !trimmed.starts_with(['|', '├', '│', '└', '┌', '>', '#', '=', '-', '*'])
+}
+
+/// One quoted line, capped with an ellipsis the reader can see.
+fn cap_line(line: &str) -> String {
+    if line.chars().count() <= DOC_QUOTE_CHARS {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(DOC_QUOTE_CHARS).collect();
+    format!("{}…", head.trim_end())
+}
+
+/// Markdown render: answer (with inline high-confidence caveats), the
+/// primary row's source, the rows the body never cited, optional
+/// provenance. Sections appear only when they carry new information;
+/// there is no Gaps section — caveats ride inline and every other gap
+/// kind stays in `--trace`/JSON.
 #[must_use]
 pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     let mut out = String::new();
@@ -206,20 +437,57 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     }
     out.push_str(answer.body.trim());
     out.push('\n');
-    let uncited: Vec<&(EvidenceItem, usize)> = deduped
-        .iter()
-        .filter(|(item, _)| {
-            let unique_symbol =
-                deduped.iter().filter(|(other, _)| other.symbol == item.symbol).count() == 1;
-            !body_cites(&answer.body, item, unique_symbol)
-        })
-        .collect();
-    if !uncited.is_empty() {
-        out.push_str("\n## Evidence\n\n");
-        for (item, count) in &uncited {
+    if let Some(section) = docs_section(&answer.docs, &answer.terms) {
+        out.push_str(&section);
+    }
+    let primary = deduped.first().map(|(item, _)| item);
+    // A primary row the judge dismissed, beside documentation that does
+    // ground the question, would print code that answers nothing: the
+    // docs carry the answer, so the code section earns no place.
+    let primary_dismissed = primary.is_some_and(|item| {
+        !answer.docs.is_empty()
+            && matches!(&item.judge, Some(mark) if mark.label == "irrelevant")
+    });
+    let code = if primary_dismissed {
+        None
+    } else {
+        primary.and_then(code_section)
+    };
+    if let Some(section) = &code {
+        out.push_str(section);
+    }
+    let primary_id = primary.map(|item| item.symbol_id);
+    let mut omitted = 0usize;
+    let mut related: Vec<&(EvidenceItem, usize)> = Vec::new();
+    for entry in &deduped {
+        let (item, _) = entry;
+        let unique_symbol =
+            deduped.iter().filter(|(other, _)| other.symbol == item.symbol).count() == 1;
+        // The Code section already showed this row's source; listing it
+        // again would repeat the citation for nothing.
+        if code.is_some() && primary_id == Some(item.symbol_id) {
+            continue;
+        }
+        if body_cites(&answer.body, item, unique_symbol) {
+            continue;
+        }
+        if !worth_listing(item, &answer.terms) {
+            omitted += 1;
+            continue;
+        }
+        related.push(entry);
+    }
+    if !related.is_empty() {
+        out.push_str("\n## Related\n\n");
+        for (item, count) in &related {
             out.push_str(&one_line_merged(item, *count));
             out.push('\n');
         }
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\n> {omitted} row(s) omitted (nothing to add); `--json` lists them.\n"
+        ));
     }
     if trace {
         let provenance = &answer.provenance;
@@ -282,9 +550,20 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
             ));
         }
     }
+    // A next step only where one exists: an empty answer and a pool the
+    // judge dismissed are the two states a reader can act on. Anything
+    // else would be advice attached to an answer that already worked.
     if answer.scope == "none" {
         out.push_str("\n---\n");
         out.push_str("Guidance: no evidence met the question; try a symbol name or run `codanna index` on the tree.\n");
+    } else if answer.docs.is_empty()
+        && answer
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "no-relevant-hit")
+    {
+        out.push_str("\n---\n");
+        out.push_str("Guidance: nothing served was judged relevant; narrow with a symbol name, a file path, or a documentation heading.\n");
     }
     out
 }
@@ -316,6 +595,20 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
                 "domain": item.domain,
                 "callers": item.callers,
                 "callees": item.callees,
+                "snippet": item.snippet.as_ref().map(|snippet| serde_json::json!({
+                    "text": snippet.text,
+                    "start_line": snippet.start_line,
+                    "end_line": snippet.end_line,
+                    "total_lines": snippet.total_lines,
+                    "truncated": snippet.truncated,
+                    "reanchored": snippet.reanchored,
+                })),
+                "usage": item.usage.iter().map(|site| serde_json::json!({
+                    "file": site.file,
+                    "symbol": site.symbol,
+                    "line": site.line,
+                    "text": site.text,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -335,11 +628,27 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
         "intent": answer.intent,
         "confidence": confidence,
         "subject": answer.subject,
+        "terms": answer.terms,
         "domain": answer.domain,
         "scope": answer.scope,
         "planned_searches": answer.planned_searches,
         "answer": answer.body,
         "evidence": evidence,
+        "docs": answer
+            .docs
+            .iter()
+            .map(|doc| serde_json::json!({
+                "file": doc.file,
+                "heading": doc.heading,
+                "citation": doc.citation(),
+                "start_line": doc.start_line,
+                "end_line": doc.end_line,
+                "total_lines": doc.total_lines,
+                "truncated": doc.truncated,
+                "coverage": doc.coverage,
+                "text": doc.text,
+            }))
+            .collect::<Vec<_>>(),
         "gaps": all_gaps,
         "provenance": {
             "route": answer.provenance.route,
@@ -352,6 +661,15 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             "reranked": answer.provenance.reranked,
             "followup": answer.provenance.followup,
             "interpreted": answer.provenance.interpreted,
+            "doctrine": {
+                "abstained": answer.provenance.doctrine.abstained,
+                "reasons": answer.provenance.doctrine.reasons,
+            },
+            "row_labels": answer.provenance.row_labels,
+            "substantiation": {
+                "kind": answer.provenance.substantiation.kind(),
+                "reasons": answer.provenance.substantiation.reasons(),
+            },
             "model": answer.provenance.model.as_ref().map(|model| serde_json::json!({
                 "model": model.model,
                 "host": model.host,

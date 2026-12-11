@@ -35,21 +35,19 @@ pub struct IntentVerdict {
 /// Pre-registered steering bar; validated, never trusted, until measured.
 pub const STEER_THRESHOLD: f32 = 0.7;
 
-const CALLER_SIGNALS: &[&str] = &[
+/// Ask phrases: the question wants callers. Only these route.
+const CALLER_ASK_SIGNALS: &[&str] = &[
     "who calls",
-    "callers of",
-    "callers",
-    "caller",
-    "called by",
     "what calls",
-    "calling",
-    "call graph",
-    "call-graph",
-    "callee",
-    "callees",
+    "callers of",
+    "called by",
     "used by",
     "usages",
 ];
+
+/// Topic nouns: the question mentions calls without asking for them.
+/// Never route on these alone.
+const CALLER_TOPIC_NOUNS: &[&str] = &["call graph", "call-graph", "callee", "callees"];
 const CALLER_SIGNAL_WORDS: &[&str] = &[
     "call", "calls", "caller", "callers", "calling", "called", "callee", "callees", "graph",
     "used", "usages", "by",
@@ -139,8 +137,9 @@ fn strip_signal_words(terms: Vec<String>) -> Vec<String> {
 #[must_use]
 pub fn steering_target(query: &str) -> Option<String> {
     let mut text = format!(" {} ", query.trim().to_lowercase());
-    let mut signals: Vec<&str> = CALLER_SIGNALS
+    let mut signals: Vec<&str> = CALLER_ASK_SIGNALS
         .iter()
+        .chain(CALLER_TOPIC_NOUNS.iter())
         .chain(DEFINITION_PATTERNS.iter())
         .chain(ORIENTATION_SIGNALS.iter())
         .chain(CONCEPTUAL_SIGNALS.iter())
@@ -163,6 +162,147 @@ pub fn steering_target(query: &str) -> Option<String> {
                 && !super::vocabulary::FILLER.contains(piece)
         })?;
     Some(token.to_string())
+}
+
+/// True when the steered token is the question's subject: its identifier
+/// parts cover at least one half of the significant terms, or the query
+/// is a single identifier (a bare name is always its own subject). Parts
+/// come from the shared vocabulary rule, so `resolve_symbol_or_id` still
+/// resolves what the subject names and snake_case or camelCase names
+/// count by what they contain, not by their glued length. Pure over the
+/// query text: no index, no model, no persistence. Callers use this to
+/// tell a bare-name lookup (`collect`, `dup_fn`) from a natural-language
+/// question that merely mentions an ambiguous name (`settings`, `file`).
+#[must_use]
+pub fn steer_is_subject(query: &str) -> bool {
+    if is_single_identifier(query) {
+        return true;
+    }
+    let Some(token) = steering_target(query) else {
+        return false;
+    };
+    let terms = significant_terms(query);
+    // Vacuous question, non-vacuous steer: keep the old truth value.
+    if terms.is_empty() {
+        return true;
+    }
+    // The token's own vocabulary parts, not the glued token: a steered
+    // `resolve_symbol_or_id` names `resolve`, `symbol` and the id it is
+    // about, while an incidental `settings` names one term of three.
+    let parts = significant_terms(&token);
+    if parts.is_empty() {
+        return false;
+    }
+    let hits = terms
+        .iter()
+        .filter(|term| parts.iter().any(|part| part == *term))
+        .count();
+    hits * 2 >= terms.len()
+}
+
+/// Code-noun terms: language-level artefacts a question can name.
+/// Plurals included: questions ask about "modules" as often as "module".
+const CODE_NOUNS: &[&str] = &[
+    "module", "modules", "function", "functions", "struct", "structs", "file", "files",
+    "class", "classes", "method", "methods",
+];
+
+/// True for identifier-shaped raw tokens: snake_case, dotted paths, or
+/// camelCase interiors. Checked against the raw query text: the shared
+/// vocabulary lowercases and splits camel humps, so the shape only
+/// survives here. Trailing sentence periods never count as dots, and
+/// all-caps acronyms (`CLI`) never count as camel.
+fn is_identifier_shaped(token: &str) -> bool {
+    if token.len() < 2 {
+        return false;
+    }
+    if token.contains('_') && token.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    if token.contains('.') {
+        let chars: Vec<char> = token.chars().collect();
+        for (index, char) in chars.iter().enumerate() {
+            if *char == '.'
+                && index > 0
+                && index + 1 < chars.len()
+                && chars[index - 1].is_alphanumeric()
+                && chars[index + 1].is_alphanumeric()
+            {
+                return true;
+            }
+        }
+    }
+    if token.contains('/') {
+        let chars: Vec<char> = token.chars().collect();
+        for (index, char) in chars.iter().enumerate() {
+            if *char == '/'
+                && index > 0
+                && index + 1 < chars.len()
+                && chars[index - 1].is_alphanumeric()
+                && chars[index + 1].is_alphanumeric()
+            {
+                return true;
+            }
+        }
+    }
+    let has_lower = token.chars().any(|c| c.is_lowercase());
+    let has_upper = token.chars().any(|c| c.is_uppercase());
+    let all_upper = token
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase());
+    has_lower && has_upper && !all_upper
+}
+
+/// Ownership asks stay on the card: "who owns X" asks about stewardship,
+/// which the project card addresses, not about a mechanism in code.
+/// Closed list on purpose: the classifier already treats `who owns` as
+/// a high-precision orientation phrase, so the card route owns these.
+const OWNERSHIP_ASKS: &[&str] = &["who owns"];
+
+/// Does this question name a code artefact? Three signals in order of
+/// preference: an identifier-shaped token in the raw text, a code-noun
+/// term among the significant terms, or a steered token the question does
+/// not revolve around that still resolves to something indexed. The last
+/// signal reuses [`steer_is_subject`]: a genuine orientation question is
+/// *about* its steered token, while a code-location question routed to
+/// the card merely mentions its. Ownership asks are exempt from that
+/// last signal even when incidental: stewardship is card business.
+/// The resolver reports existence only
+/// (`Some` when the term resolves, regardless of how many candidates):
+/// candidate counts drift whenever the index is rebuilt, while existence
+/// barely moves. Pure over the query given the resolver: no I/O here,
+/// the caller owns resolution.
+#[must_use]
+pub fn task_shape_with(query: &str, resolve: impl Fn(&str) -> Option<usize>) -> bool {
+    for raw in query.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '/')) {
+        if is_identifier_shaped(raw) {
+            return true;
+        }
+    }
+    let terms = significant_terms(query);
+    if terms.iter().any(|term| CODE_NOUNS.contains(&term.as_str())) {
+        return true;
+    }
+    if steer_is_subject(query) || asks_ownership(query) {
+        return false;
+    }
+    terms.iter().any(|term| resolve(term.as_str()).is_some())
+}
+
+/// True when the question asks who owns something, in the classifier's
+/// own high-precision words.
+fn asks_ownership(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    OWNERSHIP_ASKS.iter().any(|signal| lower.contains(signal))
+}
+
+/// Text-only projection of the code-artefact question: identifier shape
+/// or code-noun, without an index to resolve against. The full rule
+/// needs a resolver; this stays for contexts without one.
+#[must_use]
+pub fn task_shape(query: &str) -> bool {
+    task_shape_with(query, |_| None)
 }
 
 fn is_single_identifier(query: &str) -> bool {
@@ -224,7 +364,7 @@ pub fn classify(query: &str) -> IntentVerdict {
             subject: significant_terms(trimmed),
         };
     }
-    if contains_signal(trimmed, CALLER_SIGNALS)
+    if contains_signal(trimmed, CALLER_ASK_SIGNALS)
         || (trimmed.to_lowercase().contains("what does") && trimmed.to_lowercase().contains("call"))
     {
         return IntentVerdict {

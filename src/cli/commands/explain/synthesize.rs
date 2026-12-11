@@ -8,6 +8,7 @@ use crate::config::Settings;
 use crate::decision::{ChatClient, ChatFault};
 use crate::query::{Gap, debug_emit};
 
+use super::docs::DocSection;
 use super::evidence::{EXPLAIN_ITEM_CHARS, EvidenceItem};
 
 /// Redacted + capped prompt text for --debug triage. Stderr only, never
@@ -19,6 +20,13 @@ fn debug_prompt(text: &str, cap: usize) -> String {
 
 /// Evidence block cap for one prompt; overflow is labelled, never cut silent.
 pub const EXPLAIN_EVIDENCE_BUDGET_CHARS: usize = 2_500;
+/// Documentation block cap for one prompt; its own budget so a doc-heavy
+/// answer never crowds out the code rows.
+pub const EXPLAIN_DOC_BUDGET_CHARS: usize = 1_200;
+/// Lines of a row's own source shown to the model.
+pub const EXPLAIN_PROMPT_SNIPPET_LINES: usize = 14;
+/// Char cap for that source head.
+pub const EXPLAIN_PROMPT_SNIPPET_CHARS: usize = 800;
 
 /// Audit metadata for one model turn; prompts never enter this record.
 #[derive(Debug, Clone)]
@@ -49,7 +57,9 @@ pub struct Synthesis {
 /// Compact one item for the prompt; headers carry the citation identity.
 /// Judge label and rung travel so prose focuses on relevant rows for the
 /// intent instead of treating every row as equal; numeric confidence is
-/// self-doubt display only and never enters the prompt.
+/// self-doubt display only and never enters the prompt. A row that carries
+/// its own source shows the head of it, so prose describes the code that
+/// is there rather than the signature the index remembered.
 fn item_prompt_text(item: &EvidenceItem) -> String {
     let mut out = format!(
         "[{} :: {}] ({}, {})",
@@ -70,11 +80,35 @@ fn item_prompt_text(item: &EvidenceItem) -> String {
         out.push('\n');
         out.push_str(&head.join("\n"));
     }
+    if let Some(snippet) = &item.snippet {
+        let head: Vec<&str> = snippet.text.lines().take(EXPLAIN_PROMPT_SNIPPET_LINES).collect();
+        out.push_str("\nsource:\n");
+        out.push_str(&crate::decision::truncate_excerpt(
+            &head.join("\n"),
+            EXPLAIN_PROMPT_SNIPPET_CHARS,
+        ));
+    }
+    // Edge direction is named, not implied: a flat name list is what makes
+    // a model report callees as callers.
     if !item.callers.is_empty() {
-        out.push_str(&format!("\ncallers: {}", item.callers.join(", ")));
+        out.push_str(&format!(
+            "\ncalled by (these symbols call this one): {}",
+            item.callers.join(", ")
+        ));
     }
     if !item.callees.is_empty() {
-        out.push_str(&format!("\ncallees: {}", item.callees.join(", ")));
+        out.push_str(&format!(
+            "\ncalls (this symbol calls these): {}",
+            item.callees.join(", ")
+        ));
+    }
+    if !item.usage.is_empty() {
+        for site in &item.usage {
+            out.push_str(&format!(
+                "\ncall site: {} :: {} line {}: {}",
+                site.file, site.symbol, site.line, site.text
+            ));
+        }
     }
     out
 }
@@ -98,13 +132,43 @@ pub fn prompt_evidence(items: &[EvidenceItem]) -> (String, usize) {
     (acc, dropped)
 }
 
+/// Documentation block for the prompt: one labeled section per doc row,
+/// citation identity first. Returns the text plus whether the cap cut it.
+#[must_use]
+pub fn prompt_docs(docs: &[DocSection]) -> (String, bool) {
+    if docs.is_empty() {
+        return (String::new(), false);
+    }
+    let mut acc = String::from("Documentation:\n");
+    for doc in docs {
+        acc.push_str(&format!("[{}]\n{}\n", doc.citation(), doc.text));
+    }
+    let capped = crate::decision::truncate_excerpt(&acc, EXPLAIN_DOC_BUDGET_CHARS);
+    let cut = capped.len() < acc.len();
+    (capped, cut)
+}
+
 /// True when the reply names at least one evidence key.
+///
+/// Keys are matched with citation spacing normalized (`a :: b`, `a::b`,
+/// and backticked forms are the same citation), so a reply is not
+/// discarded over punctuation. Code keys are bare symbol names; doc keys
+/// are `file :: heading` citations, which the normalization keeps whole.
 #[must_use]
 pub fn reply_cites_evidence(reply: &str, keys: &[String]) -> bool {
-    let lower = reply.to_lowercase();
+    let haystack = normalize_citation(reply);
     keys.iter()
         .filter(|key| !key.trim().is_empty())
-        .any(|key| lower.contains(key.to_lowercase().as_str()))
+        .any(|key| haystack.contains(&normalize_citation(key)))
+}
+
+/// Lowercase a citation-shaped string with separator spacing collapsed.
+fn normalize_citation(text: &str) -> String {
+    text.to_lowercase()
+        .replace('`', "")
+        .replace(" :: ", "::")
+        .replace(" ::", "::")
+        .replace(":: ", "::")
 }
 
 /// True when the reply looks like a tool invocation rather than prose.
@@ -118,6 +182,303 @@ pub fn is_tool_call_hallucination(reply: &str) -> bool {
         || t.starts_with("[tool")
         || t.starts_with("[function")
         || (t.starts_with("[") && (t.contains("command=") || t.contains("command =")))
+}
+
+/// Boilerplate a model adds when it was told to report gaps. The caller
+/// names gaps itself from the evidence, so these lines repeat a decision
+/// the reader already has and cost tokens to do it.
+const FILLER_PREFIXES: &[&str] = &[
+    "missing evidence",
+    "missing:",
+    "no missing evidence",
+    "limitation:",
+    "limitations:",
+    "caveat:",
+    "not shown:",
+    // Prompt echoes: a model that repeats the instruction it was given.
+    "card sources",
+    "question:",
+    "intent:",
+    "scope:",
+    "domain:",
+    "evidence:",
+];
+
+/// Reasoning blocks a local model leaks into the reply. Everything up to
+/// and including the closing tag is the model's scratchpad, not the
+/// answer; an unclosed opening tag means nothing after it was answered.
+fn strip_reasoning(reply: &str) -> String {
+    const TAGS: &[&str] = &["think", "thought", "reasoning", "scratchpad"];
+    let mut text = reply.to_string();
+    for tag in TAGS {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(start) = text.find(&open) {
+            let rest = &text[start + open.len()..];
+            match rest.find(&close) {
+                Some(offset) => {
+                    let end = start + open.len() + offset + close.len();
+                    text.replace_range(start..end, "");
+                }
+                None => {
+                    text.truncate(start);
+                    break;
+                }
+            }
+        }
+        // A stray closing tag without an opener: the answer is what follows.
+        if let Some(index) = text.find(&close) {
+            text = text[index + close.len()..].to_string();
+        }
+    }
+    text
+}
+
+/// Drop a block the model repeated verbatim (a common local-model tic
+/// after a reasoning tag). Blocks are compared on trimmed content; the
+/// first occurrence wins.
+fn dedup_blocks(text: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
+    for block in text.split("\n\n") {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.iter().any(|past| past == trimmed) {
+            continue;
+        }
+        seen.push(trimmed.to_string());
+        out.push(block);
+    }
+    out.join("\n\n")
+}
+
+/// True when a line carries nothing but citation keys and punctuation: a
+/// dangling key the model appended after the sentence it belonged to.
+///
+/// Bracketed and backticked spans are removed first, so a multi-word
+/// heading inside a citation does not read as prose.
+fn is_citation_only_line(line: &str) -> bool {
+    let mut rest = String::new();
+    let mut bracket = 0usize;
+    let mut backtick = false;
+    for c in line.chars() {
+        match c {
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '`' => backtick = !backtick,
+            _ if bracket == 0 && !backtick => rest.push(c),
+            _ => {}
+        }
+    }
+    if bracket > 0 || backtick {
+        return false;
+    }
+    let delimited = line.contains('[') || line.contains('`');
+    delimited && !rest.chars().any(char::is_alphanumeric)
+}
+
+/// Drop the filler lines, reasoning leakage, repeated blocks, and
+/// dangling citation lines from a model reply. Content lines are
+/// untouched: this removes known boilerplate, it never edits a claim.
+#[must_use]
+pub fn tidy_prose(reply: &str) -> String {
+    let cleaned = strip_reasoning(reply);
+    let mut out = String::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        let body = trimmed
+            .trim_start_matches(['-', '*', '>', ' '])
+            .to_lowercase();
+        if FILLER_PREFIXES.iter().any(|prefix| body.starts_with(prefix)) {
+            continue;
+        }
+        if is_citation_only_line(trimmed) {
+            continue;
+        }
+        if trimmed.is_empty() && out.ends_with("\n\n") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    dedup_blocks(out.trim())
+}
+
+/// True for the characters a citation path may contain.
+fn is_path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')
+}
+
+/// True for the characters a symbol name may contain.
+fn is_symbol_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The one served row whose file ends with `path` and whose symbol is
+/// `symbol`; `None` when the reference is already whole or ambiguous.
+fn unique_row<'a>(
+    rows: &'a [EvidenceItem],
+    path: &str,
+    symbol: &str,
+) -> Option<&'a EvidenceItem> {
+    let mut found = rows
+        .iter()
+        .filter(|row| row.symbol == symbol && row.file.ends_with(path));
+    let row = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some(row)
+}
+
+/// The delimiter a citation sits inside (`]` or a backtick), found by
+/// scanning back to the start of the line. A heading spans words, so a
+/// bracketed citation must be read up to its delimiter, not to the first
+/// space.
+fn enclosing_delimiter(chars: &[char], index: usize) -> Option<char> {
+    let mut depth = 0usize;
+    let mut ticks = 0usize;
+    let mut cursor = index;
+    while cursor > 0 {
+        let c = chars[cursor - 1];
+        if c == '\n' {
+            break;
+        }
+        match c {
+            ']' => depth += 1,
+            '[' => {
+                if depth == 0 {
+                    return Some(']');
+                }
+                depth -= 1;
+            }
+            '`' => ticks += 1,
+            _ => {}
+        }
+        cursor -= 1;
+    }
+    if ticks % 2 == 1 { Some('`') } else { None }
+}
+
+/// The cited name and the index just past it: a symbol run for a bare
+/// citation, the whole span for a delimited one.
+fn cited_name(chars: &[char], from: usize) -> (String, usize) {
+    let mut end = from;
+    while end < chars.len() && chars[end].is_whitespace() {
+        end += 1;
+    }
+    let start = end;
+    match enclosing_delimiter(chars, from) {
+        Some(close) => {
+            while end < chars.len() && chars[end] != close && chars[end] != '\n' {
+                end += 1;
+            }
+        }
+        None => {
+            while end < chars.len() && is_symbol_char(chars[end]) {
+                end += 1;
+            }
+        }
+    }
+    let name: String = chars[start..end].iter().collect();
+    (name.trim().to_string(), end)
+}
+
+/// Outcome of checking a reply's citations against what was served.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CitationAudit {
+    /// The reply with short citations expanded and card-file headings
+    /// reduced to the file they name.
+    pub text: String,
+    /// Citations that name nothing served, in order. Non-empty means the
+    /// reply invented evidence and must not serve.
+    pub unresolved: Vec<String>,
+}
+
+/// Check every `path :: name` citation in a reply against the served rows,
+/// documentation sections, and project-card files.
+///
+/// Three outcomes, in order of preference:
+/// - a short path that names one served row expands to its whole identity;
+/// - a heading invented on a file the card was read from collapses to that
+///   file, which is served;
+/// - anything else is reported unresolved — a citation naming nothing that
+///   was served is invented evidence, and invented evidence never serves.
+#[must_use]
+pub fn audit_citations(
+    reply: &str,
+    rows: &[EvidenceItem],
+    docs: &[DocSection],
+    card_files: &[String],
+) -> CitationAudit {
+    let chars: Vec<char> = reply.chars().collect();
+    let mut out = String::with_capacity(reply.len());
+    let mut unresolved = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == ':' && chars.get(index + 1) == Some(&':') {
+            // A citation may be written `a.rs :: b` or `a.rs::b`; both
+            // sides are read across the spaces around the separator.
+            let mut start = index;
+            while start > 0 && chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            let path_end = start;
+            while start > 0 && is_path_char(chars[start - 1]) {
+                start -= 1;
+            }
+            let (symbol, end) = cited_name(&chars, index + 2);
+            let path: String = chars[start..path_end].iter().collect();
+            if path.is_empty() || symbol.is_empty() {
+                out.push_str("::");
+                index += 2;
+                continue;
+            }
+            if rows
+                .iter()
+                .any(|row| row.file == path && row.symbol == symbol)
+                || docs
+                    .iter()
+                    .any(|doc| doc.file == path && doc.heading == symbol)
+            {
+                out.push_str("::");
+                index += 2;
+                continue;
+            }
+            // Everything from the start of the path up to the separator
+            // was already copied verbatim; replace it, not append to it.
+            let consumed: String = chars[start..index].iter().collect();
+            if let Some(row) = unique_row(rows, &path, &symbol) {
+                if out.ends_with(&consumed) {
+                    out.truncate(out.len() - consumed.len());
+                }
+                out.push_str(&row.file);
+                out.push_str(" :: ");
+                out.push_str(&symbol);
+                index = end;
+                continue;
+            }
+            if card_files.iter().any(|file| file == &path) {
+                // The file is served; the heading is not. Cite the file.
+                let trimmed = out.trim_end().len();
+                out.truncate(trimmed);
+                index = end;
+                continue;
+            }
+            unresolved.push(format!("{path} :: {symbol}"));
+            out.push_str("::");
+            index += 2;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    CitationAudit {
+        text: out,
+        unresolved,
+    }
 }
 
 /// Parse a ranking reply into zero-based positions. Valid only when the
@@ -526,13 +887,7 @@ pub fn dedup_evidence(items: &[EvidenceItem]) -> Vec<(EvidenceItem, usize)> {
     let mut keys: Vec<Key<'_>> = Vec::new();
     let mut out: Vec<(EvidenceItem, usize)> = Vec::new();
     for item in items {
-        let key = (
-            item.file.as_str(),
-            item.symbol.as_str(),
-            item.kind.as_str(),
-            item.signature.as_str(),
-            item.doc.as_str(),
-        );
+        let key = super::evidence::row_identity_key(item);
         match keys.iter().position(|seen| *seen == key) {
             Some(index) => {
                 let (merged, count) = &mut out[index];
@@ -576,7 +931,10 @@ pub fn one_line_merged(item: &EvidenceItem, count: usize) -> String {
 /// Tiered for token efficiency: the first (best-ranked) row carries the
 /// snippet — signature head, doc head, and usage edges — while the rest
 /// serve as one-line candidates. Judge/domain/confidence metadata stays
-/// in the JSON twin and `--trace` provenance, never in prose rows.
+/// in the JSON twin and `--trace` provenance, never in prose rows. A row
+/// whose own source renders in the `Code` section drops its signature
+/// here: the reader already has the real bytes, and printing the indexed
+/// signature beside them is how a stale row passes for current.
 #[must_use]
 pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
     let mut out = String::new();
@@ -607,7 +965,7 @@ pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
         if item.signature.is_empty() && item.doc.is_empty() {
             out.push_str("(no signature or docstring indexed)\n");
         } else {
-            if !item.signature.is_empty() {
+            if !item.signature.is_empty() && item.snippet.is_none() {
                 let sig: Vec<&str> = item.signature.lines().take(8).collect();
                 let sig = crate::decision::truncate_excerpt(&sig.join("\n"), 400);
                 out.push_str(&format!("```\n{sig}\n```\n"));
@@ -644,7 +1002,9 @@ pub fn file_digest(items: &[EvidenceItem]) -> String {
 /// Compose the answer: model prose when configured and cited, else digest.
 /// Intent/scope/domain scope the prose so claims stay relevant to what was
 /// asked; the citation bar still binds every claim to evidence keys.
+/// `rows` supply the served identities that short citations expand to.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize(
     config: &Settings,
     query: &str,
@@ -653,6 +1013,9 @@ pub fn synthesize(
     domain: &str,
     evidence_text: &str,
     keys: &[String],
+    rows: &[EvidenceItem],
+    docs: &[DocSection],
+    card_files: &[String],
     fallback: &str,
 ) -> Synthesis {
     let Some(client) = ChatClient::for_settings(config) else {
@@ -669,13 +1032,13 @@ pub fn synthesize(
     let messages = vec![
         fluent_llm::ChatMessage {
             role: "system".to_string(),
-            content: "You explain code from the shown evidence only. Reply in Markdown only, concisely (at most ~150 words): lead with the direct answer, then only supporting points. Omit rows that do not answer the question. Every claim cites `file :: symbol`. Prefer judge: relevant rows for the stated intent; say what is missing in one line when evidence is thin. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.".to_string(),
+            content: "You explain code from the shown evidence only. Reply in Markdown only: the direct answer in one or two sentences, then at most three bullets that add facts the lead did not. Never restate the lead in a bullet. Omit rows that do not answer the question. Every claim ends with the bracketed evidence key it rests on, exactly as shown in the evidence (for example `[src/foo.rs :: bar]` or `[README.md :: Heading]`); a reply with no such key is discarded. Never add a line about what the evidence lacks — the caller reports gaps itself. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.".to_string(),
         },
         fluent_llm::ChatMessage {
             role: "user".to_string(),
             content: crate::decision::truncate_excerpt(
                 &format!(
-                    "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown, at most ~150 words: lead with the direct answer, then key points with citations. One line on missing evidence if thin."
+                    "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: the direct answer first, then at most three bullets that add new facts, each ending with its bracketed evidence key."
                 ),
                 EXPLAIN_EVIDENCE_BUDGET_CHARS + EXPLAIN_ITEM_CHARS,
             ),
@@ -693,7 +1056,15 @@ pub fn synthesize(
         );
     }
     match client.send(&messages) {
-        Ok((reply, audit)) => {
+        Ok((raw, audit)) => {
+            if config.recall.debug_flow {
+                debug_emit(
+                    true,
+                    "chat.synthesize.reply",
+                    query,
+                    &[("reply_head", debug_prompt(&raw, 400))],
+                );
+            }
             let model = ModelAudit {
                 model: audit.model,
                 host: audit.host,
@@ -701,7 +1072,7 @@ pub fn synthesize(
                 sent_chars: audit.sent_chars,
                 redacted: audit.redacted,
             };
-            if is_tool_call_hallucination(&reply) {
+            if is_tool_call_hallucination(&raw) {
                 Synthesis {
                     body: fallback.to_string(),
                     model: None,
@@ -711,21 +1082,50 @@ pub fn synthesize(
                             .to_string(),
                     }),
                 }
-            } else if reply_cites_evidence(&reply, keys) {
-                Synthesis {
-                    body: reply,
-                    model: Some(model),
-                    gap: None,
-                }
             } else {
-                Synthesis {
-                    body: fallback.to_string(),
-                    model: None,
-                    gap: Some(Gap {
-                        kind: "synthesis-uncited".to_string(),
-                        detail: "model reply cited no evidence; serving deterministic digest"
-                            .to_string(),
-                    }),
+                // Boilerplate out, short citations expanded, then the bar:
+                // tidying can only remove lines, and expansion only makes a
+                // citation more specific, so neither weakens the check.
+                let audit = audit_citations(&tidy_prose(&raw), rows, docs, card_files);
+                let reply = audit.text;
+                if reply.trim().is_empty() {
+                    Synthesis {
+                        body: fallback.to_string(),
+                        model: None,
+                        gap: Some(Gap {
+                            kind: "synthesis-uncited".to_string(),
+                            detail: "model reply carried no prose after tidying; serving deterministic digest"
+                                .to_string(),
+                        }),
+                    }
+                } else if !audit.unresolved.is_empty() {
+                    Synthesis {
+                        body: fallback.to_string(),
+                        model: None,
+                        gap: Some(Gap {
+                            kind: "synthesis-invented-citation".to_string(),
+                            detail: format!(
+                                "model reply cited {} row(s) that were not served; serving deterministic digest",
+                                audit.unresolved.len()
+                            ),
+                        }),
+                    }
+                } else if reply_cites_evidence(&reply, keys) {
+                    Synthesis {
+                        body: reply,
+                        model: Some(model),
+                        gap: None,
+                    }
+                } else {
+                    Synthesis {
+                        body: fallback.to_string(),
+                        model: None,
+                        gap: Some(Gap {
+                            kind: "synthesis-uncited".to_string(),
+                            detail: "model reply cited no evidence; serving deterministic digest"
+                                .to_string(),
+                        }),
+                    }
                 }
             }
         }

@@ -48,7 +48,9 @@ struct EmbedData {
 /// Embedding client for an OpenAI-compatible HTTP server.
 ///
 /// All requests are batched in chunks of `BATCH_SIZE` to avoid hitting
-/// server request-size limits. Each request has a 30-second timeout.
+/// server request-size limits. The per-request budget is configured, not
+/// compiled in: `CODANNA_EMBED_TIMEOUT_MS` wins, then the caller's
+/// settings value (`[models.embedding].timeout_ms`), then the 30s default.
 #[derive(Clone)]
 pub struct RemoteEmbedder {
     client: Client,
@@ -59,17 +61,37 @@ pub struct RemoteEmbedder {
 }
 
 const BATCH_SIZE: usize = 64;
-const REQUEST_TIMEOUT_SECS: u64 = 30;
+/// Fallback per-request budget when neither the environment nor settings
+/// name one.
+const REQUEST_TIMEOUT_MS: u64 = 30_000;
+/// Environment override, in milliseconds.
+pub const REQUEST_TIMEOUT_ENV: &str = "CODANNA_EMBED_TIMEOUT_MS";
 const MAX_TEXT_CHARS: usize = 2000;
+
+/// The budget this process dials with: environment override, then the
+/// configured value, then the default. A zero or unparseable override
+/// falls through rather than disabling the timeout.
+fn request_timeout_ms(configured: Option<u64>) -> u64 {
+    if let Some(ms) = std::env::var(REQUEST_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return ms;
+    }
+    configured.filter(|ms| *ms > 0).unwrap_or(REQUEST_TIMEOUT_MS)
+}
 
 impl RemoteEmbedder {
     /// Build a RemoteEmbedder, probing the server to confirm the dimension
-    /// matches `expected_dim` when provided.
+    /// matches `expected_dim` when provided. `timeout_ms` is the configured
+    /// budget; the environment override still wins.
     pub async fn new(
         base_url: &str,
         model: &str,
         expected_dim: Option<usize>,
         api_key: Option<String>,
+        timeout_ms: Option<u64>,
     ) -> Result<Self, SemanticSearchError> {
         // reqwest reads the process-default rustls provider and panics without
         // one. A lost install race means another thread set one; either serves.
@@ -91,7 +113,7 @@ impl RemoteEmbedder {
                 ))
             })?;
         let client = Client::builder()
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .timeout(Duration::from_millis(request_timeout_ms(timeout_ms)))
             .tls_certs_merge(bundled)
             .build()
             .map_err(|e| {
@@ -294,7 +316,7 @@ mod tests {
     fn new_builds_a_client_and_probes_without_caller_setup() {
         let url = stub_server(r#"{"data":[{"index":0,"embedding":[0.6,0.8]}]}"#, 1);
         let embedder =
-            run_async(async move { RemoteEmbedder::new(&url, "stub", Some(2), None).await })
+            run_async(async move { RemoteEmbedder::new(&url, "stub", Some(2), None, None).await })
                 .expect("client builds and the probe completes");
         assert_eq!(embedder.dim(), 2);
     }

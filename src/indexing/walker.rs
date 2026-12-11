@@ -54,34 +54,7 @@ impl FileWalker {
         // Get enabled extensions from the registry
         let enabled_extensions = self.get_enabled_extensions();
 
-        // Build and filter the walker
-        Self::configured_builder(root)
-            .build()
-            .filter_map(Result::ok) // Skip files we can't access
-            .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
-            .filter_map(move |entry| {
-                let path = entry.path();
-
-                // Skip hidden files (files starting with .)
-                if let Some(file_name) = path.file_name() {
-                    if let Some(name_str) = file_name.to_str() {
-                        if name_str.starts_with('.') {
-                            return None;
-                        }
-                    }
-                }
-
-                // Check if this file extension is enabled
-                if let Some(extension) = path.extension() {
-                    if let Some(ext_str) = extension.to_str() {
-                        if enabled_extensions.iter().any(|ext| ext == ext_str) {
-                            return Some(path.to_path_buf());
-                        }
-                    }
-                }
-
-                None
-            })
+        walk_files(root, &enabled_extensions).into_iter()
     }
 
     /// Directories the index walk would traverse under `root`, ignore
@@ -121,6 +94,48 @@ impl FileWalker {
     pub fn count_files(&self, root: &Path) -> usize {
         self.walk(root).count()
     }
+}
+
+/// Files under `root` whose extension is in `extensions`, ignore chains
+/// applied and dot-files skipped.
+///
+/// The one traversal in the tree: the index walk filters by registered
+/// language extensions, the docs leg by documentation extensions. Both
+/// read the same `.gitignore` / `.codannaignore` rules, so a doc file
+/// ignored for indexing is ignored for answering too. Sorted, so
+/// callers that cap the file set cut deterministically.
+#[must_use]
+pub fn walk_files(root: &Path, extensions: &[String]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = FileWalker::configured_builder(root)
+        .build()
+        .filter_map(Result::ok) // Skip files we can't access
+        .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
+        .filter_map(|entry| {
+            let path = entry.path();
+
+            // Skip hidden files (files starting with .)
+            if let Some(file_name) = path.file_name() {
+                if let Some(name_str) = file_name.to_str() {
+                    if name_str.starts_with('.') {
+                        return None;
+                    }
+                }
+            }
+
+            // Check if this file extension is enabled
+            if let Some(extension) = path.extension() {
+                if let Some(ext_str) = extension.to_str() {
+                    if extensions.iter().any(|ext| ext == ext_str) {
+                        return Some(path.to_path_buf());
+                    }
+                }
+            }
+
+            None
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 #[cfg(test)]

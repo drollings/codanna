@@ -1,5 +1,6 @@
+use codanna::cli::commands::explain::docs::grep as docs_grep;
 use codanna::cli::commands::explain::evidence::{
-    Evidence, EvidenceItem, JudgeMark, collect, domain_of, is_thin, scope_of,
+    Evidence, EvidenceItem, JudgeMark, collect, domain_of, is_thin, scope_of, supplement_names,
 };
 use codanna::cli::commands::explain::interpret::{ground_phrases, ground_terms};
 use codanna::cli::commands::explain::render::{
@@ -9,7 +10,7 @@ use codanna::cli::commands::explain::synthesize::{
     deterministic_digest, prompt_evidence, reply_cites_evidence, split_sections, synthesize,
 };
 use codanna::cli::commands::explain::{
-    ExplainArgs, intent_label, plan, planned_searches, render_json, render_text, run,
+    ExplainArgs, compose, intent_label, plan, planned_searches, render_json, render_text, run,
 };
 use codanna::config::{RecallConfig, Settings};
 use codanna::io::ExitCode;
@@ -73,6 +74,8 @@ fn synthetic_item(symbol: &str) -> EvidenceItem {
         excerpt: format!("fn {symbol}()"),
         recall_rungs: Vec::new(),
         implements_arrival: false,
+        snippet: None,
+        usage: Vec::new(),
     }
 }
 
@@ -914,11 +917,13 @@ fn decision_explain_answer_renders_carry_citations() {
         intent: "definition".to_string(),
         confidence: 0.85,
         subject: vec!["multiply".to_string()],
+        terms: vec!["multiply".to_string()],
         domain: evidence.domain.clone(),
         scope: evidence.scope.clone(),
         planned_searches: vec!["find_symbol".to_string(), "search_symbols".to_string()],
         body: "FALLBACK BODY".to_string(),
         evidence: evidence.items.clone(),
+        docs: evidence.docs.clone(),
         gaps: evidence.gaps.clone(),
         provenance: Provenance {
             route: "steer single-symbol".to_string(),
@@ -931,6 +936,12 @@ fn decision_explain_answer_renders_carry_citations() {
             reranked: false,
             followup: Vec::new(),
             interpreted: false,
+            doctrine: codanna::cli::commands::explain::render::DoctrineProvenance {
+                abstained: evidence.doctrine_abstained,
+                reasons: evidence.doctrine_reasons.clone(),
+            },
+            row_labels: codanna::cli::commands::explain::row_label_counts(&evidence),
+            substantiation: codanna::cli::commands::explain::substantiation_of(&evidence),
         },
     };
     let text = render_markdown(&answer, true);
@@ -1009,6 +1020,9 @@ fn decision_explain_synthesize_serves_cited_prose() {
         "general",
         "evidence",
         &["multiply".to_string()],
+        &[],
+        &[],
+        &[],
         "FALLBACK",
     );
     assert_eq!(synthesis.body, "`multiply` in simple.rs scales its inputs.");
@@ -1031,6 +1045,9 @@ fn decision_explain_synthesize_falls_back_when_uncited() {
         "general",
         "evidence",
         &["multiply".to_string()],
+        &[],
+        &[],
+        &[],
         "FALLBACK",
     );
     assert_eq!(synthesis.body, "FALLBACK", "uncited prose never serves");
@@ -1059,6 +1076,9 @@ fn decision_explain_synthesize_declines_tool_calls() {
         "general",
         "evidence",
         &["multiply".to_string()],
+        &[],
+        &[],
+        &[],
         "FALLBACK",
     );
     assert_eq!(synthesis.body, "FALLBACK", "tool calls never serve");
@@ -2015,6 +2035,204 @@ fn decision_explain_orientation_arm_never_dials() {
     assert_eq!(*stub.hits.lock().unwrap(), 0, "orientation dials nothing");
 }
 
+#[test]
+fn decision_explain_card_fallback_serves_code_rows_beside_the_card() {
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Orientation,
+        "where does the multiply function live",
+        8,
+        false,
+    );
+    assert!(evidence.card_text.is_some(), "card still serves");
+    assert!(
+        !evidence.items.is_empty(),
+        "code-location orientation gains recall rows"
+    );
+    assert!(
+        evidence.items.iter().any(|item| item.symbol == "multiply"),
+        "recall reaches the named code: {:?}",
+        evidence.items.iter().map(|item| &item.symbol).collect::<Vec<_>>()
+    );
+    assert_eq!(evidence.scope, "project");
+}
+
+#[test]
+fn decision_explain_genuine_orientation_never_falls_back() {
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Orientation,
+        "where does auth live",
+        8,
+        false,
+    );
+    assert!(evidence.card_text.is_some(), "card serves");
+    assert!(
+        evidence.items.is_empty(),
+        "genuine orientation serves no code rows: {:?}",
+        evidence.items.iter().map(|item| &item.symbol).collect::<Vec<_>>()
+    );
+    assert_eq!(evidence.scope, "project");
+}
+
+#[test]
+fn decision_explain_fallback_drops_ungrounded_appends() {
+    use codanna::cli::commands::explain::evidence::retain_grounded_appends;
+    let mut unrelated = synthetic_item("unrelated");
+    unrelated.callers.clear();
+    let items = vec![
+        synthetic_item("multiply"),
+        unrelated,
+        bare_item("bare"),
+    ];
+    let citations: Vec<codanna::query::Citation> =
+        items.iter().map(|item| citation_for(&item.symbol)).collect();
+    let mut evidence = Evidence {
+        items,
+        citations,
+        gaps: Vec::new(),
+        scope: "project".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: Some("# Card".to_string()),
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec![
+            "multiply".to_string(),
+            "unrelated".to_string(),
+            "bare".to_string(),
+        ],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    retain_grounded_appends(&mut evidence, &["multiply".to_string()]);
+    let names: Vec<&str> = evidence
+        .items
+        .iter()
+        .map(|item| item.symbol.as_str())
+        .collect();
+    assert_eq!(names, vec!["multiply"], "only the grounding row stays: {names:?}");
+    assert_eq!(
+        evidence.answer_keys,
+        vec!["multiply".to_string()],
+        "keys travel with their rows"
+    );
+    assert!(
+        evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "ungrounded-append"),
+        "the drop is named: {:?}",
+        evidence.gaps.iter().map(|gap| &gap.kind).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn decision_explain_incidental_ambiguity_falls_through_to_recall() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(dir.path().join("a.rs"), "pub fn dup_fn() {}\n").expect("write a");
+    std::fs::write(dir.path().join("b.rs"), "pub fn dup_fn() {}\n").expect("write b");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("a.rs").to_str().expect("utf8"))
+        .expect("index a");
+    indexer
+        .index_file(dir.path().join("b.rs").to_str().expect("utf8"))
+        .expect("index b");
+    let config = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "how does dup_fn handle errors today",
+        8,
+        false,
+    );
+    assert!(
+        !evidence.list_only,
+        "incidental steer serves recall, not a candidate list"
+    );
+    assert!(
+        !evidence.items.is_empty(),
+        "recall rows serve the question"
+    );
+    assert!(
+        evidence.gaps.iter().any(|gap| gap.kind == "ambiguity"),
+        "the ambiguity stays as a note: {:?}",
+        evidence.gaps.iter().map(|gap| &gap.kind).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn decision_explain_bare_identifier_still_lists_candidates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(dir.path().join("a.rs"), "pub fn dup_fn() {}\n").expect("write a");
+    std::fs::write(dir.path().join("b.rs"), "pub fn dup_fn() {}\n").expect("write b");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("a.rs").to_str().expect("utf8"))
+        .expect("index a");
+    indexer
+        .index_file(dir.path().join("b.rs").to_str().expect("utf8"))
+        .expect("index b");
+    let config = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let evidence = collect(
+        &indexer,
+        &config,
+        Intent::Definition,
+        "dup_fn",
+        8,
+        false,
+    );
+    assert!(evidence.list_only, "a bare name is the answer");
+    assert_eq!(evidence.items.len(), 2, "membership unchanged");
+}
+
 /// Minimal pool states for trigger calibration twins.
 fn trigger_state(marked: Vec<(EvidenceItem, &str)>) -> Evidence {
     let mut items = Vec::new();
@@ -2045,6 +2263,8 @@ fn trigger_state(marked: Vec<(EvidenceItem, &str)>) -> Evidence {
         choice_fault: false,
         list_only: false,
         card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
         recall_rung: Some("lexical".to_string()),
         recall_audit: None,
         answer_keys: Vec::new(),
@@ -2923,16 +3143,30 @@ fn answer_with(
     items: Vec<EvidenceItem>,
     gaps: Vec<codanna::query::Gap>,
 ) -> Answer {
+    // Terms name every row so listing tests exercise listing, not the
+    // relevance gate; the gate has its own tests with controlled terms.
+    let terms: Vec<String> = items.iter().map(|item| item.symbol.clone()).collect();
+    let mut row_labels = std::collections::BTreeMap::new();
+    for item in &items {
+        let label = item
+            .judge
+            .as_ref()
+            .map(|mark| mark.label.as_str())
+            .unwrap_or("unjudged");
+        *row_labels.entry(label.to_string()).or_insert(0) += 1;
+    }
     Answer {
         query: "what is multiply".to_string(),
         intent: "definition".to_string(),
         confidence: 0.85,
         subject: vec!["multiply".to_string()],
+        terms,
         domain: "general".to_string(),
         scope: "multi-symbol".to_string(),
         planned_searches: vec!["find_symbol".to_string()],
         body,
-        evidence: items,
+        evidence: items.clone(),
+        docs: Vec::new(),
         gaps,
         provenance: Provenance {
             route: "ladder recall (lexical)".to_string(),
@@ -2945,6 +3179,18 @@ fn answer_with(
             reranked: false,
             followup: vec!["followup_term".to_string()],
             interpreted: false,
+            doctrine: codanna::cli::commands::explain::render::DoctrineProvenance {
+                abstained: false,
+                reasons: Vec::new(),
+            },
+            row_labels,
+            substantiation: if items.is_empty() {
+                codanna::cli::commands::explain::render::Substantiation::Ungrounded {
+                    reasons: vec!["no evidence".to_string()],
+                }
+            } else {
+                codanna::cli::commands::explain::render::Substantiation::Grounded
+            },
         },
     }
 }
@@ -2990,7 +3236,7 @@ fn decision_explain_markdown_skips_cited_evidence_and_internal_gaps() {
     ];
     let answer = answer_with(body, items, gaps);
     let text = render_markdown(&answer, false);
-    assert!(!text.contains("## Evidence"), "cited rows never re-list:\n{text}");
+    assert!(!text.contains("## Related"), "cited rows never re-list:\n{text}");
     assert!(!text.contains("intent:"), "routing metadata is trace-only:\n{text}");
     assert!(!text.contains("Guidance:"), "no footer without abstention:\n{text}");
     assert!(!text.contains("no-docstring"), "noise gaps stay in JSON only:\n{text}");
@@ -3017,7 +3263,7 @@ fn decision_explain_markdown_lists_only_uncited_evidence() {
     let body = format!("`src/demo.rs :: {}` does the cited work.\n", cited.symbol);
     let answer = answer_with(body, vec![cited, uncited], Vec::new());
     let text = render_markdown(&answer, false);
-    let section = text.split("## Evidence").nth(1).unwrap_or("");
+    let section = text.split("## Related").nth(1).unwrap_or("");
     assert!(section.contains("beta_uncited"), "uncited rows list:\n{text}");
     assert!(!section.contains("alpha_cited"), "cited rows never repeat:\n{text}");
 }
@@ -3030,6 +3276,385 @@ fn decision_explain_trace_attributes_source_once() {
     assert!(text.contains("- body: deterministic digest"), "source named:\n{text}");
     assert!(text.contains("- planned: find_symbol"), "searches named:\n{text}");
     assert!(text.contains("- intent: definition"), "routing in trace:\n{text}");
+}
+
+#[test]
+fn decision_explain_provenance_additions_leave_existing_keys_untouched() {
+    use codanna::cli::commands::explain::render::{DoctrineProvenance, Substantiation};
+    let mut first = synthetic_item("alpha");
+    first.judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let mut second = synthetic_item("beta");
+    second.judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.7,
+        rung: "judged".to_string(),
+    });
+    let third = synthetic_item("gamma");
+    let mut answer = answer_with(
+        "body text".to_string(),
+        vec![first, second, third],
+        Vec::new(),
+    );
+    answer.provenance.doctrine = DoctrineProvenance {
+        abstained: true,
+        reasons: vec!["no kept rows after grounding (floor 1, margin 0.2)".to_string()],
+    };
+    answer.provenance.row_labels = {
+        let mut counts = std::collections::BTreeMap::new();
+        counts.insert("relevant".to_string(), 1);
+        counts.insert("irrelevant".to_string(), 1);
+        counts.insert("unjudged".to_string(), 1);
+        counts
+    };
+    answer.provenance.substantiation = Substantiation::Ungrounded {
+        reasons: vec!["no kept rows after grounding (floor 1, margin 0.2)".to_string()],
+    };
+    let json = render_answer_json(&answer);
+    assert_eq!(json["answer"], serde_json::json!("body text"));
+    assert_eq!(json["evidence"].as_array().expect("array").len(), 3);
+    assert_eq!(json["docs"].as_array().expect("array").len(), 0);
+    assert_eq!(json["gaps"].as_array().expect("array").len(), 0);
+    let provenance = json["provenance"].as_object().expect("object");
+    for key in [
+        "route",
+        "body",
+        "judge",
+        "judged",
+        "served",
+        "rungs",
+        "degraded",
+        "reranked",
+        "followup",
+        "interpreted",
+        "model",
+    ] {
+        assert!(provenance.contains_key(key), "pre-existing key kept: {key}");
+    }
+    assert_eq!(provenance["route"], serde_json::json!("ladder recall (lexical)"));
+    assert_eq!(provenance["body"], serde_json::json!("deterministic digest"));
+    assert_eq!(provenance["served"], serde_json::json!(3));
+    assert_eq!(
+        provenance["doctrine"],
+        serde_json::json!({
+            "abstained": true,
+            "reasons": ["no kept rows after grounding (floor 1, margin 0.2)"],
+        })
+    );
+    assert_eq!(
+        provenance["row_labels"],
+        serde_json::json!({"irrelevant": 1, "relevant": 1, "unjudged": 1})
+    );
+    assert_eq!(provenance["substantiation"]["kind"], serde_json::json!("ungrounded"));
+}
+
+#[test]
+fn decision_explain_markdown_ignores_new_provenance_keys() {
+    use codanna::cli::commands::explain::render::{DoctrineProvenance, Substantiation};
+    let base = answer_with("body text".to_string(), vec![synthetic_item("alpha")], Vec::new());
+    let mut changed = base.clone();
+    changed.provenance.doctrine = DoctrineProvenance {
+        abstained: true,
+        reasons: vec!["no kept rows after grounding".to_string()],
+    };
+    changed.provenance.row_labels = {
+        let mut counts = std::collections::BTreeMap::new();
+        counts.insert("relevant".to_string(), 1);
+        counts
+    };
+    changed.provenance.substantiation = Substantiation::Ungrounded {
+        reasons: vec!["no served row was judged relevant".to_string()],
+    };
+    assert_eq!(render_markdown(&base, false), render_markdown(&changed, false));
+    assert_eq!(render_markdown(&base, true), render_markdown(&changed, true));
+}
+
+#[test]
+fn decision_explain_row_labels_count_judge_marks() {
+    let mut relevant = synthetic_item("rel_row");
+    relevant.judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let mut partial = synthetic_item("part_row");
+    partial.judge = Some(JudgeMark {
+        label: "partial".to_string(),
+        confidence: 0.5,
+        rung: "judged".to_string(),
+    });
+    let unjudged = synthetic_item("bare_row");
+    let evidence = Evidence {
+        items: vec![relevant, partial, unjudged],
+        citations: vec![
+            citation_for("rel_row"),
+            citation_for("part_row"),
+            citation_for("bare_row"),
+        ],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: true,
+        doctrine_reasons: vec!["no kept rows after grounding".to_string()],
+        judged: 2,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: None,
+        recall_audit: None,
+        answer_keys: Vec::new(),
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let counts = codanna::cli::commands::explain::row_label_counts(&evidence);
+    assert_eq!(counts.get("relevant"), Some(&1));
+    assert_eq!(counts.get("partial"), Some(&1));
+    assert_eq!(counts.get("unjudged"), Some(&1));
+    let substantiation = codanna::cli::commands::explain::substantiation_of(&evidence);
+    assert_eq!(substantiation.kind(), "ungrounded");
+    let empty_evidence = Evidence {
+        items: Vec::new(),
+        citations: Vec::new(),
+        gaps: Vec::new(),
+        scope: "none".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: true,
+        doctrine_reasons: vec!["empty".to_string()],
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: None,
+        recall_audit: None,
+        answer_keys: Vec::new(),
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let empty_substantiation =
+        codanna::cli::commands::explain::substantiation_of(&empty_evidence);
+    assert_eq!(empty_substantiation.kind(), "ungrounded");
+}
+
+#[test]
+fn decision_explain_substantiation_maps_pool_states() {
+    use codanna::cli::commands::explain::substantiation_of;
+    let abstained = Evidence {
+        items: vec![judged_item("alpha", "partial")],
+        citations: vec![citation_for("alpha")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: true,
+        doctrine_reasons: vec!["no kept rows after grounding".to_string()],
+        judged: 1,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: None,
+        recall_audit: None,
+        answer_keys: Vec::new(),
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    assert_eq!(substantiation_of(&abstained).kind(), "ungrounded");
+    let dismissed = Evidence {
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        items: vec![judged_item("alpha", "irrelevant")],
+        citations: vec![citation_for("alpha")],
+        ..abstained.clone()
+    };
+    assert_eq!(substantiation_of(&dismissed).kind(), "ungrounded");
+    let mut docs_evidence = abstained.clone();
+    docs_evidence.docs = vec![codanna::cli::commands::explain::docs::DocSection {
+        file: "README.md".to_string(),
+        heading: "Integration".to_string(),
+        start_line: 1,
+        end_line: 5,
+        total_lines: 5,
+        text: "# Integration\nUse the tool.".to_string(),
+        truncated: false,
+        coverage: 2,
+        heading_hit: true,
+        heading_focus: 1.0,
+    }];
+    assert_eq!(substantiation_of(&docs_evidence).kind(), "docs-only");
+    let unjudged_top = Evidence {
+        items: vec![synthetic_item("contentful")],
+        citations: vec![citation_for("contentful")],
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        ..abstained.clone()
+    };
+    assert_eq!(substantiation_of(&unjudged_top).kind(), "grounded");
+}
+
+#[test]
+fn decision_explain_doctrine_abstention_withholds_prose_over_partial_row() {
+    let mut partial = judged_item("pg_store", "partial");
+    partial.file = "src/store.rs".to_string();
+    let mut evidence = Evidence {
+        items: vec![partial.clone()],
+        citations: vec![citation_for("pg_store")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: true,
+        doctrine_reasons: vec!["no kept rows after grounding (floor 1, margin 0.2)".to_string()],
+        judged: 1,
+        rungs: vec!["judged".to_string()],
+        auth: "shadow".to_string(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["pg_store".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let stub = stub_server("`pg_store` persists rows.");
+    let settings = chat_settings(&stub.url);
+    let (body, model, gap) = compose(&settings, "where is postgres", "conceptual", &mut evidence, false);
+    assert!(model.is_none(), "abstained gate withholds the model turn");
+    let gap = gap.expect("names the veto");
+    assert_eq!(gap.kind, "synthesis-withheld");
+    assert!(gap.detail.contains("no kept rows after grounding"), "gap names reason: {}", gap.detail);
+    assert!(body.contains("pg_store"), "digest still serves the row:\n{body}");
+    assert_eq!(*stub.hits.lock().unwrap(), 0, "the chat leg never dialed");
+}
+
+#[test]
+fn decision_explain_unjudged_pool_with_content_still_allows_prose() {
+    let evidence = Evidence {
+        items: vec![synthetic_item("contentful")],
+        citations: vec![citation_for("contentful")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: "shadow: no registry promoted".to_string(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["contentful".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    assert_eq!(
+        codanna::cli::commands::explain::substantiation_of(&evidence).kind(),
+        "grounded"
+    );
+}
+
+#[test]
+fn decision_explain_prose_withheld_when_no_row_names_the_subject() {
+    // Cited but not about it: the row grounds a query term through its
+    // signature, yet nothing served names the subject, so the narrative
+    // would read as an answer without being one. The dial still happens;
+    // only the served body is downgraded.
+    let mut item = judged_item("alpha", "relevant");
+    item.signature = "fn alpha(cfg: Migrate)".to_string();
+    item.doc = "Does alpha things.".to_string();
+    let mut evidence = Evidence {
+        items: vec![item],
+        citations: vec![citation_for("alpha")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 1,
+        rungs: vec!["judged".to_string()],
+        auth: "shadow".to_string(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["alpha".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let stub = stub_server("`src/demo.rs :: alpha` migrates.");
+    let settings = chat_settings(&stub.url);
+    let (body, model, gap) =
+        compose(&settings, "how does zebra migrate", "conceptual", &mut evidence, false);
+    assert_eq!(*stub.hits.lock().unwrap(), 1, "the model turn happens first");
+    assert!(model.is_none(), "cited prose over nothing-subject never serves");
+    let gap = gap.expect("names the downgrade");
+    assert_eq!(gap.kind, "synthesis-withheld");
+    assert!(gap.detail.contains("names the question subject"), "gap names reason: {}", gap.detail);
+    assert!(body.contains("alpha"), "the digest still serves the row:\n{body}");
+}
+
+#[test]
+fn decision_explain_prose_served_when_a_row_names_the_subject() {
+    let mut item = judged_item("alpha", "relevant");
+    item.signature = "fn alpha(cfg: Migrate)".to_string();
+    item.doc = "Does alpha things.".to_string();
+    let mut evidence = Evidence {
+        items: vec![item],
+        citations: vec![citation_for("alpha")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 1,
+        rungs: vec!["judged".to_string()],
+        auth: "shadow".to_string(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["alpha".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let stub = stub_server("`src/demo.rs :: alpha` does the work.");
+    let settings = chat_settings(&stub.url);
+    let (body, model, gap) =
+        compose(&settings, "what is alpha", "conceptual", &mut evidence, false);
+    assert!(model.is_some(), "a naming row earns its narrative");
+    assert!(gap.is_none(), "no downgrade: {:?}", gap);
+    assert!(body.contains("alpha"), "prose serves:\n{body}");
 }
 
 #[test]
@@ -3276,7 +3901,619 @@ fn decision_explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
         Vec::new(),
     );
     let text = render_markdown(&answer, false);
-    let section = text.split("## Evidence").nth(1).unwrap_or("");
+    let section = text.split("## Related").nth(1).unwrap_or("");
     assert!(section.contains("beta_uncited"), "uncited still lists:\n{text}");
     assert!(!section.contains("alpha_cited"), "backticked unique symbol is cited:\n{text}");
+}
+
+// --- source snippets, call sites, and section gating -----------------------
+
+#[test]
+fn decision_explain_snippet_reads_live_source_and_bounds_the_block() {
+    use codanna::cli::commands::explain::snippet::source_snippet;
+    use codanna::types::Range;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("demo.rs");
+    std::fs::write(
+        &path,
+        "const BEFORE: u32 = 1;\n\npub fn target(\n    arg: u32,\n) -> u32 {\n    let inner = arg + 1;\n    inner\n}\n\npub fn after() {}\n",
+    )
+    .expect("write source");
+    let root = dir.path();
+    let file = "demo.rs";
+    // A drifted range that starts before the declaration and ends past it
+    // still yields the declaration's own block, not the neighbour's.
+    let snippet = source_snippet(
+        Some(root),
+        file,
+        "target",
+        Range::new(0, 0, 9, 0),
+        24,
+        1_600,
+        &[],
+    )
+    .expect("snippet from live bytes");
+    assert!(snippet.reanchored, "a range that does not start at the declaration re-anchors");
+    assert!(snippet.text.starts_with("pub fn target("), "declaration leads:\n{}", snippet.text);
+    assert!(snippet.text.contains("let inner = arg + 1;"), "body serves:\n{}", snippet.text);
+    assert!(!snippet.text.contains("pub fn after"), "the next item stays out:\n{}", snippet.text);
+    assert!(!snippet.text.contains("const BEFORE"), "the previous item stays out:\n{}", snippet.text);
+    assert_eq!(snippet.start_line, 3, "live line span:\n{}", snippet.text);
+    assert!(!snippet.truncated, "block fits the cap");
+
+    // A name the file does not contain yields no snippet at all.
+    assert!(
+        source_snippet(Some(root), file, "absent_symbol", Range::new(0, 0, 9, 0), 24, 1_600, &[])
+            .is_none(),
+        "a row never serves bytes that do not name it"
+    );
+}
+
+#[test]
+fn decision_explain_snippet_labels_truncation() {
+    use codanna::cli::commands::explain::snippet::source_snippet;
+    use codanna::types::Range;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut body = String::from("pub fn long() {\n");
+    for index in 0..40 {
+        body.push_str(&format!("    let step_{index} = {index};\n"));
+    }
+    body.push_str("}\n");
+    std::fs::write(dir.path().join("demo.rs"), body).expect("write source");
+    let snippet = source_snippet(
+        Some(dir.path()),
+        "demo.rs",
+        "long",
+        Range::new(0, 0, 41, 0),
+        10,
+        1_600,
+        &[],
+    )
+    .expect("snippet");
+    assert!(snippet.truncated, "a capped block says so");
+    assert!(snippet.total_lines > 10, "the full extent is reported: {}", snippet.total_lines);
+}
+
+#[test]
+fn decision_explain_call_sites_carry_the_calling_line() {
+    use codanna::cli::commands::explain::snippet::call_sites;
+    let (root, indexer) = workspace_fixture();
+    let target = indexer
+        .find_symbols_by_name("multiply", None)
+        .into_iter()
+        .next()
+        .expect("fixture symbol");
+    let sites = call_sites(&indexer, Some(root.as_path()), target.id, "multiply", 3, 160);
+    for site in &sites {
+        assert!(!site.file.is_empty(), "a call site names its file");
+        if !site.text.is_empty() {
+            assert!(
+                site.text.contains("multiply("),
+                "served text is the calling line, not a neighbour: {site:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decision_explain_related_lists_only_rows_that_earn_it() {
+    let mut on_topic = synthetic_item("parser_worker");
+    on_topic.doc = "Runs the parser worker.".to_string();
+    let mut off_topic = synthetic_item("unrelated_thing");
+    off_topic.doc = "Nothing to do with parsing.".to_string();
+    let mut dismissed = synthetic_item("parser_rejected");
+    dismissed.judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let mut bare = synthetic_item("parser_bare");
+    bare.signature.clear();
+    bare.doc.clear();
+    bare.callers.clear();
+    let mut answer = answer_with(
+        "body".to_string(),
+        vec![on_topic, off_topic, dismissed, bare],
+        Vec::new(),
+    );
+    answer.terms = vec!["parser".to_string(), "worker".to_string()];
+    let text = render_markdown(&answer, false);
+    let section = text.split("## Related").nth(1).unwrap_or("");
+    assert!(section.contains("parser_worker"), "a row sharing a term lists:\n{text}");
+    assert!(!section.contains("unrelated_thing"), "a row sharing no term stays out:\n{text}");
+    assert!(!section.contains("parser_rejected"), "a dismissed row stays out:\n{text}");
+    assert!(!section.contains("parser_bare"), "a bare name explains nothing:\n{text}");
+    // The guarantee is the count and the pointer, not the phrasing.
+    assert!(
+        text.contains("3 row(s) omitted"),
+        "omitted rows are counted, never silent:\n{text}"
+    );
+    assert!(
+        text.contains("--json"),
+        "the reader is told where the omitted rows are:\n{text}"
+    );
+}
+
+#[test]
+fn decision_explain_code_section_shows_source_and_usage() {
+    use codanna::cli::commands::explain::snippet::{CallSite, SourceSnippet};
+    let mut item = synthetic_item("primary_fn");
+    item.snippet = Some(SourceSnippet {
+        text: "pub fn primary_fn() {\n    let a = 1;\n    let b = 2;\n    a + b\n}".to_string(),
+        start_line: 10,
+        end_line: 14,
+        spans: vec![(10, 14)],
+        total_lines: 5,
+        truncated: false,
+        reanchored: false,
+        focused: false,
+    });
+    item.usage = vec![CallSite {
+        file: "src/caller.rs".to_string(),
+        symbol: "caller".to_string(),
+        line: 42,
+        text: "let sum = primary_fn();".to_string(),
+    }];
+    let answer = answer_with("body".to_string(), vec![item], Vec::new());
+    let text = render_markdown(&answer, false);
+    assert!(text.contains("## Code"), "source serves:\n{text}");
+    assert!(text.contains("lines 10-14"), "the live span is named:\n{text}");
+    assert!(text.contains("let sum = primary_fn();"), "usage serves:\n{text}");
+    assert!(
+        !text.split("## Related").nth(1).unwrap_or("").contains("primary_fn"),
+        "the row the Code section showed never re-lists:\n{text}"
+    );
+    // A one-line accessor nobody calls earns no section.
+    let mut trivial = synthetic_item("getter");
+    trivial.snippet = Some(SourceSnippet {
+        text: "pub fn getter(&self) -> u32 {\n    self.value\n}".to_string(),
+        start_line: 1,
+        end_line: 3,
+        spans: vec![(1, 3)],
+        total_lines: 3,
+        truncated: false,
+        reanchored: false,
+        focused: false,
+    });
+    let answer = answer_with("body".to_string(), vec![trivial], Vec::new());
+    let text = render_markdown(&answer, false);
+    assert!(!text.contains("## Code"), "a three-line accessor teaches nothing:\n{text}");
+}
+
+#[test]
+fn decision_explain_duplicate_rows_collapse_before_anything_counts_them() {
+    use codanna::cli::commands::explain::evidence::collapse_rows;
+    let first = synthetic_item("worker");
+    let mut dup = synthetic_item("worker");
+    dup.symbol_id = 4242;
+    dup.callers = vec!["caller_two".to_string()];
+    dup.callees = vec!["callee_x".to_string()];
+    let (rows, merged) = collapse_rows(vec![
+        (first, citation_for("worker")),
+        (dup, citation_for("worker")),
+    ]);
+    assert_eq!(rows.len(), 1, "one definition survives");
+    assert_eq!(merged, 1, "the fold is counted");
+    let kept = &rows[0].0;
+    assert_eq!(kept.callers, vec!["caller_one".to_string(), "caller_two".to_string()]);
+    assert_eq!(kept.callees, vec!["callee_x".to_string()]);
+    assert_eq!(rows[0].1.symbol, "worker", "the citation travels with its row");
+}
+
+#[test]
+fn decision_explain_model_faults_degrade_instead_of_refusing() {
+    // A chat endpoint that is configured but dead must not cost the answer:
+    // the deterministic path serves and the fault is named on stderr.
+    let (root, _indexer) = workspace_fixture();
+    let mut settings = Settings {
+        index_path: root.join("index"),
+        workspace_root: Some(root.clone()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    settings.models.chat.enabled = true;
+    settings.models.chat.base_url = "http://127.0.0.1:9".to_string();
+    settings.models.chat.model = "dead-model".to_string();
+    settings.models.chat.timeout_ms = 200;
+    let indexer = facade_with(settings);
+    let code = run(
+        ExplainArgs {
+            query: words("what is multiply"),
+            json: true,
+            plan_only: false,
+            limit: None,
+            no_chat: false,
+            trace: false,
+        },
+        &indexer,
+    );
+    assert_eq!(code, ExitCode::Success, "a dead model leg never refuses the answer");
+}
+
+#[test]
+fn decision_explain_prose_is_withheld_when_no_row_is_relevant() {
+    // The judge read the pool and dismissed every row: prose over it would
+    // be invention, so the digest serves and the withholding is named.
+    let items = vec![judged_item("alpha", "irrelevant"), judged_item("beta", "irrelevant")];
+    let mut evidence = Evidence {
+        items: items.clone(),
+        citations: items.iter().map(|item| citation_for(&item.symbol)).collect(),
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 2,
+        rungs: vec!["judged".to_string(); 2],
+        auth: "shadow".to_string(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("fused".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["alpha".to_string(), "beta".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let stub = stub_server("`alpha` does the work.");
+    let settings = chat_settings(&stub.url);
+    let (body, model, gap) = compose(&settings, "which thing", "conceptual", &mut evidence, false);
+    assert!(model.is_none(), "no model turn earns a dismissed pool");
+    assert_eq!(gap.map(|gap| gap.kind), Some("synthesis-withheld".to_string()));
+    assert!(body.contains("alpha"), "the digest still serves the rows:\n{body}");
+    assert_eq!(*stub.hits.lock().unwrap(), 0, "the chat leg never dialed");
+}
+
+/// Workspace with markdown documentation only; no index needed for the
+/// docs leg, which reads live bytes.
+fn docs_workspace(files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    for (name, body) in files {
+        let path = dir.path().join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, body).expect("write doc");
+    }
+    dir.path().to_path_buf()
+}
+
+#[test]
+fn decision_explain_docs_serve_sections_that_name_the_question() {
+    let root = docs_workspace(&[(
+        "README.md",
+        "# Demo\n\n## Model endpoints and calibration\n\nEvery endpoint is a record with `base_url` and `model`.\n\n## Unrelated section\n\nNothing here mentions endpoints.\n",
+    )]);
+    let docs = docs_grep(
+        &root,
+        "how do I configure model endpoints",
+        3,
+    );
+    assert_eq!(docs.len(), 1, "one section names the question: {docs:?}");
+    assert_eq!(docs[0].file, "README.md");
+    assert_eq!(docs[0].heading, "Model endpoints and calibration");
+    assert_eq!(docs[0].citation(), "README.md :: Model endpoints and calibration");
+    assert!(docs[0].heading_hit && docs[0].coverage >= 2);
+}
+
+#[test]
+fn decision_explain_docs_drop_sections_that_merely_mention_the_words() {
+    // A body that lists the words under an unrelated heading is a
+    // coincidence, not an answer; a fenced `#` comment is not a heading.
+    let root = docs_workspace(&[(
+        "NOTES.md",
+        "# Notes\n\n## Changelog\n\nWe touched src/evidence.rs::collect and the evidence pool.\n\n```\n# evidence collect inside a fence\n```\n",
+    )]);
+    let docs = docs_grep(&root, "how does explain collect evidence", 3);
+    assert!(
+        docs.is_empty(),
+        "no heading names the question: {docs:?}"
+    );
+}
+
+#[test]
+fn decision_explain_dense_path_admits_short_and_category_sections_only() {
+    use codanna::cli::commands::explain::docs::{DocSection, admits_dense};
+    fn section(coverage: usize, heading_hit: bool, heading_focus: f32) -> DocSection {
+        DocSection {
+            file: "README.md".to_string(),
+            heading: "Probe".to_string(),
+            start_line: 1,
+            end_line: 5,
+            total_lines: 5,
+            text: "probe".to_string(),
+            truncated: false,
+            coverage,
+            heading_hit,
+            heading_focus,
+        }
+    }
+    // Scores measured from the live scorer on the calibration fixtures.
+    let changelog_terms = ["explain".to_string(), "collect".to_string(), "evidence".to_string()];
+    let runner_up_terms =
+        ["guarantees".to_string(), "guarante".to_string(), "guarantee".to_string()];
+    let install_terms =
+        ["install".to_string(), "macos".to_string(), "mac".to_string(), "maco".to_string()];
+    let integration_terms = ["add".to_string(), "claude".to_string(), "code".to_string()];
+    // Control: body mentions the words under an unrelated heading.
+    assert!(!admits_dense(&section(2, false, 0.0), &changelog_terms));
+    // Control: one runner-up mention under a partially on-topic heading.
+    assert!(!admits_dense(&section(3, true, 1.0 / 5.0), &runner_up_terms));
+    // Positive: short install-command section under a strongly on-topic heading.
+    assert!(admits_dense(&section(3, true, 2.0 / 5.0), &install_terms));
+    // Positive: category heading whose body grounds every question term.
+    assert!(admits_dense(&section(3, false, 0.0), &integration_terms));
+    // Already-admitted CHANGELOG pollution stays out of the second path.
+    assert!(!admits_dense(&section(2, true, 1.0), &integration_terms));
+    assert!(!admits_dense(&section(1, true, 1.0), &runner_up_terms));
+}
+
+#[test]
+fn decision_explain_docs_admit_install_commands() {
+    let root = docs_workspace(&[(
+        "README.md",
+        "# Demo\n\n## Install (macOS, Linux, WSL)\n\n```bash\ncurl -fsSL --proto '=https' --tlsv1.2 https://install.codanna.sh | sh\n```\n",
+    )]);
+    let docs = docs_grep(&root, "how do I install this on macOS?", 3);
+    assert!(
+        docs.iter().any(|doc| doc.heading.contains("Install")),
+        "the install section answers: {docs:?}"
+    );
+}
+
+#[test]
+fn decision_explain_docs_admit_category_heading_with_full_body() {
+    let root = docs_workspace(&[(
+        "README.md",
+        "# Demo\n\n## Integration\n\nAdd codanna to any MCP-compatible client. Project-scoped `.mcp.json` (Claude Code, Cursor, Windsurf).\n",
+    )]);
+    let docs = docs_grep(&root, "how do I add this to Claude Code", 3);
+    assert!(
+        docs.iter().any(|doc| doc.heading == "Integration"),
+        "the category section answers: {docs:?}"
+    );
+}
+
+#[test]
+fn decision_explain_docs_keep_one_runner_up_only_when_it_is_on_topic() {
+    let root = docs_workspace(&[(
+        "GUIDE.md",
+        "# Guide\n\n## Guarantees\n\nThe service guarantees read-only answers.\n\n## Why regex copying would degrade guarantees\n\nA long note that mentions guarantees once in passing.\n",
+    )]);
+    let docs = docs_grep(&root, "what are the guarantees", 3);
+    assert_eq!(docs.len(), 1, "the on-topic section serves alone: {docs:?}");
+    assert_eq!(docs[0].heading, "Guarantees");
+}
+
+#[test]
+fn decision_explain_docs_reach_the_answer_through_collect() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Demo\n\n## Model endpoints and calibration\n\nEvery endpoint is a record with `base_url` and `model`.\n",
+    )
+    .expect("write doc");
+    std::fs::copy("tests/fixtures/simple.rs", dir.path().join("simple.rs")).expect("copy fixture");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("simple.rs").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "how do I configure model endpoints",
+        8,
+        false,
+    );
+    assert_eq!(evidence.docs.len(), 1, "the doc section serves: {:?}", evidence.docs);
+    assert!(
+        evidence
+            .answer_keys
+            .iter()
+            .any(|key| key == "README.md :: Model endpoints and calibration"),
+        "prose may cite the doc row: {:?}",
+        evidence.answer_keys
+    );
+}
+
+// --- citation audit, prose tidying, focused snippets -----------------------
+
+#[test]
+fn decision_explain_prose_tidying_drops_boilerplate_and_repetition() {
+    use codanna::cli::commands::explain::synthesize::tidy_prose;
+    let raw = "<think>weigh the rows</think>\n`collect` gathers rows [src/a.rs :: collect].\n\n\
+               Missing evidence: nothing else was shown.\n\n\
+               `collect` gathers rows [src/a.rs :: collect].\n\n[src/a.rs :: collect]";
+    let tidy = tidy_prose(raw);
+    assert!(!tidy.contains("<think>"), "reasoning never serves: {tidy}");
+    assert!(!tidy.to_lowercase().contains("missing evidence"), "filler out: {tidy}");
+    assert_eq!(
+        tidy.matches("`collect` gathers rows").count(),
+        1,
+        "a repeated block serves once: {tidy}"
+    );
+    assert!(!tidy.ends_with("[src/a.rs :: collect]"), "dangling key out: {tidy}");
+}
+
+#[test]
+fn decision_explain_citations_must_name_something_served() {
+    use codanna::cli::commands::explain::synthesize::audit_citations;
+    let row = synthetic_item("collect");
+    let docs = vec![codanna::cli::commands::explain::docs::DocSection {
+        file: "VISION.md".to_string(),
+        heading: "Guarantees".to_string(),
+        start_line: 1,
+        end_line: 2,
+        total_lines: 2,
+        text: "## Guarantees".to_string(),
+        truncated: false,
+        coverage: 2,
+        heading_hit: true,
+        heading_focus: 1.0,
+    }];
+    // A served row cites clean.
+    let clean = audit_citations("`collect` runs [src/demo.rs :: collect].", &[row.clone()], &docs, &[]);
+    assert!(clean.unresolved.is_empty(), "{:?}", clean.unresolved);
+    // A short path expands to the row's whole identity.
+    let expanded = audit_citations("see [demo.rs :: collect]", &[row.clone()], &docs, &[]);
+    assert_eq!(expanded.text, "see [src/demo.rs :: collect]");
+    // A served doc section cites clean.
+    let doc_cited = audit_citations("per [VISION.md :: Guarantees]", &[row.clone()], &docs, &[]);
+    assert!(doc_cited.unresolved.is_empty());
+    // A heading invented on a card file collapses to the file.
+    let card = audit_citations("per [README.md :: Project]", &[row.clone()], &docs, &["README.md".to_string()]);
+    assert!(card.unresolved.is_empty(), "{:?}", card.unresolved);
+    assert_eq!(card.text, "per [README.md]");
+    // A row that was never served is invented evidence.
+    let invented = audit_citations("see [src/nowhere.rs :: ghost]", &[row], &docs, &[]);
+    assert_eq!(invented.unresolved, vec!["src/nowhere.rs :: ghost".to_string()]);
+}
+
+#[test]
+fn decision_explain_snippet_serves_the_window_that_answers() {
+    use codanna::cli::commands::explain::snippet::source_snippet;
+    use codanna::types::Range;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut body = String::from("pub fn long() {\n");
+    for index in 0..60 {
+        body.push_str(&format!("    let step_{index} = {index};\n"));
+    }
+    body.push_str("    verify_excerpt(live, excerpt);\n");
+    for index in 0..20 {
+        body.push_str(&format!("    let tail_{index} = {index};\n"));
+    }
+    body.push_str("}\n");
+    std::fs::write(dir.path().join("demo.rs"), body).expect("write source");
+    let snippet = source_snippet(
+        Some(dir.path()),
+        "demo.rs",
+        "long",
+        Range::new(0, 0, 80, 0),
+        24,
+        1_600,
+        &["verify".to_string(), "excerpt".to_string()],
+    )
+    .expect("snippet");
+    assert!(snippet.focused, "a long body serves the window that answers");
+    assert!(snippet.text.contains("verify_excerpt"), "the answering lines serve:\n{}", snippet.text);
+    assert!(snippet.text.contains("lines elided"), "the gap is marked in place:\n{}", snippet.text);
+    assert_eq!(snippet.spans.len(), 2, "declaration and window are both named");
+    // Without a term to focus on, the head serves and nothing is elided.
+    let head = source_snippet(
+        Some(dir.path()),
+        "demo.rs",
+        "long",
+        Range::new(0, 0, 80, 0),
+        24,
+        1_600,
+        &[],
+    )
+    .expect("snippet");
+    assert!(!head.focused, "no term means no window");
+    assert!(!head.text.contains("lines elided"));
+}
+
+#[test]
+fn decision_explain_supplement_ranks_question_terms_above_interpreted_terms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "pub fn citation_builder() {}\npub fn agent_registry() {}\npub fn agents_dir() {}\n",
+    )
+    .expect("write fixture");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("a.rs").to_str().expect("utf8"))
+        .expect("index fixture");
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    let added = supplement_names(
+        &indexer,
+        &settings,
+        "where are citations built",
+        &["agent".to_string(), "agents".to_string()],
+        &mut seen,
+        600,
+        &mut rows,
+    );
+    let names: Vec<String> = rows.iter().map(|(item, _)| item.symbol.clone()).collect();
+    assert!(
+        names.contains(&"citation_builder".to_string()),
+        "the question's own match serves: {names:?}"
+    );
+    assert_eq!(added.len(), rows.len(), "every added row is reported");
+}
+
+#[test]
+fn decision_explain_rescue_rows_never_displace_the_first_pass() {
+    use codanna::cli::commands::explain::evidence::drop_unusable_arrivals;
+    let first = synthetic_item("first_pass_row");
+    let mut arrival = synthetic_item("rescue_row");
+    arrival.symbol_id = 99;
+    let items = vec![first.clone(), arrival.clone()];
+    let citations = vec![citation_for("first_pass_row"), citation_for("rescue_row")];
+
+    // Unjudged pool: no verdict to drop on, keep-all.
+    let mut evidence = Evidence {
+        items: items.clone(),
+        citations: citations.clone(),
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: Vec::new(),
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    drop_unusable_arrivals(&mut evidence, &[first.symbol_id]);
+    assert_eq!(evidence.items.len(), 2, "an unjudged pool is never filtered");
+
+    // Judged pool, arrival dismissed: the first pass stands alone.
+    let mut dismissed = arrival.clone();
+    dismissed.judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    evidence.items = vec![first.clone(), dismissed];
+    evidence.citations = citations;
+    drop_unusable_arrivals(&mut evidence, &[first.symbol_id]);
+    assert_eq!(evidence.items.len(), 1, "an unusable arrival contributes nothing");
+    assert_eq!(evidence.items[0].symbol, "first_pass_row");
+    assert_eq!(evidence.citations.len(), 1, "citations travel with their rows");
 }
