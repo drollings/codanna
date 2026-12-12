@@ -484,13 +484,18 @@ fn canonical_or(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Resolve a possibly-relative path against the workspace root.
+/// Resolve a possibly-relative path against the workspace root, then
+/// canonicalize best-effort. Canonicalization matters: a stored
+/// `/root/.` would otherwise compare unequal to the index's stored
+/// `/root` and churn the whole tree on the next sync. Missing paths stay
+/// verbatim so downstream can report them by name.
 fn anchor_one(path: &Path, workspace: &Path) -> PathBuf {
-    if path.is_absolute() {
+    let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
         workspace.join(path)
-    }
+    };
+    joined.canonicalize().unwrap_or(joined)
 }
 
 /// Anchor every checkout-local path list in the effective settings against
@@ -1226,6 +1231,28 @@ paths = ["docs/"]
         // Untouched tables keep shipped defaults.
         assert_eq!(settings.mcp.max_context_size, 100_000);
         assert_eq!(settings.recall.mode, "enforce");
+    }
+
+    #[test]
+    fn anchor_dot_resolves_to_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let mut settings = Settings::default();
+        settings.indexing.indexed_paths = vec![PathBuf::from(".")];
+        anchor_effective(&mut settings, &workspace);
+        // Production runs normalize_loaded() after anchoring (load_stack).
+        let settings = settings.normalize_loaded();
+        assert_eq!(
+            settings.indexing.indexed_paths,
+            vec![workspace.clone()],
+            "a project-relative '.' must load as the bare workspace root, \
+             never 'root/.', or index syncs would see a new path every run"
+        );
+        assert_eq!(
+            settings.indexed_paths_cache,
+            vec![workspace],
+            "comparison cache agrees with the stored list"
+        );
     }
 
     #[test]
