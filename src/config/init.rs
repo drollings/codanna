@@ -19,16 +19,12 @@ impl Settings {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Create settings with project-specific values
-        let settings = Settings::for_init()?;
-
-        // Convert to TOML
-        let toml_string = toml::to_string_pretty(&settings)?;
-
-        // Enhance with comments and documentation
-        let final_toml = Self::add_config_comments(toml_string);
-
-        std::fs::write(&config_path, final_toml)?;
+        // Write the sparse project skeleton: only checkout-local settings
+        // belong here. Everything else (model endpoints, timeouts, recall
+        // posture) inherits from built-in defaults and the user layer, so a
+        // fresh project file stays a handful of lines instead of a 19 KB
+        // dump that would fossilize another checkout's choices.
+        std::fs::write(&config_path, Self::sparse_project_skeleton())?;
 
         if force {
             println!("Overwrote configuration at: {}", config_path.display());
@@ -84,6 +80,40 @@ impl Settings {
         }
 
         Ok(config_path)
+    }
+
+    /// The sparse project skeleton written by `init`.
+    ///
+    /// Deliberately minimal: the stack (defaults < user < this file < env)
+    /// supplies everything else, so per-project files stay reviewable and
+    /// never fossilize another machine's endpoints or core counts.
+    pub(super) fn sparse_project_skeleton() -> String {
+        String::from(
+            "# Codanna project configuration\n\
+             # https://github.com/bartolli/codanna\n\
+             #\n\
+             # This file is the PROJECT layer of the configuration stack:\n\
+             #   built-in defaults < ~/.config/codanna/settings.toml < this file < CI_* env < CLI flags\n\
+             # Keep it sparse: only settings that differ for THIS checkout belong here.\n\
+             # Machine-wide preferences (model endpoints, timeouts, recall posture) live\n\
+             # in the user layer, not here.\n\
+             #\n\
+             # Relative paths anchor at this file's project root.\n\
+             #\n\
+             # Required local settings:\n\
+             #   indexing.indexed_paths - directories to index\n\
+             #   Add folders using: codanna add-dir <path>\n\
+             #   Remove folders using: codanna remove-dir <path>\n\
+             #   List all folders using: codanna list-dirs\n\
+             \n\
+             [indexing]\n\
+             indexed_paths = []\n\
+             \n\
+             # Document collections for RAG (optional). Example:\n\
+             # [documents.collections.my-docs]\n\
+             # paths = [\"docs/\"]\n\
+             # patterns = [\"**/*.md\"]\n",
+        )
     }
 
     /// Add helpful comments to the generated TOML configuration

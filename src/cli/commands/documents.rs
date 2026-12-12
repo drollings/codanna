@@ -24,7 +24,12 @@ fn print_json<T: serde::Serialize>(value: &T) {
 }
 
 /// Run documents management command.
-pub fn run(action: DocumentAction, config: &Settings, cli_config: Option<&PathBuf>) {
+pub fn run(
+    action: DocumentAction,
+    config: &Settings,
+    cli_config: Option<&PathBuf>,
+    include_user: bool,
+) {
     let doc_path = config.index_path.join("documents");
     let dimension = VectorDimension::dimension_384();
 
@@ -235,11 +240,11 @@ pub fn run(action: DocumentAction, config: &Settings, cli_config: Option<&PathBu
             path,
             pattern,
         } => {
-            run_add_collection(config, cli_config, name, path, pattern);
+            run_add_collection(config, cli_config, name, path, pattern, include_user);
         }
 
         DocumentAction::RemoveCollection { name } => {
-            run_remove_collection(config, cli_config, name);
+            run_remove_collection(config, cli_config, name, include_user);
         }
     }
 }
@@ -444,16 +449,11 @@ fn run_add_collection(
     name: String,
     path: PathBuf,
     pattern: Option<String>,
+    include_user: bool,
 ) {
-    // Find config file
-    let config_path = if let Some(custom_path) = cli_config {
-        custom_path.clone()
-    } else {
-        Settings::find_workspace_config().unwrap_or_else(|| {
-            eprintln!("Error: No configuration file found. Run 'codanna init' first.");
-            std::process::exit(1);
-        })
-    };
+    // The edited file occupies the project slot; the user layer never holds
+    // collection paths (they are checkout-local).
+    let config_path = resolve_project_file(cli_config);
 
     // Canonicalize the path
     let canonical_path = match path.canonicalize() {
@@ -473,67 +473,42 @@ fn run_add_collection(
         std::process::exit(1);
     }
 
-    // Load current settings
-    let mut settings = match Settings::load() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error loading settings: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    // Check if collection already exists
-    if settings.documents.collections.contains_key(&name) {
-        // Add path to existing collection
-        let collection = settings.documents.collections.get_mut(&name).unwrap();
-        if collection.paths.contains(&canonical_path) {
-            eprintln!(
-                "Path already in collection '{name}': {}",
-                crate::parsing::paths::render_absolute_path(&canonical_path).display()
-            );
-            std::process::exit(1);
-        }
-        collection.paths.push(canonical_path.clone());
-        if let Some(pat) = pattern {
-            if !collection.patterns.contains(&pat) {
-                collection.patterns.push(pat);
-            }
-        }
+    // Sparse edit: only the collection table is touched.
+    let existed_before = collection_exists(&config_path, &name);
+    if let Err(e) = crate::config::layered::add_collection_to_project_layer(
+        &config_path,
+        &name,
+        &canonical_path,
+        pattern.as_deref(),
+    ) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    if existed_before {
         println!(
             "Added path to existing collection '{name}': {}",
             crate::parsing::paths::render_absolute_path(&canonical_path).display()
         );
     } else {
-        // Create new collection
-        let patterns = pattern.map(|p| vec![p]).unwrap_or_default();
-        let collection_config = CollectionConfig {
-            paths: vec![canonical_path.clone()],
-            patterns,
-            strategy: None,
-            min_chunk_chars: None,
-            max_chunk_chars: None,
-            overlap_chars: None,
-        };
-        settings
-            .documents
-            .collections
-            .insert(name.clone(), collection_config);
         println!(
             "Created collection '{name}' with path: {}",
             crate::parsing::paths::render_absolute_path(&canonical_path).display()
         );
     }
 
-    // Enable documents if not already
-    if !settings.documents.enabled {
-        settings.documents.enabled = true;
-        println!("Enabled document indexing (documents.enabled = true)");
-    }
-
-    // Save settings
-    if let Err(e) = settings.save(&config_path) {
-        eprintln!("Error saving settings: {e}");
-        std::process::exit(1);
+    // Reload the effective stack to report the merged result.
+    let reloaded = match Settings::load_stack_with_provenance(
+        Some(&config_path),
+        include_user,
+    ) {
+        Ok(loaded) => loaded.settings,
+        Err(e) => {
+            eprintln!("Error loading settings: {e}");
+            std::process::exit(1);
+        }
+    };
+    if !reloaded.documents.enabled {
+        println!("Note: documents.enabled is false in the effective stack; indexing stays off.");
     }
 
     println!("Configuration saved to: {}", config_path.display());
@@ -542,58 +517,76 @@ fn run_add_collection(
     println!("  codanna documents index  # indexes all collections");
 }
 
-fn run_remove_collection(_config: &Settings, cli_config: Option<&PathBuf>, name: String) {
-    // Find config file
-    let config_path = if let Some(custom_path) = cli_config {
+/// Read the raw project document to test collection presence without merging
+/// the user layer (which never carries collection paths).
+fn collection_exists(config_path: &PathBuf, name: &str) -> bool {
+    std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|v| {
+            v.get("documents")?
+                .get("collections")?
+                .as_table()
+                .map(|t| t.contains_key(name))
+        })
+        .unwrap_or(false)
+}
+
+/// Resolve the project file for a mutating documents command.
+fn resolve_project_file(cli_config: Option<&PathBuf>) -> PathBuf {
+    if let Some(custom_path) = cli_config {
         custom_path.clone()
     } else {
-        Settings::find_workspace_config().unwrap_or_else(|| {
-            eprintln!("Error: No configuration file found. Run 'codanna init' first.");
+        crate::config::layered::resolve_project_file_for_write(None).unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
             std::process::exit(1);
         })
-    };
+    }
+}
 
-    // Load current settings
-    let mut settings = match Settings::load() {
-        Ok(s) => s,
+fn run_remove_collection(
+    _config: &Settings,
+    cli_config: Option<&PathBuf>,
+    name: String,
+    include_user: bool,
+) {
+    let config_path = resolve_project_file(cli_config);
+
+    if let Err(e) =
+        crate::config::layered::remove_collection_from_project_layer(&config_path, &name)
+    {
+        eprintln!("Error: {e}");
+        // List what the effective stack still carries to help the operator.
+        match Settings::load_stack_with_provenance(Some(&config_path), include_user) {
+            Ok(loaded) if loaded.settings.documents.collections.is_empty() => {
+                eprintln!("\nNo collections configured.");
+            }
+            Ok(loaded) => {
+                eprintln!("\nConfigured collections:");
+                for coll_name in loaded.settings.documents.collections.keys() {
+                    eprintln!("  - {coll_name}");
+                }
+            }
+            Err(_) => {}
+        }
+        std::process::exit(1);
+    }
+    println!("Removed collection '{name}' from settings.toml");
+    println!("Configuration saved to: {}", config_path.display());
+
+    match Settings::load_stack_with_provenance(Some(&config_path), include_user) {
+        Ok(loaded) if loaded.settings.documents.collections.is_empty() => {
+            println!("\nNo collections remaining.");
+        }
+        Ok(loaded) => {
+            println!("\nRemaining collections:");
+            for coll_name in loaded.settings.documents.collections.keys() {
+                println!("  - {coll_name}");
+            }
+        }
         Err(e) => {
             eprintln!("Error loading settings: {e}");
             std::process::exit(1);
-        }
-    };
-
-    // Check if collection exists
-    if !settings.documents.collections.contains_key(&name) {
-        eprintln!("Collection '{name}' not found in settings.toml");
-        if settings.documents.collections.is_empty() {
-            eprintln!("\nNo collections configured.");
-        } else {
-            eprintln!("\nConfigured collections:");
-            for coll_name in settings.documents.collections.keys() {
-                eprintln!("  - {coll_name}");
-            }
-        }
-        std::process::exit(1);
-    }
-
-    // Remove collection
-    settings.documents.collections.remove(&name);
-    println!("Removed collection '{name}' from settings.toml");
-
-    // Save settings
-    if let Err(e) = settings.save(&config_path) {
-        eprintln!("Error saving settings: {e}");
-        std::process::exit(1);
-    }
-
-    println!("Configuration saved to: {}", config_path.display());
-
-    if settings.documents.collections.is_empty() {
-        println!("\nNo collections remaining.");
-    } else {
-        println!("\nRemaining collections:");
-        for coll_name in settings.documents.collections.keys() {
-            println!("  - {coll_name}");
         }
     }
 

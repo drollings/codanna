@@ -30,11 +30,55 @@ pub fn run_init(force: bool) {
 }
 
 /// Run config command - display current configuration.
-pub fn run_config(config: &Settings) {
-    println!("Current Configuration:");
+///
+/// Without `--sources`, prints the effective TOML. With `--sources`, prints
+/// the winning layer (`defaults`/`user`/`project`/`env`) per setting plus the
+/// shelves consulted — the provenance that makes "same config → same rows"
+/// auditable.
+pub fn run_config(config: &Settings, sources: bool, loaded: &crate::config::LoadedSettings) {
+    if !sources {
+        println!("Current Configuration:");
+        println!("{}", "=".repeat(50));
+        match toml::to_string_pretty(config) {
+            Ok(toml_str) => println!("{toml_str}"),
+            Err(e) => eprintln!("Error displaying config: {e}"),
+        }
+        return;
+    }
+
+    println!("Effective configuration (winning layer per setting):");
     println!("{}", "=".repeat(50));
-    match toml::to_string_pretty(config) {
-        Ok(toml_str) => println!("{toml_str}"),
-        Err(e) => eprintln!("Error displaying config: {e}"),
+    let mut keys: Vec<&String> = loaded.provenance.keys().collect();
+    keys.sort();
+    let width = keys.iter().map(|k| k.len()).max().unwrap_or(0);
+    for key in keys {
+        let layer = &loaded.provenance[key];
+        println!("{key:width$}  {layer}");
+    }
+
+    println!();
+    println!("Layers (lowest precedence first):");
+    for layer in &loaded.layers {
+        let origin = layer
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(built-in)".to_string());
+        let status = if layer.present { "present" } else { "absent" };
+        println!("  {:<8} {origin} [{status}]", layer.kind.name());
+    }
+    if !loaded.stripped_user_keys.is_empty() {
+        println!();
+        println!("Project-local keys ignored in the user layer:");
+        for key in &loaded.stripped_user_keys {
+            println!("  - {key}");
+        }
+    }
+    if !loaded.unknown_keys.is_empty() {
+        println!();
+        println!("Unknown keys (no table claims them):");
+        for key in &loaded.unknown_keys {
+            println!("  - {key}");
+        }
     }
 }

@@ -85,7 +85,8 @@ fn create_custom_help() -> String {
     } else {
         help.push_str(&format!("{}\n", style("Options:").cyan().bold()));
     }
-    help.push_str("  -c, --config <CONFIG>  Path to custom settings.toml file\n");
+    help.push_str("  -c, --config <CONFIG>  Path to project-layer settings.toml file (layered over user config)\n");
+    help.push_str("      --no-user-config   Ignore ~/.config/codanna/settings.toml (reproducible single-file mode)\n");
     help.push_str("      --debug            Show detailed diagnostics (loading info plus JSONL events on stderr)\n");
     help.push_str("  -h, --help             Print help\n");
     help.push_str("  -V, --version          Print version\n\n");
@@ -113,9 +114,19 @@ fn create_custom_help() -> String {
     override_help = create_custom_help()
 )]
 pub struct Cli {
-    /// Path to custom settings.toml file
+    /// Path to a project-layer settings.toml file.
+    ///
+    /// The file occupies the project slot of the stack: built-in defaults
+    /// < user config < this file < CI_* env. Pass --no-user-config for a
+    /// reproducible single-file load.
     #[arg(short, long, global = true)]
     pub config: Option<PathBuf>,
+
+    /// Ignore the user layer (~/.config/codanna/settings.toml).
+    /// The --config file (or discovered project file) layers directly over
+    /// built-in defaults; nothing machine-specific leaks in.
+    #[arg(long, global = true)]
+    pub no_user_config: bool,
 
     /// Disable intent routing (control for recall comparisons)
     #[arg(long, global = true)]
@@ -331,8 +342,15 @@ pub enum Commands {
     },
 
     /// Show current configuration settings
-    #[command(about = "Display active settings from .codanna/settings.toml")]
-    Config,
+    #[command(
+        about = "Display effective settings (defaults < user < project < env)",
+        after_help = "Examples:\n  codanna config\n  codanna config --sources   # winning layer per setting"
+    )]
+    Config {
+        /// Show the winning layer (defaults/user/project/env) per setting
+        #[arg(long)]
+        sources: bool,
+    },
 
     /// Start MCP server
     #[command(

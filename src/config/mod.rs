@@ -1,10 +1,16 @@
 //! Configuration module for the codebase intelligence system.
 //!
 //! This module provides a layered configuration system that supports:
-//! - Default values
-//! - TOML configuration file
-//! - Environment variable overrides
+//! - Built-in defaults (always present)
+//! - User layer (`~/.config/codanna/settings.toml`, overridable via
+//!   `CODANNA_USER_CONFIG`)
+//! - Project layer (`./.codanna/settings.toml`, or the `--config` file)
+//! - Environment variable overrides (`CI_*`)
 //! - CLI argument overrides
+//!
+//! Precedence climbs in that order; see [`layered`] for the merge rule
+//! (tables recurse, scalars/arrays replace wholesale), the project-local
+//! strip applied to the user layer, and per-key provenance.
 //!
 //! # Environment Variables
 //!
@@ -27,14 +33,14 @@ use std::path::PathBuf;
 
 mod defaults;
 mod init;
+pub mod layered;
 pub(crate) mod models;
 mod paths;
 
 use defaults::*;
 
-pub use models::{
-    DecisionModelConfig, ModelEndpoint, ModelsConfig, PointThresholds,
-};
+pub use layered::{LayerInfo, LayerKind, LoadedSettings, StackSource};
+pub use models::{DecisionModelConfig, ModelEndpoint, ModelsConfig, PointThresholds};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Settings {
@@ -660,37 +666,32 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Load configuration from all sources
-    pub fn load() -> Result<Self, Box<figment::Error>> {
-        // Try to find the workspace root by looking for config directory
-        let local_dir = crate::init::local_dir_name();
-        let config_path = Self::find_workspace_config()
-            .unwrap_or_else(|| PathBuf::from(local_dir).join("settings.toml"));
+    /// Load the effective configuration from the full stack:
+    /// built-in defaults < user layer < project layer < `CI_*` environment.
+    /// See [`layered`] for the merge rule, the locality strip, and provenance.
+    pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(layered::load_stack(None, true)?.settings)
+    }
 
-        Figment::new()
-            // Start with defaults
-            .merge(Serialized::defaults(Settings::default()))
-            // Layer in config file if it exists
-            .merge(Toml::file(config_path))
-            // Layer in environment variables with CI_ prefix
-            // Use double underscore (__) to separate nested levels
-            // Single underscore (_) remains as is within field names
-            .merge(Env::prefixed("CI_").map(|key| {
-                key.as_str()
-                    .to_lowercase()
-                    .replace("__", ".") // Double underscore becomes dot
-                    .into()
-            }))
-            // Extract into Settings struct
-            .extract()
-            .map_err(Box::new)
-            .map(|mut settings: Settings| {
-                // If workspace_root is not set in config, detect it
-                if settings.workspace_root.is_none() {
-                    settings.workspace_root = Self::workspace_root();
-                }
-                settings.normalize_loaded()
-            })
+    /// Load the stack with provenance: effective settings plus the winning
+    /// layer of every leaf. `explicit` occupies the project slot (the
+    /// ancestor walk is skipped); `include_user` gates the user layer and is
+    /// `false` exactly when `--no-user-config` is passed.
+    pub fn load_stack_with_provenance(
+        explicit: Option<&std::path::Path>,
+        include_user: bool,
+    ) -> Result<LoadedSettings, Box<dyn std::error::Error>> {
+        layered::load_stack(explicit, include_user)
+    }
+
+    /// Deserialize settings from an already-merged sparse TOML value.
+    /// Absent tables fall back to shipped defaults via serde; unknown keys
+    /// are ignored here (warned about per-layer by the stack loader).
+    pub fn from_toml_value(value: toml::Value) -> Result<Self, Box<dyn std::error::Error>> {
+        let settings: Settings = value
+            .try_into()
+            .map_err(|e| format!("invalid configuration value: {e}"))?;
+        Ok(settings.normalize_loaded())
     }
 
     /// Recorded paths are compared (`starts_with` / `strip_prefix`) against
@@ -776,7 +777,11 @@ impl Settings {
         None
     }
 
-    /// Load configuration from a specific file
+    /// Load configuration from a specific file layered over defaults plus
+    /// `CI_*` environment. Hermetic by construction: the user layer is never
+    /// consulted, so unit tests and single-file tooling stay reproducible.
+    /// Production startup prefers [`Settings::load`] (the full stack) or
+    /// [`Settings::load_stack_with_provenance`] (stack plus provenance).
     pub fn load_from(path: impl AsRef<std::path::Path>) -> Result<Self, Box<figment::Error>> {
         Figment::new()
             .merge(Serialized::defaults(Settings::default()))

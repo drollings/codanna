@@ -103,6 +103,11 @@ pub struct ServeArgs {
     pub http: bool,
     pub https: bool,
     pub bind: String,
+    /// The explicit project file (`--config`), so watchers reload the same
+    /// stack startup loaded.
+    pub config_file: Option<PathBuf>,
+    /// Whether the user layer participates (`false` with `--no-user-config`).
+    pub include_user: bool,
 }
 
 /// Run the serve command.
@@ -119,7 +124,13 @@ pub async fn run(
         http,
         https,
         bind,
+        config_file,
+        include_user,
     } = args;
+    let source = crate::config::StackSource {
+        explicit: config_file,
+        include_user,
+    };
 
     // Determine server mode:
     // 1. CLI --https flag takes highest precedence
@@ -156,10 +167,10 @@ pub async fn run(
 
     match server_mode {
         "https" => {
-            run_https_server(&config, watch, bind_address).await;
+            run_https_server(&config, watch, bind_address, source).await;
         }
         "http" => {
-            run_http_server(config, watch, bind_address).await;
+            run_http_server(config, watch, bind_address, source).await;
         }
         _ => {
             run_stdio_server(
@@ -169,13 +180,19 @@ pub async fn run(
                 index_path,
                 watch,
                 actual_watch_interval,
+                source,
             )
             .await;
         }
     }
 }
 
-async fn run_https_server(config: &Settings, watch: bool, bind_address: String) {
+async fn run_https_server(
+    config: &Settings,
+    watch: bool,
+    bind_address: String,
+    _source: crate::config::StackSource,
+) {
     // HTTPS mode - secure server with TLS
     tracing::info!(target: "mcp", "starting HTTPS server on {bind_address}");
     if watch || config.file_watch.enabled {
@@ -190,7 +207,7 @@ async fn run_https_server(config: &Settings, watch: bool, bind_address: String) 
     #[cfg(feature = "https-server")]
     {
         use crate::mcp::https_server::serve_https;
-        if let Err(e) = serve_https(config.clone(), watch, bind_address).await {
+        if let Err(e) = serve_https(config.clone(), watch, bind_address, _source).await {
             eprintln!("HTTPS server error: {e}");
             std::process::exit(1);
         }
@@ -204,7 +221,12 @@ async fn run_https_server(config: &Settings, watch: bool, bind_address: String) 
     }
 }
 
-async fn run_http_server(config: Settings, watch: bool, bind_address: String) {
+async fn run_http_server(
+    config: Settings,
+    watch: bool,
+    bind_address: String,
+    source: crate::config::StackSource,
+) {
     // HTTP mode - persistent server with event-driven file watching
     eprintln!("Starting MCP server in HTTP mode");
     eprintln!("Bind address: {bind_address}");
@@ -217,7 +239,7 @@ async fn run_http_server(config: Settings, watch: bool, bind_address: String) {
 
     // Use the HTTP server implementation
     use crate::mcp::http_server::serve_http;
-    if let Err(e) = serve_http(config, watch, bind_address).await {
+    if let Err(e) = serve_http(config, watch, bind_address, source).await {
         eprintln!("HTTP server error: {e}");
         std::process::exit(1);
     }
@@ -230,6 +252,7 @@ async fn run_stdio_server(
     index_path: PathBuf,
     watch: bool,
     actual_watch_interval: u64,
+    source: crate::config::StackSource,
 ) {
     // Acquire the stdio serve lock before doing anything else. Bound at
     // function scope so the guard removes the lockfile on return / unwind.
@@ -320,7 +343,6 @@ async fn run_stdio_server(
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let settings_path = workspace_root.join(".codanna/settings.toml");
         let debounce_ms = config.file_watch.debounce_ms;
         let facade_arc = server.get_facade_arc();
 
@@ -338,8 +360,8 @@ async fn run_stdio_server(
             workspace_root.clone(),
         ));
 
-        // Add config file handler
-        match ConfigFileHandler::new(settings_path.clone()) {
+        // Add config file handler: both layers, reloaded through the stack.
+        match ConfigFileHandler::new_with_stack(source.explicit.clone(), source.include_user) {
             Ok(config_handler) => {
                 builder = builder.handler(config_handler);
             }
@@ -369,10 +391,24 @@ async fn run_stdio_server(
                         eprintln!("Unified watcher error: {e}");
                     }
                 });
-                eprintln!(
-                    "Unified watcher started (debounce: {debounce_ms}ms, config: {})",
-                    crate::parsing::paths::render_absolute_path(&settings_path).display()
+                let watched = crate::watcher::stack_watch_paths(
+                    source.explicit.as_deref(),
+                    source.include_user,
                 );
+                let watched = if watched.is_empty() {
+                    "(no config layer files)".to_string()
+                } else {
+                    watched
+                        .iter()
+                        .map(|p| {
+                            crate::parsing::paths::render_absolute_path(p)
+                                .display()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                eprintln!("Unified watcher started (debounce: {debounce_ms}ms, config: {watched})");
 
                 // Start notification listener to forward events to MCP client
                 tokio::spawn(async move {

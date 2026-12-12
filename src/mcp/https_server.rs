@@ -4,7 +4,12 @@
 //! Uses streamable HTTP transport which is compatible with Claude Code.
 
 #[cfg(feature = "https-server")]
-pub async fn serve_https(config: crate::Settings, watch: bool, bind: String) -> anyhow::Result<()> {
+pub async fn serve_https(
+    config: crate::Settings,
+    watch: bool,
+    bind: String,
+    source: crate::config::StackSource,
+) -> anyhow::Result<()> {
     use crate::IndexPersistence;
     use crate::indexing::facade::IndexFacade;
     use crate::mcp::{CodeIntelligenceServer, notifications::NotificationBroadcaster};
@@ -72,7 +77,6 @@ pub async fn serve_https(config: crate::Settings, watch: bool, bind: String) -> 
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let settings_path = workspace_root.join(".codanna/settings.toml");
         let debounce_ms = config.file_watch.debounce_ms;
 
         // Build unified watcher with handlers
@@ -89,8 +93,8 @@ pub async fn serve_https(config: crate::Settings, watch: bool, bind: String) -> 
             workspace_root.clone(),
         ));
 
-        // Add config file handler
-        match ConfigFileHandler::new(settings_path.clone()) {
+        // Add config file handler: both layers, reloaded through the stack.
+        match ConfigFileHandler::new_with_stack(source.explicit.clone(), source.include_user) {
             Ok(config_handler) => {
                 builder = builder.handler(config_handler);
             }
@@ -131,7 +135,16 @@ pub async fn serve_https(config: crate::Settings, watch: bool, bind: String) -> 
                     "watcher",
                     "started",
                     "debounce: {debounce_ms}ms, config: {}",
-                    crate::parsing::paths::render_absolute_path(&settings_path).display()
+                    crate::watcher::stack_watch_paths(
+                        source.explicit.as_deref(),
+                        source.include_user
+                    )
+                    .iter()
+                    .map(|p| crate::parsing::paths::render_absolute_path(p)
+                        .display()
+                        .to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
                 );
             }
             Err(e) => {
@@ -638,6 +651,7 @@ pub async fn serve_https(
     _config: crate::Settings,
     _watch: bool,
     _bind: String,
+    _source: crate::config::StackSource,
 ) -> anyhow::Result<()> {
     eprintln!("HTTPS server support is not compiled in.");
     eprintln!("Please rebuild with: cargo build --features https-server");

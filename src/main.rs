@@ -236,9 +236,12 @@ async fn main() {
         }
     }
 
-    // Load configuration
-    let mut config = if let Some(config_path) = &cli.config {
-        Settings::load_from(config_path).unwrap_or_else(|e| {
+    // Load configuration from the stack: defaults < user < project < env.
+    // --config occupies the project slot; --no-user-config drops the user
+    // shelf for reproducible single-file runs.
+    let include_user = !cli.no_user_config;
+    let mut loaded = if let Some(config_path) = &cli.config {
+        Settings::load_stack_with_provenance(Some(config_path), include_user).unwrap_or_else(|e| {
             eprintln!(
                 "Configuration error loading from {}: {}",
                 config_path.display(),
@@ -247,7 +250,7 @@ async fn main() {
             std::process::exit(codanna::io::ExitCode::ConfigError as i32);
         })
     } else {
-        Settings::load().unwrap_or_else(|e| {
+        Settings::load_stack_with_provenance(None, include_user).unwrap_or_else(|e| {
             eprintln!("Configuration error: {e}");
             eprintln!("codanna init --force rewrites .codanna/settings.toml");
             // A missing file loads as defaults, so Err means an existing file
@@ -256,9 +259,23 @@ async fn main() {
             if !matches!(cli.command, Commands::Init { .. }) {
                 std::process::exit(codanna::io::ExitCode::ConfigError as i32);
             }
-            Settings::default()
+            codanna::config::LoadedSettings {
+                settings: Settings::default(),
+                layers: Vec::new(),
+                stripped_user_keys: Vec::new(),
+                unknown_keys: Vec::new(),
+                provenance: std::collections::HashMap::new(),
+            }
         })
     };
+    let mut config = loaded.settings.clone();
+
+    // Fail-closed gate over the merged result: enabled-but-invalid refuses
+    // startup; invalid fields name themselves. Inert layers stay silent.
+    if let Err(reason) = config.validate() {
+        eprintln!("Configuration error: {reason}");
+        std::process::exit(codanna::io::ExitCode::ConfigError as i32);
+    }
 
     // After a successful load, a check_init error can only be a missing file.
     if cli.config.is_none()
@@ -266,7 +283,7 @@ async fn main() {
         && let Err(warning) = Settings::check_init()
     {
         eprintln!("Warning: {warning}");
-        eprintln!("Using default configuration for now.");
+        eprintln!("Using defaults plus user configuration for now.");
     }
 
     // Recall off-switches for controls; defaults utilize the new path.
@@ -300,7 +317,7 @@ async fn main() {
     let needs_indexer = !matches!(
         &cli.command,
         Commands::Init { .. }
-            | Commands::Config
+            | Commands::Config { .. }
             | Commands::Parse { .. }
             | Commands::McpTest { .. }
             | Commands::Benchmark { .. }
@@ -863,8 +880,11 @@ async fn main() {
             codanna::cli::commands::init::run_init(force);
         }
 
-        Commands::Config => {
-            codanna::cli::commands::init::run_config(&config);
+        Commands::Config { sources } => {
+            // Refresh the provenance snapshot with CLI-flag mutations so the
+            // display reflects the process's actual settings.
+            loaded.settings = config.clone();
+            codanna::cli::commands::init::run_config(&config, sources, &loaded);
         }
 
         Commands::Parse {
@@ -917,6 +937,8 @@ async fn main() {
                     http,
                     https,
                     bind,
+                    config_file: cli.config.clone(),
+                    include_user,
                 },
                 config,
                 settings,
@@ -945,6 +967,7 @@ async fn main() {
                     dry_run,
                     max_files,
                     cli_config: cli.config.clone(),
+                    include_user,
                 },
                 &mut config,
                 indexer.as_mut().expect("index requires indexer"),
@@ -954,11 +977,19 @@ async fn main() {
         }
 
         Commands::AddDir { path } => {
-            codanna::cli::commands::directories::run_add_dir(path, cli.config.as_deref());
+            codanna::cli::commands::directories::run_add_dir(
+                path,
+                cli.config.as_deref(),
+                include_user,
+            );
         }
 
         Commands::RemoveDir { path } => {
-            codanna::cli::commands::directories::run_remove_dir(path, cli.config.as_deref());
+            codanna::cli::commands::directories::run_remove_dir(
+                path,
+                cli.config.as_deref(),
+                include_user,
+            );
         }
 
         Commands::ListDirs => {
@@ -1152,7 +1183,7 @@ async fn main() {
         }
 
         Commands::Documents { action } => {
-            codanna::cli::commands::documents::run(action, &config, cli.config.as_ref());
+            codanna::cli::commands::documents::run(action, &config, cli.config.as_ref(), include_user);
         }
 
         Commands::Profile { action } => {

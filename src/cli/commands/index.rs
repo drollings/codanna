@@ -16,6 +16,8 @@ pub struct IndexArgs {
     pub dry_run: bool,
     pub max_files: Option<usize>,
     pub cli_config: Option<PathBuf>,
+    /// Mirrors `--no-user-config` for the post-edit stack reload.
+    pub include_user: bool,
 }
 
 /// Run the index command.
@@ -36,6 +38,7 @@ pub fn run(
         dry_run,
         max_files,
         cli_config,
+        include_user,
     } = args;
 
     // Preflight: construct one parser per enabled language so configuration
@@ -68,7 +71,7 @@ pub fn run(
             })
         };
 
-        match add_paths_to_settings(&paths, &config_path, false) {
+        match add_paths_to_settings(&paths, &config_path, false, include_user) {
             Ok((updated_settings, added_paths, skipped_paths)) => {
                 if !added_paths.is_empty() {
                     eprintln!("Added {} path(s) to settings.toml", added_paths.len());
