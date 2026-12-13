@@ -39,7 +39,7 @@ pub fn run_config(config: &Settings, sources: bool, loaded: &crate::config::Load
     if !sources {
         println!("Current Configuration:");
         println!("{}", "=".repeat(50));
-        match toml::to_string_pretty(config) {
+        match toml::to_string_pretty(&config.for_display()) {
             Ok(toml_str) => println!("{toml_str}"),
             Err(e) => eprintln!("Error displaying config: {e}"),
         }
@@ -64,7 +64,14 @@ pub fn run_config(config: &Settings, sources: bool, loaded: &crate::config::Load
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(built-in)".to_string());
-        let status = if layer.present { "present" } else { "absent" };
+        // A shelf that was never consulted is not an absent file.
+        let status = if !layer.consulted {
+            "not consulted"
+        } else if layer.present {
+            "present"
+        } else {
+            "absent"
+        };
         println!("  {:<8} {origin} [{status}]", layer.kind.name());
     }
     if !loaded.stripped_user_keys.is_empty() {

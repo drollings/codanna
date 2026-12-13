@@ -128,6 +128,7 @@ impl Settings {
         let mut in_recall_section = false;
         let mut in_maintain_section = false;
         let mut in_dead_code_section = false;
+        let mut in_documents_section = false;
         let mut prev_line_was_section = false;
 
         for line in toml.lines() {
@@ -157,7 +158,9 @@ impl Settings {
             } else if in_models_decision_section && line.starts_with("enabled = ") {
                 result.push_str("# Master kill switch; false preserves today's bytes exactly\n");
             } else if in_models_decision_section && line.starts_with("backend = ") {
-                result.push_str("\n# Judge selector: \"auto\" (local-first), \"local\", or \"remote\"\n");
+                result.push_str(
+                    "\n# Judge selector: \"auto\" (local-first), \"local\", or \"remote\"\n",
+                );
             } else if line.starts_with("base_url = ") {
                 result.push_str("\n# Remote /v1/systemone base (loopback or https when set)\n");
             } else if line.starts_with("local_model = ") {
@@ -165,28 +168,38 @@ impl Settings {
             } else if in_models_decision_section && line.starts_with("model = ") {
                 result.push_str("\n# Judge model name sent to the backend\n");
             } else if line.starts_with("timeout_ms = ") {
-                result.push_str("\n# Per-attempt backend timeout in milliseconds (cost control, not quality)\n");
+                result.push_str(
+                    "\n# Per-attempt backend timeout in milliseconds (cost control, not quality)\n",
+                );
             } else if in_models_decision_section && line.starts_with("mode = ") {
                 result.push_str("\n# Gate posture: \"shadow\" measures only, \"enforce\" demotes/drops when earned\n");
             } else if line.starts_with("threshold_act = ") {
-                result.push_str("\n# Keep at or above this confidence (high-confidence relevance)\n");
+                result
+                    .push_str("\n# Keep at or above this confidence (high-confidence relevance)\n");
             } else if line.starts_with("threshold_review = ") {
                 result.push_str("\n# Demote at or above, drop below (ordered: review <= act)\n");
             } else if line.starts_with("max_candidates = ") {
                 if in_recall_section {
-                    result.push_str("\n# Max candidates gated per call; rest pass unjudged at the tail\n");
+                    result.push_str(
+                        "\n# Max candidates gated per call; rest pass unjudged at the tail\n",
+                    );
                 } else {
                     result.push_str("\n# Max candidates judged per call; rest pass unjudged\n");
                 }
             } else if line.starts_with("max_excerpt_chars = ") {
-                result.push_str("\n# Max excerpt chars per candidate, identical for both backends\n");
+                result
+                    .push_str("\n# Max excerpt chars per candidate, identical for both backends\n");
             } else if line == "[recall]" {
                 result.push_str("\n[recall]\n");
-                result.push_str("# Intent-routed recall over an ordered ladder with grounding gate\n");
+                result.push_str(
+                    "# Intent-routed recall over an ordered ladder with grounding gate\n",
+                );
                 result.push_str("# Precedence: defaults < settings.toml < CI_RECALL__* env < --no-* flags; invalid values refuse startup\n");
                 result.push_str("# Fail-closed: enabled-but-invalid refuses startup; invalid fields name themselves\n");
                 result.push_str("# Modes: \"shadow\" measures only, \"enforce\" steers, boosts, demotes, and cites; drops stay unwired\n");
-                result.push_str("# Bypass: symbol_id: probes never enter the ladder or gate on any surface\n");
+                result.push_str(
+                    "# Bypass: symbol_id: probes never enter the ladder or gate on any surface\n",
+                );
                 result.push_str("# Degraded: every fault serves pre-gate bytes plus a labelled gap, never an empty success\n");
                 result.push_str("# Budgets: per-intent char caps at the render choke point; truncation is cost, never relevance\n");
                 result.push_str("# Cards: orientation questions answer from a model-free project card, never from code recall unless the question names a code artefact\n");
@@ -201,13 +214,19 @@ impl Settings {
             } else if line.starts_with("intent = ") {
                 result.push_str("\n# Route queries by closed intent table (shadow until earned)\n");
             } else if line.starts_with("ladder = ") {
-                result.push_str("\n# Recall through the ordered ladder instead of single-shape search\n");
+                result.push_str(
+                    "\n# Recall through the ordered ladder instead of single-shape search\n",
+                );
             } else if line.starts_with("gate = ") {
                 result.push_str("\n# Apply the deterministic grounding gate to ladder hits\n");
             } else if line.starts_with("steer_threshold = ") {
-                result.push_str("\n# Steering confidence bar; pre-registered, earned in calibration\n");
+                result.push_str(
+                    "\n# Steering confidence bar; pre-registered, earned in calibration\n",
+                );
             } else if line.starts_with("vector_margin = ") {
-                result.push_str("\n# Relative vector margin below the best vector hit; tuned in calibration\n");
+                result.push_str(
+                    "\n# Relative vector margin below the best vector hit; tuned in calibration\n",
+                );
             } else if line == "[maintain]" {
                 result.push_str("\n[maintain]\n");
                 result.push_str("# Mechanical fix loop over Rust sources (explicit `fix` command only, never MCP)\n");
@@ -222,11 +241,13 @@ impl Settings {
             } else if in_maintain_section && line.starts_with("enabled = ") {
                 result.push_str("# Master kill switch; the loop never writes when false\n");
             } else if in_maintain_section && line.starts_with("max_waves = ") {
-                result.push_str("\n# Wave budget per run; the loop stops to escalations past this\n");
+                result
+                    .push_str("\n# Wave budget per run; the loop stops to escalations past this\n");
             } else if in_maintain_section && line.starts_with("max_attempts = ") {
                 result.push_str("\n# Attempts per file before forced escalation\n");
             } else if line.starts_with("mechanical_classes = ") {
-                result.push_str("\n# Fix classes the loop may auto-execute (rustfmt, clippy-fix)\n");
+                result
+                    .push_str("\n# Fix classes the loop may auto-execute (rustfmt, clippy-fix)\n");
             } else if line.starts_with("requires_approval = ") {
                 result.push_str("\n# Classes or codes held for approval even when mechanical\n");
             } else if line.starts_with("protected_globs = ") {
@@ -238,7 +259,9 @@ impl Settings {
             } else if line == "[dead-code]" {
                 result.push_str("\n[dead-code]\n");
                 result.push_str("# Dead-code report dependents for `prune --deadcode --dep …`\n");
-                result.push_str("# Unioned with repeatable --dep paths and deduped; missing sidecars become\n");
+                result.push_str(
+                    "# Unioned with repeatable --dep paths and deduped; missing sidecars become\n",
+                );
                 result.push_str("# named gaps, never errors. Fail-closed: a blank crate-name refuses startup.\n");
                 in_recall_section = false;
                 in_models_decision_section = false;
@@ -247,10 +270,14 @@ impl Settings {
                 prev_line_was_section = true;
                 continue;
             } else if in_dead_code_section && line.starts_with("dependents = ") {
-                result.push_str("# Dependent workspace roots or index dirs (repeatable `--dep` union)\n");
+                result.push_str(
+                    "# Dependent workspace roots or index dirs (repeatable `--dep` union)\n",
+                );
                 result.push_str(line);
                 result.push('\n');
-                result.push_str("# Override for the local crate (else Cargo.toml name, else directory name).\n");
+                result.push_str(
+                    "# Override for the local crate (else Cargo.toml name, else directory name).\n",
+                );
                 result.push_str("# crate-name = \"mylib\"\n");
                 continue;
             } else if line == "[indexing]" {
@@ -313,7 +340,12 @@ impl Settings {
                 result.push_str("# Semantic search for natural language code queries\n");
                 prev_line_was_section = true;
                 continue;
-            } else if line.starts_with("enabled = ") && !in_languages_section && !in_models_decision_section && !in_recall_section && !in_maintain_section {
+            } else if line.starts_with("enabled = ")
+                && !in_languages_section
+                && !in_models_decision_section
+                && !in_recall_section
+                && !in_maintain_section
+            {
                 // enabled field in semantic_search - comment already added above
             } else if line.starts_with("model = ") && !in_models_decision_section {
                 result.push_str("\n# Model to use for embeddings\n");
@@ -410,13 +442,17 @@ impl Settings {
                 result.push_str("\n[documents]\n");
                 result.push_str("# Document embedding for RAG (Retrieval-Augmented Generation)\n");
                 result.push_str("# Index markdown and text files for semantic search\n");
+                in_documents_section = true;
                 prev_line_was_section = true;
                 continue;
             } else if line == "[documents.defaults]" {
                 result.push_str("\n[documents.defaults]\n");
                 result.push_str("# Default chunking settings for all collections\n");
+                in_documents_section = false;
                 prev_line_was_section = true;
                 continue;
+            } else if in_documents_section && line.starts_with("sync_on_read = ") {
+                result.push_str("# Sync-on-read opt-in (default false): true lets search_documents index moved collections under a scoped write guard; false serves the existing index and names staleness as a gap\n");
             } else if line.starts_with("strategy = ") {
                 result.push_str(
                     "# Chunking strategy: \"hybrid\" (paragraph-based with size constraints)\n",
@@ -672,8 +708,7 @@ mod tests {
     #[test]
     fn dead_code_section_documents_every_key() {
         let settings = Settings::for_init().expect("init settings");
-        let toml_string =
-            toml::to_string_pretty(&settings).expect("default settings serialize");
+        let toml_string = toml::to_string_pretty(&settings).expect("default settings serialize");
         let commented = Settings::add_config_comments(toml_string);
 
         // Section header present with its purpose.
@@ -696,8 +731,7 @@ mod tests {
             "crate-name key must be documented"
         );
         // The commented output still parses with defaults intact.
-        let reloaded: Settings =
-            toml::from_str(&commented).expect("commented config parses");
+        let reloaded: Settings = toml::from_str(&commented).expect("commented config parses");
         assert!(reloaded.dead_code.dependents.is_empty());
         assert!(reloaded.dead_code.crate_name.is_none());
         assert!(reloaded.validate().is_ok());

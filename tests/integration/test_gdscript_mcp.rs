@@ -95,8 +95,10 @@ async fn test_gdscript_semantic_search_and_analyze_impact() {
 
     let impact_result = server
         .analyze_impact(Parameters(AnalyzeImpactRequest {
-            symbol_name: None,
-            symbol_id: Some(apply_damage_symbol_id),
+            target: codanna::mcp::service::SymbolTarget {
+                name: None,
+                symbol_id: Some(codanna::mcp::service::LenientId(apply_damage_symbol_id)),
+            },
             max_depth: 2,
         }))
         .await

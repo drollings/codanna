@@ -915,3 +915,231 @@ fn serve_stdio_legacy_lane_sends_no_custom_notifications() {
     let status = wait_with_timeout(&mut session.child, Duration::from_secs(10));
     assert!(status.success(), "clean exit, got {status:?}");
 }
+
+/// Two stdio serves against one index: the second is refused, and the
+/// refused duplicate must not have mutated the index — the lock is taken
+/// before facade load, model load, and the startup sync, not after.
+#[test]
+fn second_stdio_serve_refused_and_index_byte_identical() {
+    fn snapshot_index(workspace: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in walkdir::WalkDir::new(workspace.join(".codanna/index"))
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            // Lock markers are liveness state, not index content: the
+            // holder's own serve.lock must not count as a mutation.
+            if path.is_file()
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".lock") || n == "serve.lock")
+            {
+                let rel = path
+                    .strip_prefix(workspace)
+                    .expect("under workspace")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, std::fs::read(path).expect("read index file"));
+            }
+        }
+        assert!(!out.is_empty(), "seeded index has files");
+        out
+    }
+
+    let workspace = seed_workspace();
+    let before = snapshot_index(workspace.path());
+
+    // First holder stays alive for the whole test.
+    let mut holder = spawn_serve(workspace.path());
+    writeln!(
+        holder.stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "lock-holder", "version": "0"}
+            }
+        })
+    )
+    .expect("write initialize");
+    holder.stdin.flush().expect("flush handshake");
+    let init = recv_json(&holder.rx);
+    assert_eq!(init["id"], 1, "holder handshake answers\n{init}");
+
+    // The duplicate is refused without touching the index.
+    let (code, _stdout, stderr) = run_cli(workspace.path(), &["serve"]);
+    assert_eq!(code, 1, "second serve is refused\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("already running"),
+        "refusal names the conflict\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        snapshot_index(workspace.path()),
+        before,
+        "refused duplicate leaves the index byte-identical"
+    );
+
+    drop(holder.stdin);
+    let status = wait_with_timeout(&mut holder.child, Duration::from_secs(10));
+    assert!(status.success(), "holder exits clean, got {status:?}");
+}
+
+/// A stdio serve plus an HTTP serve on a different port still share one
+/// index: the second transport is refused. Port binding alone does not
+/// serialize two serves against one index.
+#[test]
+fn stdio_plus_http_on_another_port_refuses_second() {
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    let workspace = seed_workspace();
+    let mut holder = spawn_serve(workspace.path());
+    writeln!(
+        holder.stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "lock-holder", "version": "0"}
+            }
+        })
+    )
+    .expect("write initialize");
+    holder.stdin.flush().expect("flush handshake");
+    let init = recv_json(&holder.rx);
+    assert_eq!(init["id"], 1, "holder handshake answers\n{init}");
+
+    let port = free_port();
+    let (code, _stdout, stderr) = run_cli(
+        workspace.path(),
+        &["serve", "--http", "--bind", &format!("127.0.0.1:{port}")],
+    );
+    assert_eq!(
+        code, 1,
+        "HTTP serve on another port is refused while stdio holds the index\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("already running"),
+        "refusal names the conflict\nstderr:\n{stderr}"
+    );
+
+    drop(holder.stdin);
+    let status = wait_with_timeout(&mut holder.child, Duration::from_secs(10));
+    assert!(status.success(), "holder exits clean, got {status:?}");
+}
+
+/// A stale PID file naming a live but unrelated process never blocks
+/// startup: the PID is diagnostic only, never trusted.
+#[test]
+fn stale_pid_file_with_live_unrelated_process_starts() {
+    let workspace = seed_workspace();
+    // Our own test-runner pid is alive but holds no serve lock.
+    let unrelated = std::process::id();
+    std::fs::create_dir_all(workspace.path().join(".codanna/index")).expect("index dir exists");
+    std::fs::write(
+        workspace.path().join(".codanna/index/serve.lock"),
+        unrelated.to_string(),
+    )
+    .expect("plant stale pid file");
+
+    let mut session = spawn_serve(workspace.path());
+    writeln!(
+        session.stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "stale-pid-test", "version": "0"}
+            }
+        })
+    )
+    .expect("write initialize");
+    session.stdin.flush().expect("flush handshake");
+    let init = recv_json(&session.rx);
+    assert_eq!(
+        init["id"], 1,
+        "serve starts despite the stale pid file\n{init}"
+    );
+
+    drop(session.stdin);
+    let status = wait_with_timeout(&mut session.child, Duration::from_secs(10));
+    assert!(status.success(), "clean exit, got {status:?}");
+}
+
+/// SIGKILL the holder: the kernel releases the lock, so the next serve
+/// starts without manual cleanup.
+#[cfg(unix)]
+#[test]
+fn sigkill_holder_next_serve_starts() {
+    let workspace = seed_workspace();
+    let mut holder = spawn_serve(workspace.path());
+    writeln!(
+        holder.stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "kill-holder", "version": "0"}
+            }
+        })
+    )
+    .expect("write initialize");
+    holder.stdin.flush().expect("flush handshake");
+    let init = recv_json(&holder.rx);
+    assert_eq!(init["id"], 1, "holder handshake answers\n{init}");
+
+    holder.child.kill().expect("SIGKILL the holder");
+    let status = holder.child.wait().expect("reap holder");
+    assert!(!status.success(), "holder died from the kill, got {status:?}");
+
+    // No cleanup: the replacement starts and handshakes.
+    let mut next = spawn_serve(workspace.path());
+    writeln!(
+        next.stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "after-kill", "version": "0"}
+            }
+        })
+    )
+    .expect("write initialize");
+    next.stdin.flush().expect("flush handshake");
+    let init = recv_json(&next.rx);
+    assert_eq!(
+        init["id"], 1,
+        "replacement serves after SIGKILL without cleanup\n{init}"
+    );
+
+    drop(next.stdin);
+    let status = wait_with_timeout(&mut next.child, Duration::from_secs(10));
+    assert!(status.success(), "clean exit, got {status:?}");
+}

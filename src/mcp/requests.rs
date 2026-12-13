@@ -3,81 +3,57 @@
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FindSymbolRequest {
-    /// Name of the symbol to find (aliases: `symbol_name`, `function_name`)
-    #[serde(alias = "symbol_name", alias = "function_name")]
-    pub name: String,
-    /// Symbol ID for direct lookup: a number, a numeric string, or the
-    /// `symbol_id:<id>` form. Wins over `name` when the name is empty or
-    /// agrees; a disagreeing name fails closed.
-    #[serde(
-        default,
-        deserialize_with = "crate::mcp::service::deserialize_symbol_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub symbol_id: Option<u32>,
+    /// Who to find: a symbol `name` (a bare name, a bare numeric id, or the
+    /// `symbol_id:<id>` form) and/or `symbol_id` (a number, a numeric
+    /// string, or the same form). An explicit `symbol_id` wins over an
+    /// empty or agreeing `name`; a disagreeing name fails closed.
+    #[serde(flatten)]
+    pub target: crate::mcp::service::SymbolTarget,
     /// Filter by programming language (e.g., "rust", "python", "typescript", "php")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetCallsRequest {
-    /// Name of the function to analyze (aliases: `name`, `symbol_name`; use symbol_id for unambiguous lookup)
-    #[serde(alias = "name", alias = "symbol_name")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub function_name: Option<String>,
-    /// Symbol ID for direct lookup (recommended to avoid ambiguity):
-    /// a number, a numeric string, or the `symbol_id:<id>` form
-    #[serde(
-        default,
-        deserialize_with = "crate::mcp::service::deserialize_symbol_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub symbol_id: Option<u32>,
+    /// Whose calls to list: one `name` (a symbol name, a bare numeric id,
+    /// or the `symbol_id:<id>` form) and/or `symbol_id` (a number). An
+    /// explicit `symbol_id` wins over an empty or agreeing `name`; a
+    /// disagreeing name fails closed. At least one is required.
+    #[serde(flatten)]
+    pub target: crate::mcp::service::SymbolTarget,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FindCallersRequest {
-    /// Name of the function to find callers for (aliases: `name`, `symbol_name`; use symbol_id for unambiguous lookup)
-    #[serde(alias = "name", alias = "symbol_name")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub function_name: Option<String>,
-    /// Symbol ID for direct lookup (recommended to avoid ambiguity):
-    /// a number, a numeric string, or the `symbol_id:<id>` form
-    #[serde(
-        default,
-        deserialize_with = "crate::mcp::service::deserialize_symbol_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub symbol_id: Option<u32>,
+    /// Whose callers to find: one `name` (a symbol name, a bare numeric
+    /// id, or the `symbol_id:<id>` form) and/or `symbol_id` (a number). An
+    /// explicit `symbol_id` wins over an empty or agreeing `name`; a
+    /// disagreeing name fails closed. At least one is required.
+    #[serde(flatten)]
+    pub target: crate::mcp::service::SymbolTarget,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeImpactRequest {
-    /// Name of the symbol to analyze impact for (aliases: `name`, `function_name`; use symbol_id for unambiguous lookup)
-    #[serde(alias = "name", alias = "function_name")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub symbol_name: Option<String>,
-    /// Symbol ID for direct lookup (recommended to avoid ambiguity):
-    /// a number, a numeric string, or the `symbol_id:<id>` form
-    #[serde(
-        default,
-        deserialize_with = "crate::mcp::service::deserialize_symbol_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub symbol_id: Option<u32>,
+    /// What to analyze: one `name` (a symbol name, a bare numeric id, or
+    /// the `symbol_id:<id>` form) and/or `symbol_id` (a number). An
+    /// explicit `symbol_id` wins over an empty or agreeing `name`; a
+    /// disagreeing name fails closed. At least one is required.
+    #[serde(flatten)]
+    pub target: crate::mcp::service::SymbolTarget,
     /// Maximum depth to search (default: 3)
     #[serde(default = "default_depth", alias = "depth")]
     pub max_depth: u32,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchSymbolsRequest {
     /// Search query (supports fuzzy matching)
@@ -96,7 +72,7 @@ pub struct SearchSymbolsRequest {
     pub lang: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticSearchRequest {
     /// Natural language search query
@@ -112,7 +88,7 @@ pub struct SemanticSearchRequest {
     pub lang: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticSearchWithContextRequest {
     /// Natural language search query
@@ -128,7 +104,7 @@ pub struct SemanticSearchWithContextRequest {
     pub lang: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetIndexInfoRequest {}
 
@@ -159,7 +135,7 @@ impl schemars::JsonSchema for GetIndexInfoRequest {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchDocumentsRequest {
     /// Natural language search query
@@ -175,7 +151,7 @@ pub struct SearchDocumentsRequest {
 /// Ask a natural-language question about the codebase and get a composed,
 /// cited answer in one call: intent-routed retrieval, judged relevance,
 /// named gaps, explicit abstention. Read-only: holds `&IndexFacade`.
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExplainRequest {
     /// The question to answer (alias: `query`)
@@ -194,12 +170,21 @@ pub struct ExplainRequest {
     #[serde(default)]
     pub trace: bool,
     /// Output rendering: "markdown" (default) or "json" (the machine twin)
-    #[serde(default = "default_explain_format")]
-    pub format: String,
+    #[serde(default)]
+    pub format: ExplainFormat,
 }
 
-fn default_explain_format() -> String {
-    "markdown".to_string()
+/// The `explain` output rendering. A closed vocabulary so the emitted
+/// schema can enumerate it and anything else fails at deserialization —
+/// never silently served as the wrong rendering.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ExplainFormat {
+    #[default]
+    Markdown,
+    Json,
 }
 
 fn default_depth() -> u32 {
@@ -227,11 +212,12 @@ mod tests {
         assert!(serde_json::from_value::<GetCallsRequest>(json!({"bogus": 1})).is_err());
         assert!(serde_json::from_value::<FindCallersRequest>(json!({"langg": "rust"})).is_err());
         assert!(
-            serde_json::from_value::<AnalyzeImpactRequest>(
-                json!({"symbol_name": "x", "depths": 2})
-            )
-            .is_err()
+            serde_json::from_value::<AnalyzeImpactRequest>(json!({"name": "x", "depths": 2}))
+                .is_err()
         );
+        // Dropped key aliases are unknown fields now.
+        assert!(serde_json::from_value::<FindSymbolRequest>(json!({"symbol_name": "x"})).is_err());
+        assert!(serde_json::from_value::<GetCallsRequest>(json!({"function_name": "f"})).is_err());
         assert!(
             serde_json::from_value::<SearchSymbolsRequest>(
                 json!({"query": "q", "kindd": "function"})
@@ -260,82 +246,72 @@ mod tests {
     #[test]
     fn depth_aliases_max_depth() {
         let req: AnalyzeImpactRequest =
-            serde_json::from_value(json!({"symbol_name": "x", "depth": 2})).expect("alias applies");
+            serde_json::from_value(json!({"name": "x", "depth": 2})).expect("alias applies");
         assert_eq!(req.max_depth, 2);
         let req: AnalyzeImpactRequest =
-            serde_json::from_value(json!({"symbol_name": "x"})).expect("default applies");
+            serde_json::from_value(json!({"name": "x"})).expect("default applies");
         assert_eq!(req.max_depth, 3);
     }
 
     #[test]
-    fn name_spellings_alias_across_symbol_tools() {
-        // Every symbol-targeting tool accepts every name spelling; the
-        // canonical key wins the schema, aliases the leniency.
+    fn canonical_name_key_across_symbol_tools() {
+        // One canonical key `name` on all four tools; the dropped sibling
+        // spellings reject as unknown fields.
         let req: FindSymbolRequest =
-            serde_json::from_value(json!({"symbol_name": "x"})).expect("symbol_name alias");
-        assert_eq!(req.name, "x");
-        let req: FindSymbolRequest =
-            serde_json::from_value(json!({"function_name": "x"})).expect("function_name alias");
-        assert_eq!(req.name, "x");
+            serde_json::from_value(json!({"name": "x"})).expect("canonical key");
+        assert_eq!(req.target.name.as_deref(), Some("x"));
+        assert!(req.target.symbol_id.is_none());
 
         let req: GetCallsRequest =
-            serde_json::from_value(json!({"name": "f"})).expect("name alias");
-        assert_eq!(req.function_name.as_deref(), Some("f"));
+            serde_json::from_value(json!({"name": "f"})).expect("canonical key");
+        assert_eq!(req.target.name.as_deref(), Some("f"));
         let req: FindCallersRequest =
-            serde_json::from_value(json!({"symbol_name": "f"})).expect("symbol_name alias");
-        assert_eq!(req.function_name.as_deref(), Some("f"));
+            serde_json::from_value(json!({"name": "f"})).expect("canonical key");
+        assert_eq!(req.target.name.as_deref(), Some("f"));
 
         let req: AnalyzeImpactRequest =
-            serde_json::from_value(json!({"name": "x"})).expect("name alias");
-        assert_eq!(req.symbol_name.as_deref(), Some("x"));
-        let req: AnalyzeImpactRequest =
-            serde_json::from_value(json!({"function_name": "x"})).expect("function_name alias");
-        assert_eq!(req.symbol_name.as_deref(), Some("x"));
-    }
+            serde_json::from_value(json!({"name": "x"})).expect("canonical key");
+        assert_eq!(req.target.name.as_deref(), Some("x"));
 
-    #[test]
-    fn conflicting_name_spellings_reject() {
-        // Both spellings at once is contradictory input: serde treats the
-        // alias as the same field and fails closed on the duplicate.
-        assert!(
-            serde_json::from_value::<FindSymbolRequest>(
-                json!({"name": "a", "symbol_name": "b"})
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<AnalyzeImpactRequest>(
-                json!({"symbol_name": "a", "name": "b"})
-            )
-            .is_err()
-        );
+        // `find_symbol` accepts the id alone: `name` is optional.
+        let req: FindSymbolRequest =
+            serde_json::from_value(json!({"symbol_id": 7})).expect("id alone");
+        assert_eq!(req.target.name, None);
+        assert_eq!(req.target.symbol_id.map(|id| id.0), Some(7));
     }
 
     #[test]
     fn explain_request_defaults_and_alias() {
-        let req: ExplainRequest =
-            serde_json::from_value(json!({"query": "what calls main"}))
-                .expect("query aliases question");
+        let req: ExplainRequest = serde_json::from_value(json!({"query": "what calls main"}))
+            .expect("query aliases question");
         assert_eq!(req.question, "what calls main");
-        assert_eq!(req.format, "markdown");
+        assert_eq!(req.format, ExplainFormat::Markdown);
         assert_eq!(req.limit, None);
         assert!(!req.plan && !req.no_chat && !req.trace);
         let req: ExplainRequest =
             serde_json::from_value(json!({"question": "q", "format": "json", "limit": 4}))
                 .expect("explicit values");
-        assert_eq!(req.format, "json");
+        assert_eq!(req.format, ExplainFormat::Json);
         assert_eq!(req.limit, Some(4));
         assert!(serde_json::from_value::<ExplainRequest>(json!({"limit": 4})).is_err());
-        assert!(serde_json::from_value::<ExplainRequest>(json!({"question": "q", "bogus": 1})).is_err());
+        assert!(
+            serde_json::from_value::<ExplainRequest>(json!({"question": "q", "bogus": 1})).is_err()
+        );
     }
 
     #[test]
     fn rejection_names_the_field_and_accepted_keys() {
+        // Flattened targets report the offending field without enumerating
+        // the accepted set; the hint line carries the vocabulary instead.
         let err = serde_json::from_value::<GetCallsRequest>(json!({"bogus": 1})).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("bogus") && msg.contains("function_name"),
-            "rejection must name the offending field and the accepted set: {msg}"
+            msg.contains("bogus"),
+            "rejection must name the offending field: {msg}"
+        );
+        assert!(
+            crate::mcp::service::accepted_params_line("get_calls").contains("name"),
+            "hint names the accepted set"
         );
     }
 
@@ -351,28 +327,36 @@ mod tests {
             json!("symbol_id: 7"),
         ] {
             let req: GetCallsRequest =
-                serde_json::from_value(json!({"function_name": "f", "symbol_id": value}))
+                serde_json::from_value(json!({"name": "f", "symbol_id": value}))
                     .unwrap_or_else(|e| panic!("spelling {value} applies: {e}"));
-            assert_eq!(req.symbol_id, Some(7), "spelling {value}");
+            assert_eq!(
+                req.target.symbol_id.map(|id| id.0),
+                Some(7),
+                "spelling {value}"
+            );
             let req: AnalyzeImpactRequest =
-                serde_json::from_value(json!({"symbol_name": "x", "symbol_id": value}))
+                serde_json::from_value(json!({"name": "x", "symbol_id": value}))
                     .unwrap_or_else(|e| panic!("spelling {value} applies: {e}"));
-            assert_eq!(req.symbol_id, Some(7), "spelling {value}");
-            let req: FindSymbolRequest = serde_json::from_value(
-                json!({"name": "symbol_id:7", "symbol_id": value}),
-            )
-            .unwrap_or_else(|e| panic!("agreeing spellings apply: {e}"));
-            assert_eq!(req.symbol_id, Some(7), "spelling {value}");
+            assert_eq!(
+                req.target.symbol_id.map(|id| id.0),
+                Some(7),
+                "spelling {value}"
+            );
+            let req: FindSymbolRequest =
+                serde_json::from_value(json!({"name": "symbol_id:7", "symbol_id": value}))
+                    .unwrap_or_else(|e| panic!("agreeing spellings apply: {e}"));
+            assert_eq!(
+                req.target.symbol_id.map(|id| id.0),
+                Some(7),
+                "spelling {value}"
+            );
         }
         // Absent and null both mean "no id".
+        let req: GetCallsRequest = serde_json::from_value(json!({"name": "f"})).expect("absent ok");
+        assert_eq!(req.target.symbol_id, None);
         let req: GetCallsRequest =
-            serde_json::from_value(json!({"function_name": "f"})).expect("absent ok");
-        assert_eq!(req.symbol_id, None);
-        let req: GetCallsRequest = serde_json::from_value(
-            json!({"function_name": "f", "symbol_id": null}),
-        )
-        .expect("null ok");
-        assert_eq!(req.symbol_id, None);
+            serde_json::from_value(json!({"name": "f", "symbol_id": null})).expect("null ok");
+        assert_eq!(req.target.symbol_id, None);
     }
 
     #[test]
@@ -387,10 +371,9 @@ mod tests {
             json!(true),
             json!([1]),
         ] {
-            let err = serde_json::from_value::<GetCallsRequest>(
-                json!({"function_name": "f", "symbol_id": value}),
-            )
-            .unwrap_err();
+            let err =
+                serde_json::from_value::<GetCallsRequest>(json!({"name": "f", "symbol_id": value}))
+                    .unwrap_err();
             assert!(
                 err.to_string().contains("symbol_id"),
                 "rejection names the field for {value}: {err}"
@@ -398,10 +381,9 @@ mod tests {
         }
         // A disagreeing explicit id and embedded name form deserializes —
         // the disagreement fails closed one layer up, in reconcile.
-        let req: FindSymbolRequest = serde_json::from_value(
-            json!({"name": "symbol_id:8", "symbol_id": 7}),
-        )
-        .expect("disagreement is reconcile's verdict, not serde's");
-        assert_eq!(req.symbol_id, Some(7));
+        let req: FindSymbolRequest =
+            serde_json::from_value(json!({"name": "symbol_id:8", "symbol_id": 7}))
+                .expect("disagreement is reconcile's verdict, not serde's");
+        assert_eq!(req.target.symbol_id.map(|id| id.0), Some(7));
     }
 }

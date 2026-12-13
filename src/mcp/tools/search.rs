@@ -6,6 +6,7 @@ use rmcp::model::*;
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
 use crate::documents::SearchQuery as DocSearchQuery;
+use crate::documents::config::CollectionConfig;
 
 use crate::mcp::requests::{
     GetIndexInfoRequest, SearchDocumentsRequest, SearchSymbolsRequest, SemanticSearchRequest,
@@ -132,13 +133,11 @@ impl CodeIntelligenceServer {
 
                 let mut result = format!(
                     "Found {} semantically similar result(s) for '{}':\n\n",
-                    total,
-                    query
+                    total, query
                 );
 
                 // Kept, demoted tail with marker, unjudged tail.
-                let mut ordered: Vec<(&(crate::Symbol, f32), bool)> =
-                    Vec::with_capacity(total);
+                let mut ordered: Vec<(&(crate::Symbol, f32), bool)> = Vec::with_capacity(total);
                 ordered.extend(gated.kept.iter().map(|row| (row, false)));
                 ordered.extend(gated.demoted.iter().map(|row| (row, true)));
                 ordered.extend(gated.unjudged.iter().map(|row| (row, false)));
@@ -196,7 +195,9 @@ impl CodeIntelligenceServer {
                     result.push_str(&format!("{}\n", crate::query::gap_line(&g)));
                 }
                 if gated.doctrine_abstained {
-                    result.push_str("\nNote: no verified rows for this query (serving unfiltered).\n");
+                    result.push_str(
+                        "\nNote: no verified rows for this query (serving unfiltered).\n",
+                    );
                     for reason in &gated.doctrine_reasons {
                         result.push_str(&format!("- {reason}\n"));
                     }
@@ -236,8 +237,7 @@ impl CodeIntelligenceServer {
 
         // Ownership questions answer from the project card, no vectors needed.
         if crate::query::should_serve_card(&indexer.settings().recall, &query) {
-            let root =
-                crate::query::workspace_dir(indexer.settings().workspace_root.as_deref());
+            let root = crate::query::workspace_dir(indexer.settings().workspace_root.as_deref());
             let card = crate::query::build_card(&root);
             crate::query::debug_emit(
                 indexer.settings().recall.debug_flow,
@@ -247,11 +247,9 @@ impl CodeIntelligenceServer {
             );
             let (body, _) = crate::query::render_card(&card);
             let mut output = format!("Project card for query: '{query}'\n\n{body}\n");
-            if let Some(guidance) = generate_mcp_guidance(
-                indexer.settings(),
-                "semantic_search_with_context",
-                1,
-            ) {
+            if let Some(guidance) =
+                generate_mcp_guidance(indexer.settings(), "semantic_search_with_context", 1)
+            {
                 output.push_str("\n---\nGuidance: ");
                 output.push_str(&guidance);
                 output.push('\n');
@@ -289,8 +287,9 @@ impl CodeIntelligenceServer {
             std::collections::HashSet<usize>,
             Option<String>,
         );
-        let steered: Result<SteeredOutput, String> =
-            match crate::mcp::service::steer_fused_search(&indexer, &query) {
+        let steered: Result<SteeredOutput, String> = match crate::mcp::service::steer_fused_search(
+            &indexer, &query,
+        ) {
             crate::mcp::service::SteerPlan::Single(symbol) => {
                 Ok((vec![(symbol, 1.0)], std::collections::HashSet::new(), None))
             }
@@ -913,14 +912,11 @@ impl CodeIntelligenceServer {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
                 }
 
-                let mut result = format!(
-                    "Found {} result(s) for query '{}':\n\n",
-                    total,
-                    query
-                );
+                let mut result = format!("Found {} result(s) for query '{}':\n\n", total, query);
 
                 // One choke point: kept, demoted tail with marker, unjudged tail.
-                let mut ordered: Vec<(&crate::storage::SearchResult, bool)> = Vec::with_capacity(total);
+                let mut ordered: Vec<(&crate::storage::SearchResult, bool)> =
+                    Vec::with_capacity(total);
                 ordered.extend(gated.kept.iter().map(|row| (row, false)));
                 ordered.extend(gated.demoted.iter().map(|row| (row, true)));
                 ordered.extend(gated.unjudged.iter().map(|row| (row, false)));
@@ -972,7 +968,9 @@ impl CodeIntelligenceServer {
                 }
 
                 if gated.doctrine_abstained {
-                    result.push_str("\nNote: no verified rows for this query (serving unfiltered).\n");
+                    result.push_str(
+                        "\nNote: no verified rows for this query (serving unfiltered).\n",
+                    );
                     for reason in &gated.doctrine_reasons {
                         result.push_str(&format!("- {reason}\n"));
                     }
@@ -1020,14 +1018,57 @@ impl CodeIntelligenceServer {
             }
         };
 
-        let mut store = store.write().await;
-        let indexer = self.facade.read().await;
+        // Snapshot the search inputs under the facade guard, then drop it:
+        // a read tool never holds the index lock across store I/O, and the
+        // staleness check below must never run under it either.
+        let (collections, defaults, preview, sync_on_read) = {
+            let indexer = self.facade.read().await;
+            let settings = indexer.settings();
+            (
+                settings.documents.collections.clone(),
+                settings.documents.defaults.clone(),
+                settings.documents.search.clone(),
+                settings.documents.sync_on_read,
+            )
+        };
 
-        // Auto-sync: check for file changes in all collections before searching
-        let settings = indexer.settings();
-        for (name, config) in &settings.documents.collections {
-            if let Err(e) = store.index_collection(name, config, &settings.documents.defaults) {
-                tracing::warn!(target: "rag", "auto-sync failed for collection '{}': {}", name, e);
+        // Change signal under a read guard (resource staleness, not
+        // correctness): sync only collections whose inputs moved since the
+        // last index. An unchanged collection is never rewritten, committed,
+        // or restated. Sync-on-read is opt-in: when off, the read never
+        // takes the store write guard and never calls `index_collection`;
+        // staleness is named as a gap instead.
+        let mut stale_gap: Option<String> = None;
+        if sync_on_read {
+            let dirty: Vec<(String, CollectionConfig)> = {
+                let store = store.read().await;
+                collections
+                    .into_iter()
+                    .filter(|(name, config)| store.collection_has_changes(name, config))
+                    .collect()
+            };
+
+            // Sync phase only: the write guard spans the sync and nothing else.
+            if !dirty.is_empty() {
+                let mut store = store.write().await;
+                for (name, config) in &dirty {
+                    if let Err(e) = store.index_collection(name, config, &defaults) {
+                        tracing::warn!(target: "rag", "sync-on-read failed for collection '{name}': {e}");
+                    }
+                }
+            }
+        } else {
+            let stale = {
+                let store = store.read().await;
+                collections
+                    .iter()
+                    .any(|(name, config)| store.collection_has_changes(name, config))
+            };
+            if stale {
+                stale_gap = Some(
+                    "documents not synced (sync_on_read is off); run 'codanna documents index' or enable the watcher to refresh"
+                        .to_string(),
+                );
             }
         }
 
@@ -1036,14 +1077,33 @@ impl CodeIntelligenceServer {
             collection,
             document: None,
             limit: limit as usize,
-            preview_config: Some(indexer.settings().documents.search.clone()),
+            preview_config: Some(preview),
         };
 
-        match store.search(search_query) {
+        // Search in its own minimal scope. A write guard is still required
+        // here (`search` is `&mut self`: the vector mmap cache initializes
+        // lazily on read), but it is never held across the sync above or
+        // alongside the facade guard.
+        let embeddings_available = store.read().await.has_embeddings();
+        let mut notes: Vec<String> = Vec::new();
+        if !embeddings_available {
+            notes.push(
+                "embeddings unavailable (semantic_search.enabled = false), results are lexical-only."
+                    .to_string(),
+            );
+        }
+        if let Some(stale) = stale_gap {
+            notes.push(stale);
+        }
+        let gap = notes
+            .iter()
+            .map(|note| format!("\nNote: {note}"))
+            .collect::<String>();
+        match store.write().await.search(search_query) {
             Ok(results) => {
                 if results.is_empty() {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "No documents found for: {query}"
+                        "No documents found for: {query}{gap}"
                     ))]));
                 }
 
@@ -1071,6 +1131,8 @@ impl CodeIntelligenceServer {
                     // Preview is already KWIC-processed with highlighting
                     output.push_str(&format!("   Preview: {}\n\n", result.content_preview));
                 }
+
+                output.push_str(&gap);
 
                 Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }

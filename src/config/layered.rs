@@ -16,8 +16,11 @@
 //!    what differs per checkout: indexed roots, document collections, and
 //!    any deliberate per-project overrides.
 //!
-//! Environment (`CI_*`) still wins over every file, and CLI flags win over
-//! everything — both unchanged.
+//! Environment (`CODANNA_*`, with a one-release `CI_*` deprecation shim)
+//! still wins over every file, and CLI flags win over everything.
+//! Operator scope: env is deliberately NOT locality-stripped, so
+//! `CODANNA_INDEX_PATH`, `CODANNA_WORKSPACE_ROOT` and
+//! `CODANNA_INDEXING__INDEXED_PATHS` can all redirect indexing.
 //!
 //! # Merge rule (the single home)
 //!
@@ -63,6 +66,9 @@ pub struct LayerInfo {
     pub kind: LayerKind,
     pub path: Option<PathBuf>,
     pub present: bool,
+    /// Whether the loader consulted the shelf at all. A `--no-user-config`
+    /// run never consults the user layer — that is not an absent file.
+    pub consulted: bool,
 }
 
 /// The effective settings plus where each value came from.
@@ -77,8 +83,55 @@ pub struct LoadedSettings {
     pub stripped_user_keys: Vec<String>,
     /// Dotted paths no known table claims, per layer file.
     pub unknown_keys: Vec<String>,
-    /// Dotted leaf path → winning shelf (`defaults`/`user`/`project`/`env`).
+    /// Dotted leaf path → winning shelf
+    /// (`defaults`/`user`/`project`/`env`/`stripped`/`cli`).
     pub provenance: HashMap<String, String>,
+    /// Stripped user layer (post-strip), kept so provenance can be
+    /// recomputed after the final mutations in `main`.
+    pub user_value: Option<toml::Value>,
+    /// Project layer value, kept for the same recompute.
+    pub project_value: Option<toml::Value>,
+    /// Dotted paths the env layer set (presence, not value), kept for the
+    /// same recompute.
+    pub env_hits: Vec<String>,
+}
+
+impl LoadedSettings {
+    /// Recompute provenance from the current settings plus the stored
+    /// layer inputs. Call after the final mutations (index_path
+    /// resolution, CLI-flag overrides) so the display can never show a
+    /// rewritten value with a stale origin.
+    pub fn reattribute(&mut self) {
+        let effective: toml::Value =
+            toml::Value::try_from(&self.settings).expect("settings serialize for provenance");
+        self.provenance = attribute_provenance(
+            &effective,
+            self.user_value.as_ref(),
+            self.project_value.as_ref(),
+            &self.stripped_user_keys,
+            &self.env_hits,
+        );
+        if self.workspace_derived() {
+            self.provenance
+                .insert("workspace_root".to_string(), "derived".to_string());
+        }
+    }
+
+    /// Mark CLI-flag-overridden leaves so they report `cli`.
+    pub fn mark_cli(&mut self, dotted: &[&str]) {
+        for key in dotted {
+            self.provenance.insert(key.to_string(), "cli".to_string());
+        }
+    }
+
+    /// Whether the workspace root was derived rather than set by a layer.
+    fn workspace_derived(&self) -> bool {
+        let leaf = vec!["workspace_root".to_string()];
+        let hit = |v: Option<&toml::Value>| v.is_some_and(|v| toml_get(v, &leaf).is_some());
+        !hit(self.user_value.as_ref())
+            && !hit(self.project_value.as_ref())
+            && !self.env_hits.iter().any(|h| h == "workspace_root")
+    }
 }
 
 /// Override for the user-layer path (hermetic tests, MCP launches).
@@ -267,8 +320,12 @@ fn is_known_path(path: &[String]) -> bool {
                 | "batches_per_commit"
                 | "pipeline_tracing"
                 | "show_progress"
+                | "index_activity_wait_ms"
         ),
-        ["mcp", key] => matches!(*key, "max_context_size" | "allowed_hosts" | "allowed_origins"),
+        ["mcp", key] => matches!(
+            *key,
+            "max_context_size" | "allowed_hosts" | "allowed_origins"
+        ),
         ["semantic_search", key] => matches!(
             *key,
             "enabled"
@@ -280,17 +337,23 @@ fn is_known_path(path: &[String]) -> bool {
                 | "remote_dim"
         ),
         ["file_watch", key] => matches!(*key, "enabled" | "debounce_ms"),
-        ["server", key] => matches!(*key, "mode" | "bind" | "watch_interval"),
+        ["server", key] => matches!(*key, "mode" | "bind" | "watch_interval" | "token"),
         ["logging", "default"] => true,
         ["logging", "modules"] => true,
         ["logging", "modules", _] => true,
         ["guidance", key] => matches!(*key, "enabled" | "templates" | "variables"),
         ["guidance", "templates", _] => true,
         ["guidance", "templates", _, key] => {
-            matches!(*key, "no_results" | "single_result" | "multiple_results" | "custom")
+            matches!(
+                *key,
+                "no_results" | "single_result" | "multiple_results" | "custom"
+            )
         }
         ["guidance", "variables", _] => true,
-        ["documents", key] => matches!(*key, "enabled" | "defaults" | "search" | "collections"),
+        ["documents", key] => matches!(
+            *key,
+            "enabled" | "sync_on_read" | "defaults" | "search" | "collections"
+        ),
         ["documents", "defaults", key] => matches!(
             *key,
             "strategy" | "min_chunk_chars" | "max_chunk_chars" | "overlap_chars"
@@ -301,7 +364,12 @@ fn is_known_path(path: &[String]) -> bool {
         ["documents", "collections", _] => true,
         ["documents", "collections", _, key] => matches!(
             *key,
-            "paths" | "patterns" | "strategy" | "min_chunk_chars" | "max_chunk_chars" | "overlap_chars"
+            "paths"
+                | "patterns"
+                | "strategy"
+                | "min_chunk_chars"
+                | "max_chunk_chars"
+                | "overlap_chars"
         ),
         ["models", key] => matches!(*key, "chat" | "decision" | "embedding" | "points"),
         ["models", "chat", key] | ["models", "embedding", key] => {
@@ -406,25 +474,28 @@ fn leaf_paths(value: &toml::Value, prefix: &mut Vec<String>, out: &mut Vec<Vec<S
 }
 
 /// Attribute every leaf of `effective` to the highest-precedence sparse layer
-/// that sets it. `pre_env`/`post_env` are the serialized settings before and
-/// after env overlay; leaves that differ are `env` wins.
+/// that sets it. Env wins by presence in its key set — not by comparing
+/// values — so an env override that equals the file value still reports
+/// `env`. Stripped user-layer keys report `stripped` (the user named them,
+/// but the locality strip dropped them) rather than `defaults`.
 fn attribute_provenance(
     effective: &toml::Value,
     user: Option<&toml::Value>,
     project: Option<&toml::Value>,
-    pre_env: &toml::Value,
-    post_env: &toml::Value,
+    stripped: &[String],
+    env_hits: &[String],
 ) -> HashMap<String, String> {
     let mut leaves = Vec::new();
     leaf_paths(effective, &mut Vec::new(), &mut leaves);
     let mut map = HashMap::with_capacity(leaves.len());
     for leaf in leaves {
         let dotted = leaf.join(".");
-        let env_changed = toml_get(pre_env, &leaf) != toml_get(post_env, &leaf);
-        let winner = if env_changed {
+        let winner = if env_hits.contains(&dotted) {
             "env"
         } else if project.is_some_and(|p| toml_get(p, &leaf).is_some()) {
             LayerKind::Project.name()
+        } else if stripped.contains(&dotted) {
+            "stripped"
         } else if user.is_some_and(|u| toml_get(u, &leaf).is_some()) {
             LayerKind::User.name()
         } else {
@@ -442,10 +513,7 @@ fn attribute_provenance(
 /// Derive the workspace root: the explicit file's directory (grandparent when
 /// the file sits directly in `.codanna/`), else the project file's parent,
 /// else the current directory. Canonicalized best-effort.
-fn derive_workspace(
-    explicit: Option<&Path>,
-    project_path: Option<&Path>,
-) -> PathBuf {
+fn derive_workspace(explicit: Option<&Path>, project_path: Option<&Path>) -> PathBuf {
     let local_dir = crate::init::local_dir_name();
     if let Some(ep) = explicit {
         let abs = make_absolute(ep);
@@ -555,6 +623,7 @@ pub fn load_stack(
         kind: LayerKind::Defaults,
         path: None,
         present: true,
+        consulted: true,
     }];
 
     // User layer: strip checkout-local keys with a named warning.
@@ -566,6 +635,7 @@ pub fn load_stack(
             kind: LayerKind::User,
             path: Some(user_path.clone()),
             present: raw.is_some(),
+            consulted: true,
         });
         raw.map(|mut v| {
             user_stripped = strip_user_local_keys(&mut v);
@@ -589,14 +659,13 @@ pub fn load_stack(
             kind: LayerKind::User,
             path: Some(user_path.clone()),
             present: false,
+            consulted: false,
         });
         None
     };
 
     // Project layer: explicit file or discovered workspace file.
-    let project_file: Option<PathBuf> = explicit
-        .map(|p| p.to_path_buf())
-        .or(project_path.clone());
+    let project_file: Option<PathBuf> = explicit.map(|p| p.to_path_buf()).or(project_path.clone());
     let mut project_unknown = Vec::new();
     let project_value: Option<toml::Value> = match &project_file {
         Some(path) => {
@@ -612,6 +681,7 @@ pub fn load_stack(
                 kind: LayerKind::Project,
                 path: Some(path.clone()),
                 present: raw.is_some(),
+                consulted: true,
             });
             if let Some(ref v) = raw {
                 for key in collect_unknown_keys(v) {
@@ -629,29 +699,32 @@ pub fn load_stack(
                 kind: LayerKind::Project,
                 path: None,
                 present: false,
+                consulted: true,
             });
             None
         }
     };
 
-    // Sparse merge, then serde defaults fill the rest.
-    let mut sparse = toml::Value::Table(toml::map::Map::new());
+    // The defaults layer is real: the merge starts from the serialized
+    // `Settings::default()` so per-key inheritance (e.g. a partial
+    // `[languages.rust]` keeps the registry `extensions`) falls out of the
+    // single `merge_toml` recursion. No second merge implementation.
+    let mut sparse = toml::Value::try_from(Settings::default())
+        .map_err(|e| format!("cannot serialize defaults: {e}"))?;
     if let Some(u) = &user_value {
         sparse = merge_toml(sparse, u.clone());
     }
     if let Some(p) = &project_value {
         sparse = merge_toml(sparse, p.clone());
     }
-    let mut settings: Settings = sparse
+    let settings: Settings = sparse
         .try_into()
         .map_err(|e| format!("invalid merged configuration: {e}"))?;
 
-    // Environment wins over every file (unchanged CI_ semantics).
-    let pre_env: toml::Value =
-        toml::Value::try_from(&settings).map_err(|e| format!("cannot serialize settings: {e}"))?;
-    settings = apply_env_overrides(settings)?;
-    let post_env: toml::Value =
-        toml::Value::try_from(&settings).map_err(|e| format!("cannot serialize settings: {e}"))?;
+    // Environment wins over every file; attribution is by key-set
+    // presence, not value inequality, so an env override that equals the
+    // file value still reports `env`.
+    let (mut settings, env_hits) = apply_env_overrides(settings)?;
 
     // Workspace: explicit file settings win, else derive from discovery.
     let workspace = derive_workspace(explicit, project_path.as_deref());
@@ -668,8 +741,8 @@ pub fn load_stack(
         &effective,
         user_value.as_ref(),
         project_value.as_ref(),
-        &pre_env,
-        &post_env,
+        &user_stripped,
+        &env_hits,
     );
     if workspace_derived {
         provenance.insert("workspace_root".to_string(), "derived".to_string());
@@ -688,26 +761,411 @@ pub fn load_stack(
         stripped_user_keys: user_stripped,
         unknown_keys,
         provenance,
+        user_value,
+        project_value,
+        env_hits,
     })
 }
 
-/// Apply `CI_*` environment overrides over file-merged settings. Identical
-/// mapping to the historical loader: `CI_` prefix, `__` separates levels.
-fn apply_env_overrides(settings: Settings) -> Result<Settings, Box<dyn std::error::Error>> {
-    use figment::{
-        Figment,
-        providers::{Env, Serialized},
-    };
-    Figment::new()
+/// Apply environment overrides over file-merged settings.
+///
+/// The `CODANNA_` prefix wins; `CI_` is a deprecation shim that warns once
+/// per key and keeps working for one release (it exists because bare `CI_`
+/// collides with GitLab's exported `CI_SERVER` et al). The prefix match is
+/// case-sensitive: `ci_index_path` never takes effect.
+///
+/// Only paths the schema claims are applied; an unknown `CODANNA_*` key is
+/// a warning, never a startup failure. Sequence-typed leaves accept a
+/// comma-separated value (or a JSON array of strings); anything else fails
+/// closed with an error naming the TOML path.
+///
+/// Operator scope, stated plainly: env is deliberately NOT
+/// locality-stripped, so `CODANNA_INDEX_PATH`, `CODANNA_WORKSPACE_ROOT`
+/// and `CODANNA_INDEXING__INDEXED_PATHS` can all redirect indexing outside
+/// the workspace.
+fn apply_env_overrides(
+    settings: Settings,
+) -> Result<(Settings, Vec<String>), Box<dyn std::error::Error>> {
+    use figment::{Figment, providers::Serialized};
+
+    /// Explicit env layer: only exact-prefix, schema-known keys, nested
+    /// from their dotted form so no second merge implementation is needed.
+    struct EnvLayer {
+        entries: Vec<(Vec<String>, figment::value::Value)>,
+    }
+
+    impl figment::Provider for EnvLayer {
+        fn metadata(&self) -> figment::Metadata {
+            figment::Metadata::named("codanna env overrides")
+        }
+
+        fn data(
+            &self,
+        ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error>
+        {
+            let mut dict = figment::value::Dict::new();
+            for (segments, value) in &self.entries {
+                insert_nested(&mut dict, segments, value.clone());
+            }
+            let mut map = figment::value::Map::new();
+            map.insert(figment::Profile::Default, dict);
+            Ok(map)
+        }
+    }
+
+    fn insert_nested(
+        dict: &mut figment::value::Dict,
+        segments: &[String],
+        value: figment::value::Value,
+    ) {
+        let mut current = dict;
+        for segment in &segments[..segments.len().saturating_sub(1)] {
+            let entry = current
+                .entry(segment.clone())
+                .or_insert_with(|| figment::value::Value::from(figment::value::Dict::new()));
+            current = match entry {
+                figment::value::Value::Dict(_, child) => child,
+                other => {
+                    *other = figment::value::Value::from(figment::value::Dict::new());
+                    match other {
+                        figment::value::Value::Dict(_, child) => child,
+                        _ => unreachable!("just replaced with a dict"),
+                    }
+                }
+            };
+        }
+        if let Some(leaf) = segments.last() {
+            current.insert(leaf.clone(), value);
+        }
+    }
+
+    /// Sequence-typed leaves accept a comma-separated value (or a JSON
+    /// array of strings); everything else is a targeted failure naming
+    /// the TOML path and the limitation.
+    fn sequence_value(path: &[String], raw: &str) -> Result<figment::value::Value, String> {
+        let items: Vec<String> = if raw.trim_start().starts_with('[') {
+            serde_json::from_str::<Vec<String>>(raw).map_err(|_| {
+                format!(
+                    "env override for {} must be a comma-separated list or a JSON array of strings; got {raw:?}",
+                    path.join(".")
+                )
+            })?
+        } else {
+            raw.split(',').map(|part| part.trim().to_string()).collect()
+        };
+        Ok(figment::value::Value::from(
+            items
+                .into_iter()
+                .map(figment::value::Value::from)
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Defaults with every optional leaf filled and one exemplar entry in
+    /// each empty dynamic table, so a leaf lookup reveals the declared
+    /// TOML type even for `None` options and not-yet-created collections.
+    fn exemplar_defaults_value() -> toml::Value {
+        let mut defaults = super::Settings::default();
+        if defaults.workspace_root.is_none() {
+            defaults.workspace_root = Some(std::path::PathBuf::from(""));
+        }
+        if defaults.server.token.is_none() {
+            defaults.server.token = Some(String::new());
+        }
+        if defaults.semantic_search.remote_url.is_none() {
+            defaults.semantic_search.remote_url = Some(String::new());
+        }
+        if defaults.semantic_search.remote_model.is_none() {
+            defaults.semantic_search.remote_model = Some(String::new());
+        }
+        if defaults.semantic_search.remote_dim.is_none() {
+            defaults.semantic_search.remote_dim = Some(0);
+        }
+        if defaults.documents.collections.is_empty() {
+            defaults.documents.collections.insert(
+                "exemplar".to_string(),
+                crate::documents::CollectionConfig {
+                    paths: Vec::new(),
+                    patterns: Vec::new(),
+                    strategy: Some(crate::documents::ChunkingStrategy::default()),
+                    min_chunk_chars: Some(0),
+                    max_chunk_chars: Some(1),
+                    overlap_chars: Some(0),
+                },
+            );
+        }
+        toml::Value::try_from(&defaults)
+            .expect("defaults serialize for schema-directed coercion")
+    }
+
+    /// Walk the exemplar to the dotted leaf; dynamic segments fall back
+    /// to the exemplar entry so a not-yet-created language, collection,
+    /// point, or template still reports its declared type.
+    fn exemplar_leaf<'a>(dotted: &[String], exemplar: &'a toml::Value) -> Option<&'a toml::Value> {
+        fn get<'a>(value: &'a toml::Value, dotted: &[String]) -> Option<&'a toml::Value> {
+            let mut current = value;
+            for segment in dotted {
+                current = current.get(segment)?;
+            }
+            Some(current)
+        }
+        if let Some(leaf) = get(exemplar, dotted) {
+            return Some(leaf);
+        }
+        // Dynamic tables: swap the open segment for the exemplar key.
+        let mut normalized = dotted.to_vec();
+        let mut fell_back = false;
+        if normalized.first().is_some_and(|t| t == "languages") && normalized.len() >= 2 {
+            if let Some(first) = exemplar
+                .get("languages")
+                .and_then(|t| t.as_table())
+                .and_then(|m| m.keys().next().cloned())
+            {
+                normalized[1] = first;
+                fell_back = true;
+            }
+        }
+        if normalized.first().is_some_and(|t| t == "documents")
+            && normalized.get(1).is_some_and(|t| t == "collections")
+            && normalized.len() >= 3
+        {
+            normalized[2] = "exemplar".to_string();
+            fell_back = true;
+        }
+        if normalized.first().is_some_and(|t| t == "models")
+            && normalized.get(1).is_some_and(|t| t == "points")
+            && normalized.len() >= 3
+            && let Some(first) = exemplar
+                .get("models")
+                .and_then(|m| m.get("points"))
+                .and_then(|t| t.as_table())
+                .and_then(|m| m.keys().next().cloned())
+        {
+            normalized[2] = first;
+            fell_back = true;
+        }
+        if normalized.first().is_some_and(|t| t == "guidance")
+            && normalized.get(1).is_some_and(|t| t == "templates")
+            && normalized.len() >= 3
+            && let Some(first) = exemplar
+                .get("guidance")
+                .and_then(|g| g.get("templates"))
+                .and_then(|t| t.as_table())
+                .and_then(|m| m.keys().next().cloned())
+        {
+            normalized[2] = first;
+            fell_back = true;
+        }
+        if fell_back {
+            return get(exemplar, &normalized);
+        }
+        None
+    }
+
+    /// Scalar leaves coerce to the TOML type the defaults declare: string
+    /// leaves stay strings, bool leaves take `true`/`false`, integers and
+    /// floats parse as numbers. Unknown open-vocabulary leaves keep the
+    /// historical bool/int/float-first inference so untyped parser options
+    /// keep working.
+    fn coerce_scalar_value(
+        dotted: &[String],
+        raw: &str,
+        exemplar: &toml::Value,
+    ) -> figment::value::Value {
+        match exemplar_leaf(dotted, exemplar) {
+            Some(toml::Value::String(_)) => figment::value::Value::from(raw.to_string()),
+            Some(toml::Value::Boolean(_)) => {
+                let lower = raw.to_ascii_lowercase();
+                if lower == "true" {
+                    figment::value::Value::from(true)
+                } else if lower == "false" {
+                    figment::value::Value::from(false)
+                } else {
+                    figment::value::Value::from(raw.to_string())
+                }
+            }
+            Some(toml::Value::Integer(_)) => {
+                if let Ok(int) = raw.parse::<i64>() {
+                    figment::value::Value::from(int)
+                } else {
+                    figment::value::Value::from(raw.to_string())
+                }
+            }
+            Some(toml::Value::Float(_)) => {
+                if let Ok(float) = raw.parse::<f64>() {
+                    figment::value::Value::from(float)
+                } else {
+                    figment::value::Value::from(raw.to_string())
+                }
+            }
+            _ => {
+                let lower = raw.to_ascii_lowercase();
+                if lower == "true" {
+                    figment::value::Value::from(true)
+                } else if lower == "false" {
+                    figment::value::Value::from(false)
+                } else if let Ok(int) = raw.parse::<i64>() {
+                    figment::value::Value::from(int)
+                } else if let Ok(float) = raw.parse::<f64>() {
+                    figment::value::Value::from(float)
+                } else {
+                    figment::value::Value::from(raw.to_string())
+                }
+            }
+        }
+    }
+
+    /// A path that names a table rather than a settable leaf: a scalar
+    /// env value can never fill it (this is how `CI_SERVER=yes` collides),
+    /// so it warns and skips instead of failing the whole startup.
+    fn is_table_path(path: &[String]) -> bool {
+        let s: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+        matches!(
+            s.as_slice(),
+            ["indexing"
+                | "languages"
+                | "mcp"
+                | "semantic_search"
+                | "file_watch"
+                | "server"
+                | "logging"
+                | "guidance"
+                | "documents"
+                | "models"
+                | "recall"
+                | "maintain"
+                | "dead-code"]
+                | ["logging", "modules"]
+                | ["guidance", "templates"]
+                | ["guidance", "variables"]
+                | ["documents", "defaults"]
+                | ["documents", "search"]
+                | ["documents", "collections"]
+                | ["documents", "collections", _]
+                | ["models", "chat"]
+                | ["models", "decision"]
+                | ["models", "embedding"]
+                | ["models", "points"]
+                | ["models", "points", _]
+                | ["languages", _]
+                | ["languages", _, "parser_options"]
+        )
+    }
+
+    fn is_sequence_path(path: &[String]) -> bool {
+        let s: Vec<&str> = path.iter().map(|p| p.as_str()).collect();
+        matches!(
+            s.as_slice(),
+            ["indexing", "indexed_paths"]
+                | ["languages", _, "extensions"]
+                | ["languages", _, "config_files"]
+                | ["languages", _, "projects"]
+                | ["mcp", "allowed_hosts"]
+                | ["mcp", "allowed_origins"]
+                | ["documents", "collections", _, "paths"]
+                | ["documents", "collections", _, "patterns"]
+                | ["maintain", "mechanical_classes"]
+                | ["maintain", "requires_approval"]
+                | ["maintain", "protected_globs"]
+                | ["dead-code", "dependents"]
+        )
+    }
+
+    const ENV_PREFIX: &str = "CODANNA_";
+    const ENV_DEPRECATED_PREFIX: &str = "CI_";
+    /// Operational env vars read directly by subsystems — never settings
+    /// paths, so neither applied nor warned about here.
+    const ENV_OPERATIONAL: &[&str] = &[
+        USER_CONFIG_ENV,
+        "CODANNA_EMBED_URL",
+        "CODANNA_EMBED_MODEL",
+        "CODANNA_EMBED_DIM",
+        "CODANNA_EMBED_API_KEY",
+        "CODANNA_EMBED_TIMEOUT_MS",
+        "CODANNA_DECISION_BREAKER_COOLDOWN_MS",
+    ];
+
+    let mut entries = Vec::new();
+    let mut warned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let exemplar = exemplar_defaults_value();
+    for (raw_key, raw_value) in std::env::vars() {
+        if ENV_OPERATIONAL.contains(&raw_key.as_str()) {
+            continue;
+        }
+        if raw_key == "CODANNA_MCP_TOKEN" {
+            entries.push((
+                vec!["server".to_string(), "token".to_string()],
+                figment::value::Value::from(raw_value),
+            ));
+            continue;
+        }
+        let (remainder, deprecated) = match raw_key.strip_prefix(ENV_PREFIX) {
+            Some(rest) => (rest, false),
+            None => match raw_key.strip_prefix(ENV_DEPRECATED_PREFIX) {
+                Some(rest) => (rest, true),
+                None => continue,
+            },
+        };
+        // Warn once per key: unknown keys and the deprecation shim.
+        let warn_once = |warned: &mut std::collections::HashSet<String>, line: String| {
+            if warned.insert(raw_key.clone()) {
+                eprintln!("Warning: {line}");
+            }
+        };
+        let dotted: Vec<String> = remainder
+            .to_lowercase()
+            .split("__")
+            .map(str::to_string)
+            .collect();
+        if deprecated {
+            warn_once(
+                &mut warned,
+                format!(
+                    "{raw_key} is deprecated; use {ENV_PREFIX}{remainder} instead (the CI_ prefix still applies for one release)"
+                ),
+            );
+        }
+        if !is_known_path(&dotted) {
+            warn_once(
+                &mut warned,
+                format!(
+                    "ignoring unknown env override {raw_key} (no setting claims {})",
+                    dotted.join(".")
+                ),
+            );
+            continue;
+        }
+        if is_table_path(&dotted) {
+            warn_once(
+                &mut warned,
+                format!(
+                    "ignoring env override {raw_key}: {} names a table, not a setting",
+                    dotted.join(".")
+                ),
+            );
+            continue;
+        }
+        if is_sequence_path(&dotted) {
+            let value = sequence_value(&dotted, &raw_value)?;
+            entries.push((dotted, value));
+            continue;
+        }
+        // Schema-directed: the defaults declare the TOML type, so a
+        // numeric-looking string override never becomes a number.
+        let value = coerce_scalar_value(&dotted, &raw_value, &exemplar);
+        entries.push((dotted, value));
+    }
+
+    let env_hits: Vec<String> = entries
+        .iter()
+        .map(|(segments, _)| segments.join("."))
+        .collect();
+    let settings: Settings = Figment::new()
         .merge(Serialized::defaults(settings))
-        .merge(Env::prefixed("CI_").map(|key| {
-            key.as_str()
-                .to_lowercase()
-                .replace("__", ".")
-                .into()
-        }))
+        .merge(EnvLayer { entries })
         .extract()
-        .map_err(|e| format!("invalid environment overrides: {e}").into())
+        .map_err(|e| format!("invalid environment overrides: {e}"))?;
+    Ok((settings, env_hits))
 }
 
 // ---------------------------------------------------------------------------
@@ -756,15 +1214,12 @@ pub struct StackSource {
 /// Resolve the project file for a mutating command: explicit `--config`
 /// path, else the discovered workspace file, else an error (never a silent
 /// CWD guess that would scatter files).
-pub fn resolve_project_file_for_write(
-    explicit: Option<&Path>,
-) -> Result<PathBuf, String> {
+pub fn resolve_project_file_for_write(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
-    Settings::find_workspace_config().ok_or_else(|| {
-        "No configuration file found. Run 'codanna init' first.".to_string()
-    })
+    Settings::find_workspace_config()
+        .ok_or_else(|| "No configuration file found. Run 'codanna init' first.".to_string())
 }
 
 /// Root a layer file's relative entries anchor against: grandparent when the
@@ -819,8 +1274,10 @@ pub fn add_indexed_paths_to_project_layer(
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
         .map(|v| raw_indexed_paths(&v))
         .unwrap_or_default();
-    let mut existing_abs: Vec<PathBuf> =
-        current_raw.iter().map(|r| resolve_existing(r, &root)).collect();
+    let mut existing_abs: Vec<PathBuf> = current_raw
+        .iter()
+        .map(|r| resolve_existing(r, &root))
+        .collect();
 
     let mut to_add: Vec<(String, PathBuf)> = Vec::new();
     for path in paths {
@@ -857,13 +1314,18 @@ pub fn add_indexed_paths_to_project_layer(
         .filter(|raw| {
             let abs = resolve_existing(raw, &root);
             existing_abs.contains(&abs)
-                && !to_add.iter().any(|(_, c)| c == &abs && raw != &c.display().to_string())
+                && !to_add
+                    .iter()
+                    .any(|(_, c)| c == &abs && raw != &c.display().to_string())
         })
         .collect();
     let mut final_raw = survivors;
     for (_, canonical) in &to_add {
         let text = canonical.display().to_string();
-        if !final_raw.iter().any(|r| resolve_existing(r, &root) == *canonical) {
+        if !final_raw
+            .iter()
+            .any(|r| resolve_existing(r, &root) == *canonical)
+        {
             final_raw.push(text);
         }
     }
@@ -890,9 +1352,11 @@ pub fn remove_indexed_path_from_project_layer(
     path: &Path,
 ) -> Result<(), String> {
     let root = layer_root_for(config_path);
+    // A removed-then-deleted root (`remove-dir` + `rm -rf`) no longer
+    // canonicalizes; match it lexically rather than refusing the removal.
     let canonical = path
         .canonicalize()
-        .map_err(|e| format!("Invalid path {}: {e}", path.display()))?;
+        .unwrap_or_else(|_| super::paths::lexical_normalize(path));
     let current_raw: Vec<String> = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
@@ -937,10 +1401,7 @@ fn ensure_table(doc: &mut toml_edit::DocumentMut, key: &str) -> Result<(), Strin
     }
 }
 
-fn ensure_child_table(
-    parent: &mut toml_edit::Table,
-    key: &str,
-) -> Result<(), String> {
+fn ensure_child_table(parent: &mut toml_edit::Table, key: &str) -> Result<(), String> {
     if parent.get(key).is_none() {
         parent[key] = toml_edit::Item::Table(toml_edit::Table::new());
     }
@@ -1019,8 +1480,7 @@ pub fn add_collection_to_project_layer(
                 for entry in &patterns {
                     parr.push(entry.as_str());
                 }
-                collection["patterns"] =
-                    toml_edit::Item::Value(toml_edit::Value::Array(parr));
+                collection["patterns"] = toml_edit::Item::Value(toml_edit::Value::Array(parr));
             }
         }
         Ok(())
@@ -1030,10 +1490,7 @@ pub fn add_collection_to_project_layer(
 }
 
 /// Remove a document collection from the project layer. Errors when absent.
-pub fn remove_collection_from_project_layer(
-    config_path: &Path,
-    name: &str,
-) -> Result<(), String> {
+pub fn remove_collection_from_project_layer(config_path: &Path, name: &str) -> Result<(), String> {
     let raw = std::fs::read_to_string(config_path).unwrap_or_default();
     let existing: Vec<String> = toml::from_str::<toml::Value>(&raw)
         .ok()
@@ -1050,13 +1507,17 @@ pub fn remove_collection_from_project_layer(
     let name_owned = name.to_string();
     edit_project_layer_doc(config_path, |doc| {
         let Some(documents) = doc.get_mut("documents").and_then(|d| d.as_table_mut()) else {
-            return Err(format!("Collection '{name_owned}' not found in settings.toml"));
+            return Err(format!(
+                "Collection '{name_owned}' not found in settings.toml"
+            ));
         };
         let Some(collections) = documents
             .get_mut("collections")
             .and_then(|c| c.as_table_mut())
         else {
-            return Err(format!("Collection '{name_owned}' not found in settings.toml"));
+            return Err(format!(
+                "Collection '{name_owned}' not found in settings.toml"
+            ));
         };
         collections.remove(&name_owned);
         Ok(())
@@ -1096,22 +1557,23 @@ max_candidates = 25
         );
         let merged = merge_toml(base, over);
         assert_eq!(merged["models"]["chat"]["enabled"].as_bool(), Some(true));
-        assert_eq!(
-            merged["models"]["chat"]["model"].as_str(),
-            Some("other")
-        );
+        assert_eq!(merged["models"]["chat"]["model"].as_str(), Some("other"));
         assert_eq!(merged["recall"]["mode"].as_str(), Some("shadow"));
         assert_eq!(merged["recall"]["max_candidates"].as_integer(), Some(25));
     }
 
     #[test]
     fn merge_arrays_replace_wholesale() {
-        let base = sparse(r#"[indexing]
+        let base = sparse(
+            r#"[indexing]
 indexed_paths = ["/a", "/b"]
-"#);
-        let over = sparse(r#"[indexing]
+"#,
+        );
+        let over = sparse(
+            r#"[indexing]
 indexed_paths = ["/c"]
-"#);
+"#,
+        );
         let merged = merge_toml(base, over);
         let paths = merged["indexing"]["indexed_paths"].as_array().unwrap();
         assert_eq!(paths.len(), 1);
@@ -1224,10 +1686,7 @@ paths = ["docs/"]
 "#,
         );
         let settings: Settings = value.try_into().expect("sparse parses");
-        assert_eq!(
-            settings.indexing.indexed_paths,
-            vec![PathBuf::from("/tmp")]
-        );
+        assert_eq!(settings.indexing.indexed_paths, vec![PathBuf::from("/tmp")]);
         // Untouched tables keep shipped defaults.
         assert_eq!(settings.mcp.max_context_size, 100_000);
         assert_eq!(settings.recall.mode, "enforce");
@@ -1262,8 +1721,7 @@ paths = ["docs/"]
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, "# project layer\n[indexing]\nindexed_paths = []\n").unwrap();
 
-        let added = add_indexed_paths_to_project_layer(&config, &[])
-            .expect("empty add is a no-op");
+        let added = add_indexed_paths_to_project_layer(&config, &[]).expect("empty add is a no-op");
         assert!(added.is_empty());
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(text.contains("# project layer"), "comments preserved");

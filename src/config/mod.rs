@@ -153,6 +153,15 @@ pub struct IndexingConfig {
     /// Show progress bars during indexing (default: true)
     #[serde(default = "default_true")]
     pub show_progress: bool,
+
+    /// How long `explain` waits for an in-progress index operation before
+    /// refusing with the distinct still-running message (milliseconds).
+    /// Resource-liveness bound, not a correctness threshold: measured
+    /// index-operation latencies on the calibration corpus cluster under a
+    /// second, so the 30s default holds generous headroom for slow disks
+    /// while capping caller latency. Tune per orchestrator without a rebuild.
+    #[serde(default = "default_index_activity_wait_ms")]
+    pub index_activity_wait_ms: u64,
 }
 
 /// Source layout for project resolution
@@ -224,7 +233,7 @@ pub struct McpConfig {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct SemanticSearchConfig {
     /// Enable semantic search
-    #[serde(default = "default_false")]
+    #[serde(default = "default_true")]
     pub enabled: bool,
 
     /// Model to use for embeddings
@@ -284,6 +293,13 @@ pub struct ServerConfig {
     #[serde(default = "default_bind_address")]
     pub bind: String,
 
+    /// Bearer token for the HTTP(S) MCP endpoint. When unset, the server
+    /// mints a per-process token and prints it once at startup. Either way
+    /// the OAuth stub never issues credentials. Also settable as
+    /// `CODANNA_MCP_TOKEN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+
     /// Watch interval for stdio mode (seconds)
     #[serde(default = "default_watch_interval")]
     pub watch_interval: u64,
@@ -309,6 +325,36 @@ impl Default for LoggingConfig {
             modules: default_logging_modules(),
         }
     }
+}
+
+impl LoggingConfig {
+    /// Fail-closed validation: an invalid level makes `EnvFilter`
+    /// construction fail, which today silently disables all logging.
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_log_level(&self.default) {
+            return Err(format!(
+                "logging.default must be a valid log level (got {:?}); expected one of 'error', 'warn', 'info', 'debug', 'trace'",
+                self.default
+            ));
+        }
+        for (module, level) in &self.modules {
+            if !is_valid_log_level(level) {
+                return Err(format!(
+                    "logging.modules.{module} must be a valid log level (got {level:?}); expected one of 'error', 'warn', 'info', 'debug', 'trace'"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Levels `EnvFilter` accepts as bare directives (case-insensitive),
+/// matching the documented `logging` contract.
+fn is_valid_log_level(level: &str) -> bool {
+    matches!(
+        level.to_ascii_lowercase().as_str(),
+        "error" | "warn" | "info" | "debug" | "trace"
+    )
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -429,7 +475,25 @@ impl Default for IndexingConfig {
             batches_per_commit: default_batches_per_commit(),
             pipeline_tracing: false,
             show_progress: true,
+            index_activity_wait_ms: default_index_activity_wait_ms(),
         }
+    }
+}
+
+impl IndexingConfig {
+    /// Fail-closed validation: a heap below tantivy's documented arena
+    /// floor fails writer construction at index time, so refuse at load.
+    pub fn validate(&self) -> Result<(), String> {
+        // Tantivy refuses a per-thread memory arena below 15MB
+        // (MEMORY_BUDGET_NUM_BYTES_MIN); our single-threaded writer passes
+        // `tantivy_heap_mb` megabytes straight through.
+        if self.tantivy_heap_mb < 15 {
+            return Err(format!(
+                "indexing.tantivy_heap_mb out of range (got {}); need at least 15 (tantivy's 15MB minimum arena)",
+                self.tantivy_heap_mb
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -440,6 +504,20 @@ impl Default for McpConfig {
             allowed_hosts: None,
             allowed_origins: None,
         }
+    }
+}
+
+impl McpConfig {
+    /// Fail-closed validation: a zero context budget silently empties
+    /// every served payload.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_context_size == 0 {
+            return Err(format!(
+                "mcp.max_context_size must be greater than zero (got {})",
+                self.max_context_size
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -454,6 +532,22 @@ impl Default for SemanticSearchConfig {
             remote_model: None,
             remote_dim: None,
         }
+    }
+}
+
+impl SemanticSearchConfig {
+    /// Fail-closed validation; inert when disabled.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(0.0..=1.0).contains(&self.threshold) {
+            return Err(format!(
+                "semantic_search.threshold out of range (got {}); need a value in [0, 1]",
+                self.threshold
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -636,9 +730,48 @@ impl Default for ServerConfig {
             mode: default_server_mode(),
             bind: default_bind_address(),
             watch_interval: default_watch_interval(),
+            token: None,
         }
     }
 }
+
+impl ServerConfig {
+    /// Fail-closed validation: anything outside the modes `serve`
+    /// branches on would silently fall through to stdio.
+    pub fn validate(&self) -> Result<(), String> {
+        if !["stdio", "http", "https"].contains(&self.mode.as_str()) {
+            return Err(format!(
+                "server.mode must be one of 'stdio', 'http', 'https' (got {:?})",
+                self.mode
+            ));
+        }
+        if let Some(token) = &self.token {
+            if token.trim().is_empty() {
+                return Err(
+                    "server.token is set but empty: omit the key to use an ephemeral token"
+                        .to_string(),
+                );
+            }
+            if token.len() < MIN_TOKEN_LEN {
+                return Err(format!(
+                    "server.token is too short (got {} chars; need at least {MIN_TOKEN_LEN}): use a longer secret or omit the key to use an ephemeral token",
+                    token.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Minimum bearer length: 32 printable chars (~190 bits at 5.95 bits/char
+/// for alphanumerics, ~128 bits even at 4 bits/char for degraded entropy).
+/// A local endpoint is reachable by any loopback process, so offline brute
+/// force is cheap: at 1e6 guesses/s, 47 bits (8 chars) falls in ~4 years of
+/// single-core trying and far less with parallel hardware, while 128 bits
+/// needs ~1e25 years. Below this floor a short secret is hygiene theatre.
+/// Absent stays ephemeral; length is input validity, never answer quality.
+/// See `tests/TOKEN_FLOOR_CALIBRATION_20261213.md` for the control group.
+pub const MIN_TOKEN_LEN: usize = 32;
 
 impl Default for GuidanceConfig {
     fn default() -> Self {
@@ -710,8 +843,22 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         self.models.validate()?;
         self.recall.validate()?;
+        self.maintain.validate()?;
         self.dead_code.validate()?;
+        self.indexing.validate()?;
+        self.server.validate()?;
+        self.logging.validate()?;
+        self.semantic_search.validate()?;
+        self.mcp.validate()?;
         Ok(())
+    }
+
+    /// Display-shaped copy: the bearer is blanked for human-readable output.
+    /// Display redaction; persistence keeps the true value.
+    pub fn for_display(&self) -> Self {
+        let mut shown = self.clone();
+        shown.server.token = None;
+        shown
     }
 
     /// Find the workspace root by looking for .codanna directory
@@ -1407,5 +1554,62 @@ max_chunk_chars = 2500
         assert_eq!(settings.documents.defaults.max_chunk_chars, 1500);
         assert_eq!(settings.documents.defaults.overlap_chars, 100);
         assert!(settings.documents.collections.is_empty());
+    }
+
+    #[test]
+    fn server_token_omitted_stays_valid() {
+        let config = ServerConfig::default();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn server_token_empty_and_short_fail_closed() {
+        for bad in ["", "   ", "short-8c"] {
+            let config = ServerConfig {
+                token: Some(bad.to_string()),
+                ..Default::default()
+            };
+            let err = config.validate().expect_err("explicit invalid token must fail");
+            assert!(
+                err.contains("server.token"),
+                "error names the setting: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_token_long_passes() {
+        for good in [
+            "a-64-char-token-value-00000000000000000000000000000000000001",
+            "a-32-char-token-value-0000000001",
+        ] {
+            assert!(
+                good.len() >= super::MIN_TOKEN_LEN,
+                "fixture meets the floor"
+            );
+            let config = ServerConfig {
+                token: Some(good.to_string()),
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "long token passes");
+        }
+    }
+
+    #[test]
+    fn server_token_boundary_31_fails_32_passes() {
+        let short_31 = "a".repeat(super::MIN_TOKEN_LEN - 1);
+        assert_eq!(short_31.len(), 31);
+        let config = ServerConfig {
+            token: Some(short_31),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err(), "31 chars fails the 32 floor");
+        let exact_32 = "b".repeat(super::MIN_TOKEN_LEN);
+        assert_eq!(exact_32.len(), 32);
+        let config = ServerConfig {
+            token: Some(exact_32),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok(), "32 chars meets the floor");
     }
 }

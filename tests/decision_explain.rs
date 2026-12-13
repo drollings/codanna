@@ -4029,7 +4029,7 @@ fn decision_explain_related_lists_only_rows_that_earn_it() {
         "omitted rows are counted, never silent:\n{text}"
     );
     assert!(
-        text.contains("--json"),
+        text.contains("JSON twin"),
         "the reader is told where the omitted rows are:\n{text}"
     );
 }
@@ -4564,4 +4564,36 @@ fn decision_explain_rescue_rows_never_displace_the_first_pass() {
     assert_eq!(evidence.items.len(), 1, "an unusable arrival contributes nothing");
     assert_eq!(evidence.items[0].symbol, "first_pass_row");
     assert_eq!(evidence.citations.len(), 1, "citations travel with their rows");
+}
+
+#[test]
+fn vision_guarantees_names_benchmark_non_serving_exception() {
+    let vision = std::fs::read_to_string("VISION.md").expect("VISION.md readable");
+    let guarantees = vision
+        .split("## Guarantees")
+        .nth(1)
+        .expect("Guarantees section")
+        .split("## Refusals")
+        .next()
+        .expect("Guarantees before Refusals");
+    assert!(
+        guarantees.contains("benchmark"),
+        "Guarantees names the benchmark caller\n{guarantees}"
+    );
+    assert!(
+        guarantees.contains("non-serving"),
+        "benchmark is documented as non-serving, never a serving path\n{guarantees}"
+    );
+    assert!(
+        guarantees.contains("metadata-only"),
+        "benchmark keeps the metadata-only audit discipline\n{guarantees}"
+    );
+    assert!(
+        guarantees.contains("one-turn") || guarantees.contains("one turn"),
+        "benchmark keeps the one-turn budget\n{guarantees}"
+    );
+    assert!(
+        guarantees.to_lowercase().contains("synthesize"),
+        "the exception is scoped against the serving synthesis path\n{guarantees}"
+    );
 }

@@ -114,3 +114,92 @@ fn settings_parse_failure_exits_config_error_and_init_force_recovers() {
         "config after recovery\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+/// Fail-closed validation: each invalid setting exits non-zero and names
+/// the setting, the offending value, and the accepted range. `init` writes
+/// only `[indexing]`, so new tables append cleanly; the `[indexing]` key
+/// continues the existing table instead of re-declaring it.
+#[test]
+fn settings_validation_failures_exit_nonzero_naming_setting_and_range() {
+    // (appended TOML, setting name, accepted-range hint)
+    let cases: &[(&str, &str, &str)] = &[
+        ("[maintain]\nmax_waves = 0\n", "maintain", "greater than zero"),
+        (
+            "tantivy_heap_mb = 5\n",
+            "indexing.tantivy_heap_mb",
+            "at least 15",
+        ),
+        (
+            "[server]\nmode = \"ftp\"\n",
+            "server.mode",
+            "'stdio', 'http', 'https'",
+        ),
+        (
+            "[logging]\ndefault = \"verbose\"\n",
+            "logging.default",
+            "'error', 'warn', 'info', 'debug', 'trace'",
+        ),
+        (
+            "[logging.modules]\npipeline = \"noisy\"\n",
+            "logging.modules.pipeline",
+            "'error', 'warn', 'info', 'debug', 'trace'",
+        ),
+        (
+            "[semantic_search]\nthreshold = 1.5\n",
+            "semantic_search.threshold",
+            "[0, 1]",
+        ),
+        (
+            "[mcp]\nmax_context_size = 0\n",
+            "mcp.max_context_size",
+            "greater than zero",
+        ),
+    ];
+    for (snippet, setting, range) in cases {
+        let workspace = TempDir::new().expect("temp dir");
+        let (code, _, _) = run_cli(workspace.path(), &["init"]);
+        assert_eq!(code, 0, "init should succeed for {setting}");
+        let settings_path = workspace
+            .path()
+            .join(".codanna")
+            .join("settings.toml");
+        let mut settings =
+            std::fs::read_to_string(&settings_path).expect("init writes settings.toml");
+        settings.push('\n');
+        settings.push_str(snippet);
+        std::fs::write(&settings_path, settings).expect("write invalid settings");
+
+        let (code, stdout, stderr) = run_cli(workspace.path(), &["config"]);
+        assert_eq!(
+            code, 6,
+            "{setting} must fail closed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("Configuration error"),
+            "stderr names the configuration error for {setting}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(setting),
+            "message names the setting {setting}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(range),
+            "message names the accepted range for {setting}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn fully_valid_config_still_exits_zero() {
+    let workspace = TempDir::new().expect("temp dir");
+    let (code, stdout, stderr) = run_cli(workspace.path(), &["init"]);
+    assert_eq!(
+        code, 0,
+        "init should succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let (code, stdout, stderr) = run_cli(workspace.path(), &["config"]);
+    assert_eq!(
+        code, 0,
+        "valid config exits 0\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

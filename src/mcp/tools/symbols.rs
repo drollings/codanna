@@ -15,51 +15,63 @@ use crate::mcp::service::{
 
 #[tool_router(router = symbols_router, vis = "pub(crate)")]
 impl CodeIntelligenceServer {
-    #[tool(description = "Find a symbol by name in the indexed codebase")]
+    #[tool(
+        description = "Find a symbol by name in the indexed codebase. Target with `name` (a symbol name, a bare numeric id, or the `symbol_id:<id>` form) and/or `symbol_id` (a number): an explicit `symbol_id` wins over an empty or agreeing `name`, and a disagreeing name fails closed. Every same-named symbol is listed."
+    )]
     pub async fn find_symbol(
         &self,
-        Parameters(FindSymbolRequest {
-            name,
-            symbol_id,
-            lang,
-        }): Parameters<FindSymbolRequest>,
+        Parameters(FindSymbolRequest { target, lang }): Parameters<FindSymbolRequest>,
     ) -> Result<CallToolResult, McpError> {
         use crate::symbol::context::ContextIncludes;
 
         let indexer = self.facade.read().await;
 
-        // `symbol_id:XXX` (from semantic search results and ambiguity hints)
-        // resolves by direct id lookup; policy shared with the CLI JSON path.
-        // A dedicated `symbol_id` field wins over an empty or agreeing name;
-        // a disagreeing name fails closed.
-        let effective_name = match service::reconcile_find_symbol_id(&name, symbol_id) {
-            Ok(resolved) => resolved,
-            Err(detail) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
-            }
-        };
+        // One target resolution shared with every symbol tool; only the
+        // multi-match rendering differs from the refuse-and-list tools.
         let (symbols, label) =
-            match service::resolve_find_symbol_target(&indexer, &effective_name, lang.as_deref()) {
-                service::FindSymbolTarget::Symbols { symbols, label } => (symbols, label),
-                service::FindSymbolTarget::InvalidId(id_str) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Invalid symbol_id format: {id_str}"
+            match service::resolve_symbol_or_id(&indexer, &target, lang.as_deref()) {
+                SymbolResolution::Resolved { symbol, identifier } => {
+                    // An id-form query names the resolved symbol, not the raw id.
+                    let label = match target.reconcile() {
+                        Some(Ok(service::TargetRef::Id(_))) => symbol.name.to_string(),
+                        _ => identifier,
+                    };
+                    (vec![symbol], label)
+                }
+                SymbolResolution::Ambiguous { candidates, name } => (candidates, name),
+                SymbolResolution::NotFoundById(id) => {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                        "Symbol not found: symbol_id:{id}"
                     ))]));
                 }
+                SymbolResolution::NotFoundByName(name) => {
+                    let mut output = format!("No symbols found with name: {name}");
+                    // Add guidance for no results
+                    if let Some(guidance) =
+                        generate_mcp_guidance(indexer.settings(), "find_symbol", 0)
+                    {
+                        output.push_str("\n\n---\nGuidance: ");
+                        output.push_str(&guidance);
+                        output.push('\n');
+                    }
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
+                }
+                SymbolResolution::InvalidId(raw) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Invalid symbol_id format: {raw}"
+                    ))]));
+                }
+                SymbolResolution::MissingParam => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "{}\n{}",
+                        service::missing_param_message("find_symbol"),
+                        service::accepted_params_line("find_symbol"),
+                    ))]));
+                }
+                SymbolResolution::Conflict(detail) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                }
             };
-
-        if symbols.is_empty() {
-            // The label carries the lookup form (an explicit id folds to
-            // its `symbol_id:` spelling upstream), never a blank name.
-            let mut output = format!("No symbols found with name: {label}");
-            // Add guidance for no results
-            if let Some(guidance) = generate_mcp_guidance(indexer.settings(), "find_symbol", 0) {
-                output.push_str("\n\n---\nGuidance: ");
-                output.push_str(&guidance);
-                output.push('\n');
-            }
-            return Ok(CallToolResult::success(vec![ContentBlock::text(output)]));
-        }
 
         let mut result = format!("Found {} symbol(s) named '{label}':\n\n", symbols.len());
 
@@ -255,50 +267,49 @@ impl CodeIntelligenceServer {
     }
 
     #[tool(
-        description = "Get functions that a given function CALLS (invokes with parentheses).\n\nShows: function_name() → what it calls\nDoes NOT show: Type usage, component rendering, or who calls this function.\n\nUse analyze_impact for: Type dependencies, component usage (JSX), or reverse lookups."
+        description = "Get functions that a given function CALLS (invokes with parentheses). Target with `name` (a symbol name, a bare numeric id, or the `symbol_id:<id>` form) and/or `symbol_id` (a number).\n\nShows: name() → what it calls\nDoes NOT show: Type usage, component rendering, or who calls this function.\n\nUse analyze_impact for: Type dependencies, component usage (JSX), or reverse lookups."
     )]
     pub async fn get_calls(
         &self,
-        Parameters(GetCallsRequest {
-            function_name,
-            symbol_id,
-        }): Parameters<GetCallsRequest>,
+        Parameters(GetCallsRequest { target }): Parameters<GetCallsRequest>,
     ) -> Result<CallToolResult, McpError> {
         let indexer = self.facade.read().await;
 
         // Resolution policy is shared with the CLI JSON path via the
         // service layer; text renderings stay byte-identical.
-        let (symbol, identifier) =
-            match service::resolve_symbol_or_id(&indexer, symbol_id, function_name) {
-                SymbolResolution::Resolved { symbol, identifier } => (symbol, identifier),
-                SymbolResolution::NotFoundById(id) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Symbol not found: symbol_id:{id}"
-                    ))]));
-                }
-                SymbolResolution::InvalidId(raw) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Invalid symbol_id format: {raw}"
-                    ))]));
-                }
-                SymbolResolution::NotFoundByName(name) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Function not found: {name}"
-                    ))]));
-                }
-                SymbolResolution::Ambiguous { name, candidates } => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(
-                        render_ambiguity("get_calls", &name, &candidates),
-                    )]));
-                }
-                SymbolResolution::MissingParam => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "{}\n{}",
-                        service::missing_param_message("get_calls"),
-                        service::accepted_params_line("get_calls"),
-                    ))]));
-                }
-            };
+        let (symbol, identifier) = match service::resolve_symbol_or_id(&indexer, &target, None) {
+            SymbolResolution::Resolved { symbol, identifier } => (symbol, identifier),
+            SymbolResolution::NotFoundById(id) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Symbol not found: symbol_id:{id}"
+                ))]));
+            }
+            SymbolResolution::InvalidId(raw) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Invalid symbol_id format: {raw}"
+                ))]));
+            }
+            SymbolResolution::NotFoundByName(name) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Function not found: {name}"
+                ))]));
+            }
+            SymbolResolution::Ambiguous { name, candidates } => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                    render_ambiguity("get_calls", &name, &candidates),
+                )]));
+            }
+            SymbolResolution::MissingParam => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "{}\n{}",
+                    service::missing_param_message("get_calls"),
+                    service::accepted_params_line("get_calls"),
+                ))]));
+            }
+            SymbolResolution::Conflict(detail) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+            }
+        };
 
         // Get calls for this specific symbol
         let all_called_with_metadata = indexer.get_called_functions_with_metadata(symbol.id);
@@ -361,49 +372,48 @@ impl CodeIntelligenceServer {
     }
 
     #[tool(
-        description = "Find functions that CALL a given function (invoke it with parentheses).\n\nShows: what calls → function_name()\nDoes NOT show: Type references, component rendering, or what this function calls.\n\nUse analyze_impact for: Complete dependency graph including type usage and composition."
+        description = "Find functions that CALL a given function (invoke it with parentheses). Target with `name` (a symbol name, a bare numeric id, or the `symbol_id:<id>` form) and/or `symbol_id` (a number).\n\nShows: what calls → name()\nDoes NOT show: Type references, component rendering, or what this function calls.\n\nUse analyze_impact for: Complete dependency graph including type usage and composition."
     )]
     pub async fn find_callers(
         &self,
-        Parameters(FindCallersRequest {
-            function_name,
-            symbol_id,
-        }): Parameters<FindCallersRequest>,
+        Parameters(FindCallersRequest { target }): Parameters<FindCallersRequest>,
     ) -> Result<CallToolResult, McpError> {
         let indexer = self.facade.read().await;
 
         // Shared resolution policy; see service.rs.
-        let (symbol, identifier) =
-            match service::resolve_symbol_or_id(&indexer, symbol_id, function_name) {
-                SymbolResolution::Resolved { symbol, identifier } => (symbol, identifier),
-                SymbolResolution::NotFoundById(id) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Symbol not found: symbol_id:{id}"
-                    ))]));
-                }
-                SymbolResolution::InvalidId(raw) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Invalid symbol_id format: {raw}"
-                    ))]));
-                }
-                SymbolResolution::NotFoundByName(name) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Function not found: {name}"
-                    ))]));
-                }
-                SymbolResolution::Ambiguous { name, candidates } => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(
-                        render_ambiguity("find_callers", &name, &candidates),
-                    )]));
-                }
-                SymbolResolution::MissingParam => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "{}\n{}",
-                        service::missing_param_message("find_callers"),
-                        service::accepted_params_line("find_callers"),
-                    ))]));
-                }
-            };
+        let (symbol, identifier) = match service::resolve_symbol_or_id(&indexer, &target, None) {
+            SymbolResolution::Resolved { symbol, identifier } => (symbol, identifier),
+            SymbolResolution::NotFoundById(id) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Symbol not found: symbol_id:{id}"
+                ))]));
+            }
+            SymbolResolution::InvalidId(raw) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Invalid symbol_id format: {raw}"
+                ))]));
+            }
+            SymbolResolution::NotFoundByName(name) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Function not found: {name}"
+                ))]));
+            }
+            SymbolResolution::Ambiguous { name, candidates } => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                    render_ambiguity("find_callers", &name, &candidates),
+                )]));
+            }
+            SymbolResolution::MissingParam => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "{}\n{}",
+                    service::missing_param_message("find_callers"),
+                    service::accepted_params_line("find_callers"),
+                ))]));
+            }
+            SymbolResolution::Conflict(detail) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+            }
+        };
 
         // Get callers for THIS SPECIFIC symbol only (no aggregation)
         let all_callers_with_metadata = indexer.get_calling_functions_with_metadata(symbol.id);
@@ -471,52 +481,50 @@ impl CodeIntelligenceServer {
     }
 
     #[tool(
-        description = "Analyze complete impact of changing a symbol. Shows ALL relationships: function calls, type usage, composition.\n\nShows:\n- What CALLS this function\n- What USES this as a type (fields, parameters, returns)\n- What RENDERS/COMPOSES this (JSX: <Component>, Rust: struct fields, etc.)\n- Full dependency graph across files\n\nUse this when: You need to see everything that depends on a symbol."
+        description = "Analyze complete impact of changing a symbol. Target with `name` (a symbol name, a bare numeric id, or the `symbol_id:<id>` form) and/or `symbol_id` (a number). Shows ALL relationships: function calls, type usage, composition.\n\nShows:\n- What CALLS this function\n- What USES this as a type (fields, parameters, returns)\n- What RENDERS/COMPOSES this (JSX: <Component>, Rust: struct fields, etc.)\n- Full dependency graph across files\n\nUse this when: You need to see everything that depends on a symbol."
     )]
     pub async fn analyze_impact(
         &self,
-        Parameters(AnalyzeImpactRequest {
-            symbol_name,
-            symbol_id,
-            max_depth,
-        }): Parameters<AnalyzeImpactRequest>,
+        Parameters(AnalyzeImpactRequest { target, max_depth }): Parameters<AnalyzeImpactRequest>,
     ) -> Result<CallToolResult, McpError> {
         use crate::symbol::context::ContextIncludes;
 
         let indexer = self.facade.read().await;
 
         // Shared resolution policy; see service.rs.
-        let (symbol, identifier) =
-            match service::resolve_symbol_or_id(&indexer, symbol_id, symbol_name) {
-                SymbolResolution::Resolved { symbol, identifier } => (symbol, identifier),
-                SymbolResolution::NotFoundById(id) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Symbol not found: symbol_id:{id}"
-                    ))]));
-                }
-                SymbolResolution::InvalidId(raw) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Invalid symbol_id format: {raw}"
-                    ))]));
-                }
-                SymbolResolution::NotFoundByName(name) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Symbol not found: {name}"
-                    ))]));
-                }
-                SymbolResolution::Ambiguous { name, candidates } => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(
-                        render_ambiguity("analyze_impact", &name, &candidates),
-                    )]));
-                }
-                SymbolResolution::MissingParam => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "{}\n{}",
-                        service::missing_param_message("analyze_impact"),
-                        service::accepted_params_line("analyze_impact"),
-                    ))]));
-                }
-            };
+        let (symbol, identifier) = match service::resolve_symbol_or_id(&indexer, &target, None) {
+            SymbolResolution::Resolved { symbol, identifier } => (symbol, identifier),
+            SymbolResolution::NotFoundById(id) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Symbol not found: symbol_id:{id}"
+                ))]));
+            }
+            SymbolResolution::InvalidId(raw) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Invalid symbol_id format: {raw}"
+                ))]));
+            }
+            SymbolResolution::NotFoundByName(name) => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Symbol not found: {name}"
+                ))]));
+            }
+            SymbolResolution::Ambiguous { name, candidates } => {
+                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                    render_ambiguity("analyze_impact", &name, &candidates),
+                )]));
+            }
+            SymbolResolution::MissingParam => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "{}\n{}",
+                    service::missing_param_message("analyze_impact"),
+                    service::accepted_params_line("analyze_impact"),
+                ))]));
+            }
+            SymbolResolution::Conflict(detail) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+            }
+        };
 
         // Analyze impact for THIS SPECIFIC symbol only (no aggregation)
         let impacted = indexer.get_impact_radius(symbol.id, Some(max_depth as usize));

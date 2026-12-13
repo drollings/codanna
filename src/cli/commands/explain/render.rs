@@ -486,7 +486,7 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     }
     if omitted > 0 {
         out.push_str(&format!(
-            "\n> {omitted} row(s) omitted (nothing to add); `--json` lists them.\n"
+            "\n> {omitted} row(s) omitted (nothing to add); the JSON twin lists them.\n"
         ));
     }
     if trace {

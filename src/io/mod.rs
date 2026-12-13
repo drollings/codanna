@@ -8,6 +8,7 @@
 pub mod args;
 pub mod envelope;
 pub mod exit_code;
+pub mod file_lock;
 pub mod format;
 pub mod guidance;
 pub mod guidance_engine;

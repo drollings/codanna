@@ -60,4 +60,12 @@ impl ServerHandler for StaleIndexServer {
             )
             .with_instructions(self.instructions.clone())
     }
+
+    /// Same advertised set as the main server: the implemented generations.
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        use rmcp::model::ProtocolVersion;
+        std::borrow::Cow::Borrowed(&[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25])
+    }
 }

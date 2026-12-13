@@ -265,6 +265,9 @@ async fn main() {
                 stripped_user_keys: Vec::new(),
                 unknown_keys: Vec::new(),
                 provenance: std::collections::HashMap::new(),
+                user_value: None,
+                project_value: None,
+                env_hits: Vec::new(),
             }
         })
     };
@@ -368,6 +371,52 @@ async fn main() {
     // Update the config with the resolved index_path so SimpleIndexer uses the correct path
     config.index_path = index_path.clone();
 
+    // The serve lock is taken here — immediately after the index path
+    // resolves and before facade load, model load, and the startup sync —
+    // so a refused duplicate has mutated nothing and paid for nothing.
+    // Every transport holds it for the whole serve; the kernel releases it
+    // on process death including SIGKILL, so there is no stale cleanup.
+    let _serve_lock: Option<codanna::cli::commands::serve::ServeLock> = if matches!(
+        cli.command,
+        Commands::Serve { .. }
+    ) {
+        match codanna::cli::commands::serve::ServeLock::acquire(&index_path) {
+            Ok(guard) => Some(guard),
+            Err(codanna::cli::commands::serve::ServeLockError::AlreadyRunning {
+                pid,
+                lock_path,
+            }) => {
+                match pid {
+                    Some(pid) => eprintln!(
+                        "Another codanna serve is already running for this index (PID {pid}, lock at {}).",
+                        codanna::parsing::paths::render_absolute_path(&lock_path).display()
+                    ),
+                    None => eprintln!(
+                        "Another codanna serve is already running for this index (lock at {}).",
+                        codanna::parsing::paths::render_absolute_path(&lock_path).display()
+                    ),
+                }
+                eprintln!();
+                eprintln!(
+                    "Subagents and other AI tools may have spawned a duplicate. To run multiple"
+                );
+                eprintln!("clients against one index, use HTTP mode:");
+                eprintln!("  codanna serve --http --watch");
+                eprintln!("HTTP mode supports concurrent clients without lock conflicts.");
+                std::process::exit(1);
+            }
+            Err(codanna::cli::commands::serve::ServeLockError::Io(e)) => {
+                eprintln!(
+                    "Failed to acquire serve lock under {}: {e}",
+                    codanna::parsing::paths::render_absolute_path(&index_path).display()
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let persistence = IndexPersistence::new(index_path.clone());
 
     // Determine if we need full trait resolver initialization
@@ -403,17 +452,6 @@ async fn main() {
     // Plan-only is exempt: it classifies and reports searches without
     // collecting evidence.
     let explain_needs_vectors = matches!(&cli.command, Commands::Explain { plan: false, .. });
-    // `explain` is the first-resort oracle: it answers at full
-    // capability by default. Digest-only answers need an explicit
-    // opt-out (`--no-chat`); plan-only collects no evidence at all.
-    let explain_full_capability = matches!(
-        &cli.command,
-        Commands::Explain {
-            plan: false,
-            no_chat: false,
-            ..
-        }
-    );
 
     // Emission-semantics gate: an index stamped with a different (or no)
     // emission version must not be read or incrementally extended -- a
@@ -605,31 +643,9 @@ async fn main() {
             }
         }
     }
-    // `explain` answers at full capability by default, and degrades with
-    // narration when a model leg is missing or unusable: the deterministic
-    // path (recall, ranking, citations, snippets) does not depend on any
-    // model, and refusing would trade a usable cited answer for nothing.
-    // The checks below mirror the legs (same constructors, no network) and
-    // only decide what to say; the run itself names every leg that failed.
-    if explain_full_capability {
-        let chat_usable = codanna::decision::ChatClient::for_settings(&config).is_some();
-        let decision = &config.models.decision;
-        let decision_usable = decision.enabled
-            && decision.validate().is_ok()
-            && codanna::decision::backend_for(codanna::decision::ModelRole::Decision, &config)
-                .is_some();
-        if !chat_usable || !decision_usable {
-            eprintln!("Note: explain is answering without full model capability:");
-            if !chat_usable {
-                eprintln!("  - chat: no usable [models.chat] endpoint; the digest serves instead of prose.");
-            }
-            if !decision_usable {
-                eprintln!(
-                    "  - decision: no usable [models.decision] backend; rows serve in deterministic order."
-                );
-            }
-        }
-    }
+    // `explain` answers at full capability by default: the capability probe
+    // lives in `answer()` so both transports narrate degraded legs in the
+    // notes channel. Nothing to print here.
 
     // Sync indexed paths with config - auto-index new directories
     // This handles changes made while the index was not in use (e.g., add-dir command)
@@ -877,8 +893,25 @@ async fn main() {
 
         Commands::Config { sources } => {
             // Refresh the provenance snapshot with CLI-flag mutations so the
-            // display reflects the process's actual settings.
+            // display reflects the process's actual settings: recompute from
+            // the final (resolved) settings plus the stored layer inputs,
+            // then mark the CLI-flag leaves.
             loaded.settings = config.clone();
+            loaded.reattribute();
+            let mut cli_keys = Vec::new();
+            if cli.no_intent {
+                cli_keys.push("recall.intent");
+            }
+            if cli.no_ladder {
+                cli_keys.push("recall.ladder");
+            }
+            if cli.no_gate {
+                cli_keys.push("recall.gate");
+            }
+            if cli.debug {
+                cli_keys.push("recall.debug_flow");
+            }
+            loaded.mark_cli(&cli_keys);
             codanna::cli::commands::init::run_config(&config, sources, &loaded);
         }
 
@@ -1052,7 +1085,12 @@ async fn main() {
             std::process::exit(exit_code as i32);
         }
 
-        Commands::Prune { deadcode, dep, json, paths } => {
+        Commands::Prune {
+            deadcode,
+            dep,
+            json,
+            paths,
+        } => {
             // Union CLI `--dep` (repeatable, alias `--dependent`) with
             // `[dead-code] dependents` from settings; canonicalize before
             // dedupe so `<ws>/../dep` and `<ws>/dep` count once, and never
@@ -1178,7 +1216,12 @@ async fn main() {
         }
 
         Commands::Documents { action } => {
-            codanna::cli::commands::documents::run(action, &config, cli.config.as_ref(), include_user);
+            codanna::cli::commands::documents::run(
+                action,
+                &config,
+                cli.config.as_ref(),
+                include_user,
+            );
         }
 
         Commands::Profile { action } => {

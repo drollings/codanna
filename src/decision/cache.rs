@@ -5,7 +5,10 @@
 //! measured verdicts are stored, never faults and never degraded rows.
 //! The admission rule lives in one place: [`should_store`].
 
-use fluent_llm::decision::{CacheKeyInput, Decision, DecisionCache, DecisionKind};
+use fluent_llm::decision::{
+    CacheKeyInput, Decision, DecisionCache, DecisionError, DecisionKind,
+};
+use std::future::Future;
 
 use super::client::ScoreVerdict;
 
@@ -113,6 +116,20 @@ impl VerdictCache {
         if should_store(&decided) {
             self.inner.insert(key, decided);
         }
+    }
+
+    /// Coalesced load: concurrent misses for one key elect a single leader;
+    /// waiters share the leader's value and report a cache hit. Delegates to
+    /// the shared singleflight; framing and admission stay where they are.
+    pub async fn get_or_decide<Fut>(
+        &self,
+        key: String,
+        decide: Fut,
+    ) -> Result<Decision, DecisionError>
+    where
+        Fut: Future<Output = Result<Decision, DecisionError>> + Send,
+    {
+        self.inner.get_or_decide(key, decide).await
     }
 
     /// Entries currently held.

@@ -42,6 +42,9 @@ mod test_serve_http_sessionless;
 #[path = "cli/test_serve_watch_reload_persists_roots.rs"]
 mod test_serve_watch_reload_persists_roots;
 
+#[path = "cli/test_serve_watch_stack.rs"]
+mod test_serve_watch_stack;
+
 #[path = "cli/test_mcp_test_client_generation.rs"]
 mod test_mcp_test_client_generation;
 
@@ -61,6 +64,24 @@ mod test_dump;
 
 #[path = "cli/test_config_parse_failure_exit_code.rs"]
 mod test_config_parse_failure_exit_code;
+
+#[path = "cli/test_search_documents_readonly.rs"]
+mod test_search_documents_readonly;
+
+#[path = "cli/test_config_env_surface.rs"]
+mod test_config_env_surface;
+
+#[path = "cli/test_config_stack_defaults.rs"]
+mod test_config_stack_defaults;
+
+#[path = "cli/test_config_defaults_agreement.rs"]
+mod test_config_defaults_agreement;
+
+#[path = "cli/test_explain_vectors_gate.rs"]
+mod test_explain_vectors_gate;
+
+#[path = "cli/test_explain_index_activity.rs"]
+mod test_explain_index_activity;
 
 #[path = "cli/test_text_json_parity.rs"]
 mod test_text_json_parity;

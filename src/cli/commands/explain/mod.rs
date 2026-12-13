@@ -51,24 +51,167 @@ pub struct ExplainArgs {
 /// incompatible embedding backend would silently reduce it to a
 /// lexical-only pool, so both surfaces refuse instead. Plan-only is
 /// exempt at the call site: it never collects evidence.
+///
+/// Three outcomes: vectors present answer immediately; vectors absent while an
+/// index operation holds the activity lock wait (bounded) then re-check;
+/// vectors absent with nothing running refuse immediately. The wait never
+/// holds the facade guard: the MCP handler drops its read guard before
+/// waiting and re-acquires after (holding it would deadlock against the
+/// writer it waits for).
 pub fn vectors_gate(indexer: &IndexFacade) -> Result<(), String> {
+    let deadline = std::time::Duration::from_millis(
+        indexer.settings().indexing.index_activity_wait_ms,
+    );
+    vectors_gate_with_deadline(indexer, deadline)
+}
+
+/// Bound for the pause gate: how long `explain` waits for an in-progress
+/// index operation before refusing with the distinct still-running message.
+/// A resource-liveness bound, not a correctness threshold: it caps caller
+/// latency while an indexer that will produce vectors runs. Calibrated
+/// against measured index-operation latencies with headroom.
+pub const INDEX_ACTIVITY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Gate outcome before any waiting: what the current state says.
+pub enum GateDecision {
+    /// Vectors present: answer immediately.
+    Ready,
+    /// No vectors but an index operation is running: wait, then re-check.
+    Wait,
+    /// No vectors and nothing running: refuse immediately (no penalty).
+    NoVectors { count: usize },
+    /// Incompatible stamp: its own fault, its own message, never the wait path.
+    Incompatible,
+    /// The liveness sensor faulted: distinct from running, never waited on.
+    Io { error: String },
+}
+
+/// Classify the current state without waiting.
+pub fn gate_decision(indexer: &IndexFacade) -> GateDecision {
+    if indexer.is_semantic_incompatible() {
+        return GateDecision::Incompatible;
+    }
+    if indexer.has_usable_vectors() {
+        return GateDecision::Ready;
+    }
+    match probe_activity(indexer.settings()) {
+        crate::io::file_lock::ProbeOutcome::Held => GateDecision::Wait,
+        crate::io::file_lock::ProbeOutcome::Free => GateDecision::NoVectors {
+            count: indexer.semantic_search_embedding_count(),
+        },
+        crate::io::file_lock::ProbeOutcome::Io { error } => GateDecision::Io { error },
+    }
+}
+
+/// Marker path for an index directory's activity lock.
+pub fn activity_lock_path(settings: &Settings) -> std::path::PathBuf {
+    crate::io::file_lock::IndexActivity::lock_path(&settings.index_path)
+}
+
+/// Tri-state liveness probe used by the synchronous/CLI and spawn-blocked
+/// paths: absent marker is free without creating anything; a live holder
+/// is held; any sensor fault is `Io` and never `Held`.
+pub fn probe_activity(
+    settings: &Settings,
+) -> crate::io::file_lock::ProbeOutcome {
+    let path = activity_lock_path(settings);
+    crate::io::file_lock::probe_shared(&path)
+}
+
+/// True when an index operation currently holds the activity lock.
+/// Sensor faults are not liveness: they report false here so the gate can
+/// name the `Io` cause instead of misdiagnosing a fault as running.
+pub fn activity_present(settings: &Settings) -> bool {
+    matches!(
+        probe_activity(settings),
+        crate::io::file_lock::ProbeOutcome::Held
+    )
+}
+
+/// Wait for any in-progress index operation to release the activity lock.
+/// Returns true when no operation is running (or one finished in time).
+/// A sensor fault refuses immediately without sleeping.
+pub fn wait_for_activity(settings: &Settings, deadline: std::time::Duration) -> bool {
+    let path = activity_lock_path(settings);
+    match crate::io::file_lock::probe_shared(&path) {
+        crate::io::file_lock::ProbeOutcome::Io { .. } => return false,
+        crate::io::file_lock::ProbeOutcome::Free => return true,
+        crate::io::file_lock::ProbeOutcome::Held => {}
+    }
+    crate::io::file_lock::FileLock::try_acquire_shared(&path, deadline).is_some()
+}
+
+fn no_vectors_message(count: usize) -> String {
+    format!("explain requires working embeddings, but the semantic index holds {count} vectors.\nEnable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors.")
+}
+
+fn io_message(error: &str) -> String {
+    format!("explain cannot check whether an index operation is running: {error}.\nInspect the index directory permissions and retry; no degraded answer was served.")
+}
+
+fn still_running_message(deadline: std::time::Duration) -> String {
+    format!(
+        "explain paused for an in-progress index operation (waited {}s) that is still running.\nWait for indexing to finish and retry, or investigate a stuck indexer; no degraded answer was served.",
+        deadline.as_secs()
+    )
+}
+
+/// CLI/direct gate: blocks up to `deadline` when an index operation is
+/// running, without holding any facade guard (the caller owns that discipline).
+pub fn vectors_gate_with_deadline(
+    indexer: &IndexFacade,
+    deadline: std::time::Duration,
+) -> Result<(), String> {
     if indexer.is_semantic_incompatible() {
         return Err("explain requires working embeddings, but the persisted semantic index is incompatible with the configured embedding backend.\nRe-index embeddings with: codanna index <path> --force".to_string());
     }
-    if !indexer.has_semantic_search() {
-        return Err("explain requires working embeddings, but no semantic vectors are loaded.\nEnable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors.".to_string());
+    if indexer.has_usable_vectors() {
+        return Ok(());
     }
-    Ok(())
+    match probe_activity(indexer.settings()) {
+        crate::io::file_lock::ProbeOutcome::Free => {
+            let count = indexer.semantic_search_embedding_count();
+            return Err(no_vectors_message(count));
+        }
+        crate::io::file_lock::ProbeOutcome::Io { error } => {
+            return Err(io_message(&error));
+        }
+        crate::io::file_lock::ProbeOutcome::Held => {}
+    }
+    if wait_for_activity(indexer.settings(), deadline) {
+        if indexer.has_usable_vectors() {
+            return Ok(());
+        }
+        // Re-probe: a fault that arrived during the wait is still a fault,
+        // never a still-running refusal.
+        if let crate::io::file_lock::ProbeOutcome::Io { error } =
+            probe_activity(indexer.settings())
+        {
+            return Err(io_message(&error));
+        }
+        let count = indexer.semantic_search_embedding_count();
+        return Err(no_vectors_message(count));
+    }
+    // A fault that arrived during the wait refuses as a fault.
+    if let crate::io::file_lock::ProbeOutcome::Io { error } =
+        probe_activity(indexer.settings())
+    {
+        return Err(io_message(&error));
+    }
+    Err(still_running_message(deadline))
 }
 
-/// Rendered outputs of one explain run: the Markdown document, the JSON
-/// twin, capability notes (stderr on the CLI, appended text over MCP),
-/// and the process exit code.
+/// Rendered outputs of one explain run: the requested body plus a separate
+/// notes channel (capability notes: stderr on the CLI, a second content
+/// block over MCP). The JSON twin is never concatenated with prose.
+pub enum ExplainBody {
+    Markdown(String),
+    Json(String),
+}
+
 pub struct ExplainOutput {
-    pub markdown: String,
-    pub json: String,
+    pub body: ExplainBody,
     pub notes: Vec<String>,
-    pub code: ExitCode,
 }
 
 /// Run the explain command: plan, collect, synthesize, render.
@@ -85,15 +228,18 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             for note in &out.notes {
                 eprintln!("{note}");
             }
-            if args.json {
-                println!("{}", out.json);
-            } else if args.plan_only {
-                // Plan text keeps its historical trailing newline.
-                println!("{}", out.markdown);
-            } else {
-                print!("{}", out.markdown);
+            match out.body {
+                ExplainBody::Json(body) => println!("{body}"),
+                ExplainBody::Markdown(body) => {
+                    if args.plan_only {
+                        // Plan text keeps its historical trailing newline.
+                        println!("{body}");
+                    } else {
+                        print!("{body}");
+                    }
+                }
             }
-            out.code
+            ExitCode::Success
         }
     }
 }
@@ -105,12 +251,17 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
     if args.plan_only {
         return match plan(&args.query) {
             Err(detail) => Err(detail),
-            Ok(current) => Ok(ExplainOutput {
-                markdown: render_text(&current),
-                json: render_json(&current).to_string(),
-                notes: Vec::new(),
-                code: ExitCode::Success,
-            }),
+            Ok(current) => {
+                let body = if args.json {
+                    ExplainBody::Json(render_json(&current).to_string())
+                } else {
+                    ExplainBody::Markdown(render_text(&current))
+                };
+                Ok(ExplainOutput {
+                    body,
+                    notes: Vec::new(),
+                })
+            }
         };
     }
     let query = args.query.join(" ");
@@ -193,16 +344,36 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
             detail: "relevance judging unavailable; serving deterministic order".to_string(),
         });
     }
+    // The capability probe lives here so both transports narrate it: a
+    // missing or unusable chat/decision endpoint produces a note in
+    // `ExplainOutput::notes` on the CLI and over MCP alike. Same
+    // constructors as the dispatch probe, no network.
     // A leg that failed to respond is reported, not fatal: the
     // deterministic path answers without it, and refusing would trade a
     // usable cited answer for nothing. Judge degradation (faults, open
     // breaker, short replies, unavailable ladder) and declined remote
     // choices are recorded on the evidence; rerank/synthesis faults
-    // arrive as gaps above. Rescue-pass dials stay best-effort. The CLI
-    // prints these notes to stderr; MCP appends them to the answer text
-    // (same strings, both transports).
+    // arrive as gaps above. Rescue-pass dials stay best-effort.
     let mut notes = Vec::new();
     if model_expected {
+        let chat_usable = synthesize::chat_usable(config);
+        let decision = &config.models.decision;
+        let decision_usable = decision.enabled
+            && decision.validate().is_ok()
+            && crate::decision::backend_for(crate::decision::ModelRole::Decision, config)
+                .is_some();
+        if !chat_usable {
+            model_faults.push(
+                "chat: no usable [models.chat] endpoint; the digest serves instead of prose."
+                    .to_string(),
+            );
+        }
+        if !decision_usable {
+            model_faults.push(
+                "decision: no usable [models.decision] backend; rows serve in deterministic order."
+                    .to_string(),
+            );
+        }
         if evidence.degraded {
             model_faults.push("decision judging degraded (no usable verdicts)".to_string());
         }
@@ -275,10 +446,12 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
         },
     };
     Ok(ExplainOutput {
-        markdown: render_markdown(&answer, args.trace),
-        json: render_answer_json(&answer).to_string(),
+        body: if args.json {
+            ExplainBody::Json(render_answer_json(&answer).to_string())
+        } else {
+            ExplainBody::Markdown(render_markdown(&answer, args.trace))
+        },
         notes,
-        code: ExitCode::Success,
     })
 }
 
@@ -610,4 +783,47 @@ fn pool_names_subject(items: &[evidence::EvidenceItem], terms: &[String]) -> boo
             },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_marker_probes_free_and_creates_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = crate::Settings {
+            index_path: dir.path().join("missing-index"),
+            ..Default::default()
+        };
+        let before = settings.index_path.join("indexing.lock");
+        assert!(!before.exists());
+        assert!(matches!(
+            probe_activity(&settings),
+            crate::io::file_lock::ProbeOutcome::Free
+        ));
+        assert!(
+            !before.exists(),
+            "probe must not create the marker or its parent"
+        );
+    }
+
+    #[test]
+    fn directory_marker_probes_io_with_distinct_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = crate::Settings {
+            index_path: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(activity_lock_path(&settings)).expect("directory marker");
+        match probe_activity(&settings) {
+            crate::io::file_lock::ProbeOutcome::Io { error } => {
+                let text = io_message(&error);
+                assert!(text.contains(&error));
+                assert!(!text.contains("still running"));
+            }
+            other => panic!("directory marker must probe Io, got {other:?}"),
+        }
+        assert!(!activity_present(&settings));
+    }
 }

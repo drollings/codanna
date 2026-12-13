@@ -11,6 +11,14 @@ pub struct DocumentsConfig {
     #[serde(default)]
     pub enabled: bool,
 
+    /// Sync a changed collection on read: when true, `search_documents`
+    /// takes the store write guard and runs `index_collection` for
+    /// collections whose inputs moved. When false (default), reads never
+    /// persist; staleness is named as a gap. The watcher lane and explicit
+    /// `codanna documents index` remain the default sync homes.
+    #[serde(default)]
+    pub sync_on_read: bool,
+
     /// Default chunking configuration (applies to all collections unless overridden).
     #[serde(default)]
     pub defaults: ChunkingConfig,

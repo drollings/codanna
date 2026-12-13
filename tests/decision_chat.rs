@@ -208,6 +208,29 @@ fn chat_probe_flag_parses() {
 }
 
 #[test]
+fn benchmark_probe_never_routes_through_synthesis() {
+    let _g = lock();
+    let source =
+        std::fs::read_to_string("src/cli/commands/benchmark.rs").expect("benchmark source");
+    assert!(
+        !source.contains("synthesize"),
+        "calibration probe never routes through serving synthesis:\n{source}"
+    );
+    assert!(
+        source.contains("ChatClient::for_settings"),
+        "probe builds through the governed transport:\n{source}"
+    );
+    assert!(
+        source.contains("client.send("),
+        "probe sends one capped turn through the transport:\n{source}"
+    );
+    assert!(
+        source.contains("reply_chars"),
+        "probe audits metadata only (char count, never prompt/reply bytes):\n{source}"
+    );
+}
+
+#[test]
 fn no_serving_caller_depends_on_chat() {
     let _g = lock();
     let allowed = [

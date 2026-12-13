@@ -9,7 +9,7 @@
 
 use std::sync::Mutex;
 
-use fluent_llm::decision::DecisionBreaker;
+use fluent_llm::decision::{Decision, DecisionBreaker, DecisionError};
 
 use super::cache::{VerdictCache, cache_key, from_decision, to_decision};
 use super::client::{
@@ -166,6 +166,78 @@ impl Ladder {
                     rungs,
                     degraded: true,
                 };
+            }
+            if misses.len() == 1 {
+                let (index, key) = misses.pop().expect("single miss");
+                let excerpt = excerpts[index].clone();
+                let decide = async move {
+                    match backend.judge(state, &[excerpt]) {
+                        Ok(out) => {
+                            let verdict = out.verdicts.into_iter().next().ok_or_else(|| {
+                                DecisionError::Decode("empty judge reply".to_string())
+                            })?;
+                            to_decision(&verdict, ctx.model, ctx.point.version())
+                                .map_err(DecisionError::Decode)
+                        }
+                        Err(fault) => Err(match fault {
+                            DecisionFault::Unavailable(m) => {
+                                DecisionError::Unavailable(m)
+                            }
+                            DecisionFault::Rejected(m) => DecisionError::Rejected(m),
+                            DecisionFault::Decode(m) => DecisionError::Decode(m),
+                        }),
+                    }
+                };
+                let result: Result<Decision, DecisionError> =
+                    fluent_llm::client::block_on(
+                        self.cache.get_or_decide(key, decide),
+                    );
+                match result {
+                    Ok(decided) => {
+                        let cached = decided.cached;
+                        verdicts[index] = Some(from_decision(&decided));
+                        rungs[index] = if cached {
+                            Rung::Cache
+                        } else {
+                            Rung::Judged
+                        };
+                        if !cached {
+                            self.breaker.record_success();
+                        }
+                        let degraded = rungs.contains(&Rung::Fallback);
+                        self.emit(ctx, &fingerprint, &rungs, degraded);
+                        return LadderOutcome {
+                            verdicts,
+                            rungs,
+                            degraded,
+                        };
+                    }
+                    Err(e) => {
+                        let fault = match e {
+                            DecisionError::Unavailable(m) => {
+                                DecisionFault::Unavailable(m)
+                            }
+                            DecisionError::Rejected(m) => DecisionFault::Rejected(m),
+                            DecisionError::Decode(m) => DecisionFault::Decode(m),
+                        };
+                        match &fault {
+                            DecisionFault::Unavailable(_) => {
+                                self.breaker.record_transport_failure();
+                            }
+                            DecisionFault::Rejected(_)
+                            | DecisionFault::Decode(_) => {
+                                self.breaker.record_permanent();
+                            }
+                        }
+                        let degraded = true;
+                        self.emit(ctx, &fingerprint, &rungs, degraded);
+                        return LadderOutcome {
+                            verdicts,
+                            rungs,
+                            degraded,
+                        };
+                    }
+                }
             }
             let miss_texts: Vec<String> =
                 misses.iter().map(|(i, _)| excerpts[*i].clone()).collect();

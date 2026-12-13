@@ -72,6 +72,13 @@ pub trait WatchHandler: Send + Sync {
     /// Handle a file deletion event (called immediately, no debouncing).
     async fn on_delete(&self, path: &Path) -> Result<WatchAction, WatchError>;
 
+    /// Record that a reload action was applied, advancing whatever baseline
+    /// the handler diffs against. Default: no baseline to advance. Lets the
+    /// reload lane skip the metadata write and the settings merge on writer
+    /// contention and retry on the next drain tick: the next diff is
+    /// computed against the un-advanced baseline, so nothing is lost.
+    async fn note_reload_applied(&self, _added: &[PathBuf], _removed: &[PathBuf]) {}
+
     /// Refresh the handler's tracked paths from its source.
     ///
     /// Called when the index is reloaded externally.

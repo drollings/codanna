@@ -41,11 +41,13 @@ pub(super) fn default_batch_size() -> usize {
 pub(super) fn default_batches_per_commit() -> usize {
     10 // Commit every 10 batches (~50K symbols)
 }
+/// Default pause-gate wait: 30s headroom over sub-second measured index
+/// operations (see the pause-gate calibration report).
+pub(super) fn default_index_activity_wait_ms() -> u64 {
+    30_000
+}
 pub(super) fn default_true() -> bool {
     true
-}
-pub(super) fn default_false() -> bool {
-    false
 }
 pub(super) fn default_max_context_size() -> usize {
     100_000

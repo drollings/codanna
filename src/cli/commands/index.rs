@@ -41,6 +41,17 @@ pub fn run(
         include_user,
     } = args;
 
+    // Activity signal for the explain pause gate: held for the whole index
+    // operation so a concurrent explain waits instead of refusing. Best
+    // effort: indexing stays correct without it, only the signal is lost.
+    let _activity = match crate::io::file_lock::IndexActivity::acquire(&config.index_path) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("Warning: could not take the index activity lock: {e}");
+            None
+        }
+    };
+
     // Preflight: construct one parser per enabled language so configuration
     // errors (e.g. malformed parser_options) fail the command here. The
     // pipeline constructs parsers per worker thread and surfaces failures
@@ -323,11 +334,20 @@ fn save_index(indexer: &mut IndexFacade, persistence: &IndexPersistence, config:
     for root in indexer.get_indexed_paths().clone() {
         crate::dead_code::record_external_uses(&config.index_path, &root);
     }
+    let vectors = indexer.semantic_search_embedding_count();
+    // The pipeline only traces EMBED at `tracing::error!` with no subscriber on
+    // the CLI, so surface a zero-vector build where the user reads it.
+    if config.semantic_search.enabled && vectors == 0 {
+        eprintln!(
+            "Warning: EMBED produced zero vectors (0 candidates embedded). Semantic search is enabled but the index holds no vectors; `explain` will refuse until vectors are built. Run with --force to regenerate."
+        );
+    }
     // Save the index
     eprintln!(
-        "\nSaving index with {} total symbols, {} total relationships...",
+        "\nSaving index with {} total symbols, {} total relationships, {} vectors...",
         indexer.symbol_count(),
-        indexer.relationship_count()
+        indexer.relationship_count(),
+        vectors
     );
     match persistence.save_facade(indexer) {
         Ok(_) => {

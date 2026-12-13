@@ -21,13 +21,17 @@ pub use store::{CollectionStats, DocumentStore, IndexProgress, SearchQuery, Sear
 pub use types::{ChunkId, CollectionId, DocumentChunk, FileState};
 
 use crate::config::Settings;
-use crate::vector::{EmbeddingGenerator, FastEmbedGenerator};
+use crate::vector::EmbeddingGenerator;
+use crate::vector::VectorDimension;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// Load document store from settings if enabled and indexed.
 ///
 /// Returns None if documents are disabled, index doesn't exist, or loading fails.
+/// When `semantic_search.enabled` is false the store still loads (no vectors),
+/// matching the CLI documents path which gates generator construction; callers
+/// report "embeddings unavailable" as a named gap instead of hanging.
 /// The returned Arc can be shared between MCP server and file watcher.
 pub fn load_from_settings(settings: &Settings) -> Option<Arc<RwLock<DocumentStore>>> {
     if !settings.documents.enabled {
@@ -41,7 +45,19 @@ pub fn load_from_settings(settings: &Settings) -> Option<Arc<RwLock<DocumentStor
         return None;
     }
 
-    let generator = match FastEmbedGenerator::from_settings(
+    if !settings.semantic_search.enabled {
+        let store = match DocumentStore::new(&doc_path, VectorDimension::dimension_384()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(target: "documents", "failed to open document store: {e}");
+                return None;
+            }
+        };
+        tracing::info!(target: "documents", "loaded document store without embeddings from {}", crate::parsing::paths::render_absolute_path(&doc_path).display());
+        return Some(Arc::new(RwLock::new(store)));
+    }
+
+    let generator = match crate::vector::FastEmbedGenerator::from_settings(
         &settings.semantic_search.model,
         false,
         settings.semantic_search.embedding_threads,

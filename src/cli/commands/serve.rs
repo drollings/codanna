@@ -1,99 +1,62 @@
 //! Serve command - MCP server modes (stdio, HTTP, HTTPS).
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::Settings;
 use crate::indexing::facade::IndexFacade;
-use crate::io::process::pid_is_alive;
 
-/// PID lockfile guard for stdio MCP servers. Prevents two concurrent
-/// `codanna serve` (stdio) processes from racing the tantivy writer on the
-/// same `.codanna/index/`. Removed automatically on drop. HTTP/HTTPS modes
-/// get exclusion via port binding and do not use this lock.
-struct ServeLockGuard {
-    path: PathBuf,
+/// Advisory serve lock: an exclusive `flock` on `<index>/serve.lock`,
+/// reusing the single lock primitive. The kernel releases it on process
+/// death including `SIGKILL`, so there is no stale-holder problem and no
+/// PID-reuse problem. The marker file keeps the PID as a diagnostic only
+/// (so the refusal can name it); it is never read for decisions. No port
+/// binding serializes two serves on different ports against one index, so
+/// every transport takes this lock — acquired in `main` before facade
+/// load, not here.
+pub struct ServeLock {
+    _guard: crate::io::file_lock::FileLock,
 }
 
 #[derive(Debug)]
-enum ServeLockError {
-    AlreadyRunning { pid: u32, lock_path: PathBuf },
+pub enum ServeLockError {
+    AlreadyRunning { pid: Option<u32>, lock_path: PathBuf },
     Io(std::io::Error),
 }
 
-impl ServeLockGuard {
-    /// `create_new`-first acquire: the lockfile is only ever removed after
-    /// `create_new` has failed with `AlreadyExists` AND the recorded PID is
-    /// verified dead. An unconditional pre-remove would delete a racing
-    /// process's live lock and let two servers share one tantivy index.
-    fn acquire(index_path: &Path) -> Result<Self, ServeLockError> {
-        let lock_path = index_path.join("serve.lock");
+impl ServeLock {
+    /// Marker file for an index directory.
+    pub fn lock_path(index_path: &Path) -> PathBuf {
+        index_path.join("serve.lock")
+    }
 
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent).map_err(ServeLockError::Io)?;
-        }
-
-        for _ in 0..3 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    f.write_all(std::process::id().to_string().as_bytes())
-                        .map_err(ServeLockError::Io)?;
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match read_lock_pid(&lock_path) {
-                        Some(pid) if pid_is_alive(pid) => {
-                            return Err(ServeLockError::AlreadyRunning { pid, lock_path });
-                        }
-                        Some(_) => {
-                            // Recorded process is dead: reclaim and retry.
-                            let _ = std::fs::remove_file(&lock_path);
-                        }
-                        None => {
-                            // No parseable PID. A racing process may have
-                            // created the lock but not written its PID yet;
-                            // re-read after a grace window before treating
-                            // the file as a dead leftover (SIGKILL between
-                            // create and write leaves an empty lock that
-                            // must self-heal).
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                            match read_lock_pid(&lock_path) {
-                                Some(pid) if pid_is_alive(pid) => {
-                                    return Err(ServeLockError::AlreadyRunning { pid, lock_path });
-                                }
-                                _ => {
-                                    let _ = std::fs::remove_file(&lock_path);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => return Err(ServeLockError::Io(e)),
+    /// Take the serve lock without blocking. A live holder anywhere —
+    /// another process, or this process — refuses immediately.
+    pub fn acquire(index_path: &Path) -> Result<Self, ServeLockError> {
+        let path = Self::lock_path(index_path);
+        match crate::io::file_lock::FileLock::try_acquire_exclusive(&path) {
+            Ok(Some(guard)) => {
+                // Diagnostic only, best-effort: truncating the marker does
+                // not disturb the lock, which lives on the open file
+                // description, not the bytes. Never read for decisions.
+                let _ = std::fs::write(&path, std::process::id().to_string());
+                Ok(Self { _guard: guard })
             }
+            Ok(None) => Err(ServeLockError::AlreadyRunning {
+                pid: read_lock_pid(&path),
+                lock_path: path,
+            }),
+            Err(e) => Err(ServeLockError::Io(e)),
         }
-
-        // Retries exhausted: another process keeps winning the create race.
-        let pid = read_lock_pid(&lock_path).unwrap_or(0);
-        Err(ServeLockError::AlreadyRunning { pid, lock_path })
     }
 }
 
+/// Best-effort PID read for the refusal message. A missing or unparsable
+/// marker simply names no PID; the decision never depends on it.
 fn read_lock_pid(lock_path: &Path) -> Option<u32> {
     std::fs::read_to_string(lock_path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-impl Drop for ServeLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// Arguments for the serve command.
@@ -116,7 +79,7 @@ pub async fn run(
     config: Settings,
     settings: Arc<Settings>,
     facade: IndexFacade,
-    index_path: PathBuf,
+    _index_path: PathBuf,
 ) {
     let ServeArgs {
         watch,
@@ -177,7 +140,6 @@ pub async fn run(
                 config,
                 settings,
                 facade,
-                index_path,
                 watch,
                 actual_watch_interval,
                 source,
@@ -249,43 +211,12 @@ async fn run_stdio_server(
     config: Settings,
     settings: Arc<Settings>,
     facade: IndexFacade,
-    index_path: PathBuf,
     watch: bool,
     actual_watch_interval: u64,
     source: crate::config::StackSource,
 ) {
-    // Acquire the stdio serve lock before doing anything else. Bound at
-    // function scope so the guard removes the lockfile on return / unwind.
-    // The process::exit arms below must drop it explicitly: exit skips
-    // destructors and would leave the lockfile behind.
-    let serve_lock = match ServeLockGuard::acquire(&index_path) {
-        Ok(guard) => guard,
-        Err(ServeLockError::AlreadyRunning { pid, lock_path }) => {
-            eprintln!(
-                "Another codanna serve is already running for this index (PID {pid}, lock at {}).",
-                crate::parsing::paths::render_absolute_path(&lock_path).display()
-            );
-            eprintln!();
-            eprintln!("Subagents and other AI tools may have spawned a duplicate. To run multiple");
-            eprintln!("clients against one index, use HTTP mode:");
-            eprintln!("  codanna serve --http --watch");
-            eprintln!("HTTP mode supports concurrent clients without lock conflicts.");
-            eprintln!();
-            eprintln!(
-                "If you are sure no other codanna serve is running, remove {} and retry.",
-                crate::parsing::paths::render_absolute_path(&lock_path).display()
-            );
-            std::process::exit(1);
-        }
-        Err(ServeLockError::Io(e)) => {
-            eprintln!(
-                "Failed to acquire serve lock under {}: {e}",
-                crate::parsing::paths::render_absolute_path(&index_path).display()
-            );
-            std::process::exit(1);
-        }
-    };
-
+    // The serve lock is taken in `main`, before facade load — by the time
+    // this runs, exclusion is already established for every transport.
     // stdio mode - current implementation
     eprintln!("Starting MCP server on stdio transport");
     if watch {
@@ -335,91 +266,27 @@ async fn run_stdio_server(
 
     // Start unified file watcher if enabled
     if watch || config.file_watch.enabled {
-        use crate::watcher::UnifiedWatcher;
-        use crate::watcher::handlers::{CodeFileHandler, ConfigFileHandler, DocumentFileHandler};
-
-        let workspace_root = config
-            .workspace_root
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-        let debounce_ms = config.file_watch.debounce_ms;
         let facade_arc = server.get_facade_arc();
-
-        // Build unified watcher with handlers
-        let mut builder = UnifiedWatcher::builder()
-            .broadcaster(broadcaster.clone())
-            .indexer(facade_arc.clone())
-            .index_path(index_path.clone())
-            .workspace_root(workspace_root.clone())
-            .debounce_ms(debounce_ms);
-
-        // Add code file handler
-        builder = builder.handler(CodeFileHandler::new(
-            facade_arc.clone(),
-            workspace_root.clone(),
-        ));
-
-        // Add config file handler: both layers, reloaded through the stack.
-        match ConfigFileHandler::new_with_stack(source.explicit.clone(), source.include_user) {
-            Ok(config_handler) => {
-                builder = builder.handler(config_handler);
-            }
-            Err(e) => {
-                eprintln!("Failed to create config handler: {e}");
-            }
-        }
-
-        // Add document handler using shared document store
-        if let Some(store_arc) = document_store_arc {
-            tracing::debug!(target: "mcp", "adding document handler to watcher");
-            builder = builder
-                .document_store(store_arc.clone())
-                .chunking_config(config.documents.defaults.clone())
-                .handler(DocumentFileHandler::new(store_arc, workspace_root.clone()));
-        }
-
-        // Subscribe to broadcaster for MCP notifications
         let notification_receiver = broadcaster.subscribe();
         let notification_server = server.clone();
 
-        // Build and start the unified watcher
-        match builder.build() {
-            Ok(unified_watcher) => {
-                tokio::spawn(async move {
-                    if let Err(e) = unified_watcher.watch().await {
-                        eprintln!("Unified watcher error: {e}");
-                    }
-                });
-                let watched = crate::watcher::stack_watch_paths(
-                    source.explicit.as_deref(),
-                    source.include_user,
-                );
-                let watched = if watched.is_empty() {
-                    "(no config layer files)".to_string()
-                } else {
-                    watched
-                        .iter()
-                        .map(|p| {
-                            crate::parsing::paths::render_absolute_path(p)
-                                .display()
-                                .to_string()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                eprintln!("Unified watcher started (debounce: {debounce_ms}ms, config: {watched})");
+        let started = crate::watcher::spawn_unified(
+            broadcaster.clone(),
+            facade_arc,
+            document_store_arc.clone(),
+            source,
+            tokio_util::sync::CancellationToken::new(),
+            |details| eprintln!("Unified watcher started ({details})"),
+        )
+        .await;
 
-                // Start notification listener to forward events to MCP client
-                tokio::spawn(async move {
-                    notification_server
-                        .start_notification_listener(notification_receiver)
-                        .await;
-                });
-            }
-            Err(e) => {
-                eprintln!("Failed to start unified watcher: {e}");
-            }
+        // Start notification listener to forward events to MCP client
+        if started {
+            tokio::spawn(async move {
+                notification_server
+                    .start_notification_listener(notification_receiver)
+                    .await;
+            });
         }
     }
 
@@ -434,7 +301,6 @@ async fn run_stdio_server(
         Ok(service) => service,
         Err(e) => {
             eprintln!("Failed to start MCP server: {e}");
-            drop(serve_lock);
             std::process::exit(1);
         }
     };
@@ -442,15 +308,15 @@ async fn run_stdio_server(
     // Wait for server to complete
     if let Err(e) = service.waiting().await {
         eprintln!("MCP server error: {e}");
-        drop(serve_lock);
         std::process::exit(1);
     }
 }
 
 /// Serve a degraded stdio MCP session for a gate-refused index.
-/// Completes the handshake with zero tools and heal instructions;
-/// never touches the index, so no serve lock is taken and no watcher
-/// starts. The caller exits with the gate code when this returns.
+/// Completes the handshake with zero tools and heal instructions; it runs
+/// under the main-held serve lock like every other serve, but the stale
+/// server itself never touches the index and starts no watcher. The caller
+/// exits with the gate code when this returns.
 pub async fn run_stale_stdio(stored: Option<u32>, current: u32) {
     use rmcp::{ServerHandler, ServiceExt};
 
@@ -547,79 +413,44 @@ mod serve_lock_tests {
     use tempfile::TempDir;
 
     #[test]
-    fn acquire_writes_pid_and_drop_removes_lock() {
+    fn acquire_writes_pid_diagnostic_and_releases_on_drop() {
         let dir = TempDir::new().unwrap();
         let lock_path = dir.path().join("serve.lock");
 
-        {
-            let _guard = ServeLockGuard::acquire(dir.path()).expect("first acquire");
-            let contents = std::fs::read_to_string(&lock_path).unwrap();
-            assert_eq!(contents.trim(), std::process::id().to_string());
-        }
+        let guard = ServeLock::acquire(dir.path()).expect("first acquire");
+        let contents = std::fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(contents.trim(), std::process::id().to_string());
+        drop(guard);
 
-        assert!(
-            !lock_path.exists(),
-            "lockfile should be removed when guard drops"
-        );
+        // The marker persists as a diagnostic; only the lock is released.
+        assert!(lock_path.exists(), "pid marker stays for diagnosis");
+        ServeLock::acquire(dir.path()).expect("re-acquire after drop");
     }
 
     #[test]
-    fn second_acquire_blocks_when_first_is_alive() {
+    fn second_acquire_refused_while_first_is_held() {
         let dir = TempDir::new().unwrap();
-        let _first = ServeLockGuard::acquire(dir.path()).expect("first acquire");
+        let _first = ServeLock::acquire(dir.path()).expect("first acquire");
 
-        match ServeLockGuard::acquire(dir.path()) {
-            Err(ServeLockError::AlreadyRunning { pid, .. }) => {
-                assert_eq!(pid, std::process::id());
-            }
+        match ServeLock::acquire(dir.path()) {
+            Err(ServeLockError::AlreadyRunning { .. }) => {}
             Ok(_) => panic!("second acquire should have failed"),
             Err(other) => panic!("unexpected error: {other:?}"),
         }
     }
 
     #[test]
-    fn unparseable_lock_is_reclaimed_after_grace_window() {
+    fn garbage_marker_and_stale_pid_never_block_startup() {
         let dir = TempDir::new().unwrap();
         let lock_path = dir.path().join("serve.lock");
 
-        // SIGKILL between create and PID write leaves an empty lock; it must
-        // self-heal instead of blocking serve forever.
-        std::fs::write(&lock_path, "").unwrap();
-
-        let guard = ServeLockGuard::acquire(dir.path()).expect("empty lock should be reclaimed");
-        let contents = std::fs::read_to_string(&lock_path).unwrap();
-        assert_eq!(contents.trim(), std::process::id().to_string());
-        drop(guard);
-        assert!(!lock_path.exists());
-    }
-
-    #[test]
-    fn stale_lock_with_dead_pid_is_overwritten() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("serve.lock");
-
-        // A reaped child is dead on every platform. PID 0 is not: it reads
-        // alive on Windows (System Idle Process).
-        #[cfg(unix)]
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        #[cfg(windows)]
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "exit"])
-            .spawn()
-            .unwrap();
-        let dead_pid = child.id();
-        child.wait().unwrap();
-
-        std::fs::write(&lock_path, dead_pid.to_string()).unwrap();
-        assert!(
-            !pid_is_alive(dead_pid),
-            "reaped child must read as dead for this test"
-        );
-
-        let guard = ServeLockGuard::acquire(dir.path()).expect("stale lock should be reclaimed");
-        let contents = std::fs::read_to_string(&lock_path).unwrap();
-        assert_eq!(contents.trim(), std::process::id().to_string());
-        drop(guard);
-        assert!(!lock_path.exists());
+        // SIGKILL between marker create and PID write leaves an empty lock;
+        // a stale PID file names a live but unrelated process. Neither is
+        // trusted, so neither blocks startup.
+        for marker in ["", "not-a-pid", &std::process::id().to_string()] {
+            std::fs::write(&lock_path, marker).unwrap();
+            let _guard =
+                ServeLock::acquire(dir.path()).expect("marker must not block startup");
+        }
     }
 }

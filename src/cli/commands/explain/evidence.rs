@@ -930,8 +930,11 @@ pub fn collect(
             let names_code = crate::query::task_shape_with(query, |term| {
                 match crate::mcp::service::resolve_symbol_or_id(
                     facade,
+                    &crate::mcp::service::SymbolTarget {
+                        name: Some(term.to_string()),
+                        symbol_id: None,
+                    },
                     None,
-                    Some(term.to_string()),
                 ) {
                     crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
                     crate::mcp::service::SymbolResolution::Ambiguous {
@@ -1808,7 +1811,14 @@ fn collect_resolved(
     if let Some(rest) = trimmed.strip_prefix("symbol_id:") {
         match rest.trim().parse::<u32>() {
             Ok(id) => {
-                match resolve_symbol_or_id(facade, Some(id), None) {
+                match resolve_symbol_or_id(
+                    facade,
+                    &crate::mcp::service::SymbolTarget {
+                        name: None,
+                        symbol_id: Some(crate::mcp::service::LenientId(id)),
+                    },
+                    None,
+                ) {
                     SymbolResolution::Resolved { symbol, .. } => {
                         collect_single(
                             facade,
@@ -1864,7 +1874,14 @@ fn collect_resolved(
     // asked, so note the ambiguity and keep trying exactly as a miss does.
     let subject = steer_is_subject(query);
     for name in attempts {
-        match resolve_symbol_or_id(facade, None, Some(name.clone())) {
+        match resolve_symbol_or_id(
+            facade,
+            &crate::mcp::service::SymbolTarget {
+                name: Some(name.clone()),
+                symbol_id: None,
+            },
+            None,
+        ) {
             SymbolResolution::Resolved { symbol, .. } => {
                 collect_single(
                     facade,
@@ -2242,6 +2259,17 @@ fn collect_recall(
     }
     let semantic_ms = semantic_start.elapsed().as_millis();
     let semantic_fired = !semantic_pooled.is_empty();
+    // Belt and braces: when a semantic index is loaded but the vector leg
+    // contributes zero rows to this query, name the narrowing in place so it
+    // stays visible even if the gate is relaxed later. Hermetic indexes with
+    // no semantic object stay gap-free.
+    if !semantic_fired && semantic_err.is_none() && facade.has_semantic_search() {
+        evidence.gaps.push(Gap {
+            kind: "vector-leg-empty".to_string(),
+            detail: "vector rung contributed zero rows; answer serves from the lexical pool"
+                .to_string(),
+        });
+    }
     // First round pins the audit; follow-up rounds append rows but keep
     // the record that shaped the first pool.
     if evidence.recall_audit.is_none() {

@@ -197,7 +197,7 @@ fn tuple_metadata_line_matches_inline_call_line() {
     // Inline channel: find_callers call_line
     let (code, stdout, _) = run_cli(
         workspace.path(),
-        &["mcp", "find_callers", "function_name:line_target", "--json"],
+        &["mcp", "find_callers", "name:line_target", "--json"],
     );
     assert_eq!(code, 0);
     let inline = json_data(&stdout)[0]["call_line"]
@@ -228,7 +228,7 @@ fn get_calls_text_names_def_and_call_site() {
 
     let (code, stdout, _) = run_cli(
         workspace.path(),
-        &["mcp", "get_calls", "function_name:line_caller"],
+        &["mcp", "get_calls", "name:line_caller"],
     );
     assert_eq!(code, 0, "stdout:\n{stdout}");
     let line = stdout

@@ -340,3 +340,63 @@ fn shadow_served_bytes_identical_through_the_ladder() {
         assert_eq!(out.audit.spec_version, 1);
     }
 }
+
+#[test]
+fn concurrent_same_key_coalesces_to_one_backend_call() {
+    use std::sync::Arc;
+    let ladder = Arc::new(Ladder::new().unwrap());
+    // Slow backend so the two callers overlap in flight.
+    struct Slow {
+        hits: AtomicUsize,
+    }
+    impl DecideBackend for Slow {
+        fn judge(
+            &self,
+            _state: &str,
+            excerpts: &[String],
+        ) -> Result<JudgeOutput, DecisionFault> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(JudgeOutput {
+                verdicts: excerpts
+                    .iter()
+                    .map(|_| verdict("relevant", 0.9))
+                    .collect(),
+                audit: audit(),
+            })
+        }
+        fn backend_name(&self) -> &'static str {
+            "slow"
+        }
+    }
+    let backend = Arc::new(Slow {
+        hits: AtomicUsize::new(0),
+    });
+    let (a_backend, b_backend) = (Arc::clone(&backend), Arc::clone(&backend));
+    let (a_ladder, b_ladder) = (Arc::clone(&ladder), Arc::clone(&ladder));
+    let a_excerpts = vec!["fn f() {}".to_string()];
+    let b_excerpts = vec!["fn f() {}".to_string()];
+    let a = std::thread::spawn(move || {
+        a_ladder.judge_rows(&*a_backend, &ctx("m", "e"), "s", &a_excerpts)
+    });
+    let b = std::thread::spawn(move || {
+        b_ladder.judge_rows(&*b_backend, &ctx("m", "e"), "s", &b_excerpts)
+    });
+    let (a_out, b_out) = (a.join().unwrap(), b.join().unwrap());
+    assert_eq!(
+        backend.hits.load(Ordering::SeqCst),
+        1,
+        "identical concurrent questions elect one leader"
+    );
+    assert_eq!(
+        a_out.verdicts[0].as_ref().unwrap().label,
+        b_out.verdicts[0].as_ref().unwrap().label,
+        "leader and waiter share the decision"
+    );
+    let mut rungs = vec![a_out.rungs[0], b_out.rungs[0]];
+    rungs.sort_by_key(|r| *r as u8);
+    assert!(
+        rungs.contains(&Rung::Judged) && rungs.contains(&Rung::Cache),
+        "leader judges, waiter hits: {rungs:?}"
+    );
+}

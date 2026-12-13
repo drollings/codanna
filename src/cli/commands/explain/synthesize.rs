@@ -999,6 +999,13 @@ pub fn file_digest(items: &[EvidenceItem]) -> String {
     out
 }
 
+/// Presence check for the chat endpoint (constructors only, no network):
+/// whether prose synthesis is available. Lives here so the only serving
+/// caller of the chat transport stays in this module.
+pub fn chat_usable(config: &Settings) -> bool {
+    ChatClient::for_settings(config).is_some()
+}
+
 /// Compose the answer: model prose when configured and cited, else digest.
 /// Intent/scope/domain scope the prose so claims stay relevant to what was
 /// asked; the citation bar still binds every claim to evidence keys.

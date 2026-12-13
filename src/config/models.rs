@@ -8,14 +8,13 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use super::SemanticSearchConfig;
 use super::defaults::{
     default_decision_backend, default_decision_base_url, default_decision_enabled,
     default_decision_local_model, default_decision_max_candidates,
     default_decision_max_excerpt_chars, default_decision_mode, default_decision_model,
-    default_decision_threshold_act, default_decision_threshold_review,
-    default_decision_timeout_ms,
+    default_decision_threshold_act, default_decision_threshold_review, default_decision_timeout_ms,
 };
-use super::SemanticSearchConfig;
 
 /// Timeout for the chat role; no legacy value exists (chat is new here).
 /// Cold model loads on shared gateways routinely exceed ten seconds,
@@ -153,7 +152,8 @@ impl DecisionModelConfig {
         }
         if self.model.trim().is_empty() {
             return Err(
-                "models.decision: model must be set when models.decision.enabled is true".to_string(),
+                "models.decision: model must be set when models.decision.enabled is true"
+                    .to_string(),
             );
         }
         if !(0.0..=1.0).contains(&self.threshold_act)
@@ -183,9 +183,7 @@ impl DecisionModelConfig {
             return Err("models.decision: max_candidates must be greater than zero".to_string());
         }
         if self.max_excerpt_chars == 0 {
-            return Err(
-                "models.decision: max_excerpt_chars must be greater than zero".to_string(),
-            );
+            return Err("models.decision: max_excerpt_chars must be greater than zero".to_string());
         }
         // Any set remote base validates, whatever the backend selects.
         if !self.base_url.trim().is_empty() {
@@ -390,33 +388,22 @@ fn legacy_in_play(semantic: &SemanticSearchConfig) -> bool {
 /// Loopback-or-https rule shared by every endpoint validator.
 pub(crate) fn check_endpoint_base_url(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
-    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
-        format!("{trimmed:?} must be http(s)://host with loopback-or-https rule")
-    })?;
+    let (scheme, _) = trimmed
+        .split_once("://")
+        .ok_or_else(|| format!("{trimmed:?} must be http(s)://host with loopback-or-https rule"))?;
     if scheme != "http" && scheme != "https" {
         return Err(format!(
             "{trimmed:?} must use http or https with loopback-or-https rule"
         ));
     }
-    let mut host_part = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-    if let Some(at) = host_part.rfind('@') {
-        host_part = &host_part[at + 1..];
-    }
-    let host = if let Some(stripped) = host_part.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("").trim()
-    } else if host_part.matches(':').count() == 1 {
-        host_part.split(':').next().unwrap_or("").trim()
-    } else {
-        host_part
-    };
+    let (host_raw, _) = fluent_llm::url::extract_host_and_port(trimmed);
+    let host = host_raw.trim();
     if host.is_empty() {
         return Err(format!("{trimmed:?} has empty host"));
     }
     let lower = host.to_ascii_lowercase();
-    let loopback = lower == "localhost"
-        || lower == "::1"
-        || host_part.starts_with("[::1]")
-        || is_loopback_ipv4(&lower);
+    let loopback =
+        lower == "localhost" || lower == "::1" || is_loopback_ipv4(&lower);
     if scheme == "http" && !loopback {
         return Err(format!(
             "{trimmed:?} uses http with non-loopback host; use loopback or https"
@@ -447,4 +434,28 @@ fn is_private_ipv4(host: &str) -> bool {
     }
     let b: Vec<u8> = parts.into_iter().map(|p| p.unwrap()).collect();
     b[0] == 10 || (b[0] == 172 && (16..=31).contains(&b[1])) || (b[0] == 192 && b[1] == 168)
+}
+
+#[cfg(test)]
+mod canonicalizer_sweep_tests {
+    #[test]
+    fn endpoint_validation_uses_shared_canonicalizer() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/config/models.rs"
+        );
+        let src = std::fs::read_to_string(path).expect("models source readable");
+        let code = src
+            .split("mod canonicalizer_sweep_tests")
+            .next()
+            .unwrap_or(&src);
+        assert!(
+            code.contains("extract_host_and_port"),
+            "endpoint validation goes through the shared canonicalizer"
+        );
+        assert!(
+            !code.contains("matches(':').count() == 1"),
+            "no hand-rolled port strip in endpoint validation"
+        );
+    }
 }

@@ -30,12 +30,14 @@ pub use error::WatchError;
 pub use handler::{WatchAction, WatchHandler};
 pub use hot_reload::{HotReloadWatcher, IndexStats};
 pub use path_registry::PathRegistry;
-pub use unified::{UnifiedWatcher, UnifiedWatcherBuilder};
+pub use unified::{UnifiedWatcher, UnifiedWatcherBuilder, spawn_unified};
 
 /// Layer files a stack-aware config watcher should track: the user file
 /// (when it participates and exists) plus the project file (explicit or
-/// discovered, when it exists). Missing files contribute nothing — they may
-/// appear later, at which point the operator restarts the watcher.
+/// discovered, when it exists). Missing files contribute nothing here —
+/// their parent directories are watched unconditionally (see the config
+/// handler's `watch_roots`), so a layer created after startup is observed
+/// and the watched set is re-derived from the stack on every drain tick.
 pub fn stack_watch_paths(explicit: Option<&std::path::Path>, include_user: bool) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if include_user {

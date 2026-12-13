@@ -357,6 +357,12 @@ impl std::fmt::Debug for DocumentStore {
 }
 
 impl DocumentStore {
+    /// Whether vector embeddings are attached for semantic scoring.
+    /// Lexical search still serves without them; callers name the gap.
+    pub fn has_embeddings(&self) -> bool {
+        self.embedding_generator.is_some()
+    }
+
     /// Create or open a document store.
     ///
     /// # Arguments
@@ -443,6 +449,21 @@ impl DocumentStore {
     pub fn count_collection_files(&self, config: &CollectionConfig) -> StoreResult<usize> {
         let files = self.collect_files(config)?;
         Ok(files.len())
+    }
+
+    /// Read-only change signal for sync-on-read: true when the named
+    /// collection has new, changed, or removed files since the last index.
+    /// Mtime fast path first (stat only, no file read); hash verify on mtime
+    /// drift. Never writes, never commits — safe under a read guard. The
+    /// sync decision asks "has the input moved" (resource staleness), never
+    /// "is the answer good".
+    pub fn collection_has_changes(&self, name: &str, config: &CollectionConfig) -> bool {
+        let files = match self.collect_files(config) {
+            Ok(files) => files,
+            Err(_) => return true,
+        };
+        let (changed, _, removed) = self.detect_changes(&files, name);
+        !changed.is_empty() || !removed.is_empty()
     }
 
     /// Index documents from a collection configuration.

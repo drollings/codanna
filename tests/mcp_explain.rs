@@ -1,13 +1,115 @@
 //! MCP `explain` tool: plan mode, error paths, and the embeddings gate.
 //!
-//! Plan mode never touches the index or the network, so these tests are
-//! hermetic and fast. Full-evidence runs are covered by the
-//! `decision_explain` battery; the handler itself is a thin shell over the
-//! same `answer()` the CLI uses.
+//! Plan mode never touches the index or the network, so those tests stay
+//! hermetic and fast. Full-evidence runs use a stubbed remote embedder on
+//! loopback (no model download): the gate, the JSON twin, and the notes
+//! channel are all exercised end to end.
 
 use codanna::mcp::CodeIntelligenceServer;
 use codanna::mcp::requests::ExplainRequest;
 use rmcp::handler::server::wrapper::Parameters;
+
+/// Loopback OpenAI-compatible embedder stub: answers every POST with one
+/// fixed-dimension embedding per input, `connection: close` so each request
+/// takes a fresh connection.
+fn stub_embedder(dim: usize) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break None,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(end + 4);
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&seen[..header_end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            while seen.len() < header_end + length {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            let count = serde_json::from_slice::<serde_json::Value>(&seen[header_end..])
+                .ok()
+                .and_then(|body| {
+                    body.get("input")
+                        .and_then(|input| input.as_array())
+                        .map(|inputs| inputs.len())
+                })
+                .unwrap_or(1);
+            let embedding = vec![0.5f32; dim];
+            let data: Vec<serde_json::Value> = (0..count)
+                .map(|index| serde_json::json!({"index": index, "embedding": embedding}))
+                .collect();
+            let payload = serde_json::json!({"data": data}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Facade with stubbed remote vectors over a tiny fixture: the gate passes
+/// with no model download, and the chat/decision legs stay unusable so the
+/// capability probe fires on both transports.
+fn vectors_setup() -> (tempfile::TempDir, codanna::indexing::facade::IndexFacade) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Doc comments are required: the pipeline only sends symbols carrying a
+    // doc comment to the EMBED stage as candidates.
+    std::fs::write(
+        dir.path().join("mechanism.rs"),
+        "/// Orchestrates the work.\nfn orchestrator() {\n    worker_step();\n}\n/// Does the work.\nfn worker_step() {}\n",
+    )
+    .expect("write fixture");
+    let url = stub_embedder(8);
+    let mut settings = codanna::config::Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    settings.semantic_search.enabled = true;
+    settings.semantic_search.remote_url = Some(url);
+    settings.semantic_search.remote_model = Some("stub-model".to_string());
+    settings.semantic_search.remote_dim = Some(8);
+    let mut facade =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+            .expect("facade builds");
+    facade.enable_semantic_search().expect("stub backend builds");
+    facade
+        .index_directory(dir.path(), true)
+        .expect("index fixture with stub vectors");
+    assert!(
+        facade.has_usable_vectors(),
+        "stub embedder must yield vectors"
+    );
+    (dir, facade)
+}
 
 fn tiny_setup() -> (tempfile::TempDir, codanna::indexing::facade::IndexFacade) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -44,7 +146,7 @@ fn request(question: &str) -> ExplainRequest {
         plan: true,
         no_chat: false,
         trace: false,
-        format: "markdown".to_string(),
+        format: codanna::mcp::requests::ExplainFormat::Markdown,
     }
 }
 
@@ -73,7 +175,7 @@ async fn explain_plan_json_returns_machine_twin() {
     let (_dir, facade) = tiny_setup();
     let server = CodeIntelligenceServer::new(facade);
     let mut req = request("where does auth live");
-    req.format = "json".to_string();
+    req.format = codanna::mcp::requests::ExplainFormat::Json;
     let out = server
         .explain(Parameters(req))
         .await
@@ -130,20 +232,18 @@ async fn explain_full_mode_refuses_without_vectors() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn explain_unknown_format_is_a_tool_error() {
-    let (_dir, facade) = tiny_setup();
-    let server = CodeIntelligenceServer::new(facade);
-    let mut req = request("what calls main");
-    req.format = "yaml".to_string();
-    let out = server
-        .explain(Parameters(req))
-        .await
-        .expect("handler responds");
-    assert!(is_tool_error(&out));
+async fn explain_unknown_format_fails_at_deserialization() {
+    // The closed format vocabulary rejects anything else before the
+    // handler runs: an unknown `format` never reaches tool logic.
+    // (The wire path reports the same serde failure as a tool error.)
+    use codanna::mcp::requests::ExplainRequest;
+    let err = serde_json::from_value::<ExplainRequest>(
+        serde_json::json!({"question": "what calls main", "format": "yaml"}),
+    )
+    .unwrap_err();
     assert!(
-        explain_text(&out).contains("markdown") && explain_text(&out).contains("json"),
-        "rejection names the accepted values: {}",
-        explain_text(&out)
+        err.to_string().contains("yaml"),
+        "rejection names the offending value: {err}"
     );
 }
 
@@ -159,4 +259,128 @@ async fn explain_query_alias_asks_the_question() {
         .await
         .expect("handler succeeds");
     assert!(!is_tool_error(&out), "alias serves: {}", explain_text(&out));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_full_json_carries_parseable_twin_plus_notes_block() {
+    // Full (non-plan) `format: "json"` against an unusable chat endpoint:
+    // the first block parses as JSON and never carries prose, the second
+    // block carries the capability notes.
+    let (_dir, facade) = vectors_setup();
+    let server = CodeIntelligenceServer::new(facade);
+    let mut req = request("what does orchestrator do");
+    req.plan = false;
+    req.no_chat = false;
+    req.format = codanna::mcp::requests::ExplainFormat::Json;
+    let out = server
+        .explain(Parameters(req))
+        .await
+        .expect("handler responds");
+    assert!(
+        !is_tool_error(&out),
+        "vectors answer: {}",
+        explain_text(&out)
+    );
+    assert_eq!(
+        out.content.len(),
+        2,
+        "body and notes travel as two blocks: {:?}",
+        out.content
+            .iter()
+            .map(|block| match block {
+                rmcp::model::ContentBlock::Text(block) => block.text.chars().count(),
+                _ => 0,
+            })
+            .collect::<Vec<_>>()
+    );
+    let blocks: Vec<&str> = out
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            rmcp::model::ContentBlock::Text(block) => Some(block.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks.len(), 2);
+    let twin: serde_json::Value =
+        serde_json::from_str(blocks[0]).expect("first block is the parseable JSON twin");
+    assert!(
+        twin.get("evidence").is_some(),
+        "twin carries evidence rows: {twin}"
+    );
+    assert!(
+        blocks[1].contains("Note: explain answered without full model capability:"),
+        "second block carries the unified notes header: {}",
+        blocks[1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_notes_present_on_mcp_for_unusable_chat() {
+    // Same vectors fixture over markdown: the notes block is present too —
+    // the capability probe is transport-agnostic, only the rendering differs.
+    let (_dir, facade) = vectors_setup();
+    let server = CodeIntelligenceServer::new(facade);
+    let mut req = request("what does orchestrator do");
+    req.plan = false;
+    req.no_chat = false;
+    req.format = codanna::mcp::requests::ExplainFormat::Markdown;
+    let out = server
+        .explain(Parameters(req))
+        .await
+        .expect("handler responds");
+    assert!(!is_tool_error(&out));
+    assert_eq!(out.content.len(), 2, "markdown answers carry notes too");
+    let body = explain_text(&out);
+    assert!(
+        body.contains("Note: explain answered without full model capability:"),
+        "notes name the degraded legs: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_plan_only_returns_a_single_block() {
+    let (_dir, facade) = vectors_setup();
+    let server = CodeIntelligenceServer::new(facade);
+    let out = server
+        .explain(Parameters(request("who calls main")))
+        .await
+        .expect("handler succeeds");
+    assert!(!is_tool_error(&out));
+    assert_eq!(
+        out.content.len(),
+        1,
+        "plan-only carries no notes by construction"
+    );
+}
+
+#[test]
+fn explain_answer_notes_fire_on_cli_shape_for_unusable_chat() {
+    // CLI transport shares `answer()`: the same notes vector `run()` prints
+    // to stderr is present for a full markdown answer when chat is unusable.
+    let (_dir, facade) = vectors_setup();
+    let out = codanna::cli::commands::explain::answer(
+        &codanna::cli::commands::explain::ExplainArgs {
+            query: vec!["what does orchestrator do".to_string()],
+            json: false,
+            plan_only: false,
+            limit: None,
+            no_chat: false,
+            trace: false,
+        },
+        &facade,
+    )
+    .expect("answer serves the digest");
+    use codanna::cli::commands::explain::ExplainBody;
+    assert!(
+        matches!(out.body, ExplainBody::Markdown(_)),
+        "markdown body for the CLI shape"
+    );
+    assert!(
+        out.notes
+            .iter()
+            .any(|note| note.contains("Note: explain answered without full model capability:")),
+        "unusable chat produces notes on the CLI shape too: {:?}",
+        out.notes
+    );
 }

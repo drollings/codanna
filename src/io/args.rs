@@ -2,35 +2,32 @@
 
 use std::collections::HashMap;
 
-/// Parse positional arguments into optional first positional and key:value pairs
-///
-/// Supports both formats:
-/// - `["query text", "limit:10", "kind:function"]`
-/// - `["query:\"search text\"", "limit:10"]`
-///
-/// Handles quoted values that may be split by shell:
-/// - `["query:\"error", "handling\""]` gets reconstructed to `query:"error handling"`
-///
-/// # Returns
-/// - First positional argument (if not a key:value pair)
-/// - HashMap of key:value pairs
-///
-/// # Example
-/// ```
-/// use codanna::io::args::parse_positional_args;
-///
-/// let args = vec!["unified output".to_string(), "limit:3".to_string()];
-/// let (query, params) = parse_positional_args(&args);
-/// assert_eq!(query, Some("unified output".to_string()));
-/// assert_eq!(params.get("limit"), Some(&"3".to_string()));
-/// ```
-pub fn parse_positional_args(args: &[String]) -> (Option<String>, HashMap<String, String>) {
+/// Full parse: first positional, any extra positionals, key:value pairs,
+/// and the keys whose values arrived quoted (shell-literal quotes mark a
+/// value as a string: `max_depth:"2"` must not coerce to a number the way
+/// bare `max_depth:2` does). One core so the strict one-shot and the
+/// lenient legacy callers cannot disagree on splitting.
+pub fn parse_positional_args_full(
+    args: &[String],
+) -> (
+    Option<String>,
+    Vec<String>,
+    HashMap<String, String>,
+    std::collections::HashSet<String>,
+) {
     if args.is_empty() {
-        return (None, HashMap::new());
+        return (
+            None,
+            Vec::new(),
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
     }
 
     let mut params = HashMap::new();
+    let mut quoted = std::collections::HashSet::new();
     let mut first_positional = None;
+    let mut extras = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
@@ -38,7 +35,7 @@ pub fn parse_positional_args(args: &[String]) -> (Option<String>, HashMap<String
 
         if let Some((key, value)) = arg.split_once(':') {
             // This is a key:value pair
-            let final_value = if value.starts_with('"') && !value.ends_with('"') {
+            let (final_value, was_quoted) = if value.starts_with('"') && !value.ends_with('"') {
                 // Opening quote but no closing quote - value was split by shell
                 // Reconstruct the full value
                 let mut full_value = value.to_string();
@@ -58,31 +55,46 @@ pub fn parse_positional_args(args: &[String]) -> (Option<String>, HashMap<String
 
                 // Remove surrounding quotes if present
                 if full_value.starts_with('"') && full_value.ends_with('"') {
-                    full_value[1..full_value.len() - 1].to_string()
+                    (full_value[1..full_value.len() - 1].to_string(), true)
                 } else {
-                    full_value
+                    (full_value, true)
                 }
             } else if value.starts_with('"') && value.ends_with('"') && value.len() > 1 {
                 // Complete quoted value - remove quotes
-                value[1..value.len() - 1].to_string()
+                (value[1..value.len() - 1].to_string(), true)
             } else {
                 // No quotes or complete value
-                value.to_string()
+                (value.to_string(), false)
             };
 
+            if was_quoted {
+                quoted.insert(key.to_string());
+            }
             params.insert(key.to_string(), final_value);
         } else if first_positional.is_none() {
             // First non-key:value argument becomes the positional argument
             first_positional = Some(arg.clone());
         } else {
-            // Additional positional arguments - could warn here
-            eprintln!("Warning: Ignoring extra positional argument: {arg}");
+            // Additional positional arguments are collected for the caller
+            // to decide: `explain` joins them, every other tool rejects them.
+            extras.push(arg.clone());
         }
 
         i += 1;
     }
 
-    (first_positional, params)
+    (first_positional, extras, params, quoted)
+}
+
+/// Legacy two-tuple shape over the same core: first positional plus
+/// key:value pairs. Extra positionals warn here for the older callers;
+/// the strict one-shot surface decides for itself via the full form.
+pub fn parse_positional_args(args: &[String]) -> (Option<String>, HashMap<String, String>) {
+    let (first, extras, params, _) = parse_positional_args_full(args);
+    for arg in extras {
+        eprintln!("Warning: Ignoring extra positional argument: {arg}");
+    }
+    (first, params)
 }
 
 /// Extract a required string parameter or use positional argument

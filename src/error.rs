@@ -107,6 +107,11 @@ pub enum IndexError {
     #[error("Semantic search error: {0}")]
     SemanticSearch(#[from] crate::semantic::SemanticSearchError),
 
+    /// A write path was refused: the scope is outside every registered
+    /// indexed root. Containment is authorization, never confidence.
+    #[error("Path '{}' is outside the registered indexed roots and cannot be written. Add it with 'codanna add-dir' first.", crate::parsing::paths::render_absolute_path(.scope).display())]
+    OutsideIndexedRoots { scope: std::path::PathBuf },
+
     /// Pipeline error (boxed to break recursive type cycle)
     #[error("Pipeline error: {0}")]
     Pipeline(Box<crate::indexing::pipeline::PipelineError>),
@@ -170,6 +175,7 @@ impl IndexError {
             Self::General(_) => "GENERAL_ERROR",
             Self::LockError(_) => "LOCK_ERROR",
             Self::SemanticSearchNotEnabled => "SEMANTIC_SEARCH_NOT_ENABLED",
+            Self::OutsideIndexedRoots { .. } => "OUTSIDE_INDEXED_ROOTS",
             Self::Storage(_) => "STORAGE_ERROR",
             Self::SemanticSearch(_) => "SEMANTIC_SEARCH_ERROR",
             Self::Pipeline(_) => "PIPELINE_ERROR",

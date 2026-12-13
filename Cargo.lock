@@ -699,6 +699,7 @@ dependencies = [
  "chrono",
  "clap",
  "comfy-table",
+ "common-core",
  "console",
  "criterion",
  "crossbeam-channel",
@@ -708,6 +709,7 @@ dependencies = [
  "fastembed",
  "figment",
  "fluent-llm",
+ "futures",
  "glob",
  "hex",
  "ignore",
@@ -743,6 +745,7 @@ dependencies = [
  "toml 1.2.1+spec-1.1.0",
  "toml_edit",
  "tower",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "tree-sitter",
@@ -800,6 +803,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "fastrand",
+ "fs2",
  "internment",
  "lru 0.13.0",
  "regex",
@@ -1579,6 +1583,16 @@ checksum = "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29"
 dependencies = [
  "autocfg",
  "tokio",
+]
+
+[[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
@@ -3799,6 +3813,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -5086,6 +5101,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tower",
  "tower-layer",

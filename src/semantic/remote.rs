@@ -7,9 +7,8 @@
 //! POST /v1/embeddings with the OpenAI request/response schema.
 
 use std::future::Future;
-use std::time::Duration;
 
-use reqwest::Client;
+use fluent_llm::{EmbeddingProvider, embeddings::OpenAiEmbedding};
 
 /// Run an async future from a sync context.
 /// Delegates to the shared workspace bridge; never builds a per-call runtime.
@@ -20,44 +19,21 @@ where
 {
     fluent_llm::client::block_on(f)
 }
-use serde::{Deserialize, Serialize};
 
 use super::SemanticSearchError;
-
-// ── Request / Response types ───────────────────────────────────────────────
-
-#[derive(Serialize)]
-struct EmbedRequest<'a> {
-    model: &'a str,
-    input: &'a [String],
-}
-
-#[derive(Deserialize)]
-struct EmbedResponse {
-    data: Vec<EmbedData>,
-}
-
-#[derive(Deserialize)]
-struct EmbedData {
-    index: usize,
-    embedding: Vec<f32>,
-}
 
 // ── RemoteEmbedder ─────────────────────────────────────────────────────────
 
 /// Embedding client for an OpenAI-compatible HTTP server.
 ///
-/// All requests are batched in chunks of `BATCH_SIZE` to avoid hitting
-/// server request-size limits. The per-request budget is configured, not
-/// compiled in: `CODANNA_EMBED_TIMEOUT_MS` wins, then the caller's
-/// settings value (`[models.embedding].timeout_ms`), then the 30s default.
-#[derive(Clone)]
+/// Batching rides the shared provider (`max_batch_size` 64) and the
+/// per-request budget is configured, not compiled in:
+/// `CODANNA_EMBED_TIMEOUT_MS` wins, then the caller's settings value
+/// (`[models.embedding].timeout_ms`), then the 30s default.
+#[derive(Clone, Debug)]
 pub struct RemoteEmbedder {
-    client: Client,
-    url: String,
-    model: String,
+    provider: OpenAiEmbedding,
     dim: usize,
-    api_key: Option<String>,
 }
 
 const BATCH_SIZE: usize = 64;
@@ -93,49 +69,44 @@ impl RemoteEmbedder {
         api_key: Option<String>,
         timeout_ms: Option<u64>,
     ) -> Result<Self, SemanticSearchError> {
-        // reqwest reads the process-default rustls provider and panics without
-        // one. A lost install race means another thread set one; either serves.
-        // `ring::default_provider()` deprecated since rustls 0.23.48 (no PQ);
-        // kept to match the workspace `ring` feature (no OpenSSL).
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
-        // Bundled roots merged into the platform store: a host with no system
-        // CA certificates still builds a client.
-        let bundled = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .map(|der| reqwest::Certificate::from_der(der))
-            .collect::<Result<Vec<_>, _>>()
+        let effective = request_timeout_ms(timeout_ms);
+        let probe_provider = OpenAiEmbedding::builder()
+            .model(model.to_string())
+            .base_url(base_url.to_string())
+            .maybe_api_key(api_key.clone())
+            .dims(0)
+            .max_batch_size(BATCH_SIZE)
+            .timeout_ms(effective)
+            .build()
+            .build_provider()
             .map_err(|e| {
                 SemanticSearchError::ModelInitError(format!(
-                    "Bundled root certificate rejected: {e}"
+                    "Remote embedder build failed: {e}"
                 ))
             })?;
-        let client = Client::builder()
-            .timeout(Duration::from_millis(request_timeout_ms(timeout_ms)))
-            .tls_certs_merge(bundled)
-            .build()
+
+        let batch = probe_provider
+            .embed_batch_async(&["probe"])
+            .await
             .map_err(|e| {
-                SemanticSearchError::ModelInitError(format!("HTTP client build failed: {e}"))
+                SemanticSearchError::ModelInitError(format!("Remote probe failed: {e}"))
             })?;
-
-        let url = format!("{}/v1/embeddings", base_url.trim_end_matches('/'));
-
-        // Probe with a single text to determine / validate dimension
-        let probe = Self::request(
-            &client,
-            &url,
-            model,
-            &["probe".to_string()],
-            api_key.as_deref(),
-        )
-        .await?;
-        let actual_dim = probe.first().map(|v| v.len()).ok_or_else(|| {
-            SemanticSearchError::ModelInitError(
+        if batch.count != 1 {
+            return Err(SemanticSearchError::ModelInitError(
                 "Remote server returned empty embedding on probe".into(),
-            )
-        })?;
+            ));
+        }
+        let actual_dim = batch
+            .vector(0)
+            .map_err(|e| {
+                SemanticSearchError::ModelInitError(format!("Remote probe failed: {e}"))
+            })?
+            .len();
+        if actual_dim == 0 {
+            return Err(SemanticSearchError::ModelInitError(
+                "Remote server returned empty embedding on probe".into(),
+            ));
+        }
 
         if let Some(expected) = expected_dim {
             if actual_dim != expected {
@@ -145,17 +116,30 @@ impl RemoteEmbedder {
             }
         }
 
+        let provider = OpenAiEmbedding::builder()
+            .model(model.to_string())
+            .base_url(base_url.to_string())
+            .maybe_api_key(api_key)
+            .dims(actual_dim as u32)
+            .max_batch_size(BATCH_SIZE)
+            .timeout_ms(effective)
+            .build()
+            .build_provider()
+            .map_err(|e| {
+                SemanticSearchError::ModelInitError(format!(
+                    "Remote embedder build failed: {e}"
+                ))
+            })?;
+
         tracing::info!(
             target: "semantic",
-            "Remote embedding backend ready: url={url} model={model} dim={actual_dim}"
+            "Remote embedding backend ready: url={} model={model} dim={actual_dim}",
+            fluent_llm::url::embeddings_url(base_url),
         );
 
         Ok(Self {
-            client,
-            url,
-            model: model.to_string(),
+            provider,
             dim: actual_dim,
-            api_key,
         })
     }
 
@@ -165,10 +149,8 @@ impl RemoteEmbedder {
     }
 
     /// Embed a batch of texts, truncating each to `MAX_TEXT_CHARS` characters.
-    /// Sends requests in chunks of `BATCH_SIZE`.
+    /// Sends requests in chunks of `BATCH_SIZE` via the shared provider.
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
-        let mut results: Vec<(usize, Vec<f32>)> = Vec::with_capacity(texts.len());
-
         // Truncate by char count, not bytes, to avoid splitting multi-byte codepoints.
         let truncated: Vec<String> = texts
             .iter()
@@ -181,89 +163,36 @@ impl RemoteEmbedder {
             })
             .collect();
 
-        for (chunk_start, chunk) in truncated.chunks(BATCH_SIZE).enumerate() {
-            let embeddings = Self::request(
-                &self.client,
-                &self.url,
-                &self.model,
-                chunk,
-                self.api_key.as_deref(),
-            )
-            .await?;
+        let refs: Vec<&str> = truncated.iter().map(String::as_str).collect();
+        let batch = self
+            .provider
+            .embed_batch_async(&refs)
+            .await
+            .map_err(|e| SemanticSearchError::EmbeddingError(e.to_string()))?;
 
-            if embeddings.len() != chunk.len() {
-                return Err(SemanticSearchError::EmbeddingError(format!(
-                    "Remote server returned {} embeddings for {} inputs",
-                    embeddings.len(),
-                    chunk.len()
-                )));
-            }
-
-            for (i, emb) in embeddings.into_iter().enumerate() {
-                if emb.len() != self.dim {
-                    return Err(SemanticSearchError::EmbeddingError(format!(
-                        "Remote embedding at index {} has dim {}, expected {}",
-                        chunk_start * BATCH_SIZE + i,
-                        emb.len(),
-                        self.dim
-                    )));
-                }
-                results.push((chunk_start * BATCH_SIZE + i, emb));
-            }
-        }
-
-        // Sort by original index and return in order
-        results.sort_by_key(|(i, _)| *i);
-        Ok(results.into_iter().map(|(_, emb)| emb).collect())
-    }
-
-    async fn request(
-        client: &Client,
-        url: &str,
-        model: &str,
-        texts: &[String],
-        api_key: Option<&str>,
-    ) -> Result<Vec<Vec<f32>>, SemanticSearchError> {
-        let body = EmbedRequest {
-            model,
-            input: texts,
-        };
-
-        let mut req = client.post(url).json(&body);
-        if let Some(key) = api_key {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            SemanticSearchError::EmbeddingError(format!("Remote embed request failed: {e}"))
-        })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+        if batch.count != truncated.len() {
             return Err(SemanticSearchError::EmbeddingError(format!(
-                "Remote embed server returned {status}: {text}"
+                "Remote server returned {} embeddings for {} inputs",
+                batch.count,
+                truncated.len()
             )));
         }
 
-        let parsed: EmbedResponse = resp.json().await.map_err(|e| {
-            SemanticSearchError::EmbeddingError(format!("Failed to parse embed response: {e}"))
-        })?;
-
-        // Sort by index and validate contiguous range [0, len)
-        let mut data = parsed.data;
-        data.sort_by_key(|d| d.index);
-
-        for (expected, d) in data.iter().enumerate() {
-            if d.index != expected {
+        let mut out = Vec::with_capacity(batch.count);
+        for i in 0..batch.count {
+            let vec = batch
+                .vector(i)
+                .map_err(|e| SemanticSearchError::EmbeddingError(e.to_string()))?;
+            if vec.len() != self.dim {
                 return Err(SemanticSearchError::EmbeddingError(format!(
-                    "Remote embed response has non-contiguous index: expected {expected}, got {}",
-                    d.index
+                    "Remote embedding at index {i} has dim {}, expected {}",
+                    vec.len(),
+                    self.dim
                 )));
             }
+            out.push(vec.to_vec());
         }
-
-        Ok(data.into_iter().map(|d| d.embedding).collect())
+        Ok(out)
     }
 }
 
@@ -310,8 +239,6 @@ mod tests {
         format!("http://{addr}")
     }
 
-    // reqwest panics when the process has no rustls provider. `new` installs
-    // one itself: a caller that set nothing up still gets a working client.
     #[test]
     fn new_builds_a_client_and_probes_without_caller_setup() {
         let url = stub_server(r#"{"data":[{"index":0,"embedding":[0.6,0.8]}]}"#, 1);
@@ -319,5 +246,67 @@ mod tests {
             run_async(async move { RemoteEmbedder::new(&url, "stub", Some(2), None, None).await })
                 .expect("client builds and the probe completes");
         assert_eq!(embedder.dim(), 2);
+    }
+
+    #[test]
+    fn probe_dim_mismatch_maps_to_init_error() {
+        let url = stub_server(r#"{"data":[{"index":0,"embedding":[0.6,0.8]}]}"#, 1);
+        let result = run_async(async move {
+            RemoteEmbedder::new(&url, "stub", Some(3), None, None).await
+        });
+        let err = match result {
+            Ok(_) => panic!("dimension drift must refuse at construction"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, SemanticSearchError::ModelInitError(_)),
+            "mismatch is an init error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn probe_empty_response_maps_to_init_error() {
+        let url = stub_server(r#"{"data":[]}"#, 1);
+        let result = run_async(async move {
+            RemoteEmbedder::new(&url, "stub", Some(2), None, None).await
+        });
+        let err = match result {
+            Ok(_) => panic!("empty probe must refuse at construction"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, SemanticSearchError::ModelInitError(_)),
+            "empty probe is an init error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_precedence_env_over_settings_over_default() {
+        let key = REQUEST_TIMEOUT_ENV;
+        let prior = std::env::var(key).ok();
+        // Zero and garbage fall through rather than disabling the timeout.
+        unsafe {
+            std::env::set_var(key, "0");
+        }
+        assert_eq!(request_timeout_ms(Some(7000)), 7000);
+        unsafe {
+            std::env::set_var(key, "not-a-number");
+        }
+        assert_eq!(request_timeout_ms(Some(7000)), 7000);
+        unsafe {
+            std::env::set_var(key, "4321");
+        }
+        assert_eq!(request_timeout_ms(Some(7000)), 4321);
+        assert_eq!(request_timeout_ms(None), 4321);
+        unsafe {
+            std::env::remove_var(key);
+        }
+        assert_eq!(request_timeout_ms(Some(7000)), 7000);
+        assert_eq!(request_timeout_ms(None), REQUEST_TIMEOUT_MS);
+        if let Some(v) = prior {
+            unsafe {
+                std::env::set_var(key, v);
+            }
+        }
     }
 }

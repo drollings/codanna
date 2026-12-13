@@ -3,11 +3,15 @@
 use crate::Symbol;
 use crate::config::Settings;
 use crate::indexing::facade::IndexFacade;
-use crate::io::args::parse_positional_args;
+use crate::io::args::parse_positional_args_full;
 use crate::io::envelope::EntityType;
 use crate::mcp::service::{
-    FindSymbolTarget, SymbolResolution, accepted_params_line, missing_param_message,
-    resolve_find_symbol_target, resolve_symbol_or_id, tool_param_spec,
+    SymbolResolution, accepted_params_line, missing_param_message, resolve_symbol_or_id,
+};
+use crate::mcp::{
+    AnalyzeImpactRequest, ExplainRequest, FindCallersRequest, FindSymbolRequest, GetCallsRequest,
+    GetIndexInfoRequest, SearchDocumentsRequest, SearchSymbolsRequest, SemanticSearchRequest,
+    SemanticSearchWithContextRequest,
 };
 use serde::Serialize;
 
@@ -50,44 +54,78 @@ pub(crate) fn render_envelope_json<T: Serialize>(
 /// Print an INVALID_QUERY envelope for an ambiguous symbol name and exit 2.
 /// Mirrors the MCP handlers' refuse-and-list policy: JSON mode must never
 /// merge relationships across same-named symbols.
-fn exit_ambiguous(entity: EntityType, name: &str, candidates: Vec<Symbol>) -> ! {
+fn exit_ambiguous(entity_type: EntityType, name: &str, candidates: Vec<Symbol>) -> ! {
     use crate::io::envelope::{Envelope, ResultCode};
     let count = candidates.len();
     let mut envelope = Envelope::error(
         ResultCode::InvalidQuery,
         format!("Ambiguous: found {count} symbol(s) named '{name}'"),
     )
-    .with_entity_type(entity)
+    .with_entity_type(entity_type)
     .with_query(name)
     .with_count(count)
-    .with_hint("Ambiguous name: re-run with symbol_id:<id> using a candidate from data");
+    .with_hint(
+        "Ambiguous name: re-run with symbol_id set to the candidate id, e.g. symbol_id: 3 (from data)",
+    );
     envelope.data = Some(candidates);
     emit_envelope_and_exit(envelope);
 }
 
 /// Print an INDEX_ERROR envelope and exit 2. A backend failure must be
 /// distinguishable from a legitimate zero-match result.
-fn exit_index_error(entity: EntityType, query: &str, error: impl std::fmt::Display) -> ! {
+fn exit_index_error(entity_type: EntityType, query: &str, error: impl std::fmt::Display) -> ! {
     use crate::io::envelope::{Envelope, ResultCode};
     let envelope: Envelope<()> = Envelope::error(
         ResultCode::IndexError,
         format!("Index query failed: {error}"),
     )
-    .with_entity_type(entity)
+    .with_entity_type(entity_type)
     .with_query(query);
     emit_envelope_and_exit(envelope);
+}
+
+/// Whether a one-shot key names a string-typed request field. Bare
+/// numbers and booleans for these keys stay typed JSON so the request
+/// struct rejects them (quote to send a numeric string); numeric, bool,
+/// and lenient-id keys coerce the way the serve JSON layer types them.
+fn is_one_shot_string_field(tool: &str, key: &str) -> bool {
+    match tool {
+        "find_symbol" => matches!(key, "name" | "lang"),
+        "get_calls" | "find_callers" => matches!(key, "name"),
+        "analyze_impact" => matches!(key, "name"),
+        "search_symbols" => matches!(key, "query" | "kind" | "module" | "lang"),
+        "semantic_search_docs" | "semantic_search_with_context" => {
+            matches!(key, "query" | "lang")
+        }
+        "search_documents" => matches!(key, "query" | "collection"),
+        "explain" => matches!(key, "question" | "query" | "format"),
+        _ => false,
+    }
+}
+
+/// Name the string field that received a bare non-string, if any, so the
+/// rejection can hint the quoted form.
+fn string_field_got_non_string(
+    tool: &str,
+    value: &serde_json::Value,
+) -> Option<String> {
+    let obj = value.as_object()?;
+    for (key, val) in obj {
+        if is_one_shot_string_field(tool, key)
+            && (val.is_number() || val.is_boolean())
+        {
+            return Some(key.clone());
+        }
+    }
+    None
 }
 
 /// Reject an invalid argument set: INVALID_QUERY envelope (JSON) or stderr
 /// message (text), exit 2 in both modes. One emitter for missing required
 /// params and unknown keys alike — the two failure directions of the same
-/// parsing layer.
-fn exit_invalid_args(tool: &str, message: &str, accepted: &[&str], json: bool) -> ! {
-    let accepted_list = if accepted.is_empty() {
-        format!("{tool} accepts no key:value parameters")
-    } else {
-        accepted_params_line(tool)
-    };
+/// parsing layer. The hint derives from the request schema, never a table.
+fn exit_invalid_args(tool: &str, message: &str, json: bool) -> ! {
+    let accepted_list = accepted_params_line(tool);
     if json {
         use crate::io::envelope::{Envelope, ResultCode};
         let envelope: Envelope<()> =
@@ -226,6 +264,121 @@ impl From<crate::storage::tantivy::SearchResult> for SearchSymbolResult {
     }
 }
 
+/// Collect data for semantic_search_docs if JSON output is requested
+#[derive(serde::Serialize)]
+struct SemanticSearchResult {
+    symbol: Symbol,
+    score: f32,
+    /// Present only for gated rows the deterministic gate demoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relevance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    citation: Option<crate::query::Citation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gaps: Option<Vec<crate::query::Gap>>,
+}
+
+/// Context without the symbol (avoids duplication since symbol is at top level)
+#[derive(serde::Serialize)]
+struct ContextWithoutSymbol {
+    file_path: String,
+    relationships: crate::symbol::context::SymbolRelationships,
+}
+
+#[derive(serde::Serialize)]
+struct SemanticSearchWithContextResult {
+    symbol: Symbol,
+    score: f32,
+    context: ContextWithoutSymbol,
+    /// Present only for gated rows the deterministic gate demoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relevance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    citation: Option<crate::query::Citation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gaps: Option<Vec<crate::query::Gap>>,
+}
+
+/// One deserialization of the assembled argument map into the same request
+/// struct the serve path extracts over the wire. A single serde pass
+/// produces every type error, unknown-key error, and missing-field error —
+/// byte-identical to serve by construction. There is no second parse: the
+/// JSON renderers and the text dispatch arms below all read from this value.
+#[allow(clippy::large_enum_variant)]
+enum OneShotRequest {
+    FindSymbol(FindSymbolRequest),
+    GetCalls(GetCallsRequest),
+    FindCallers(FindCallersRequest),
+    AnalyzeImpact(AnalyzeImpactRequest),
+    GetIndexInfo(GetIndexInfoRequest),
+    SearchSymbols(SearchSymbolsRequest),
+    SemanticSearchDocs(SemanticSearchRequest),
+    SemanticSearchWithContext(SemanticSearchWithContextRequest),
+    SearchDocuments(SearchDocumentsRequest),
+    Explain(ExplainRequest),
+}
+
+/// Deserialize the assembled map once through the serve request struct.
+/// Type errors, unknown keys, and missing fields all surface here as serde
+/// errors, rendered with the same `failed to deserialize parameters` shape
+/// the wire path returns — the one-shot/serve parity the matrix pins.
+fn deserialize_request(
+    tool: &str,
+    map: serde_json::Map<String, serde_json::Value>,
+    json: bool,
+) -> OneShotRequest {
+    let value = serde_json::Value::Object(map);
+    let non_string_field = string_field_got_non_string(tool, &value);
+    // Local alias so every arm reports failures through the one emitter.
+    macro_rules! parse {
+        ($t:ty) => {
+            match serde_json::from_value::<$t>(value) {
+                Ok(req) => req,
+                Err(e) => {
+                    let sanitized = crate::mcp::service::sanitize_tool_param_error(&e.to_string());
+                    let mut message =
+                        format!("failed to deserialize parameters: {sanitized}");
+                    if let Some(ref field) = non_string_field {
+                        message.push_str(&format!(
+                            " (field `{field}` expects a string; quote it, e.g. {field}:\"42\")"
+                        ));
+                    }
+                    exit_invalid_args(tool, &message, json)
+                }
+            }
+        };
+    }
+    // The cross-field rules (at least one of `name` / `symbol_id`, and the
+    // id-vs-name reconcile) live in `resolve_symbol_or_id`: every arm below
+    // only parses, and every reader reports the shared verdicts.
+    match tool {
+        "find_symbol" => OneShotRequest::FindSymbol(parse!(FindSymbolRequest)),
+        "get_calls" => OneShotRequest::GetCalls(parse!(GetCallsRequest)),
+        "find_callers" => OneShotRequest::FindCallers(parse!(FindCallersRequest)),
+        "analyze_impact" => OneShotRequest::AnalyzeImpact(parse!(AnalyzeImpactRequest)),
+        "get_index_info" => OneShotRequest::GetIndexInfo(parse!(GetIndexInfoRequest)),
+        "search_symbols" => OneShotRequest::SearchSymbols(parse!(SearchSymbolsRequest)),
+        "semantic_search_docs" => OneShotRequest::SemanticSearchDocs(parse!(SemanticSearchRequest)),
+        "semantic_search_with_context" => {
+            OneShotRequest::SemanticSearchWithContext(parse!(SemanticSearchWithContextRequest))
+        }
+        "search_documents" => OneShotRequest::SearchDocuments(parse!(SearchDocumentsRequest)),
+        "explain" => OneShotRequest::Explain(parse!(ExplainRequest)),
+        _ => unreachable!("unknown tool rejected upstream: {tool}"),
+    }
+}
+
+/// Display name for a resolved-or-not target: the typed name, or the
+/// `symbol_id:<id>` form when the id alone carries the lookup.
+fn target_display_name(target: &crate::mcp::service::SymbolTarget) -> String {
+    target.name.clone().unwrap_or_else(|| {
+        target
+            .symbol_id
+            .map(|id| format!("symbol_id:{}", id.0))
+            .unwrap_or_else(|| "unknown".to_string())
+    })
+}
+
 /// Run the MCP direct tool invocation command.
 pub async fn run(
     tool: String,
@@ -236,108 +389,9 @@ pub async fn run(
     facade: IndexFacade,
     config: &Settings,
 ) {
-    // Build arguments from both positional and --args
-    let mut arguments = if let Some(args_str) = &args {
-        // Parse JSON arguments if provided (backward compatibility)
-        match serde_json::from_str::<serde_json::Value>(args_str) {
-            Ok(serde_json::Value::Object(map)) => Some(map),
-            Ok(_) => exit_invalid_args(&tool, "Arguments must be a JSON object", &[], json),
-            Err(e) => exit_invalid_args(&tool, &format!("Failed to parse --args: {e}"), &[], json),
-        }
-    } else {
-        // Start with empty map if no --args
-        Some(serde_json::Map::new())
-    };
-
-    // Process positional arguments using unified parser
-    if !positional.is_empty() {
-        if let Some(ref mut args_map) = arguments {
-            // Use the unified parser from args.rs
-            let (first_positional, params) = parse_positional_args(&positional);
-
-            // Handle the first positional argument based on tool type
-            if let Some(pos_arg) = first_positional {
-                match tool.as_str() {
-                    "find_symbol" => {
-                        args_map.insert(
-                            "name".to_string(),
-                            serde_json::Value::String(pos_arg.clone()),
-                        );
-                    }
-                    "get_calls" | "find_callers" => {
-                        args_map.insert(
-                            "function_name".to_string(),
-                            serde_json::Value::String(pos_arg.clone()),
-                        );
-                    }
-                    "analyze_impact" => {
-                        args_map.insert(
-                            "symbol_name".to_string(),
-                            serde_json::Value::String(pos_arg.clone()),
-                        );
-                    }
-                    "semantic_search_docs"
-                    | "semantic_search_with_context"
-                    | "search_documents" => {
-                        args_map.insert(
-                            "query".to_string(),
-                            serde_json::Value::String(pos_arg.clone()),
-                        );
-                    }
-                    "explain" => {
-                        args_map.insert(
-                            "question".to_string(),
-                            serde_json::Value::String(pos_arg.clone()),
-                        );
-                    }
-                    "search_symbols" => {
-                        args_map.insert(
-                            "query".to_string(),
-                            serde_json::Value::String(pos_arg.clone()),
-                        );
-                    }
-                    _ => {
-                        eprintln!("Warning: Unknown tool '{tool}', ignoring positional argument");
-                    }
-                }
-            }
-
-            // Special handling: find_symbol supports symbol_id:XXX as positional
-            // If symbol_id is in params but name wasn't set, use it as the name
-            if tool == "find_symbol" && !args_map.contains_key("name") {
-                if let Some(id) = params.get("symbol_id") {
-                    args_map.insert(
-                        "name".to_string(),
-                        serde_json::Value::String(format!("symbol_id:{id}")),
-                    );
-                }
-            }
-
-            // Add all key:value pairs from params
-            for (key, value) in params {
-                // Try to parse as number first, then boolean, fallback to string
-                let json_value = if let Ok(n) = value.parse::<i64>() {
-                    serde_json::Value::Number(n.into())
-                } else if let Ok(f) = value.parse::<f64>() {
-                    serde_json::Value::Number(
-                        serde_json::Number::from_f64(f)
-                            .unwrap_or_else(|| serde_json::Number::from(0)),
-                    )
-                } else if let Ok(b) = value.parse::<bool>() {
-                    serde_json::Value::Bool(b)
-                } else {
-                    serde_json::Value::String(value)
-                };
-                args_map.insert(key, json_value);
-            }
-        }
-    }
-
-    // Convert to Option<Map> only if we have arguments
-    let arguments = arguments.filter(|map| !map.is_empty());
-
-    // Validate the tool name up front: JSON mode never reaches the dispatch
-    // match below, so its unknown-tool arm cannot cover this.
+    // The unknown-tool check runs before any positional handling, so a bad
+    // tool name reports itself instead of printing a spurious positional
+    // warning first.
     const KNOWN_TOOLS: &[&str] = &[
         "find_symbol",
         "get_calls",
@@ -371,296 +425,314 @@ pub async fn run(
         std::process::exit(1);
     }
 
-    // One validation surface for both output modes (replaces the per-tool
-    // checks that used to sit duplicated in the JSON collection blocks and
-    // the text dispatch): unknown keys reject instead of silently dropping,
-    // and missing required params error as INVALID_QUERY, exit 2.
-    let mut arguments = arguments;
-    {
-        let (accepted, requires_one_of) = tool_param_spec(&tool);
-
-        // `depth:` is a documented alias of `max_depth:` on analyze_impact —
-        // the envelope's own meta field is named `depth`, so the surface must
-        // accept the key it emits.
-        if tool == "analyze_impact" {
-            if let Some(map) = arguments.as_mut() {
-                if let Some(depth) = map.remove("depth") {
-                    if map.contains_key("max_depth") {
-                        exit_invalid_args(
-                            &tool,
-                            "analyze_impact accepts either 'depth' or 'max_depth', not both",
-                            accepted,
-                            json,
-                        );
-                    }
-                    map.insert("max_depth".to_string(), depth);
-                }
-            }
+    // Build arguments from both positional and --args
+    let mut arguments = if let Some(args_str) = &args {
+        // Parse JSON arguments if provided (backward compatibility)
+        match serde_json::from_str::<serde_json::Value>(args_str) {
+            Ok(serde_json::Value::Object(map)) => Some(map),
+            Ok(_) => exit_invalid_args(&tool, "Arguments must be a JSON object", json),
+            Err(e) => exit_invalid_args(&tool, &format!("Failed to parse --args: {e}"), json),
         }
+    } else {
+        // Start with empty map if no --args
+        Some(serde_json::Map::new())
+    };
 
-        if let Some(map) = arguments.as_ref() {
-            for key in map.keys() {
-                if !accepted.contains(&key.as_str()) {
+    // Process positional arguments with the full parser: first positional,
+    // any extras, key:value pairs, and which keys arrived quoted (a
+    // shell-literal quote marks the value a string, so it must not coerce).
+    if !positional.is_empty() {
+        if let Some(ref mut args_map) = arguments {
+            let (first_positional, extras, params, quoted) =
+                parse_positional_args_full(&positional);
+
+            // Every fixed-arity tool rejects extra positionals instead of
+            // warning and dropping them; only `explain` joins its words,
+            // matching the CLI surface.
+            if !extras.is_empty() && tool != "explain" {
+                exit_invalid_args(
+                    &tool,
+                    &format!(
+                        "Unexpected positional argument(s): {}; {tool} takes at most one positional",
+                        extras.join(", ")
+                    ),
+                    json,
+                );
+            }
+
+            // Handle the positional argument based on tool type. One
+            // canonical key `name` on every symbol tool; `explain` joins
+            // every positional word.
+            let mut positionals = Vec::new();
+            if let Some(pos_arg) = first_positional {
+                positionals.push(pos_arg);
+            }
+            positionals.extend(extras);
+            if !positionals.is_empty() {
+                if tool == "get_index_info" {
                     exit_invalid_args(
                         &tool,
-                        &format!("Unknown parameter '{key}' for {tool}"),
-                        accepted,
+                        &format!(
+                            "Unexpected positional argument(s): {}; get_index_info takes no positional arguments",
+                            positionals.join(", ")
+                        ),
                         json,
+                    );
+                } else if tool == "explain" {
+                    args_map.insert(
+                        "question".to_string(),
+                        serde_json::Value::String(positionals.join(" ")),
+                    );
+                } else {
+                    let key = match tool.as_str() {
+                        "find_symbol" | "get_calls" | "find_callers" | "analyze_impact" => "name",
+                        _ => "query",
+                    };
+                    args_map.insert(
+                        key.to_string(),
+                        serde_json::Value::String(positionals.remove(0)),
                     );
                 }
             }
-        }
 
-        if !requires_one_of.is_empty() {
-            let satisfied = arguments
-                .as_ref()
-                .is_some_and(|map| requires_one_of.iter().any(|k| map.contains_key(*k)));
-            if !satisfied {
-                exit_invalid_args(&tool, &missing_param_message(&tool), accepted, json);
+            // Add all key:value pairs from params. Schema-directed: quoted
+            // values stay strings (the explicit escape hatch); string-field
+            // bare numbers stay typed JSON so the struct rejects them with
+            // a quoted-form hint instead of silently searching for "42";
+            // numeric, bool, and lenient-id leaves coerce as serve types them.
+            for (key, value) in params {
+                let json_value = if quoted.contains(&key) {
+                    serde_json::Value::String(value)
+                } else if is_one_shot_string_field(&tool, &key) {
+                    if let Ok(n) = value.parse::<i64>() {
+                        serde_json::Value::Number(n.into())
+                    } else if let Ok(f) = value.parse::<f64>() {
+                        serde_json::Value::Number(
+                            serde_json::Number::from_f64(f)
+                                .unwrap_or_else(|| serde_json::Number::from(0)),
+                        )
+                    } else if let Ok(b) = value.parse::<bool>() {
+                        serde_json::Value::Bool(b)
+                    } else {
+                        serde_json::Value::String(value)
+                    }
+                } else if let Ok(n) = value.parse::<i64>() {
+                    serde_json::Value::Number(n.into())
+                } else if let Ok(f) = value.parse::<f64>() {
+                    serde_json::Value::Number(
+                        serde_json::Number::from_f64(f)
+                            .unwrap_or_else(|| serde_json::Number::from(0)),
+                    )
+                } else if let Ok(b) = value.parse::<bool>() {
+                    serde_json::Value::Bool(b)
+                } else {
+                    serde_json::Value::String(value)
+                };
+                args_map.insert(key, json_value);
             }
         }
     }
 
-    // Alias spellings (a sibling tool's name for the same slot) rewrite to
-    // their canonical key before dispatch, so the text arms below agree with
-    // the serve-side serde aliases. A canonical key plus its alias is
-    // contradictory input and fails closed (mirrors depth/max_depth above;
-    // `depth` keeps its own block, not this table).
-    {
-        use crate::mcp::service::normalize_tool_args;
-        if let Some(map) = arguments.as_mut() {
-            if let Err(detail) = normalize_tool_args(&tool, map) {
-                exit_invalid_args(&tool, &detail, tool_param_spec(&tool).0, json);
-            }
-        }
+    // Convert to a plain map for the single deserialization below.
+    let mut arguments = arguments.unwrap_or_default();
+
+    // The JSON twin is explain's own machine contract: an explicit `format:`
+    // key wins, otherwise --json implies the twin. Defaulted here so the
+    // single deserialization below sees it like any caller-supplied key.
+    if json && tool == "explain" {
+        arguments
+            .entry("format".to_string())
+            .or_insert_with(|| serde_json::Value::String("json".to_string()));
     }
-    let arguments = arguments;
+
+    // Deserialize once through the serve request struct. Every type error,
+    // unknown key, and missing field diverges here as a serde error,
+    // byte-identical to serve by construction; the renderers and dispatch
+    // below only read the typed value.
+    let request = deserialize_request(&tool, arguments, json);
 
     // Collect data for find_symbol if JSON output is requested
-    let find_symbol_data = if json && tool == "find_symbol" {
-        let name = arguments
-            .as_ref()
-            .and_then(|m| m.get("name"))
-            .and_then(|v| v.as_str());
-        let language = arguments
-            .as_ref()
-            .and_then(|m| m.get("lang"))
-            .and_then(|v| v.as_str());
-
-        if let Some(symbol_name) = name {
-            // One resolution policy with the MCP handler: the symbol_id:
-            // form resolves by id here exactly as it does in text mode.
-            let symbols = match resolve_find_symbol_target(&facade, symbol_name, language) {
-                FindSymbolTarget::Symbols { symbols, .. } => symbols,
-                // Non-numeric id: nothing to look up; renders the
-                // not_found envelope exactly like an unmatched name.
-                FindSymbolTarget::InvalidId(_) => Vec::new(),
-            };
-            if !symbols.is_empty() {
-                use crate::symbol::context::ContextIncludes;
-                let mut results = Vec::new();
-
-                for symbol in symbols {
-                    // Get full context with callers using the same approach as MCP
+    let find_symbol_data = match &request {
+        OneShotRequest::FindSymbol(req) if json => {
+            use crate::symbol::context::ContextIncludes;
+            match resolve_symbol_or_id(&facade, &req.target, req.lang.as_deref()) {
+                SymbolResolution::Resolved { symbol, .. } => {
                     let context =
                         facade.get_symbol_context(symbol.id, ContextIncludes::SYMBOL_CARD);
-
-                    // Build result with context if available
-                    if let Some(ctx) = context {
-                        results.push(ctx);
-                    } else {
-                        // Fallback: create minimal context
+                    Some(vec![context.unwrap_or_else(|| {
                         let file_path = facade
                             .get_file_path(symbol.file_id)
                             .unwrap_or_else(|| "unknown".to_string());
-
-                        results.push(crate::symbol::context::SymbolContext {
+                        crate::symbol::context::SymbolContext {
                             symbol,
                             file_path,
                             relationships: Default::default(),
-                        });
-                    }
+                        }
+                    })])
                 }
-                Some(results)
-            } else {
-                Some(Vec::new())
+                SymbolResolution::Ambiguous { candidates, .. } => {
+                    let mut results = Vec::new();
+                    for symbol in candidates {
+                        if let Some(ctx) =
+                            facade.get_symbol_context(symbol.id, ContextIncludes::SYMBOL_CARD)
+                        {
+                            results.push(ctx);
+                        } else {
+                            let file_path = facade
+                                .get_file_path(symbol.file_id)
+                                .unwrap_or_else(|| "unknown".to_string());
+                            results.push(crate::symbol::context::SymbolContext {
+                                symbol,
+                                file_path,
+                                relationships: Default::default(),
+                            });
+                        }
+                    }
+                    Some(results)
+                }
+                SymbolResolution::NotFoundById(_)
+                | SymbolResolution::NotFoundByName(_)
+                | SymbolResolution::InvalidId(_) => Some(Vec::new()),
+                SymbolResolution::MissingParam => exit_invalid_args(
+                    &tool,
+                    &missing_param_message(&tool),
+                    json,
+                ),
+                SymbolResolution::Conflict(detail) => {
+                    exit_invalid_args(&tool, &detail, json)
+                }
             }
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
 
     // Collect data for get_calls if JSON output is requested.
     // Resolution goes through the shared service layer: ambiguous names
     // refuse-and-list (exit 2) exactly like the MCP handler, never aggregate.
-    let get_calls_data = if json && tool == "get_calls" {
-        let symbol_id = arguments
-            .as_ref()
-            .and_then(|m| m.get("symbol_id"))
-            .and_then(|v| v.as_u64())
-            .map(|id| id as u32);
-        let function_name = arguments
-            .as_ref()
-            .and_then(|m| m.get("function_name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        use crate::symbol::context::ContextIncludes;
-        match resolve_symbol_or_id(&facade, symbol_id, function_name) {
-            SymbolResolution::Resolved { symbol, .. } => {
-                let mut all_calls = Vec::new();
-                if let Some(ctx) = facade.get_symbol_context(symbol.id, ContextIncludes::CALLS) {
-                    if let Some(calls) = ctx.relationships.calls {
-                        for (called, metadata) in calls {
-                            all_calls.push(CallRelation {
-                                symbol: called,
-                                call_line: metadata.as_ref().and_then(|m| m.line).map(|l| l + 1),
-                                call_column: metadata.as_ref().and_then(|m| m.column),
-                            });
+    let get_calls_data = match &request {
+        OneShotRequest::GetCalls(req) if json => {
+            use crate::symbol::context::ContextIncludes;
+            match resolve_symbol_or_id(&facade, &req.target, None) {
+                SymbolResolution::Resolved { symbol, .. } => {
+                    let mut all_calls = Vec::new();
+                    if let Some(ctx) = facade.get_symbol_context(symbol.id, ContextIncludes::CALLS)
+                    {
+                        if let Some(calls) = ctx.relationships.calls {
+                            for (called, metadata) in calls {
+                                all_calls.push(CallRelation {
+                                    symbol: called,
+                                    call_line: metadata
+                                        .as_ref()
+                                        .and_then(|m| m.line)
+                                        .map(|l| l + 1),
+                                    call_column: metadata.as_ref().and_then(|m| m.column),
+                                });
+                            }
                         }
                     }
+                    Some(all_calls)
                 }
-                Some(all_calls)
-            }
-            SymbolResolution::NotFoundById(_)
+                SymbolResolution::NotFoundById(_)
                 | SymbolResolution::NotFoundByName(_)
                 | SymbolResolution::InvalidId(_) => None,
-            SymbolResolution::Ambiguous { name, candidates } => {
-                exit_ambiguous(EntityType::Calls, &name, candidates)
+                SymbolResolution::Ambiguous { name, candidates } => {
+                    exit_ambiguous(EntityType::Calls, &name, candidates)
+                }
+                SymbolResolution::MissingParam => exit_invalid_args(
+                    &tool,
+                    &missing_param_message(&tool),
+                    json,
+                ),
+                SymbolResolution::Conflict(detail) => {
+                    exit_invalid_args(&tool, &detail, json)
+                }
             }
-            SymbolResolution::MissingParam => exit_invalid_args(
-                &tool,
-                &missing_param_message(&tool),
-                tool_param_spec(&tool).0,
-                json,
-            ),
         }
-    } else {
-        None
+        _ => None,
     };
 
     // Collect data for find_callers if JSON output is requested.
     // Same shared resolution policy as get_calls: refuse-and-list on
     // ambiguity, never merge callers of unrelated same-named symbols.
-    let find_callers_data = if json && tool == "find_callers" {
-        let symbol_id = arguments
-            .as_ref()
-            .and_then(|m| m.get("symbol_id"))
-            .and_then(|v| v.as_u64())
-            .map(|id| id as u32);
-        let function_name = arguments
-            .as_ref()
-            .and_then(|m| m.get("function_name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        match resolve_symbol_or_id(&facade, symbol_id, function_name) {
-            SymbolResolution::Resolved { symbol, .. } => {
-                let callers = facade.get_calling_functions_with_metadata(symbol.id);
-                let all_callers: Vec<_> = callers
-                    .into_iter()
-                    .map(|(caller, metadata)| CallRelation {
-                        symbol: caller,
-                        call_line: metadata.as_ref().and_then(|m| m.line).map(|l| l + 1),
-                        call_column: metadata.as_ref().and_then(|m| m.column),
-                    })
-                    .collect();
-                Some(all_callers)
-            }
-            SymbolResolution::NotFoundById(_)
+    let find_callers_data = match &request {
+        OneShotRequest::FindCallers(req) if json => {
+            match resolve_symbol_or_id(&facade, &req.target, None) {
+                SymbolResolution::Resolved { symbol, .. } => {
+                    let callers = facade.get_calling_functions_with_metadata(symbol.id);
+                    let all_callers: Vec<_> = callers
+                        .into_iter()
+                        .map(|(caller, metadata)| CallRelation {
+                            symbol: caller,
+                            call_line: metadata.as_ref().and_then(|m| m.line).map(|l| l + 1),
+                            call_column: metadata.as_ref().and_then(|m| m.column),
+                        })
+                        .collect();
+                    Some(all_callers)
+                }
+                SymbolResolution::NotFoundById(_)
                 | SymbolResolution::NotFoundByName(_)
                 | SymbolResolution::InvalidId(_) => None,
-            SymbolResolution::Ambiguous { name, candidates } => {
-                exit_ambiguous(EntityType::Callers, &name, candidates)
+                SymbolResolution::Ambiguous { name, candidates } => {
+                    exit_ambiguous(EntityType::Callers, &name, candidates)
+                }
+                SymbolResolution::MissingParam => exit_invalid_args(
+                    &tool,
+                    &missing_param_message(&tool),
+                    json,
+                ),
+                SymbolResolution::Conflict(detail) => {
+                    exit_invalid_args(&tool, &detail, json)
+                }
             }
-            SymbolResolution::MissingParam => exit_invalid_args(
-                &tool,
-                &missing_param_message(&tool),
-                tool_param_spec(&tool).0,
-                json,
-            ),
         }
-    } else {
-        None
+        _ => None,
     };
 
     // Collect data for analyze_impact if JSON output is requested
-    let analyze_impact_data = if json && tool == "analyze_impact" {
-        let symbol_id = arguments
-            .as_ref()
-            .and_then(|m| m.get("symbol_id"))
-            .and_then(|v| v.as_u64())
-            .map(|id| id as u32);
-        let symbol_name = arguments
-            .as_ref()
-            .and_then(|m| m.get("symbol_name"))
-            .and_then(|v| v.as_str());
+    let analyze_impact_data = match &request {
+        OneShotRequest::AnalyzeImpact(req) if json => {
+            match resolve_symbol_or_id(&facade, &req.target, None) {
+                SymbolResolution::Resolved { symbol, .. } => {
+                    let max_depth = req.max_depth as usize;
+                    let impacted_ids = facade.get_impact_radius(symbol.id, Some(max_depth));
 
-        match resolve_symbol_or_id(&facade, symbol_id, symbol_name.map(|s| s.to_string())) {
-            SymbolResolution::Resolved { symbol, .. } => {
-                let max_depth = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("max_depth"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(3) as usize;
-
-                let impacted_ids = facade.get_impact_radius(symbol.id, Some(max_depth));
-
-                // Convert SymbolIds to full Symbols
-                let mut impacted_symbols = Vec::new();
-                for impact_id in impacted_ids {
-                    if let Some(sym) = facade.get_symbol(impact_id) {
-                        impacted_symbols.push(sym);
+                    // Convert SymbolIds to full Symbols
+                    let mut impacted_symbols = Vec::new();
+                    for impact_id in impacted_ids {
+                        if let Some(sym) = facade.get_symbol(impact_id) {
+                            impacted_symbols.push(sym);
+                        }
                     }
-                }
 
-                Some(impacted_symbols)
-            }
-            SymbolResolution::NotFoundById(_)
+                    Some(impacted_symbols)
+                }
+                SymbolResolution::NotFoundById(_)
                 | SymbolResolution::NotFoundByName(_)
                 | SymbolResolution::InvalidId(_) => None,
-            SymbolResolution::Ambiguous { name, candidates } => {
-                exit_ambiguous(EntityType::ImpactGraph, &name, candidates)
+                SymbolResolution::Ambiguous { name, candidates } => {
+                    exit_ambiguous(EntityType::ImpactGraph, &name, candidates)
+                }
+                SymbolResolution::MissingParam => exit_invalid_args(
+                    &tool,
+                    &missing_param_message(&tool),
+                    json,
+                ),
+                SymbolResolution::Conflict(detail) => {
+                    exit_invalid_args(&tool, &detail, json)
+                }
             }
-            SymbolResolution::MissingParam => exit_invalid_args(
-                &tool,
-                &missing_param_message(&tool),
-                tool_param_spec(&tool).0,
-                json,
-            ),
         }
-    } else {
-        None
+        _ => None,
     };
 
     // Collect data for search_symbols if JSON output is requested
-    let search_symbols_data = if json && tool == "search_symbols" {
-        let query = arguments
-            .as_ref()
-            .and_then(|m| m.get("query"))
-            .and_then(|v| v.as_str());
-
-        if let Some(q) = query {
-            let limit = arguments
-                .as_ref()
-                .and_then(|m| m.get("limit"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10) as u32;
-            let kind = arguments
-                .as_ref()
-                .and_then(|m| m.get("kind"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let module = arguments
-                .as_ref()
-                .and_then(|m| m.get("module"))
-                .and_then(|v| v.as_str());
-            let language = arguments
-                .as_ref()
-                .and_then(|m| m.get("lang"))
-                .and_then(|v| v.as_str());
+    let search_symbols_data = match &request {
+        OneShotRequest::SearchSymbols(req) if json => {
+            let q = req.query.as_str();
+            let limit = req.limit;
+            let kind = req.kind.clone();
+            let module = req.module.as_deref();
+            let language = req.lang.as_deref();
 
             // One kind vocabulary (SymbolKind::from_str); unknown kinds
             // error instead of silently returning unfiltered results.
@@ -721,75 +793,25 @@ pub async fn run(
                 }
                 Err(e) => exit_index_error(EntityType::SearchResult, q, e),
             }
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
-
-    // Collect data for semantic_search_docs if JSON output is requested
-    #[derive(serde::Serialize)]
-    struct SemanticSearchResult {
-        symbol: Symbol,
-        score: f32,
-        /// Present only for gated rows the deterministic gate demoted.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        relevance: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        citation: Option<crate::query::Citation>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        gaps: Option<Vec<crate::query::Gap>>,
-    }
-
-    /// Context without the symbol (avoids duplication since symbol is at top level)
-    #[derive(serde::Serialize)]
-    struct ContextWithoutSymbol {
-        file_path: String,
-        relationships: crate::symbol::context::SymbolRelationships,
-    }
-
-    #[derive(serde::Serialize)]
-    struct SemanticSearchWithContextResult {
-        symbol: Symbol,
-        score: f32,
-        context: ContextWithoutSymbol,
-        /// Present only for gated rows the deterministic gate demoted.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        relevance: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        citation: Option<crate::query::Citation>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        gaps: Option<Vec<crate::query::Gap>>,
-    }
 
     // Get guidance config before moving indexer
     let guidance_config = facade.settings().guidance.clone();
 
-    let semantic_search_docs_data = if json && tool == "semantic_search_docs" {
-        if !facade.has_semantic_search() {
-            None // Semantic search not enabled
-        } else {
-            let query = arguments
-                .as_ref()
-                .and_then(|m| m.get("query"))
-                .and_then(|v| v.as_str());
+    // Check semantic search status before moving indexer
+    let has_semantic_search = facade.has_semantic_search();
 
-            if let Some(q) = query {
-                let limit = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("limit"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(10) as usize;
-                let threshold = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("threshold"))
-                    .and_then(|v| v.as_f64())
-                    .map(|t| t as f32);
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+    let semantic_search_docs_data = match &request {
+        OneShotRequest::SemanticSearchDocs(req) if json => {
+            if !facade.has_semantic_search() {
+                None // Semantic search not enabled
+            } else {
+                let q = req.query.as_str();
+                let limit = req.limit as usize;
+                let threshold = req.threshold;
+                let language = req.lang.as_deref();
 
                 match facade.semantic_search_docs_gated(q, limit, threshold, language) {
                     Ok(gated) => {
@@ -841,9 +863,7 @@ pub async fn run(
                             semantic_results.push(SemanticSearchResult {
                                 symbol,
                                 score,
-                                relevance: Some(
-                                    crate::query::DEMOTED_RELEVANCE.to_string(),
-                                ),
+                                relevance: Some(crate::query::DEMOTED_RELEVANCE.to_string()),
                                 citation: Some(citation),
                                 gaps: if gaps.is_empty() { None } else { Some(gaps) },
                             });
@@ -870,58 +890,36 @@ pub async fn run(
                     }
                     Err(e) => exit_index_error(EntityType::SearchResult, q, e),
                 }
+            }
+        }
+        _ => None,
+    };
+
+    // Orientation answers come from the project card on every surface.
+    let swc_card_data = match &request {
+        OneShotRequest::SemanticSearchWithContext(req) if json => {
+            let q = req.query.as_str();
+            if crate::query::should_serve_card(&facade.settings().recall, q) {
+                let root = crate::query::workspace_dir(facade.settings().workspace_root.as_deref());
+                Some(crate::query::build_card(&root))
             } else {
                 None
             }
         }
-    } else {
-        None
-    };
-
-    // Orientation answers come from the project card on every surface.
-    let swc_card_data = if json && tool == "semantic_search_with_context" {
-        let q = arguments
-            .as_ref()
-            .and_then(|m| m.get("query"))
-            .and_then(|v| v.as_str());
-        match q {
-            Some(q) if crate::query::should_serve_card(&facade.settings().recall, q) => {
-                let root =
-                    crate::query::workspace_dir(facade.settings().workspace_root.as_deref());
-                Some(crate::query::build_card(&root))
-            }
-            _ => None,
-        }
-    } else {
-        None
+        _ => None,
     };
 
     // Collect data for semantic_search_with_context if JSON output is requested
-    let semantic_search_with_context_data = if json && tool == "semantic_search_with_context" {
-        // Card serves instead of code recall, never alongside it.
-        if swc_card_data.is_some() || !facade.has_semantic_search() {
-            None
-        } else {
-            let query = arguments
-                .as_ref()
-                .and_then(|m| m.get("query"))
-                .and_then(|v| v.as_str());
-
-            if let Some(q) = query {
-                let limit = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("limit"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(5) as u32; // Default 5 for context version
-                let threshold = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("threshold"))
-                    .and_then(|v| v.as_f64())
-                    .map(|t| t as f32);
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+    let semantic_search_with_context_data = match &request {
+        OneShotRequest::SemanticSearchWithContext(req) if json => {
+            // Card serves instead of code recall, never alongside it.
+            if swc_card_data.is_some() || !facade.has_semantic_search() {
+                None
+            } else {
+                let q = req.query.as_str();
+                let limit = req.limit;
+                let threshold = req.threshold;
+                let language = req.lang.as_deref();
 
                 // First, route by intent: steer exact classes to one symbol,
                 // otherwise run the gated ladder (never starves on fallback).
@@ -966,10 +964,7 @@ pub async fn run(
                         ordered.push((row, None));
                     }
                     for row in gated.demoted {
-                        ordered.push((
-                            row,
-                            Some(crate::query::DEMOTED_RELEVANCE.to_string()),
-                        ));
+                        ordered.push((row, Some(crate::query::DEMOTED_RELEVANCE.to_string())));
                     }
                     for row in gated.unjudged {
                         ordered.push((row, None));
@@ -1005,16 +1000,10 @@ pub async fn run(
                     }
                     Some((context_results, gap))
                 }
-            } else {
-                None
             }
         }
-    } else {
-        None
+        _ => None,
     };
-
-    // Check semantic search status before moving indexer
-    let has_semantic_search = facade.has_semantic_search();
 
     // Only load document store for tools that need it (search_documents)
     // This is expensive (~1s to load ML model) so we skip it for other tools
@@ -1078,53 +1067,41 @@ pub async fn run(
     };
 
     // Pre-collect search_documents data for JSON output
-    let search_documents_data = if json && tool == "search_documents" {
-        if let Some(ref store_arc) = document_store {
-            let query = arguments
-                .as_ref()
-                .and_then(|m| m.get("query"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let collection = arguments
-                .as_ref()
-                .and_then(|m| m.get("collection"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let limit = arguments
-                .as_ref()
-                .and_then(|m| m.get("limit"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
+    let search_documents_data = match &request {
+        OneShotRequest::SearchDocuments(req) if json => {
+            if let Some(ref store_arc) = document_store {
+                let query = req.query.clone();
+                let collection = req.collection.clone();
+                let limit = req.limit as usize;
 
-            let mut store = store_arc.write().await;
-            let search_query = crate::documents::SearchQuery {
-                text: query.clone(),
-                collection,
-                document: None,
-                limit,
-                preview_config: Some(config.documents.search.clone()),
-            };
+                let mut store = store_arc.write().await;
+                let search_query = crate::documents::SearchQuery {
+                    text: query.clone(),
+                    collection,
+                    document: None,
+                    limit,
+                    preview_config: Some(config.documents.search.clone()),
+                };
 
-            // Auto-sync collections before searching — same behavior as the
-            // MCP handler; JSON mode must not return stale chunks.
-            for (name, coll_config) in &config.documents.collections {
-                if let Err(e) =
-                    store.index_collection(name, coll_config, &config.documents.defaults)
-                {
-                    tracing::warn!(target: "rag", "auto-sync failed for collection '{}': {}", name, e);
+                // Auto-sync collections before searching — same behavior as the
+                // MCP handler; JSON mode must not return stale chunks.
+                for (name, coll_config) in &config.documents.collections {
+                    if let Err(e) =
+                        store.index_collection(name, coll_config, &config.documents.defaults)
+                    {
+                        tracing::warn!(target: "rag", "auto-sync failed for collection '{}': {}", name, e);
+                    }
                 }
-            }
 
-            match store.search(search_query) {
-                Ok(results) => Some((query, results)),
-                Err(e) => exit_index_error(EntityType::Document, &query, e),
+                match store.search(search_query) {
+                    Ok(results) => Some((query, results)),
+                    Err(e) => exit_index_error(EntityType::Document, &query, e),
+                }
+            } else {
+                None
             }
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
 
     // Text mode plans its exit code before the facade moves into the
@@ -1135,40 +1112,28 @@ pub async fn run(
     let mut text_exit: i32 = if json {
         0
     } else {
-        match tool.as_str() {
-            "find_symbol" => {
-                let name = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("name"))
-                    .and_then(|v| v.as_str())
-                    .expect("required param validated upstream");
-                let lang = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
-                let found = match resolve_find_symbol_target(&facade, name, lang) {
-                    FindSymbolTarget::Symbols { symbols, .. } => !symbols.is_empty(),
-                    FindSymbolTarget::InvalidId(_) => false,
-                };
-                if found { 0 } else { 1 }
+        match &request {
+            OneShotRequest::FindSymbol(req) => {
+                match resolve_symbol_or_id(&facade, &req.target, req.lang.as_deref()) {
+                    SymbolResolution::Resolved { .. } | SymbolResolution::Ambiguous { .. } => 0,
+                    SymbolResolution::NotFoundById(_) | SymbolResolution::NotFoundByName(_) => 1,
+                    SymbolResolution::InvalidId(raw) => exit_invalid_args(
+                        &tool,
+                        &format!("Invalid symbol_id format: {raw}"),
+                        json,
+                    ),
+                    SymbolResolution::MissingParam => exit_invalid_args(
+                        &tool,
+                        &missing_param_message(&tool),
+                        json,
+                    ),
+                    SymbolResolution::Conflict(detail) => {
+                        exit_invalid_args(&tool, &detail, json)
+                    }
+                }
             }
-            "get_calls" | "find_callers" | "analyze_impact" => {
-                let symbol_id = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                    .map(|id| id as u32);
-                let name_key = if tool == "analyze_impact" {
-                    "symbol_name"
-                } else {
-                    "function_name"
-                };
-                let symbol_name = arguments
-                    .as_ref()
-                    .and_then(|m| m.get(name_key))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                match resolve_symbol_or_id(&facade, symbol_id, symbol_name) {
+            OneShotRequest::GetCalls(req) => {
+                match resolve_symbol_or_id(&facade, &req.target, None) {
                     SymbolResolution::Resolved { .. } => 0,
                     SymbolResolution::NotFoundById(_)
                     | SymbolResolution::NotFoundByName(_)
@@ -1177,9 +1142,45 @@ pub async fn run(
                     SymbolResolution::MissingParam => exit_invalid_args(
                         &tool,
                         &missing_param_message(&tool),
-                        tool_param_spec(&tool).0,
                         json,
                     ),
+                    SymbolResolution::Conflict(detail) => {
+                        exit_invalid_args(&tool, &detail, json)
+                    }
+                }
+            }
+            OneShotRequest::FindCallers(req) => {
+                match resolve_symbol_or_id(&facade, &req.target, None) {
+                    SymbolResolution::Resolved { .. } => 0,
+                    SymbolResolution::NotFoundById(_)
+                    | SymbolResolution::NotFoundByName(_)
+                    | SymbolResolution::InvalidId(_) => 1,
+                    SymbolResolution::Ambiguous { .. } => 2,
+                    SymbolResolution::MissingParam => exit_invalid_args(
+                        &tool,
+                        &missing_param_message(&tool),
+                        json,
+                    ),
+                    SymbolResolution::Conflict(detail) => {
+                        exit_invalid_args(&tool, &detail, json)
+                    }
+                }
+            }
+            OneShotRequest::AnalyzeImpact(req) => {
+                match resolve_symbol_or_id(&facade, &req.target, None) {
+                    SymbolResolution::Resolved { .. } => 0,
+                    SymbolResolution::NotFoundById(_)
+                    | SymbolResolution::NotFoundByName(_)
+                    | SymbolResolution::InvalidId(_) => 1,
+                    SymbolResolution::Ambiguous { .. } => 2,
+                    SymbolResolution::MissingParam => exit_invalid_args(
+                        &tool,
+                        &missing_param_message(&tool),
+                        json,
+                    ),
+                    SymbolResolution::Conflict(detail) => {
+                        exit_invalid_args(&tool, &detail, json)
+                    }
                 }
             }
             _ => 0,
@@ -1198,8 +1199,6 @@ pub async fn run(
         }
     };
 
-    // Call the tool directly
-    use crate::mcp::*;
     use rmcp::handler::server::wrapper::Parameters;
 
     // JSON mode already collected everything above through the shared
@@ -1208,260 +1207,33 @@ pub async fn run(
     let result = if json {
         Ok(rmcp::model::CallToolResult::success(vec![]))
     } else {
-        match tool.as_str() {
-            "find_symbol" => {
-                let name = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("name"))
-                    .and_then(|v| v.as_str())
-                    .expect("required param validated upstream");
-                let lang = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+        // The text arms take the already-deserialized request: no second
+        // parse, no `.expect()` — the type cannot lose a key.
+        match &request {
+            OneShotRequest::FindSymbol(req) => server.find_symbol(Parameters(req.clone())).await,
+            OneShotRequest::GetCalls(req) => server.get_calls(Parameters(req.clone())).await,
+            OneShotRequest::FindCallers(req) => server.find_callers(Parameters(req.clone())).await,
+            OneShotRequest::AnalyzeImpact(req) => {
+                server.analyze_impact(Parameters(req.clone())).await
+            }
+            OneShotRequest::GetIndexInfo(req) => {
+                server.get_index_info(Parameters(req.clone())).await
+            }
+            OneShotRequest::SearchSymbols(req) => {
+                server.search_symbols(Parameters(req.clone())).await
+            }
+            OneShotRequest::SemanticSearchDocs(req) => {
+                server.semantic_search_docs(Parameters(req.clone())).await
+            }
+            OneShotRequest::SemanticSearchWithContext(req) => {
                 server
-                    .find_symbol(Parameters(FindSymbolRequest {
-                        name: name.to_string(),
-                        // Any explicit id was folded into `name` by the
-                        // alias/id normalization above.
-                        symbol_id: None,
-                        lang,
-                    }))
+                    .semantic_search_with_context(Parameters(req.clone()))
                     .await
             }
-            "get_calls" => {
-                let function_name = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("function_name"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-
-                let symbol_id = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                    .map(|id| id as u32);
-
-                server
-                    .get_calls(Parameters(GetCallsRequest {
-                        function_name,
-                        symbol_id,
-                    }))
-                    .await
+            OneShotRequest::SearchDocuments(req) => {
+                server.search_documents(Parameters(req.clone())).await
             }
-            "find_callers" => {
-                let function_name = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("function_name"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-
-                let symbol_id = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                    .map(|id| id as u32);
-
-                server
-                    .find_callers(Parameters(FindCallersRequest {
-                        function_name,
-                        symbol_id,
-                    }))
-                    .await
-            }
-            "analyze_impact" => {
-                let symbol_name = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_name"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-
-                let symbol_id = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                    .map(|id| id as u32);
-
-                let max_depth = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("max_depth"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(3) as u32;
-                server
-                    .analyze_impact(Parameters(AnalyzeImpactRequest {
-                        symbol_name,
-                        symbol_id,
-                        max_depth,
-                    }))
-                    .await
-            }
-            "get_index_info" => {
-                use crate::mcp::GetIndexInfoRequest;
-                use rmcp::handler::server::wrapper::Parameters;
-                server
-                    .get_index_info(Parameters(GetIndexInfoRequest {}))
-                    .await
-            }
-            "search_symbols" => {
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .expect("required param validated upstream");
-                let limit = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("limit"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(10) as u32;
-                let kind = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("kind"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let module = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("module"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let lang = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                server
-                    .search_symbols(Parameters(SearchSymbolsRequest {
-                        query: query.to_string(),
-                        limit,
-                        kind,
-                        module,
-                        lang,
-                    }))
-                    .await
-            }
-            "semantic_search_docs" => {
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .expect("required param validated upstream");
-                let limit = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("limit"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(10) as u32;
-                let threshold = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("threshold"))
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as f32);
-                let lang = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                server
-                    .semantic_search_docs(Parameters(SemanticSearchRequest {
-                        query: query.to_string(),
-                        limit,
-                        threshold,
-                        lang,
-                    }))
-                    .await
-            }
-            "semantic_search_with_context" => {
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .expect("required param validated upstream");
-                let limit = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("limit"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(5) as u32;
-                let threshold = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("threshold"))
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as f32);
-                let lang = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                server
-                    .semantic_search_with_context(Parameters(SemanticSearchWithContextRequest {
-                        query: query.to_string(),
-                        limit,
-                        threshold,
-                        lang,
-                    }))
-                    .await
-            }
-            "search_documents" => {
-                use crate::mcp::SearchDocumentsRequest;
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .expect("required param validated upstream")
-                    .to_string();
-                let collection = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("collection"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let limit = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("limit"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(5) as u32;
-                server
-                    .search_documents(Parameters(SearchDocumentsRequest {
-                        query,
-                        collection,
-                        limit,
-                    }))
-                    .await
-            }
-            "explain" => {
-                // Upstream validation plus the alias remap already ran, so a
-                // failed deserialization here names a type error (e.g. a
-                // non-numeric limit), never a missing or unknown key.
-                use crate::mcp::ExplainRequest;
-                let value = serde_json::Value::Object(arguments.clone().unwrap_or_default());
-                let req: ExplainRequest = match serde_json::from_value(value) {
-                    Ok(req) => req,
-                    Err(e) => exit_invalid_args(
-                        &tool,
-                        &format!("Invalid arguments for explain: {e}"),
-                        tool_param_spec(&tool).0,
-                        json,
-                    ),
-                };
-                server.explain(Parameters(req)).await
-            }
-            _ => {
-                if json {
-                    use crate::io::exit_code::ExitCode;
-                    use crate::io::format::JsonResponse;
-                    let response = JsonResponse::error(
-                        ExitCode::GeneralError,
-                        &format!("Unknown tool: {tool}"),
-                        vec![
-                            "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents, explain",
-                        ],
-                    );
-                    println!("{}", serde_json::to_string_pretty(&response).unwrap());
-                } else {
-                    eprintln!("Unknown tool: {tool}");
-                    eprintln!(
-                        "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents, explain"
-                    );
-                }
-                std::process::exit(1);
-            }
+            OneShotRequest::Explain(req) => server.explain(Parameters(req.clone())).await,
         }
     };
 
@@ -1505,15 +1277,12 @@ pub async fn run(
                     use crate::io::envelope::{EntityType, Envelope};
                     use crate::io::guidance_engine::generate_guidance_from_config;
 
-                    let name = arguments
-                        .as_ref()
-                        .and_then(|m| m.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    let language = arguments
-                        .as_ref()
-                        .and_then(|m| m.get("lang"))
-                        .and_then(|v| v.as_str());
+                    let OneShotRequest::FindSymbol(req) = &request else {
+                        unreachable!("request variant follows tool")
+                    };
+                    let name = target_display_name(&req.target);
+                    let name = name.as_str();
+                    let language = req.lang.as_deref();
 
                     if symbol_contexts.is_empty() {
                         let mut envelope: Envelope<()> =
@@ -1565,24 +1334,15 @@ pub async fn run(
                 use crate::io::envelope::{EntityType, Envelope};
                 use crate::io::guidance_engine::generate_guidance_from_config;
 
-                let identifier = if let Some(id) = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                {
-                    format!("symbol_id:{id}")
-                } else {
-                    arguments
-                        .as_ref()
-                        .and_then(|m| m.get("function_name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string()
+                let OneShotRequest::GetCalls(req) = &request else {
+                    unreachable!("request variant follows tool")
                 };
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+                let identifier = if let Some(id) = req.target.symbol_id {
+                    format!("symbol_id:{}", id.0)
+                } else {
+                    target_display_name(&req.target)
+                };
+                let language: Option<&str> = None;
 
                 if let Some(calls) = get_calls_data {
                     let count = calls.len();
@@ -1635,24 +1395,15 @@ pub async fn run(
                 use crate::io::envelope::{EntityType, Envelope};
                 use crate::io::guidance_engine::generate_guidance_from_config;
 
-                let identifier = if let Some(id) = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                {
-                    format!("symbol_id:{id}")
-                } else {
-                    arguments
-                        .as_ref()
-                        .and_then(|m| m.get("function_name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string()
+                let OneShotRequest::FindCallers(req) = &request else {
+                    unreachable!("request variant follows tool")
                 };
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+                let identifier = if let Some(id) = req.target.symbol_id {
+                    format!("symbol_id:{}", id.0)
+                } else {
+                    target_display_name(&req.target)
+                };
+                let language: Option<&str> = None;
 
                 if let Some(callers) = find_callers_data {
                     let count = callers.len();
@@ -1706,26 +1457,16 @@ pub async fn run(
                 use crate::io::guidance_engine::generate_guidance_from_config;
 
                 // Get identifier for messages
-                let identifier = if let Some(id) = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("symbol_id"))
-                    .and_then(|v| v.as_u64())
-                {
-                    format!("symbol_id:{id}")
+                let OneShotRequest::AnalyzeImpact(req) = &request else {
+                    unreachable!("request variant follows tool")
+                };
+                let identifier = if let Some(id) = req.target.symbol_id {
+                    format!("symbol_id:{}", id.0)
                 } else {
-                    arguments
-                        .as_ref()
-                        .and_then(|m| m.get("symbol_name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string()
+                    target_display_name(&req.target)
                 };
 
-                let max_depth = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("max_depth"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(3) as u32;
+                let max_depth = req.max_depth;
 
                 if let Some(impacted) = analyze_impact_data {
                     let count = impacted.len();
@@ -1772,15 +1513,11 @@ pub async fn run(
                 use crate::io::envelope::{EntityType, Envelope, ResultCode};
                 use crate::io::guidance_engine::generate_guidance_from_config;
 
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+                let OneShotRequest::SearchSymbols(req) = &request else {
+                    unreachable!("request variant follows tool")
+                };
+                let query = req.query.as_str();
+                let language = req.lang.as_deref();
 
                 if let Some((transformed, gap)) = search_symbols_data {
                     let count = transformed.len();
@@ -1839,15 +1576,11 @@ pub async fn run(
                 use crate::io::envelope::{EntityType, Envelope, ResultCode};
                 use crate::io::guidance_engine::generate_guidance_from_config;
 
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+                let OneShotRequest::SemanticSearchDocs(req) = &request else {
+                    unreachable!("request variant follows tool")
+                };
+                let query = req.query.as_str();
+                let language = req.lang.as_deref();
 
                 if let Some((results, gap)) = semantic_search_docs_data {
                     let count = results.len();
@@ -1916,15 +1649,11 @@ pub async fn run(
                 use crate::io::envelope::{EntityType, Envelope, ResultCode};
                 use crate::io::guidance_engine::generate_guidance_from_config;
 
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let language = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("lang"))
-                    .and_then(|v| v.as_str());
+                let OneShotRequest::SemanticSearchWithContext(req) = &request else {
+                    unreachable!("request variant follows tool")
+                };
+                let query = req.query.as_str();
+                let language = req.lang.as_deref();
 
                 if let Some(card) = swc_card_data {
                     let mut envelope = Envelope::success(card)
@@ -2010,11 +1739,10 @@ pub async fn run(
             } else if json && tool == "search_documents" {
                 use crate::io::envelope::{EntityType, Envelope};
 
-                let query = arguments
-                    .as_ref()
-                    .and_then(|m| m.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
+                let OneShotRequest::SearchDocuments(req) = &request else {
+                    unreachable!("request variant follows tool")
+                };
+                let query = req.query.as_str();
 
                 if let Some((query_text, results)) = search_documents_data {
                     let count = results.len();
@@ -2070,30 +1798,15 @@ pub async fn run(
                 }
             } else if json && tool == "explain" {
                 // The JSON twin is explain's own machine contract: print it
-                // directly rather than re-enveloping. An explicit `format:`
-                // key wins; otherwise --json implies the twin.
-                use crate::mcp::ExplainRequest;
-                let mut map = arguments.clone().unwrap_or_default();
-                map.entry("format".to_string()).or_insert_with(|| {
-                    serde_json::Value::String("json".to_string())
-                });
-                let req: ExplainRequest =
-                    match serde_json::from_value(serde_json::Value::Object(map)) {
-                        Ok(req) => req,
-                        Err(e) => {
-                            use crate::io::envelope::{Envelope, ResultCode};
-                            let envelope: Envelope<()> = Envelope::error(
-                                ResultCode::InvalidQuery,
-                                format!("Invalid arguments for explain: {e}"),
-                            );
-                            emit_envelope_and_exit(envelope);
-                        }
-                    };
-                match server.explain(Parameters(req)).await {
+                // directly rather than re-enveloping. The request was already
+                // deserialized once above (with `format: json` defaulted).
+                let OneShotRequest::Explain(req) = &request else {
+                    unreachable!("request variant follows tool")
+                };
+                match server.explain(Parameters(req.clone())).await {
                     Ok(call_result) => {
                         for content in &call_result.content {
-                            if let rmcp::model::ContentBlock::Text(text_content) = content
-                            {
+                            if let rmcp::model::ContentBlock::Text(text_content) = content {
                                 println!("{}", text_content.text);
                             }
                         }

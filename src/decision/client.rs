@@ -913,22 +913,11 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// Host tag for audit without leaking paths or queries.
 pub(crate) fn endpoint_host(endpoint: &str) -> String {
-    let after = endpoint.split("://").nth(1).unwrap_or(endpoint);
-    let host_part = after.split(['/','?','#']).next().unwrap_or(after);
-    let bare = host_part.strip_prefix('[').map_or_else(
-        || {
-            if host_part.matches(':').count() == 1 {
-                host_part.split(':').next().unwrap_or(host_part)
-            } else {
-                host_part
-            }
-        },
-        |rest| rest.split(']').next().unwrap_or(rest),
-    );
-    if bare.is_empty() {
+    let (host, _) = fluent_llm::url::extract_host_and_port(endpoint);
+    if host.is_empty() {
         "unknown".to_string()
     } else {
-        bare.to_string()
+        host.to_string()
     }
 }
 
@@ -942,4 +931,28 @@ fn answer_map(payload: &Value) -> Option<Map<String, Value>> {
         return Some(obj.clone());
     }
     None
+}
+
+#[cfg(test)]
+mod canonicalizer_sweep_tests {
+    #[test]
+    fn endpoint_host_uses_shared_canonicalizer() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/decision/client.rs"
+        );
+        let src = std::fs::read_to_string(path).expect("client source readable");
+        let code = src
+            .split("mod canonicalizer_sweep_tests")
+            .next()
+            .unwrap_or(&src);
+        assert!(
+            code.contains("extract_host_and_port"),
+            "endpoint host parsing goes through the shared canonicalizer"
+        );
+        assert!(
+            !code.contains("matches(':').count() == 1"),
+            "no hand-rolled port strip in endpoint host parsing"
+        );
+    }
 }

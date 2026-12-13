@@ -270,6 +270,13 @@ impl IndexFacade {
         self.semantic_search.is_some()
     }
 
+    /// Outcome-correctness predicate for the explain gate: a semantic index is
+    /// loaded **and** holds at least one vector. Distinct from
+    /// `has_semantic_search`, whose callers depend on its loaded-object meaning.
+    pub fn has_usable_vectors(&self) -> bool {
+        self.has_semantic_search() && self.semantic_search_embedding_count() > 0
+    }
+
     /// Returns true if a previous load_semantic_search call failed with
     /// DimensionMismatch, meaning retrying would always fail until re-indexed.
     pub fn is_semantic_incompatible(&self) -> bool {
@@ -1698,8 +1705,30 @@ impl IndexFacade {
     /// Remove a file from the index.
     ///
     /// Uses the Pipeline's cleanup stage to remove symbols and embeddings.
+    /// Rows are stored workspace-relative when the file lives under the
+    /// workspace root (the READ stage relativizes); an absolute input that
+    /// never matches would silently clean nothing, so the lookup goes
+    /// through the stored form.
     pub fn remove_file(&mut self, path: impl AsRef<std::path::Path>) -> crate::IndexResult<()> {
-        let path = &Self::canonical_or_raw(path.as_ref());
+        let canonical = Self::canonical_or_raw(path.as_ref());
+        // Rows are stored workspace-relative when the file lives under the
+        // workspace root (the READ stage relativizes); an absolute input
+        // that never matches would silently clean nothing, so the lookup
+        // goes through the stored form.
+        let stored;
+        let lookup: &std::path::PathBuf = match self.settings.workspace_root.as_deref() {
+            Some(root) => {
+                let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                match canonical.strip_prefix(&root) {
+                    Ok(relative) => {
+                        stored = relative.to_path_buf();
+                        &stored
+                    }
+                    Err(_) => &canonical,
+                }
+            }
+            None => &canonical,
+        };
         let semantic_path = self.settings.index_path.join("semantic");
 
         use crate::indexing::pipeline::stages::CleanupStage;
@@ -1710,7 +1739,7 @@ impl IndexFacade {
             CleanupStage::new(Arc::clone(&self.document_index), &semantic_path)
         };
 
-        cleanup_stage.cleanup_files(std::slice::from_ref(path))?;
+        cleanup_stage.cleanup_files(std::slice::from_ref(lookup))?;
         Ok(())
     }
 
@@ -1792,6 +1821,51 @@ impl IndexFacade {
             files_removed: stats.deleted_files,
             symbols_removed: stats.deleted_symbols,
         })
+    }
+
+    /// Index one caller-supplied scope under containment: canonicalize the
+    /// scope (resolving symlinks, so a link inside a root pointing outside
+    /// is judged by its target), select the longest matching registered
+    /// root from `indexed_paths_cache` — the same rule
+    /// [`Self::discoverable_files`] uses — and walk the canonical scope
+    /// deferred into `pending`. Files index immediately; directories defer
+    /// for the caller's resolve pass. A scope under no registered root is
+    /// refused with [`IndexError::OutsideIndexedRoots`]: nothing is walked
+    /// and nothing is written. This is the only containment check; handlers
+    /// call this instead of branching on caller input (§5.6).
+    pub fn index_scope_deferred(
+        &mut self,
+        scope: &std::path::Path,
+        force: bool,
+        pending: &mut crate::indexing::pipeline::PendingResolution,
+    ) -> FacadeResult<IndexingStats> {
+        let scope = Self::canonical_or_raw(scope);
+        let owned = self
+            .settings
+            .indexed_paths_cache
+            .iter()
+            .filter(|root| scope.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len());
+        if owned.is_none() {
+            return Err(IndexError::OutsideIndexedRoots { scope });
+        }
+        // Branch on the canonical path, never on caller input: the
+        // containment decision above and the walk below see the same path,
+        // so a symlink swapped between check and use cannot escape.
+        if scope.is_file() {
+            let mut stats = IndexingStats::default();
+            match self.index_file(&scope)? {
+                crate::IndexingResult::Indexed(file_id) => {
+                    stats.files_indexed = 1;
+                    stats.symbols_found = self.get_symbols_by_file(file_id).len();
+                }
+                crate::IndexingResult::Cached(file_id) => {
+                    stats.symbols_found = self.get_symbols_by_file(file_id).len();
+                }
+            }
+            return Ok(stats);
+        }
+        self.index_directory_deferred(&scope, force, pending)
     }
 
     /// Resolve everything accumulated by `index_directory_deferred` calls.

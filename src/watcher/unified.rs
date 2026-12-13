@@ -152,6 +152,12 @@ impl UnifiedWatcher {
 
                 // Process debounced changes
                 _ = drain.tick() => {
+                    // Re-derive the watched set from the current stack every
+                    // tick: a layer created after startup (or a symlinked
+                    // layer's target) is picked up without restarting. The
+                    // quiet refresh skips not-yet-existing parents; the
+                    // registry dedupes the rest.
+                    self.refresh_handler_roots().await;
                     if self.debouncer.has_pending_removals() {
                         // A removal may be one side of a rename. Hold the
                         // whole burst until every side is stable, then hand
@@ -446,6 +452,31 @@ impl UnifiedWatcher {
         self.batch_sync_roots = sync_roots;
     }
 
+    /// Re-derive handler watch roots without spamming the log for roots
+    /// that do not exist yet: notify cannot watch a missing path, and a
+    /// warning every drain tick about a not-yet-created layer would drown
+    /// the log. A created layer registers on a later tick when its parent
+    /// exists. Root lists stay current like the startup registration.
+    async fn refresh_handler_roots(&mut self) {
+        let mut roots = Vec::new();
+        let mut sync_roots = Vec::new();
+        for handler in &self.handlers {
+            let handler_roots = handler.watch_roots().await;
+            if handler.covered_by_batch_sync() {
+                sync_roots.extend(handler_roots.iter().cloned());
+            }
+            roots.extend(handler_roots);
+        }
+        roots.retain(|dir| dir.exists());
+        if self.recursive_roots {
+            self.watch_roots(&roots);
+        } else {
+            self.watch_directories(&roots);
+        }
+        self.handler_roots = roots;
+        self.batch_sync_roots = sync_roots;
+    }
+
     /// A directory appeared under a registered root: watch every
     /// traversable directory of the new subtree (ignore chains anchored
     /// at the root prune ignored trees), then route the files already
@@ -510,7 +541,7 @@ impl UnifiedWatcher {
 
             match handler.on_modify(path).await {
                 Ok(action) => {
-                    if let Err(e) = self.execute_action(action, handler.name()).await {
+                    if let Err(e) = self.execute_action(action, handler.as_ref()).await {
                         tracing::error!("[{}] action error: {e}", handler.name());
                     }
                 }
@@ -545,52 +576,75 @@ impl UnifiedWatcher {
         // Resolution defers across the covered roots so a burst whose
         // importing and imported files land in different roots binds
         // its cross-root edges regardless of loop order.
+        //
+        // The activity guard spans the deferred/resolve pair: a per-method
+        // guard would release between them and reopen the window the pause
+        // gate must see. Acquired synchronously (no await) before the first
+        // facade lock so lock-queue order stays deterministic; no facade
+        // guard is held during the acquire, so a contended activity lock
+        // serializes indexers without deadlocking. Scoped to the pair
+        // only: the residual wave below can nest a reload lane that takes
+        // its own guard, and flock locks conflict even within one process.
         let mut pending = crate::indexing::pipeline::PendingResolution::default();
-        for root in &roots {
-            crate::log_event!(
-                "watcher",
-                "batch sync",
-                "{}",
-                crate::parsing::paths::render_absolute_path(root).display()
-            );
-            let mut indexer = self.facade.write().await;
-            match indexer.index_directory_deferred(root, false, &mut pending) {
-                Ok(stats) => {
-                    crate::log_event!(
-                        "watcher",
-                        "batch synced",
-                        "{} indexed, {} removed",
-                        stats.files_indexed,
-                        stats.files_removed
-                    );
-                }
-                Err(e) if is_writer_lock_contention(&e) => {
-                    tracing::info!(
-                        "[watcher] batch sync skipped: another serve process holds the index writer; hot-reload converges"
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("[watcher] batch sync failed: {e}");
+        {
+            let _activity =
+                match crate::io::file_lock::IndexActivity::acquire_async(self.index_path.clone())
+                    .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(e) => {
+                        tracing::warn!(
+                            "[watcher] activity lock unavailable, batch proceeds degraded without pause-gate signal: {e}"
+                        );
+                        None
+                    }
+                };
+            for root in &roots {
+                crate::log_event!(
+                    "watcher",
+                    "batch sync",
+                    "{}",
+                    crate::parsing::paths::render_absolute_path(root).display()
+                );
+                let mut indexer = self.facade.write().await;
+                match indexer.index_directory_deferred(root, false, &mut pending) {
+                    Ok(stats) => {
+                        crate::log_event!(
+                            "watcher",
+                            "batch synced",
+                            "{} indexed, {} removed",
+                            stats.files_indexed,
+                            stats.files_removed
+                        );
+                    }
+                    Err(e) if is_writer_lock_contention(&e) => {
+                        tracing::info!(
+                            "[watcher] batch sync skipped: another serve process holds the index writer; hot-reload converges"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("[watcher] batch sync failed: {e}");
+                    }
                 }
             }
-        }
-        {
-            let mut indexer = self.facade.write().await;
-            match indexer.resolve_deferred(&pending) {
-                Ok(()) => {}
-                Err(e) if e.is_writer_unavailable() => {
-                    tracing::error!(
-                        "[watcher] batch sync resolution failed: index writer could not start: {e}; run 'codanna index --force' to re-derive edges under {}",
-                        render_roots(&roots)
-                    );
-                }
-                Err(e) if is_writer_lock_contention(&e) => {
-                    tracing::info!(
-                        "[watcher] batch sync resolution skipped: another serve process holds the index writer; hot-reload converges"
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("[watcher] batch sync resolution failed: {e}");
+            {
+                let mut indexer = self.facade.write().await;
+                match indexer.resolve_deferred(&pending) {
+                    Ok(()) => {}
+                    Err(e) if e.is_writer_unavailable() => {
+                        tracing::error!(
+                            "[watcher] batch sync resolution failed: index writer could not start: {e}; run 'codanna index --force' to re-derive edges under {}",
+                            render_roots(&roots)
+                        );
+                    }
+                    Err(e) if is_writer_lock_contention(&e) => {
+                        tracing::info!(
+                            "[watcher] batch sync resolution skipped: another serve process holds the index writer; hot-reload converges"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("[watcher] batch sync resolution failed: {e}");
+                    }
                 }
             }
         }
@@ -643,7 +697,7 @@ impl UnifiedWatcher {
 
             match result {
                 Ok(action) => {
-                    if let Err(e) = self.execute_action(action, handler.name()).await {
+                    if let Err(e) = self.execute_action(action, handler.as_ref()).await {
                         tracing::error!("[{}] action error: {e}", handler.name());
                     }
                 }
@@ -658,9 +712,9 @@ impl UnifiedWatcher {
     async fn execute_action(
         &self,
         action: WatchAction,
-        handler_name: &str,
+        handler: &dyn WatchHandler,
     ) -> Result<(), WatchError> {
-        match action {
+        let handler_name = handler.name();        match action {
             WatchAction::ReindexCode { path, created } => {
                 let mut indexer = self.facade.write().await;
                 match indexer.index_file(&path) {
@@ -755,8 +809,32 @@ impl UnifiedWatcher {
                 if added.is_empty() && removed.is_empty() {
                     return Ok(());
                 }
+                // Activity guard first, facade lock second: holding the
+                // facade guard while acquiring the activity lock could
+                // deadlock against an indexer holding activity and waiting
+                // for the facade. Spawn-blocked acquire keeps queue order
+                // deterministic (see the batch lane above) without parking
+                // a tokio worker.
+                let _reload_activity =
+                    match crate::io::file_lock::IndexActivity::acquire_async(self.index_path.clone())
+                        .await
+                    {
+                        Ok(guard) => Some(guard),
+                        Err(e) => {
+                            tracing::warn!(
+                                "[watcher] activity lock unavailable, reload proceeds degraded without pause-gate signal: {e}"
+                            );
+                            None
+                        }
+                    };
                 let mut indexer = self.facade.write().await;
                 let persistence = crate::IndexPersistence::new(self.index_path.clone());
+                // Writer contention aborts the lane before anything is
+                // recorded: the committed baseline is untouched, so the
+                // next drain tick recomputes the same diff and retries —
+                // instead of recording a root in index.meta that was never
+                // indexed.
+                let mut contention = false;
                 if !added.is_empty() {
                     crate::log_event!("config", "adding directories", "{}", added.len());
                     for path in &added {
@@ -784,30 +862,42 @@ impl UnifiedWatcher {
                                     stats.symbols_found
                                 );
                             }
+                            Err(e)
+                                if e.is_writer_unavailable()
+                                    || is_writer_lock_contention(&e) =>
+                            {
+                                tracing::error!(
+                                    "  index writer unavailable for {}: {e}; retrying on next drain tick",
+                                    crate::parsing::paths::render_absolute_path(path).display()
+                                );
+                                contention = true;
+                                break;
+                            }
                             Err(e) => {
                                 tracing::error!("  failed: {e}");
                             }
                         }
                     }
-                    match indexer.resolve_deferred(&pending) {
-                        Ok(()) => {}
-                        Err(e) if e.is_writer_unavailable() => {
-                            tracing::error!(
-                                "  resolution failed: index writer could not start: {e}; run 'codanna index --force' to re-derive edges under {}",
-                                render_roots(&added)
-                            );
-                        }
-                        Err(e) => {
-                            tracing::error!("  resolution failed: {e}");
+                    if !contention {
+                        match indexer.resolve_deferred(&pending) {
+                            Ok(()) => {}
+                            Err(e)
+                                if e.is_writer_unavailable()
+                                    || is_writer_lock_contention(&e) =>
+                            {
+                                tracing::error!(
+                                    "  resolution failed: index writer unavailable: {e}; retrying on next drain tick"
+                                );
+                                contention = true;
+                            }
+                            Err(e) => {
+                                tracing::error!("  resolution failed: {e}");
+                            }
                         }
                     }
-                    // The next command's startup sync reads the roots
-                    // from the metadata; a root missing there is indexed
-                    // again. The deferred index above already persisted
-                    // the semantic snapshot.
-                    if let Err(e) = persistence.save_metadata(&indexer) {
-                        tracing::warn!("  failed to save index metadata: {e}");
-                    }
+                }
+                if contention {
+                    return Ok(());
                 }
 
                 if !removed.is_empty() {
@@ -818,7 +908,73 @@ impl UnifiedWatcher {
                             crate::parsing::paths::render_absolute_path(path).display()
                         );
                     }
-                    tracing::info!("Run 'codanna clean' to remove symbols from these directories");
+                    // Disk truth is unavailable when the root was deleted,
+                    // so enumerate the index itself for files under each
+                    // dropped root (a batch discovery walk could not find
+                    // them) and remove them file by file. Stored rows are
+                    // workspace-relative; absolutize for the prefix check
+                    // and hand the absolute form to `remove_file`, which
+                    // maps back to the stored form.
+                    let workspace_root = indexer
+                        .settings()
+                        .workspace_root
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                    let mut doomed = Vec::new();
+                    if let Err(e) =
+                        indexer.document_index().for_each_file_path(|stored| {
+                            let stored_path = std::path::Path::new(&stored);
+                            let absolute = if stored_path.is_absolute() {
+                                stored_path.to_path_buf()
+                            } else {
+                                workspace_root.join(stored_path)
+                            };
+                            let under_removed = removed.iter().any(|root| {
+                                absolute.starts_with(root)
+                                    || absolute.starts_with(
+                                        root.canonicalize().unwrap_or_else(|_| root.clone()),
+                                    )
+                            });
+                            if under_removed {
+                                doomed.push(absolute);
+                            }
+                            Ok::<(), crate::IndexError>(())
+                        })
+                    {
+                        tracing::error!("  failed to enumerate files under removed roots: {e}; retrying on next drain tick");
+                        return Ok(());
+                    }
+                    for file in &doomed {
+                        if let Err(e) = indexer.remove_file(file) {
+                            tracing::warn!(
+                                "  failed to remove {}: {e}",
+                                crate::parsing::paths::render_absolute_path(file).display()
+                            );
+                        }
+                    }
+                    // Drop the roots from the facade's tracked set so the
+                    // metadata save below records the removal.
+                    let pruned: Vec<PathBuf> = indexer
+                        .get_indexed_paths()
+                        .iter()
+                        .filter(|tracked| {
+                            !removed.iter().any(|root| {
+                                tracked.starts_with(root)
+                                    || tracked.starts_with(
+                                        root.canonicalize().unwrap_or_else(|_| root.clone()),
+                                    )
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    indexer.set_indexed_paths(pruned);
+                }
+
+                // Always save metadata, not just when roots were added: a
+                // removal must land in index.meta or the next command's
+                // startup sync re-indexes the dropped root.
+                if let Err(e) = persistence.save_metadata(&indexer) {
+                    tracing::warn!("  failed to save index metadata: {e}");
                 }
 
                 // The facade's settings are fixed at construction, and
@@ -844,8 +1000,13 @@ impl UnifiedWatcher {
                         tracing::error!(
                             "  failed to rebuild the index over the reloaded settings; keeping the previous roots: {e}"
                         );
+                        return Ok(());
                     }
                 }
+
+                // Commit the baseline only after everything applied; the
+                // next diff then starts from the applied state.
+                handler.note_reload_applied(&added, &removed).await;
 
                 self.broadcaster.send(FileChangeEvent::IndexReloaded);
             }
@@ -1062,6 +1223,109 @@ fn render_roots(roots: &[PathBuf]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Own the unified watcher wiring for every transport: handler construction,
+/// `builder.build()`, spawn, and the startup announcement. Transports differ
+/// only in how they print the announcement (stdio `eprintln!`, HTTP/HTTPS
+/// `log_event!`), so the difference arrives as a `print` closure rather than
+/// a third copy.
+pub async fn spawn_unified(
+    broadcaster: Arc<NotificationBroadcaster>,
+    facade: Arc<RwLock<IndexFacade>>,
+    store: Option<Arc<RwLock<DocumentStore>>>,
+    source: crate::config::StackSource,
+    ct: tokio_util::sync::CancellationToken,
+    print: impl Fn(String),
+) -> bool {
+    use crate::watcher::handlers::{CodeFileHandler, ConfigFileHandler, DocumentFileHandler};
+
+    let (workspace_root, debounce_ms, chunking, index_path) = {
+        let indexer = facade.read().await;
+        let settings = indexer.settings();
+        (
+            settings
+                .workspace_root
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+            settings.file_watch.debounce_ms,
+            settings.documents.defaults.clone(),
+            settings.index_path.clone(),
+        )
+    };
+
+    let facade_for_code = facade.clone();
+    let mut builder = UnifiedWatcher::builder()
+        .broadcaster(broadcaster)
+        .indexer(facade)
+        .index_path(index_path)
+        .workspace_root(workspace_root.clone())
+        .debounce_ms(debounce_ms);
+
+    builder = builder.handler(CodeFileHandler::new(
+        facade_for_code,
+        workspace_root.clone(),
+    ));
+
+    match ConfigFileHandler::new_with_stack(source.explicit.clone(), source.include_user) {
+        Ok(config_handler) => {
+            builder = builder.handler(config_handler);
+        }
+        Err(e) => {
+            tracing::warn!("[config] failed to create handler: {e}");
+        }
+    }
+
+    if let Some(ref store_arc) = store {
+        builder = builder
+            .document_store(store_arc.clone())
+            .chunking_config(chunking)
+            .handler(DocumentFileHandler::new(
+                store_arc.clone(),
+                workspace_root.clone(),
+            ));
+    }
+
+    match builder.build() {
+        Ok(unified_watcher) => {
+            tokio::spawn(async move {
+                tokio::select! {
+                    result = unified_watcher.watch() => {
+                        if let Err(e) = result {
+                            tracing::error!("[watcher] error: {e}");
+                        }
+                    }
+                    _ = ct.cancelled() => {
+                        tracing::info!("[watcher] stopped");
+                    }
+                }
+            });
+            let watched = crate::watcher::stack_watch_paths(
+                source.explicit.as_deref(),
+                source.include_user,
+            );
+            let watched = if watched.is_empty() {
+                "(no config layer files)".to_string()
+            } else {
+                watched
+                    .iter()
+                    .map(|p| {
+                        crate::parsing::paths::render_absolute_path(p)
+                            .display()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            print(format!("debounce: {debounce_ms}ms, config: {watched}"));
+            true
+        }
+        Err(e) => {
+            tracing::warn!("[watcher] failed to start: {e}");
+            tracing::warn!("[watcher] continuing without file watching");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1811,7 +2075,7 @@ mod tests {
                     path: source.clone(),
                     created: true,
                 },
-                "code",
+                watcher.handlers[0].as_ref(),
             )
             .await
             .unwrap();
@@ -1830,7 +2094,7 @@ mod tests {
                         path: source.clone(),
                         created: false,
                     },
-                    "code",
+                    watcher.handlers[0].as_ref(),
                 )
                 .await
                 .unwrap();
@@ -1847,7 +2111,7 @@ mod tests {
                     path: source.clone(),
                     created: false,
                 },
-                "code",
+                watcher.handlers[0].as_ref(),
             )
             .await
             .unwrap();
@@ -2104,7 +2368,10 @@ mod tests {
                     added: vec![root_b.clone()],
                     removed: Vec::new(),
                 },
-                "config",
+                // The lane only needs name/commit from the handler; the
+                // commit path itself is pinned by the config-handler unit
+                // tests (legacy single-file stack, no environment).
+                watcher.handlers[0].as_ref(),
             )
             .await
             .unwrap();

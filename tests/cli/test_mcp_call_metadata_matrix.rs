@@ -534,7 +534,7 @@ fn call_metadata_exact_across_languages_tools_and_forms() {
         let expected = source_line(fixture, token);
         let (code, stdout, stderr) = run_cli(
             workspace.path(),
-            &["mcp", tool, &format!("function_name:{query}"), "--json"],
+            &["mcp", tool, &format!("name:{query}"), "--json"],
         );
         assert_eq!(
             code, 0,

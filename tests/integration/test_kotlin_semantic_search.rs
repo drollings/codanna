@@ -216,8 +216,10 @@ async fn test_kotlin_semantic_search_and_dependency_injection() {
     // Test 3: Find symbols by name should work for Kotlin classes
     let find_result = server
         .find_symbol(Parameters(FindSymbolRequest {
-            name: "ReadWritePgClient".to_string(),
-            symbol_id: None,
+            target: codanna::mcp::service::SymbolTarget {
+                name: Some("ReadWritePgClient".to_string()),
+                symbol_id: None,
+            },
             lang: Some("kotlin".to_string()),
         }))
         .await

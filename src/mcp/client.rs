@@ -145,11 +145,13 @@ impl CodeIntelligenceClient {
             Err(e) => println!("Request failed: {e}"),
         }
 
-        // Test force-reindex custom request (with a small path)
+        // Test force-reindex custom request (no scope = every registered
+        // root — the probe workspace's indexed roots differ per test, so
+        // a hardcoded repo-relative path would fall outside containment).
         println!("\nSending custom request: requests/codanna/force-reindex");
         let reindex_request = ClientRequest::CustomRequest(CustomRequest::new(
             "requests/codanna/force-reindex",
-            Some(serde_json::json!({"paths": ["src/mcp/client.rs"]})),
+            None,
         ));
         match client.peer().send_request(reindex_request).await {
             Ok(rmcp::model::ServerResult::CustomResult(custom)) => {
