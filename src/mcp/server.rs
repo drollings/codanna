@@ -65,7 +65,7 @@ impl CodeIntelligenceServer {
         Self {
             facade: Arc::new(RwLock::new(facade)),
             document_store: None,
-            tool_router: Self::symbols_router() + Self::search_router(),
+            tool_router: Self::symbols_router() + Self::search_router() + Self::explain_router(),
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
         }
@@ -76,7 +76,7 @@ impl CodeIntelligenceServer {
         Self {
             facade,
             document_store: None,
-            tool_router: Self::symbols_router() + Self::search_router(),
+            tool_router: Self::symbols_router() + Self::search_router() + Self::explain_router(),
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
         }
@@ -87,7 +87,7 @@ impl CodeIntelligenceServer {
         Self {
             facade,
             document_store: None,
-            tool_router: Self::symbols_router() + Self::search_router(),
+            tool_router: Self::symbols_router() + Self::search_router() + Self::explain_router(),
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
         }
@@ -243,7 +243,7 @@ impl ServerHandler for CodeIntelligenceServer {
         )
         .with_instructions(
             "This server provides code intelligence tools for analyzing this codebase. \
-            WORKFLOW: Start with 'semantic_search_with_context' or 'semantic_search_docs' to anchor on the right files and APIs - they provide the highest-quality context. \
+            WORKFLOW: For a composed answer to a natural-language question, call 'explain' once. For manual retrieval, start with 'semantic_search_with_context' or 'semantic_search_docs' to anchor on the right files and APIs - they provide the highest-quality context. \
             Then use 'find_symbol' and 'search_symbols' to lock onto exact files and kinds. \
             Treat 'get_calls', 'find_callers', and 'analyze_impact' as hints; confirm with code reading or tighter queries (unique names, kind filters). \
             Use 'search_documents' to find relevant project documentation (markdown files). \

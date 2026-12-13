@@ -7,6 +7,7 @@
 
 use crate::Symbol;
 use crate::indexing::facade::IndexFacade;
+use serde::Deserialize as _;
 
 /// Outcome of resolving a tool's target symbol from `symbol_id` or name.
 pub enum SymbolResolution {
@@ -17,6 +18,10 @@ pub enum SymbolResolution {
     },
     NotFoundById(u32),
     NotFoundByName(String),
+    /// A `symbol_id:`-prefixed name whose remainder is not numeric.
+    /// Fail-closed like find_symbol's own InvalidId: the input names an
+    /// id lookup it cannot complete.
+    InvalidId(String),
     Ambiguous {
         name: String,
         candidates: Vec<Symbol>,
@@ -24,9 +29,73 @@ pub enum SymbolResolution {
     MissingParam,
 }
 
+/// Parse one symbol-id spelling: a bare number or the `symbol_id:` form
+/// the ambiguity hints emit. Surrounding whitespace tolerated; anything
+/// else is not an id. Shared by the request deserializer, the one-shot
+/// coercion, and the reconcile rule below — one spelling table.
+pub fn parse_symbol_id_text(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("symbol_id:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    digits.parse::<u32>().ok()
+}
+
+/// Lenient `symbol_id` deserializer for every request struct: a JSON
+/// number, a numeric string, or the `symbol_id:` form — all meaning the
+/// same id. Anything else fails closed naming the expected forms.
+/// Explicit `null` and absent keys both mean "no id".
+pub fn deserialize_symbol_id<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .filter(|v| *v <= u32::MAX as u64)
+            .map(|v| Some(v as u32))
+            .ok_or_else(|| {
+                D::Error::custom(format!(
+                    "invalid symbol_id {n}: expected a non-negative integer fitting u32, a numeric string, or \"symbol_id:<id>\""
+                ))
+            }),
+        serde_json::Value::String(s) => parse_symbol_id_text(&s).map(Some).ok_or_else(|| {
+            D::Error::custom(format!(
+                "invalid symbol_id {s:?}: expected a non-negative integer fitting u32, a numeric string, or \"symbol_id:<id>\""
+            ))
+        }),
+        other => Err(D::Error::custom(format!(
+            "invalid symbol_id {other}: expected a non-negative integer, a numeric string, or \"symbol_id:<id>\""
+        ))),
+    }
+}
+
+/// Reconcile find_symbol's two id spellings: the dedicated `symbol_id`
+/// field and the `symbol_id:NNN` name form. An explicit id wins when the
+/// name is empty or agrees; disagreement fails closed — a name and an id
+/// that cannot both be right are contradictory input.
+pub fn reconcile_find_symbol_id(name: &str, symbol_id: Option<u32>) -> Result<String, String> {
+    let Some(id) = symbol_id else {
+        return Ok(name.to_string());
+    };
+    if name.trim().is_empty() {
+        return Ok(format!("symbol_id:{id}"));
+    }
+    match parse_symbol_id_text(name) {
+        Some(embedded) if embedded == id => Ok(format!("symbol_id:{id}")),
+        _ => Err(format!(
+            "conflicting symbol lookup: name {name:?} disagrees with symbol_id:{id}; specify either a name or a symbol_id"
+        )),
+    }
+}
+
 /// Resolve a target symbol by `symbol_id` (unambiguous) or by name.
 /// More than one name match is `Ambiguous` — callers present the candidate
-/// list instead of picking or merging.
+/// list instead of picking or merging. The `symbol_id:` form the hints
+/// emit resolves by id in every name slot, not just find_symbol's.
 pub fn resolve_symbol_or_id(
     facade: &IndexFacade,
     symbol_id: Option<u32>,
@@ -41,6 +110,18 @@ pub fn resolve_symbol_or_id(
             None => SymbolResolution::NotFoundById(id),
         }
     } else if let Some(name) = name {
+        if let Some(rest) = name.strip_prefix("symbol_id:") {
+            return match rest.trim().parse::<u32>() {
+                Ok(id) => match facade.get_symbol(crate::SymbolId(id)) {
+                    Some(symbol) => SymbolResolution::Resolved {
+                        symbol,
+                        identifier: format!("symbol_id:{id}"),
+                    },
+                    None => SymbolResolution::NotFoundById(id),
+                },
+                Err(_) => SymbolResolution::InvalidId(rest.trim().to_string()),
+            };
+        }
         let mut symbols = facade.find_symbols_by_name(&name, None);
         if symbols.is_empty() {
             symbols = find_dotted_members(&name, |n| facade.find_symbols_by_name(n, None));
@@ -109,14 +190,30 @@ pub fn resolve_find_symbol_target(
 /// carries them as the `name` string form and a serde alias respectively.
 pub fn tool_param_spec(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match tool {
-        "find_symbol" => (&["name", "symbol_id", "lang"], &["name"]),
+        "find_symbol" => (
+            &[
+                "name",
+                "symbol_name",
+                "function_name",
+                "symbol_id",
+                "lang",
+            ],
+            &["name", "symbol_name", "function_name", "symbol_id"],
+        ),
         "get_calls" | "find_callers" => (
-            &["function_name", "symbol_id"],
-            &["function_name", "symbol_id"],
+            &["function_name", "name", "symbol_name", "symbol_id"],
+            &["function_name", "name", "symbol_name", "symbol_id"],
         ),
         "analyze_impact" => (
-            &["symbol_name", "symbol_id", "max_depth", "depth"],
-            &["symbol_name", "symbol_id"],
+            &[
+                "symbol_name",
+                "name",
+                "function_name",
+                "symbol_id",
+                "max_depth",
+                "depth",
+            ],
+            &["symbol_name", "name", "function_name", "symbol_id"],
         ),
         "get_index_info" => (&[], &[]),
         "search_symbols" => (&["query", "limit", "kind", "module", "lang"], &["query"]),
@@ -124,8 +221,91 @@ pub fn tool_param_spec(tool: &str) -> (&'static [&'static str], &'static [&'stat
             (&["query", "limit", "threshold", "lang"], &["query"])
         }
         "search_documents" => (&["query", "collection", "limit"], &["query"]),
+        "explain" => (
+            &[
+                "question", "query", "limit", "plan", "no_chat", "trace", "format",
+            ],
+            &["question", "query"],
+        ),
         _ => (&[], &[]),
     }
+}
+
+/// Alias spellings to their canonical key, per tool. The serve schema
+/// documents the canonical key; aliases are leniency for humans and agents
+/// typing a sibling tool's spelling. Mirrors the serde `alias` attributes
+/// on the request structs — the two lists must agree.
+pub fn param_aliases(tool: &str) -> &'static [(&'static str, &'static str)] {
+    match tool {
+        "find_symbol" => &[("symbol_name", "name"), ("function_name", "name")],
+        "get_calls" | "find_callers" => &[("name", "function_name"), ("symbol_name", "function_name")],
+        "analyze_impact" => &[("name", "symbol_name"), ("function_name", "symbol_name")],
+        "explain" => &[("query", "question")],
+        _ => &[],
+    }
+}
+
+/// Rewrite alias spellings to their canonical key in-place, coerce
+/// `symbol_id` strings to numbers, and fold find_symbol's explicit id into
+/// the `symbol_id:NNN` name form the resolution policy already speaks.
+/// Unknown keys are the caller's problem (validated upstream). A canonical
+/// key plus its alias, an unparseable id, or a name disagreeing with an
+/// explicit id all fail closed here — before any index read. `depth`
+/// keeps its own block in the CLI flow, not this table.
+pub fn normalize_tool_args(
+    tool: &str,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    for (alias, canonical) in param_aliases(tool) {
+        if map.contains_key(*alias) {
+            if map.contains_key(*canonical) {
+                return Err(format!(
+                    "{tool} accepts either '{canonical}' or '{alias}', not both"
+                ));
+            }
+            if let Some(value) = map.remove(*alias) {
+                map.insert((*canonical).to_string(), value);
+            }
+        }
+    }
+    if let Some(value) = map.get("symbol_id").cloned() {
+        if value.is_null() {
+            // Explicit null is absent, matching the serde default.
+            map.remove("symbol_id");
+        } else {
+            let id = match &value {
+                serde_json::Value::Number(n) => n
+                    .as_u64()
+                    .filter(|v| *v <= u32::MAX as u64)
+                    .map(|v| v as u32),
+                serde_json::Value::String(s) => parse_symbol_id_text(s),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                format!(
+                    "invalid symbol_id {value}: expected a non-negative integer fitting u32, a numeric string, or \"symbol_id:<id>\""
+                )
+            })?;
+            map.insert(
+                "symbol_id".to_string(),
+                serde_json::Value::Number(serde_json::Number::from(id)),
+            );
+        }
+    }
+    if tool == "find_symbol" && map.contains_key("symbol_id") {
+        let id = map
+            .get("symbol_id")
+            .and_then(|v| v.as_u64())
+            .expect("coerced above");
+        let name = map
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let effective = reconcile_find_symbol_id(name, Some(id as u32))?;
+        map.remove("symbol_id");
+        map.insert("name".to_string(), serde_json::Value::String(effective));
+    }
+    Ok(())
 }
 
 /// Message for a call missing its required parameter(s); one wording for
@@ -402,20 +582,179 @@ mod tests {
     fn param_vocabulary_messages_are_stable() {
         assert_eq!(
             missing_param_message("get_calls"),
-            "get_calls requires either 'function_name' or 'symbol_id' parameter"
+            "get_calls requires either 'function_name' or 'name' or 'symbol_name' or 'symbol_id' parameter"
         );
         assert_eq!(
             missing_param_message("find_symbol"),
-            "find_symbol requires 'name' parameter"
+            "find_symbol requires either 'name' or 'symbol_name' or 'function_name' or 'symbol_id' parameter"
+        );
+        assert_eq!(
+            missing_param_message("explain"),
+            "explain requires either 'question' or 'query' parameter"
         );
         assert_eq!(
             accepted_params_line("get_calls"),
-            "Accepted parameters for get_calls: function_name, symbol_id"
+            "Accepted parameters for get_calls: function_name, name, symbol_name, symbol_id"
+        );
+        assert_eq!(
+            accepted_params_line("explain"),
+            "Accepted parameters for explain: question, query, limit, plan, no_chat, trace, format"
         );
         assert_eq!(
             accepted_params_line("get_index_info"),
             "get_index_info accepts no key:value parameters"
         );
+    }
+
+    #[test]
+    fn normalize_tool_args_rewrites_aliases_to_canonical() {
+        use serde_json::json;
+        let mut map = json!({"symbol_name": "x", "lang": "rust"})
+            .as_object()
+            .unwrap()
+            .clone();
+        normalize_tool_args("find_symbol", &mut map).expect("alias rewrites");
+        assert_eq!(map.get("name").and_then(|v| v.as_str()), Some("x"));
+        assert!(!map.contains_key("symbol_name"));
+
+        let mut map = json!({"name": "f"})
+            .as_object()
+            .unwrap()
+            .clone();
+        normalize_tool_args("get_calls", &mut map).expect("alias rewrites");
+        assert_eq!(map.get("function_name").and_then(|v| v.as_str()), Some("f"));
+
+        let mut map = json!({"query": "why slow"})
+            .as_object()
+            .unwrap()
+            .clone();
+        normalize_tool_args("explain", &mut map).expect("alias rewrites");
+        assert_eq!(
+            map.get("question").and_then(|v| v.as_str()),
+            Some("why slow")
+        );
+
+        // Canonical keys pass through untouched.
+        let mut map = json!({"function_name": "f", "symbol_id": 7})
+            .as_object()
+            .unwrap()
+            .clone();
+        normalize_tool_args("get_calls", &mut map).expect("canonical survives");
+        assert_eq!(map.get("function_name").and_then(|v| v.as_str()), Some("f"));
+
+        // Unknown tools: nothing to rewrite, never an error.
+        let mut map = json!({"name": "x"}).as_object().unwrap().clone();
+        normalize_tool_args("no_such_tool", &mut map).expect("unknown tool is a no-op");
+
+        // Both spellings at once is contradictory input: fail closed.
+        let mut map = json!({"name": "a", "symbol_name": "b"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = normalize_tool_args("analyze_impact", &mut map).unwrap_err();
+        assert!(
+            err.contains("either 'symbol_name' or 'name'"),
+            "conflict names both spellings: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_symbol_id_text_accepts_every_spelling() {
+        assert_eq!(parse_symbol_id_text("7"), Some(7));
+        assert_eq!(parse_symbol_id_text("  42 "), Some(42));
+        assert_eq!(parse_symbol_id_text("symbol_id:7"), Some(7));
+        assert_eq!(parse_symbol_id_text("symbol_id: 7"), Some(7));
+        assert_eq!(parse_symbol_id_text("0"), Some(0));
+        assert_eq!(parse_symbol_id_text("4294967295"), Some(u32::MAX));
+        assert_eq!(parse_symbol_id_text("abc"), None);
+        assert_eq!(parse_symbol_id_text("symbol_id:abc"), None);
+        assert_eq!(parse_symbol_id_text(""), None);
+        assert_eq!(parse_symbol_id_text("symbol_id:"), None);
+        assert_eq!(parse_symbol_id_text("-1"), None);
+        assert_eq!(parse_symbol_id_text("4294967296"), None);
+    }
+
+    #[test]
+    fn reconcile_find_symbol_id_prefers_agreement_fails_disagreement() {
+        // No explicit id: the name passes through untouched.
+        assert_eq!(
+            reconcile_find_symbol_id("foo", None).as_deref(),
+            Ok("foo")
+        );
+        // Empty name: the explicit id carries the lookup.
+        assert_eq!(
+            reconcile_find_symbol_id("", Some(5)).as_deref(),
+            Ok("symbol_id:5")
+        );
+        assert_eq!(
+            reconcile_find_symbol_id("   ", Some(5)).as_deref(),
+            Ok("symbol_id:5")
+        );
+        // Agreeing embedded form: canonicalized to the same lookup.
+        assert_eq!(
+            reconcile_find_symbol_id("symbol_id:5", Some(5)).as_deref(),
+            Ok("symbol_id:5")
+        );
+        // Disagreement fails closed, naming both sides.
+        for name in ["foo", "symbol_id:6", "6"] {
+            let err = reconcile_find_symbol_id(name, Some(5)).unwrap_err();
+            assert!(
+                err.contains("symbol_id:5") && err.contains(name.trim()),
+                "conflict names both sides for {name:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_tool_args_coerces_and_folds_symbol_ids() {
+        use serde_json::json;
+        // Numeric strings and the hint form become numbers.
+        for value in [json!("7"), json!("symbol_id:7")] {
+            let mut map = json!({"function_name": "f", "symbol_id": value})
+                .as_object()
+                .unwrap()
+                .clone();
+            normalize_tool_args("get_calls", &mut map).expect("id coerces");
+            assert_eq!(
+                map.get("symbol_id"),
+                Some(&json!(7)),
+                "spelling {value} coerces"
+            );
+        }
+        // Null stays absent.
+        let mut map = json!({"function_name": "f", "symbol_id": serde_json::Value::Null})
+            .as_object()
+            .unwrap()
+            .clone();
+        normalize_tool_args("get_calls", &mut map).expect("null drops");
+        assert!(!map.contains_key("symbol_id"));
+        // Garbage fails closed before any index read.
+        let mut map = json!({"function_name": "f", "symbol_id": "abc"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = normalize_tool_args("get_calls", &mut map).unwrap_err();
+        assert!(err.contains("invalid symbol_id"), "{err}");
+        let mut map = json!({"function_name": "f", "symbol_id": -1})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(normalize_tool_args("get_calls", &mut map).is_err());
+        // find_symbol folds the explicit id into the name form.
+        let mut map = json!({"symbol_id": 7}).as_object().unwrap().clone();
+        normalize_tool_args("find_symbol", &mut map).expect("fold applies");
+        assert_eq!(
+            map.get("name").and_then(|v| v.as_str()),
+            Some("symbol_id:7")
+        );
+        assert!(!map.contains_key("symbol_id"));
+        // Disagreement fails closed.
+        let mut map = json!({"name": "foo", "symbol_id": 7})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = normalize_tool_args("find_symbol", &mut map).unwrap_err();
+        assert!(err.contains("disagrees"), "{err}");
     }
 
     #[test]

@@ -74,10 +74,10 @@ fn settings_parse_failure_exits_config_error_and_init_force_recovers() {
     let settings_path = ws.join(".codanna").join("settings.toml");
     let mut settings = std::fs::read_to_string(&settings_path).expect("init writes settings.toml");
     assert!(
-        settings.lines().any(|line| line == "[documents]"),
-        "fixture precondition: init emits a [documents] table header\n{settings}"
+        settings.lines().any(|line| line == "[indexing]"),
+        "fixture precondition: init emits an [indexing] table header\n{settings}"
     );
-    settings.push_str("\n[documents]\n");
+    settings.push_str("\n[indexing]\n");
     std::fs::write(&settings_path, settings).expect("write duplicate-table settings");
 
     // Both commands exit at config load; `documents list` never reaches

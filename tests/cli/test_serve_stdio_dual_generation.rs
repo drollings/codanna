@@ -279,8 +279,12 @@ fn serve_stdio_answers_discover_and_serves_stateless_request() {
         .unwrap_or_else(|| panic!("stateless tools/list returns tools\n{tools}"));
     assert_eq!(
         list.len(),
-        9,
-        "all 9 tools served without a handshake\n{tools}"
+        10,
+        "all 10 tools served without a handshake\n{tools}"
+    );
+    assert!(
+        list.iter().any(|t| t["name"] == "explain"),
+        "explain is served without a handshake\n{tools}"
     );
 
     drop(session.stdin);
@@ -340,7 +344,11 @@ fn serve_stdio_legacy_handshake_unaffected() {
     let list = tools["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("legacy tools/list returns tools\n{tools}"));
-    assert_eq!(list.len(), 9, "all 9 tools on the legacy session\n{tools}");
+    assert_eq!(list.len(), 10, "all 10 tools on the legacy session\n{tools}");
+    assert!(
+        list.iter().any(|t| t["name"] == "explain"),
+        "explain is served on the legacy session\n{tools}"
+    );
 
     drop(session.stdin);
     let status = wait_with_timeout(&mut session.child, Duration::from_secs(10));
@@ -443,7 +451,7 @@ fn serve_stdio_unsupported_version_fails_closed_per_request() {
     let tools = recv_json(&session.rx);
     assert_eq!(
         tools["result"]["tools"].as_array().map(Vec::len),
-        Some(9),
+        Some(10),
         "server keeps serving after the refusal\n{tools}"
     );
 

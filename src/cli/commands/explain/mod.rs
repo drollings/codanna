@@ -46,28 +46,76 @@ pub struct ExplainArgs {
     pub trace: bool,
 }
 
+/// Fail-closed embeddings gate shared by the CLI and the MCP tool.
+/// `explain` answers from fused lexical+vector recall; a missing or
+/// incompatible embedding backend would silently reduce it to a
+/// lexical-only pool, so both surfaces refuse instead. Plan-only is
+/// exempt at the call site: it never collects evidence.
+pub fn vectors_gate(indexer: &IndexFacade) -> Result<(), String> {
+    if indexer.is_semantic_incompatible() {
+        return Err("explain requires working embeddings, but the persisted semantic index is incompatible with the configured embedding backend.\nRe-index embeddings with: codanna index <path> --force".to_string());
+    }
+    if !indexer.has_semantic_search() {
+        return Err("explain requires working embeddings, but no semantic vectors are loaded.\nEnable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors.".to_string());
+    }
+    Ok(())
+}
+
+/// Rendered outputs of one explain run: the Markdown document, the JSON
+/// twin, capability notes (stderr on the CLI, appended text over MCP),
+/// and the process exit code.
+pub struct ExplainOutput {
+    pub markdown: String,
+    pub json: String,
+    pub notes: Vec<String>,
+    pub code: ExitCode,
+}
+
 /// Run the explain command: plan, collect, synthesize, render.
 pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
+    match answer(&args, indexer) {
+        Err(detail) => {
+            eprintln!("Error: {detail}");
+            ExitCode::GeneralError
+        }
+        Ok(out) => {
+            // Notes first: the historical run printed capability notes to
+            // stderr before rendering the answer, so combined captures
+            // (2>&1) keep their order.
+            for note in &out.notes {
+                eprintln!("{note}");
+            }
+            if args.json {
+                println!("{}", out.json);
+            } else if args.plan_only {
+                // Plan text keeps its historical trailing newline.
+                println!("{}", out.markdown);
+            } else {
+                print!("{}", out.markdown);
+            }
+            out.code
+        }
+    }
+}
+
+/// Answer a question without printing: the shared pipeline behind the CLI
+/// and the MCP `explain` tool. `Err` carries the one-line diagnostic the
+/// CLI prints as `Error: {detail}` and MCP returns as a tool error.
+pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput, String> {
     if args.plan_only {
         return match plan(&args.query) {
-            Err(detail) => {
-                eprintln!("Error: {detail}");
-                ExitCode::GeneralError
-            }
-            Ok(current) => {
-                if args.json {
-                    println!("{}", render_json(&current));
-                } else {
-                    println!("{}", render_text(&current));
-                }
-                ExitCode::Success
-            }
+            Err(detail) => Err(detail),
+            Ok(current) => Ok(ExplainOutput {
+                markdown: render_text(&current),
+                json: render_json(&current).to_string(),
+                notes: Vec::new(),
+                code: ExitCode::Success,
+            }),
         };
     }
     let query = args.query.join(" ");
     if query.trim().is_empty() {
-        eprintln!("Error: explain requires a question");
-        return ExitCode::GeneralError;
+        return Err("explain requires a question".to_string());
     }
     let config: &Settings = indexer.settings();
     let verdict = classify(&query);
@@ -150,7 +198,10 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
     // usable cited answer for nothing. Judge degradation (faults, open
     // breaker, short replies, unavailable ladder) and declined remote
     // choices are recorded on the evidence; rerank/synthesis faults
-    // arrive as gaps above. Rescue-pass dials stay best-effort.
+    // arrive as gaps above. Rescue-pass dials stay best-effort. The CLI
+    // prints these notes to stderr; MCP appends them to the answer text
+    // (same strings, both transports).
+    let mut notes = Vec::new();
     if model_expected {
         if evidence.degraded {
             model_faults.push("decision judging degraded (no usable verdicts)".to_string());
@@ -162,14 +213,14 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
     if !model_faults.is_empty() {
         let chat = &config.models.chat;
         let decision = &config.models.decision;
-        eprintln!("Note: explain answered without full model capability:");
+        notes.push("Note: explain answered without full model capability:".to_string());
         for fault in &model_faults {
-            eprintln!("  - {fault}");
+            notes.push(format!("  - {fault}"));
         }
-        eprintln!(
+        notes.push(format!(
             "Endpoints: chat {} model '{}' | decision {} model '{}'. Order and body follow the deterministic path.",
             chat.base_url, chat.model, decision.base_url, decision.model
-        );
+        ));
     }
     let (body, budget_gap) = apply_budget(&body, verdict.intent);
     if let Some(gap) = budget_gap {
@@ -223,13 +274,12 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
             substantiation: substantiation_of(&evidence),
         },
     };
-    if args.json {
-        println!("{}", render_answer_json(&answer));
-    } else {
-        let output = render_markdown(&answer, args.trace);
-        print!("{output}");
-    }
-    ExitCode::Success
+    Ok(ExplainOutput {
+        markdown: render_markdown(&answer, args.trace),
+        json: render_answer_json(&answer).to_string(),
+        notes,
+        code: ExitCode::Success,
+    })
 }
 
 /// Why prose was or was not written over the served pool. The single

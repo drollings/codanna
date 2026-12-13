@@ -284,6 +284,12 @@ pub async fn run(
                             serde_json::Value::String(pos_arg.clone()),
                         );
                     }
+                    "explain" => {
+                        args_map.insert(
+                            "question".to_string(),
+                            serde_json::Value::String(pos_arg.clone()),
+                        );
+                    }
                     "search_symbols" => {
                         args_map.insert(
                             "query".to_string(),
@@ -342,6 +348,7 @@ pub async fn run(
         "semantic_search_docs",
         "semantic_search_with_context",
         "search_documents",
+        "explain",
     ];
     if !KNOWN_TOOLS.contains(&tool.as_str()) {
         if json {
@@ -351,14 +358,14 @@ pub async fn run(
                 ExitCode::GeneralError,
                 &format!("Unknown tool: {tool}"),
                 vec![
-                    "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents",
+                    "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents, explain",
                 ],
             );
             println!("{}", serde_json::to_string_pretty(&response).unwrap());
         } else {
             eprintln!("Unknown tool: {tool}");
             eprintln!(
-                "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents"
+                "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents, explain"
             );
         }
         std::process::exit(1);
@@ -410,6 +417,20 @@ pub async fn run(
                 .is_some_and(|map| requires_one_of.iter().any(|k| map.contains_key(*k)));
             if !satisfied {
                 exit_invalid_args(&tool, &missing_param_message(&tool), accepted, json);
+            }
+        }
+    }
+
+    // Alias spellings (a sibling tool's name for the same slot) rewrite to
+    // their canonical key before dispatch, so the text arms below agree with
+    // the serve-side serde aliases. A canonical key plus its alias is
+    // contradictory input and fails closed (mirrors depth/max_depth above;
+    // `depth` keeps its own block, not this table).
+    {
+        use crate::mcp::service::normalize_tool_args;
+        if let Some(map) = arguments.as_mut() {
+            if let Err(detail) = normalize_tool_args(&tool, map) {
+                exit_invalid_args(&tool, &detail, tool_param_spec(&tool).0, json);
             }
         }
     }
@@ -503,7 +524,9 @@ pub async fn run(
                 }
                 Some(all_calls)
             }
-            SymbolResolution::NotFoundById(_) | SymbolResolution::NotFoundByName(_) => None,
+            SymbolResolution::NotFoundById(_)
+                | SymbolResolution::NotFoundByName(_)
+                | SymbolResolution::InvalidId(_) => None,
             SymbolResolution::Ambiguous { name, candidates } => {
                 exit_ambiguous(EntityType::Calls, &name, candidates)
             }
@@ -546,7 +569,9 @@ pub async fn run(
                     .collect();
                 Some(all_callers)
             }
-            SymbolResolution::NotFoundById(_) | SymbolResolution::NotFoundByName(_) => None,
+            SymbolResolution::NotFoundById(_)
+                | SymbolResolution::NotFoundByName(_)
+                | SymbolResolution::InvalidId(_) => None,
             SymbolResolution::Ambiguous { name, candidates } => {
                 exit_ambiguous(EntityType::Callers, &name, candidates)
             }
@@ -593,7 +618,9 @@ pub async fn run(
 
                 Some(impacted_symbols)
             }
-            SymbolResolution::NotFoundById(_) | SymbolResolution::NotFoundByName(_) => None,
+            SymbolResolution::NotFoundById(_)
+                | SymbolResolution::NotFoundByName(_)
+                | SymbolResolution::InvalidId(_) => None,
             SymbolResolution::Ambiguous { name, candidates } => {
                 exit_ambiguous(EntityType::ImpactGraph, &name, candidates)
             }
@@ -1105,7 +1132,7 @@ pub async fn run(
     // the JSON path uses (not_found -> 1, ambiguous -> 2); the handler
     // still renders the text. Search-class tools keep exit 0 on empty
     // text results — they declare no envelope to contradict.
-    let text_exit: i32 = if json {
+    let mut text_exit: i32 = if json {
         0
     } else {
         match tool.as_str() {
@@ -1143,7 +1170,9 @@ pub async fn run(
                     .map(|s| s.to_string());
                 match resolve_symbol_or_id(&facade, symbol_id, symbol_name) {
                     SymbolResolution::Resolved { .. } => 0,
-                    SymbolResolution::NotFoundById(_) | SymbolResolution::NotFoundByName(_) => 1,
+                    SymbolResolution::NotFoundById(_)
+                    | SymbolResolution::NotFoundByName(_)
+                    | SymbolResolution::InvalidId(_) => 1,
                     SymbolResolution::Ambiguous { .. } => 2,
                     SymbolResolution::MissingParam => exit_invalid_args(
                         &tool,
@@ -1194,6 +1223,9 @@ pub async fn run(
                 server
                     .find_symbol(Parameters(FindSymbolRequest {
                         name: name.to_string(),
+                        // Any explicit id was folded into `name` by the
+                        // alias/id normalization above.
+                        symbol_id: None,
                         lang,
                     }))
                     .await
@@ -1393,6 +1425,23 @@ pub async fn run(
                     }))
                     .await
             }
+            "explain" => {
+                // Upstream validation plus the alias remap already ran, so a
+                // failed deserialization here names a type error (e.g. a
+                // non-numeric limit), never a missing or unknown key.
+                use crate::mcp::ExplainRequest;
+                let value = serde_json::Value::Object(arguments.clone().unwrap_or_default());
+                let req: ExplainRequest = match serde_json::from_value(value) {
+                    Ok(req) => req,
+                    Err(e) => exit_invalid_args(
+                        &tool,
+                        &format!("Invalid arguments for explain: {e}"),
+                        tool_param_spec(&tool).0,
+                        json,
+                    ),
+                };
+                server.explain(Parameters(req)).await
+            }
             _ => {
                 if json {
                     use crate::io::exit_code::ExitCode;
@@ -1401,20 +1450,31 @@ pub async fn run(
                         ExitCode::GeneralError,
                         &format!("Unknown tool: {tool}"),
                         vec![
-                            "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents",
+                            "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents, explain",
                         ],
                     );
                     println!("{}", serde_json::to_string_pretty(&response).unwrap());
                 } else {
                     eprintln!("Unknown tool: {tool}");
                     eprintln!(
-                        "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents"
+                        "Available tools: find_symbol, get_calls, find_callers, analyze_impact, get_index_info, search_symbols, semantic_search_docs, semantic_search_with_context, search_documents, explain"
                     );
                 }
                 std::process::exit(1);
             }
         }
     };
+
+    // Explain names hard failures (missing embeddings) as tool-error
+    // content: exit 2, mirroring the CLI's refusal rather than printing
+    // an error as a success.
+    if tool == "explain" && !json {
+        if let Ok(ref call_result) = result {
+            if call_result.is_error.unwrap_or(false) {
+                text_exit = 2;
+            }
+        }
+    }
 
     // Print result
     match result {
@@ -2007,6 +2067,46 @@ pub async fn run(
                     .with_hint("Run 'codanna documents index' to create the index");
 
                     emit_envelope_and_exit(envelope);
+                }
+            } else if json && tool == "explain" {
+                // The JSON twin is explain's own machine contract: print it
+                // directly rather than re-enveloping. An explicit `format:`
+                // key wins; otherwise --json implies the twin.
+                use crate::mcp::ExplainRequest;
+                let mut map = arguments.clone().unwrap_or_default();
+                map.entry("format".to_string()).or_insert_with(|| {
+                    serde_json::Value::String("json".to_string())
+                });
+                let req: ExplainRequest =
+                    match serde_json::from_value(serde_json::Value::Object(map)) {
+                        Ok(req) => req,
+                        Err(e) => {
+                            use crate::io::envelope::{Envelope, ResultCode};
+                            let envelope: Envelope<()> = Envelope::error(
+                                ResultCode::InvalidQuery,
+                                format!("Invalid arguments for explain: {e}"),
+                            );
+                            emit_envelope_and_exit(envelope);
+                        }
+                    };
+                match server.explain(Parameters(req)).await {
+                    Ok(call_result) => {
+                        for content in &call_result.content {
+                            if let rmcp::model::ContentBlock::Text(text_content) = content
+                            {
+                                println!("{}", text_content.text);
+                            }
+                        }
+                        if call_result.is_error.unwrap_or(false) {
+                            std::process::exit(2);
+                        }
+                    }
+                    Err(e) => {
+                        use crate::io::envelope::{Envelope, ResultCode};
+                        let envelope: Envelope<()> =
+                            Envelope::error(ResultCode::InternalError, e.message.to_string());
+                        emit_envelope_and_exit(envelope);
+                    }
                 }
             } else {
                 // Default text output

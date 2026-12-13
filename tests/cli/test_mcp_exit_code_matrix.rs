@@ -158,7 +158,15 @@ fn mcp_exit_codes_match_envelope_across_tools_outcomes_and_modes() {
         ),
         (&["mcp", "search_symbols", "query:zzqqxx", "--json"], 1),
         (&["mcp", "get_calls", "function_name:dup_name", "--json"], 2),
-        (&["mcp", "get_calls", "name:unique_target", "--json"], 2),
+        // `name:` is a documented alias of `function_name:` — it resolves
+        // instead of rejecting.
+        (&["mcp", "get_calls", "name:unique_target", "--json"], 0),
+        // `name:` aliases `symbol_name:` on analyze_impact too — it resolves
+        // through the shared policy.
+        (&["mcp", "analyze_impact", "name:unique_target", "--json"], 0),
+        // Both spellings at once is contradictory input: fail closed.
+        (&["mcp", "get_calls", "name:a", "function_name:b", "--json"], 2),
+        (&["mcp", "find_symbol", "name:unique_target", "symbol_id:999", "--json"], 2),
         (
             &[
                 "mcp",
@@ -210,7 +218,9 @@ fn mcp_exit_codes_match_envelope_across_tools_outcomes_and_modes() {
         (&["mcp", "find_symbol", "name:zz_missing"], 1),
         (&["mcp", "get_calls", "function_name:zz_missing"], 1),
         (&["mcp", "get_calls", "function_name:dup_name"], 2),
-        (&["mcp", "get_calls", "name:unique_target"], 2),
+        (&["mcp", "get_calls", "name:unique_target"], 0),
+        (&["mcp", "get_calls", "name:a", "function_name:b"], 2),
+        (&["mcp", "find_symbol", "name:unique_target", "symbol_id:999"], 2),
         (
             &[
                 "mcp",
@@ -265,17 +275,34 @@ fn mcp_exit_codes_match_envelope_across_tools_outcomes_and_modes() {
         "id-form header names the resolved symbol, not the raw query\nstdout:\n{stdout}"
     );
 
-    // Unreachable and non-numeric ids: not_found class in both modes.
-    for id_case in ["symbol_id:4294967295", "symbol_id:abc"] {
-        let (code, stdout, _) =
-            run_cli(workspace.path(), &["mcp", "find_symbol", id_case, "--json"]);
-        assert_eq!(code, 1, "json {id_case} exits not_found\nstdout:\n{stdout}");
-        assert_eq!(
-            envelope_exit_code(&stdout),
-            1,
-            "envelope exit_code for {id_case}\nstdout:\n{stdout}"
-        );
-        let (code, stdout, _) = run_cli(workspace.path(), &["mcp", "find_symbol", id_case]);
-        assert_eq!(code, 1, "text {id_case} exits not_found\nstdout:\n{stdout}");
-    }
+    // An unreachable id is not_found in both modes; a non-numeric id is
+    // malformed input (invalid args), not a miss.
+    let (code, stdout, _) = run_cli(
+        workspace.path(),
+        &["mcp", "find_symbol", "symbol_id:4294967295", "--json"],
+    );
+    assert_eq!(code, 1, "json unreachable id exits not_found\nstdout:\n{stdout}");
+    assert_eq!(
+        envelope_exit_code(&stdout),
+        1,
+        "envelope exit_code for unreachable id\nstdout:\n{stdout}"
+    );
+    let (code, stdout, _) = run_cli(
+        workspace.path(),
+        &["mcp", "find_symbol", "symbol_id:4294967295"],
+    );
+    assert_eq!(code, 1, "text unreachable id exits not_found\nstdout:\n{stdout}");
+
+    let (code, stdout, _) = run_cli(
+        workspace.path(),
+        &["mcp", "find_symbol", "symbol_id:abc", "--json"],
+    );
+    assert_eq!(code, 2, "json malformed id exits invalid\nstdout:\n{stdout}");
+    assert_eq!(
+        envelope_exit_code(&stdout),
+        2,
+        "envelope exit_code for malformed id\nstdout:\n{stdout}"
+    );
+    let (code, stdout, _) = run_cli(workspace.path(), &["mcp", "find_symbol", "symbol_id:abc"]);
+    assert_eq!(code, 2, "text malformed id exits invalid\nstdout:\n{stdout}");
 }

@@ -386,7 +386,12 @@ async fn main() {
     let needs_semantic_search = match &cli.command {
         Commands::Mcp { tool, .. } => {
             // Only these MCP tools need semantic search
-            ["semantic_search_docs", "semantic_search_with_context"].contains(&tool.as_str())
+            [
+                "semantic_search_docs",
+                "semantic_search_with_context",
+                "explain",
+            ]
+            .contains(&tool.as_str())
         }
         Commands::Index { .. } | Commands::Serve { .. } | Commands::Explain { .. } => true,
         _ => false,
@@ -593,21 +598,11 @@ async fn main() {
         }
         // Fail closed: without a usable embedding backend `explain` would
         // silently answer from a lexical-only pool, so refuse instead.
-        if explain_needs_vectors && idx.is_semantic_incompatible() {
-            eprintln!(
-                "Error: explain requires working embeddings, but the persisted semantic index is incompatible with the configured embedding backend."
-            );
-            eprintln!("Re-index embeddings with: codanna index <path> --force");
-            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
-        }
-        if explain_needs_vectors && !idx.has_semantic_search() {
-            eprintln!(
-                "Error: explain requires working embeddings, but no semantic vectors are loaded."
-            );
-            eprintln!(
-                "Enable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors."
-            );
-            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
+        if explain_needs_vectors {
+            if let Err(detail) = codanna::cli::commands::explain::vectors_gate(idx) {
+                eprintln!("Error: {detail}");
+                std::process::exit(codanna::io::ExitCode::BlockingError as i32);
+            }
         }
     }
     // `explain` answers at full capability by default, and degrades with

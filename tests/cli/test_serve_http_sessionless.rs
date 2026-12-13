@@ -149,7 +149,8 @@ fn spawn_http_serve(workspace: &Path) -> HttpServe {
 }
 
 /// Minimal HTTP/1.1 exchange over std TCP. SSE responses never EOF, so
-/// the reader stops on read-timeout and returns what arrived; callers
+/// the reader accumulates chunked frames until a complete JSON-RPC payload
+/// parses (or the deadline hits) and returns the de-chunked body; callers
 /// assert on the accumulated frames.
 fn http_request(
     port: u16,
@@ -162,7 +163,7 @@ fn http_request(
         return (0, String::new(), String::new());
     };
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("set read timeout");
 
     let body_bytes = body.unwrap_or("");
@@ -178,19 +179,24 @@ fn http_request(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&raw);
-                // One JSON-RPC response per POST: stop once a data frame
-                // (SSE) or a JSON body with a result/error has arrived.
-                if text.contains("\"result\"") || text.contains("\"error\"") {
-                    break;
-                }
             }
             Err(_) => break,
+        }
+        // One JSON-RPC response per POST, but its SSE frames may span
+        // reads and chunk boundaries: only stop once a data line parses.
+        if let Some((_, body)) = split_body(&raw)
+            && try_response_payload(&String::from_utf8_lossy(&dechunk_body(body))).is_some()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
         }
     }
 
@@ -204,7 +210,66 @@ fn http_request(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    (status, head.to_string(), body.to_string())
+    (
+        status,
+        head.to_string(),
+        String::from_utf8_lossy(&dechunk_body(body.as_bytes())).to_string(),
+    )
+}
+
+/// Split raw bytes into head and body at the header terminator.
+fn split_body(raw: &[u8]) -> Option<((), &[u8])> {
+    let text = String::from_utf8_lossy(raw);
+    let idx = text.find("\r\n\r\n")?;
+    // Byte index of the split: `\r\n\r\n` is ASCII so char and byte
+    // indices agree through the terminator.
+    let at = idx + 4;
+    Some(((), &raw[at.min(raw.len())..]))
+}
+
+/// Strip HTTP/1.1 chunk framing, returning the assembled entity bytes.
+/// Incomplete trailing chunks are dropped (more frames may still arrive);
+/// a body with no chunk framing passes through untouched.
+fn dechunk_body(body: &[u8]) -> Vec<u8> {
+    fn find_crlf(haystack: &[u8]) -> Option<usize> {
+        haystack
+            .windows(2)
+            .position(|w| w == b"\r\n")
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(pos) = find_crlf(rest) else {
+            // No framing at all: Content-Length style, pass through.
+            return if out.is_empty() {
+                body.to_vec()
+            } else {
+                out
+            };
+        };
+        let Ok(size) = usize::from_str_radix(
+            std::str::from_utf8(&rest[..pos]).unwrap_or("").trim(),
+            16,
+        ) else {
+            // Not chunk framing — return what assembled so far, or the raw
+            // body when nothing assembled (Content-Length style).
+            return if out.is_empty() {
+                body.to_vec()
+            } else {
+                out
+            };
+        };
+        if size == 0 {
+            break;
+        }
+        rest = &rest[pos + 2..];
+        if rest.len() < size + 2 {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+    out
 }
 
 /// ASCII-case-insensitive header lookup preserving the value's case.
@@ -228,22 +293,26 @@ fn mcp_headers<'a>(method: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a st
 
 /// Extract the first JSON-RPC payload from a response body that may be
 /// SSE-framed (`data: {...}`) or plain JSON.
-fn response_payload(body: &str) -> Value {
+fn try_response_payload(body: &str) -> Option<Value> {
     for line in body.lines() {
         if let Some(rest) = line.strip_prefix("data: ") {
             if let Ok(v) = serde_json::from_str(rest) {
-                return v;
+                return Some(v);
             }
         }
     }
     for line in body.lines() {
         if line.trim_start().starts_with('{') {
             if let Ok(v) = serde_json::from_str(line.trim_start()) {
-                return v;
+                return Some(v);
             }
         }
     }
-    panic!("no JSON-RPC payload in response body:\n{body}");
+    None
+}
+
+fn response_payload(body: &str) -> Value {
+    try_response_payload(body).unwrap_or_else(|| panic!("no JSON-RPC payload in response body:\n{body}"))
 }
 
 fn stateless_meta() -> Value {
@@ -287,7 +356,11 @@ fn serve_http_stateless_request_without_session() {
     let tools = payload["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("stateless tools/list returns tools\n{payload}"));
-    assert_eq!(tools.len(), 9, "all 9 tools served sessionless\n{payload}");
+    assert_eq!(tools.len(), 10, "all 10 tools served sessionless\n{payload}");
+    assert!(
+        tools.iter().any(|t| t["name"] == "explain"),
+        "explain is served sessionless\n{payload}"
+    );
 }
 
 /// A legacy client completes the initialize handshake, receives an
@@ -351,8 +424,8 @@ fn serve_http_legacy_client_keeps_session() {
     let payload = response_payload(&body);
     assert_eq!(
         payload["result"]["tools"].as_array().map(Vec::len),
-        Some(9),
-        "all 9 tools on the legacy session\n{payload}"
+        Some(10),
+        "all 10 tools on the legacy session\n{payload}"
     );
 }
 
@@ -403,7 +476,7 @@ fn serve_http_no_event_ids_and_reissue_succeeds() {
     );
     assert_eq!(
         payload["result"]["tools"].as_array().map(Vec::len),
-        Some(9),
+        Some(10),
         "re-issue serves the full result\n{payload}"
     );
 }
@@ -455,7 +528,7 @@ fn serve_http_stateless_missing_meta_invalid_params() {
     let payload = response_payload(&resp_body);
     assert_eq!(
         payload["result"]["tools"].as_array().map(Vec::len),
-        Some(9),
+        Some(10),
         "well-formed request still serves\n{payload}"
     );
 }
@@ -507,7 +580,7 @@ fn serve_http_stateless_missing_protocol_header_coded() {
     let payload = response_payload(&resp_body);
     assert_eq!(
         payload["result"]["tools"].as_array().map(Vec::len),
-        Some(9),
+        Some(10),
         "well-formed request still serves\n{payload}"
     );
 }

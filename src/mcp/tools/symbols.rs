@@ -18,16 +18,28 @@ impl CodeIntelligenceServer {
     #[tool(description = "Find a symbol by name in the indexed codebase")]
     pub async fn find_symbol(
         &self,
-        Parameters(FindSymbolRequest { name, lang }): Parameters<FindSymbolRequest>,
+        Parameters(FindSymbolRequest {
+            name,
+            symbol_id,
+            lang,
+        }): Parameters<FindSymbolRequest>,
     ) -> Result<CallToolResult, McpError> {
         use crate::symbol::context::ContextIncludes;
 
         let indexer = self.facade.read().await;
 
-        // symbol_id:XXX (from semantic search results and ambiguity hints)
+        // `symbol_id:XXX` (from semantic search results and ambiguity hints)
         // resolves by direct id lookup; policy shared with the CLI JSON path.
+        // A dedicated `symbol_id` field wins over an empty or agreeing name;
+        // a disagreeing name fails closed.
+        let effective_name = match service::reconcile_find_symbol_id(&name, symbol_id) {
+            Ok(resolved) => resolved,
+            Err(detail) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+            }
+        };
         let (symbols, label) =
-            match service::resolve_find_symbol_target(&indexer, &name, lang.as_deref()) {
+            match service::resolve_find_symbol_target(&indexer, &effective_name, lang.as_deref()) {
                 service::FindSymbolTarget::Symbols { symbols, label } => (symbols, label),
                 service::FindSymbolTarget::InvalidId(id_str) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
@@ -37,7 +49,9 @@ impl CodeIntelligenceServer {
             };
 
         if symbols.is_empty() {
-            let mut output = format!("No symbols found with name: {name}");
+            // The label carries the lookup form (an explicit id folds to
+            // its `symbol_id:` spelling upstream), never a blank name.
+            let mut output = format!("No symbols found with name: {label}");
             // Add guidance for no results
             if let Some(guidance) = generate_mcp_guidance(indexer.settings(), "find_symbol", 0) {
                 output.push_str("\n\n---\nGuidance: ");
@@ -262,6 +276,11 @@ impl CodeIntelligenceServer {
                         "Symbol not found: symbol_id:{id}"
                     ))]));
                 }
+                SymbolResolution::InvalidId(raw) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Invalid symbol_id format: {raw}"
+                    ))]));
+                }
                 SymbolResolution::NotFoundByName(name) => {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                         "Function not found: {name}"
@@ -360,6 +379,11 @@ impl CodeIntelligenceServer {
                 SymbolResolution::NotFoundById(id) => {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                         "Symbol not found: symbol_id:{id}"
+                    ))]));
+                }
+                SymbolResolution::InvalidId(raw) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Invalid symbol_id format: {raw}"
                     ))]));
                 }
                 SymbolResolution::NotFoundByName(name) => {
@@ -468,6 +492,11 @@ impl CodeIntelligenceServer {
                 SymbolResolution::NotFoundById(id) => {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                         "Symbol not found: symbol_id:{id}"
+                    ))]));
+                }
+                SymbolResolution::InvalidId(raw) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Invalid symbol_id format: {raw}"
                     ))]));
                 }
                 SymbolResolution::NotFoundByName(name) => {
