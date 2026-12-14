@@ -364,8 +364,7 @@ fn value_as_finite_f32(v: &Value) -> Option<f32> {
 /// model string, so config-only changes never move it.
 #[must_use]
 pub fn model_fingerprint(model: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(model.as_bytes()))[..16].to_string()
+    fluent_llm::model_fingerprint(model)
 }
 
 /// Transport taxonomy: cost/transience, never confidence or task value.
@@ -895,7 +894,7 @@ impl DecideBackend for DecideClient {
 /// empty-on-zero and short-input contract.
 #[must_use]
 pub fn truncate_excerpt(text: &str, cap: usize) -> String {
-    common_core::string::truncate_chars(text, cap)
+    fluent_llm::truncate_excerpt(text, cap)
 }
 
 /// Estimated-token budget per systemone POST in [`DecideClient::judge_batch`].

@@ -62,10 +62,8 @@ impl<'de> serde::Deserialize<'de> for LenientId {
     {
         use serde::de::Error as _;
         match serde_json::Value::deserialize(deserializer)? {
-            serde_json::Value::Number(n) => n
-                .as_u64()
-                .filter(|v| *v <= u32::MAX as u64)
-                .map(|v| LenientId(v as u32))
+            serde_json::Value::Number(n) => fluent_mcp::tool::parse_symbol_id_number(&n)
+                .map(LenientId)
                 .ok_or_else(|| {
                     D::Error::custom(format!(
                         "invalid symbol_id {n}: expected a non-negative integer fitting u32, a numeric string, or \"symbol_id:<id>\""
@@ -125,50 +123,20 @@ impl SymbolTarget {
     /// Split the target into an id lookup or a name lookup. `None` means
     /// the target is empty; `Err` is a name/id disagreement naming both
     /// sides. The `symbol_id:`-prefixed and bare-numeric name forms both
-    /// resolve by id here, on every tool.
+    /// resolve by id here, on every tool. Branching lives in the shared
+    /// `fluent_mcp::tool` home; this maps its outcome onto the local
+    /// vocabulary.
     pub fn reconcile(&self) -> Option<Result<TargetRef<'_>, String>> {
-        let id = self.symbol_id.map(|id| id.0);
-        match (self.name.as_deref(), id) {
-            (None, None) => None,
-            (None, Some(id)) => Some(Ok(TargetRef::Id(id))),
-            (Some(name), None) => {
-                if name.trim().is_empty() {
-                    None
-                } else {
-                    Some(parse_name(name))
-                }
-            }
-            (Some(name), Some(id)) => {
-                if name.trim().is_empty() {
-                    Some(Ok(TargetRef::Id(id)))
-                } else {
-                    match parse_symbol_id_text(name) {
-                        Some(embedded) if embedded == id => Some(Ok(TargetRef::Id(id))),
-                        _ => Some(Err(format!(
-                            "conflicting symbol lookup: name {name:?} disagrees with symbol_id:{id}; specify either a name or a symbol_id"
-                        ))),
-                    }
-                }
-            }
+        match fluent_mcp::tool::reconcile_borrowed(
+            self.name.as_deref(),
+            self.symbol_id.map(|id| id.0),
+        ) {
+            None => None,
+            Some(Ok(fluent_mcp::tool::TargetRef::Id(id))) => Some(Ok(TargetRef::Id(id))),
+            Some(Ok(fluent_mcp::tool::TargetRef::Name(name))) => Some(Ok(TargetRef::Name(name))),
+            Some(Err(detail)) => Some(Err(detail)),
         }
     }
-}
-
-/// Parse one name slot: the `symbol_id:` form resolves by id (or fails
-/// closed when the remainder is not numeric), a bare numeric string is an
-/// id too, and anything else is a literal name.
-fn parse_name(name: &str) -> Result<TargetRef<'_>, String> {
-    let trimmed = name.trim();
-    if let Some(rest) = trimmed.strip_prefix("symbol_id:") {
-        return match rest.trim().parse::<u32>() {
-            Ok(id) => Ok(TargetRef::Id(id)),
-            Err(_) => Err(format!("Invalid symbol_id format: {}", rest.trim())),
-        };
-    }
-    if let Some(id) = parse_symbol_id_text(trimmed) {
-        return Ok(TargetRef::Id(id));
-    }
-    Ok(TargetRef::Name(name))
 }
 
 /// Parse one symbol-id spelling: a bare number or the `symbol_id:` form
@@ -176,12 +144,7 @@ fn parse_name(name: &str) -> Result<TargetRef<'_>, String> {
 /// else is not an id. Shared by the name-slot parser and the lenient
 /// value deserializer above — one spelling table.
 pub fn parse_symbol_id_text(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim();
-    let digits = trimmed
-        .strip_prefix("symbol_id:")
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    digits.parse::<u32>().ok()
+    fluent_mcp::tool::parse_symbol_id_text(raw)
 }
 
 /// Resolve a target symbol by `symbol_id` (unambiguous) or by name.

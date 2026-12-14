@@ -55,7 +55,9 @@ fn request_timeout_ms(configured: Option<u64>) -> u64 {
     {
         return ms;
     }
-    configured.filter(|ms| *ms > 0).unwrap_or(REQUEST_TIMEOUT_MS)
+    configured
+        .filter(|ms| *ms > 0)
+        .unwrap_or(REQUEST_TIMEOUT_MS)
 }
 
 impl RemoteEmbedder {
@@ -71,20 +73,18 @@ impl RemoteEmbedder {
     ) -> Result<Self, SemanticSearchError> {
         use fluent_llm::embeddings::OpenAiEmbedding as Probe;
         let effective = request_timeout_ms(timeout_ms);
-        // One configured client for probe and batch: the probe validates
-        // runtime width, the provider reuses the same timeout and
-        // credentials instead of building a second setup.
-        let client = common_core::http::try_http_client_with_timeout(
-            std::time::Duration::from_millis(effective),
+        // Probe and provider share the process-wide no-timeout pool; the
+        // per-request budget keeps both bounded without a second client.
+        let actual_dim = Probe::probe_dimensions_async_with_timeout(
+            base_url,
+            model,
+            api_key.as_deref(),
+            common_core::http::shared_http_client_no_timeout(),
+            Some(std::time::Duration::from_millis(effective)),
         )
-        .map_err(|e| {
-            SemanticSearchError::ModelInitError(format!("Remote embedder build failed: {e}"))
-        })?;
-        let actual_dim = Probe::probe_dimensions_async(base_url, model, api_key.as_deref(), &client)
-            .await
-            .map_err(|e| {
-                SemanticSearchError::ModelInitError(format!("Remote probe failed: {e}"))
-            })? as usize;
+        .await
+        .map_err(|e| SemanticSearchError::ModelInitError(format!("Remote probe failed: {e}")))?
+            as usize;
         if actual_dim == 0 {
             return Err(SemanticSearchError::ModelInitError(
                 "Remote server returned empty embedding on probe".into(),
@@ -109,11 +109,8 @@ impl RemoteEmbedder {
             .build()
             .build_provider()
             .map_err(|e| {
-                SemanticSearchError::ModelInitError(format!(
-                    "Remote embedder build failed: {e}"
-                ))
-            })?
-            .with_client(client);
+                SemanticSearchError::ModelInitError(format!("Remote embedder build failed: {e}"))
+            })?;
 
         tracing::info!(
             target: "semantic",
@@ -235,9 +232,8 @@ mod tests {
     #[test]
     fn probe_dim_mismatch_maps_to_init_error() {
         let url = stub_server(r#"{"data":[{"index":0,"embedding":[0.6,0.8]}]}"#, 1);
-        let result = run_async(async move {
-            RemoteEmbedder::new(&url, "stub", Some(3), None, None).await
-        });
+        let result =
+            run_async(async move { RemoteEmbedder::new(&url, "stub", Some(3), None, None).await });
         let err = match result {
             Ok(_) => panic!("dimension drift must refuse at construction"),
             Err(e) => e,
@@ -251,9 +247,8 @@ mod tests {
     #[test]
     fn probe_empty_response_maps_to_init_error() {
         let url = stub_server(r#"{"data":[]}"#, 1);
-        let result = run_async(async move {
-            RemoteEmbedder::new(&url, "stub", Some(2), None, None).await
-        });
+        let result =
+            run_async(async move { RemoteEmbedder::new(&url, "stub", Some(2), None, None).await });
         let err = match result {
             Ok(_) => panic!("empty probe must refuse at construction"),
             Err(e) => e,

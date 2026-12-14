@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 /// RRF rank constant shared by every fusion call site.
-pub const RRF_K: f64 = 60.0;
+pub use vector_math::DEFAULT_RRF_K as RRF_K;
 
 /// Default deep-vector rank floor; tuned, never asserted, until measured.
 pub const DEFAULT_VECTOR_RANK_FLOOR: usize = 50;

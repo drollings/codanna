@@ -124,7 +124,13 @@ pub fn sections(file: &str, body: &str) -> Vec<DocSection> {
 }
 
 /// Cap one section to the served line and char budgets.
-fn build_section(file: &str, lines: &[&str], heading: String, start: usize, end: usize) -> DocSection {
+fn build_section(
+    file: &str,
+    lines: &[&str],
+    heading: String,
+    start: usize,
+    end: usize,
+) -> DocSection {
     let span = &lines[start..end.min(lines.len())];
     // Trailing blank lines belong to the next section, not this one.
     let mut kept = span;
@@ -281,9 +287,15 @@ pub fn grep(root: &Path, query: &str, limit: usize) -> Vec<DocSection> {
     if terms.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let extensions: Vec<String> = DOC_EXTENSIONS.iter().map(|ext| (*ext).to_string()).collect();
+    let extensions: Vec<String> = DOC_EXTENSIONS
+        .iter()
+        .map(|ext| (*ext).to_string())
+        .collect();
     let mut pool: Vec<DocSection> = Vec::new();
-    for path in walk_files(root, &extensions).into_iter().take(EXPLAIN_DOC_FILES) {
+    for path in walk_files(root, &extensions)
+        .into_iter()
+        .take(EXPLAIN_DOC_FILES)
+    {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };

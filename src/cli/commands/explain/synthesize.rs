@@ -81,7 +81,11 @@ fn item_prompt_text(item: &EvidenceItem) -> String {
         out.push_str(&head.join("\n"));
     }
     if let Some(snippet) = &item.snippet {
-        let head: Vec<&str> = snippet.text.lines().take(EXPLAIN_PROMPT_SNIPPET_LINES).collect();
+        let head: Vec<&str> = snippet
+            .text
+            .lines()
+            .take(EXPLAIN_PROMPT_SNIPPET_LINES)
+            .collect();
         out.push_str("\nsource:\n");
         out.push_str(&crate::decision::truncate_excerpt(
             &head.join("\n"),
@@ -162,10 +166,8 @@ pub fn pack_evidence(items: &[EvidenceItem]) -> (String, usize, Vec<String>) {
             (id.as_str(), cost, &order[index])
         })
         .collect();
-    let fit = fluent_llm::ContextPacker::ordered_fit_costs(
-        &costs,
-        EXPLAIN_EVIDENCE_BUDGET_CHARS as u64,
-    );
+    let fit =
+        fluent_llm::ContextPacker::ordered_fit_costs(&costs, EXPLAIN_EVIDENCE_BUDGET_CHARS as u64);
     // Oversized first record: keep the reference via the excerpt policy.
     if fit.retained.is_empty() && !rendered.is_empty() {
         let (first_id, first_text) = &rendered[0];
@@ -475,7 +477,10 @@ pub fn tidy_prose(reply: &str) -> String {
         let body = trimmed
             .trim_start_matches(['-', '*', '>', ' '])
             .to_lowercase();
-        if FILLER_PREFIXES.iter().any(|prefix| body.starts_with(prefix)) {
+        if FILLER_PREFIXES
+            .iter()
+            .any(|prefix| body.starts_with(prefix))
+        {
             continue;
         }
         if is_citation_only_line(trimmed) {
@@ -502,11 +507,7 @@ fn is_symbol_char(c: char) -> bool {
 
 /// The one served row whose file ends with `path` and whose symbol is
 /// `symbol`; `None` when the reference is already whole or ambiguous.
-fn unique_row<'a>(
-    rows: &'a [EvidenceItem],
-    path: &str,
-    symbol: &str,
-) -> Option<&'a EvidenceItem> {
+fn unique_row<'a>(rows: &'a [EvidenceItem], path: &str, symbol: &str) -> Option<&'a EvidenceItem> {
     let mut found = rows
         .iter()
         .filter(|row| row.symbol == symbol && row.file.ends_with(path));
@@ -840,9 +841,8 @@ pub fn rerank(
                     None,
                     Some(Gap {
                         kind: "rerank-ignored".to_string(),
-                        detail:
-                            "model reply was not a valid ranking; serving deterministic order"
-                                .to_string(),
+                        detail: "model reply was not a valid ranking; serving deterministic order"
+                            .to_string(),
                     }),
                 ),
             }

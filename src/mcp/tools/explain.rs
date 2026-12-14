@@ -59,7 +59,10 @@ impl CodeIntelligenceServer {
             };
             if let Some(path) = lock_path {
                 let waited = tokio::task::spawn_blocking(move || {
-                    crate::io::file_lock::FileLock::try_acquire_shared(&path, deadline).is_some()
+                    matches!(
+                        crate::io::file_lock::FileLock::wait_shared(&path, deadline),
+                        crate::io::file_lock::SharedWaitOutcome::Free
+                    )
                 })
                 .await
                 .unwrap_or(false);
@@ -75,9 +78,9 @@ impl CodeIntelligenceServer {
                         // whether the shared acquisition succeeded.
                         let _ = waited;
                         let detail = format!(
-                                "explain paused for an in-progress index operation (waited {}s) that is still running.\nWait for indexing to finish and retry, or investigate a stuck indexer; no degraded answer was served.",
-                                deadline.as_secs()
-                            );
+                            "explain paused for an in-progress index operation (waited {}s) that is still running.\nWait for indexing to finish and retry, or investigate a stuck indexer; no degraded answer was served.",
+                            deadline.as_secs()
+                        );
                         return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
                     }
                     other => {

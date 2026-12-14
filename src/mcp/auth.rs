@@ -20,6 +20,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use fluent_mcp::http::{AllowlistPolicy, OriginPolicy, forbidden_body, forbidden_host_body};
 
 /// How the bearer secret was established. Self-described at every layer
 /// before the client commits.
@@ -78,10 +79,7 @@ impl AuthState {
             });
         }
         let secret = random_token().map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("cannot mint ephemeral bearer token: {e}"),
-            )
+            std::io::Error::new(e.kind(), format!("cannot mint ephemeral bearer token: {e}"))
         })?;
         Ok(Self {
             mode: AuthMode::Ephemeral,
@@ -460,137 +458,29 @@ pub async fn check_origin(allowed: Option<&[String]>, headers: &HeaderMap) -> Re
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let permitted = match allowed {
-        Some(list) => list.iter().any(|entry| origin_matches_allowlist(origin, entry)),
-        None => same_origin(origin, host),
-    };
-    if permitted {
+    let policy = AllowlistPolicy::new(None, allowed.map(|list| list.to_vec()));
+    if policy.origin_allowed(origin, host) {
         Ok(())
     } else {
-        let body = serde_json::json!({
-            "error": "forbidden",
-            "error_description": format!("cross-origin request rejected: Origin {origin:?} does not match Host {host:?}"),
-        });
-        Err((StatusCode::FORBIDDEN, Json(body)).into_response())
+        Err((StatusCode::FORBIDDEN, Json(forbidden_body(origin, host))).into_response())
     }
 }
 
 /// Host allowlist gate for the same middleware layer: `None` means
-/// loopback-only, `Some` means canonical host[:port] membership. Bracket-
-/// and case-normalized through the shared parser so default ports never
-/// false-403.
+/// loopback-only, `Some` means canonical host[:port] membership. Delegates
+/// to the shared policy so default ports and explicit ports agree with
+/// every other MCP server.
 pub async fn check_host(allowed: Option<&[String]>, headers: &HeaderMap) -> Result<(), Response> {
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let permitted = match allowed {
-        Some(list) => list.iter().any(|entry| host_matches_allowlist(host, entry)),
-        None => {
-            let (name, _) = host_authority_parts(host);
-            !name.is_empty()
-                && fluent_llm::url::HostPolicy::Transport.is_local(&name)
-        }
-    };
-    if permitted {
+    let policy = AllowlistPolicy::new(allowed.map(|list| list.to_vec()), None);
+    if policy.host_allowed(host) {
         Ok(())
     } else {
-        let body = serde_json::json!({
-            "error": "forbidden",
-            "error_description": format!("cross-origin request rejected: Host {host:?} is not allowed"),
-        });
-        Err((StatusCode::FORBIDDEN, Json(body)).into_response())
+        Err((StatusCode::FORBIDDEN, Json(forbidden_host_body(host))).into_response())
     }
-}
-
-/// Canonical origin identity: lowercased `(scheme, host, port)` with the
-/// scheme default (`:80`/`:443`) erased. Unparseable origins yield `None`
-/// and never match.
-fn canonical_origin(origin: &str) -> Option<(String, String, Option<String>)> {
-    let scheme_end = origin.find("://")?;
-    let scheme = origin[..scheme_end].to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let (host, port) = fluent_llm::url::extract_host_and_port(origin);
-    if host.is_empty() {
-        return None;
-    }
-    let host = host.to_ascii_lowercase();
-    let port = match port {
-        None => None,
-        Some(p) if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") => None,
-        Some(p) => Some(p.to_string()),
-    };
-    Some((scheme, host, port))
-}
-
-/// Canonical host authority (`Host` header or bare allowlist entry):
-/// lowercased host plus optional port, bracket-aware via the shared parser.
-/// Empty hosts yield `None` and never match.
-fn host_authority_parts(authority: &str) -> (String, Option<String>) {
-    if authority.is_empty() {
-        return (String::new(), None);
-    }
-    let probe = format!("http://{authority}");
-    let (host, port) = fluent_llm::url::extract_host_and_port(&probe);
-    if host.is_empty() {
-        // The shared parser fails closed on unclosed brackets as ("", None):
-        // surface that as an empty host that never matches.
-        return (String::new(), None);
-    }
-    (host.to_ascii_lowercase(), port.map(str::to_string))
-}
-
-fn normalize_bare_port(port: Option<String>) -> Option<String> {
-    match port.as_deref() {
-        None => None,
-        Some("80") | Some("443") => None,
-        Some(_) => port,
-    }
-}
-
-/// Whether an `Origin` URL matches one allowlist URL: scheme, host, and
-/// default-erased port must all agree.
-fn origin_matches_allowlist(origin: &str, entry: &str) -> bool {
-    match (canonical_origin(origin), canonical_origin(entry)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Whether a `Host` header matches one bare host allowlist entry: host
-/// case-folded, default ports (`:80`/`:443`) erased on both sides.
-fn host_matches_allowlist(host: &str, entry: &str) -> bool {
-    let (host_name, host_port) = host_authority_parts(host);
-    if host_name.is_empty() {
-        return false;
-    }
-    let (entry_name, entry_port) = host_authority_parts(entry);
-    if entry_name.is_empty() {
-        return false;
-    }
-    host_name == entry_name && normalize_bare_port(host_port) == normalize_bare_port(entry_port)
-}
-
-fn same_origin(origin: &str, host: &str) -> bool {
-    let Some((scheme, origin_host, origin_port)) = canonical_origin(origin) else {
-        return false;
-    };
-    let (host_name, host_port) = host_authority_parts(host);
-    if host_name.is_empty() || origin_host != host_name {
-        return false;
-    }
-    // The `Host` header carries no scheme: erase the origin scheme's
-    // default on the host side before comparing, so `:80`/bare and
-    // `:443`/bare never false-403 against their own scheme.
-    let host_port = match host_port.as_deref() {
-        Some("80") if scheme == "http" => None,
-        Some("443") if scheme == "https" => None,
-        Some(_) => host_port,
-        None => None,
-    };
-    origin_port == host_port
 }
 
 /// Startup banner lines: the auth mode unconditionally, plus the secret
@@ -737,7 +627,10 @@ mod tests {
         let response = authorize(auth, Query(params)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
-            response.headers().get(axum::http::header::LOCATION).is_none(),
+            response
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .is_none(),
             "no headerless redirect"
         );
         assert!(
@@ -844,12 +737,10 @@ mod tests {
         settings.server.token = Some("a-merged-token-value-00000000000000000001".to_string());
         let auth = AuthState::resolve(&settings).expect("merged token resolves");
         assert_eq!(auth.mode(), AuthMode::Configured);
-        assert!(auth.verify(Some(
-            "Bearer a-merged-token-value-00000000000000000001"
-        )));
+        assert!(auth.verify(Some("Bearer a-merged-token-value-00000000000000000001")));
 
-        let ephemeral = AuthState::resolve(&crate::Settings::default())
-            .expect("ephemeral mints without panic");
+        let ephemeral =
+            AuthState::resolve(&crate::Settings::default()).expect("ephemeral mints without panic");
         assert_eq!(ephemeral.mode(), AuthMode::Ephemeral);
     }
 

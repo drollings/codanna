@@ -63,9 +63,26 @@ pub struct CallSite {
 
 /// Declaration keywords that anchor a name search in live bytes.
 const DECLARATION_MARKERS: &[&str] = &[
-    "fn ", "struct ", "enum ", "trait ", "impl ", "const ", "static ", "type ", "class ",
-    "interface ", "def ", "function ", "module ", "macro_rules! ", "let ", "var ", "val ",
-    "func ", "sub ", "procedure ",
+    "fn ",
+    "struct ",
+    "enum ",
+    "trait ",
+    "impl ",
+    "const ",
+    "static ",
+    "type ",
+    "class ",
+    "interface ",
+    "def ",
+    "function ",
+    "module ",
+    "macro_rules! ",
+    "let ",
+    "var ",
+    "val ",
+    "func ",
+    "sub ",
+    "procedure ",
 ];
 
 /// Fence language for a path; unknown extensions render unlabelled.
@@ -436,8 +453,7 @@ pub fn call_sites(
                     // fallback when the caller cannot be located.
                     let in_block = anchor_line(&lines, &caller.name).and_then(|anchor| {
                         let end = block_end(&lines, anchor);
-                        (anchor..=end)
-                            .find(|candidate| calls(lines[*candidate], callee))
+                        (anchor..=end).find(|candidate| calls(lines[*candidate], callee))
                     });
                     let near = in_block.or_else(|| {
                         (index.saturating_sub(WINDOW)..=(index + WINDOW).min(lines.len() - 1))

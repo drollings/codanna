@@ -18,8 +18,7 @@ use crate::config::Settings;
 use crate::indexing::IndexFacade;
 use crate::io::ExitCode;
 use crate::query::{
-    GAP_TRUNCATED, Gap, GroundedHit, Intent, apply_budget, classify, debug_emit,
-    row_names_subject,
+    GAP_TRUNCATED, Gap, GroundedHit, Intent, apply_budget, classify, debug_emit, row_names_subject,
 };
 
 use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence, collect};
@@ -27,9 +26,9 @@ use render::{
     Answer, DoctrineProvenance, Provenance, Substantiation, render_answer_json, render_markdown,
 };
 use synthesize::{
-    EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS, EXPLAIN_QUESTION_CHARS,
-    ModelAudit, Synthesis, USER_MESSAGE_CAP, deterministic_digest, file_digest, pack_docs,
-    pack_evidence, synthesize, user_message,
+    EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS, EXPLAIN_QUESTION_CHARS, ModelAudit,
+    Synthesis, USER_MESSAGE_CAP, deterministic_digest, file_digest, pack_docs, pack_evidence,
+    synthesize, user_message,
 };
 
 /// Arguments for the explain command.
@@ -61,9 +60,8 @@ pub struct ExplainArgs {
 /// waiting and re-acquires after (holding it would deadlock against the
 /// writer it waits for).
 pub fn vectors_gate(indexer: &IndexFacade) -> Result<(), String> {
-    let deadline = std::time::Duration::from_millis(
-        indexer.settings().indexing.index_activity_wait_ms,
-    );
+    let deadline =
+        std::time::Duration::from_millis(indexer.settings().indexing.index_activity_wait_ms);
     vectors_gate_with_deadline(indexer, deadline)
 }
 
@@ -113,9 +111,7 @@ pub fn activity_lock_path(settings: &Settings) -> std::path::PathBuf {
 /// Tri-state liveness probe used by the synchronous/CLI and spawn-blocked
 /// paths: absent marker is free without creating anything; a live holder
 /// is held; any sensor fault is `Io` and never `Held`.
-pub fn probe_activity(
-    settings: &Settings,
-) -> crate::io::file_lock::ProbeOutcome {
+pub fn probe_activity(settings: &Settings) -> crate::io::file_lock::ProbeOutcome {
     let path = activity_lock_path(settings);
     crate::io::file_lock::probe_shared(&path)
 }
@@ -132,23 +128,26 @@ pub fn activity_present(settings: &Settings) -> bool {
 
 /// Wait for any in-progress index operation to release the activity lock.
 /// Returns true when no operation is running (or one finished in time).
-/// A sensor fault refuses immediately without sleeping.
+/// A sensor fault refuses immediately without sleeping, and the wait never
+/// creates the marker or its parent on a read-only path.
 pub fn wait_for_activity(settings: &Settings, deadline: std::time::Duration) -> bool {
     let path = activity_lock_path(settings);
-    match crate::io::file_lock::probe_shared(&path) {
-        crate::io::file_lock::ProbeOutcome::Io { .. } => return false,
-        crate::io::file_lock::ProbeOutcome::Free => return true,
-        crate::io::file_lock::ProbeOutcome::Held => {}
-    }
-    crate::io::file_lock::FileLock::try_acquire_shared(&path, deadline).is_some()
+    matches!(
+        crate::io::file_lock::FileLock::wait_shared(&path, deadline),
+        crate::io::file_lock::SharedWaitOutcome::Free
+    )
 }
 
 fn no_vectors_message(count: usize) -> String {
-    format!("explain requires working embeddings, but the semantic index holds {count} vectors.\nEnable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors.")
+    format!(
+        "explain requires working embeddings, but the semantic index holds {count} vectors.\nEnable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors."
+    )
 }
 
 fn io_message(error: &str) -> String {
-    format!("explain cannot check whether an index operation is running: {error}.\nInspect the index directory permissions and retry; no degraded answer was served.")
+    format!(
+        "explain cannot check whether an index operation is running: {error}.\nInspect the index directory permissions and retry; no degraded answer was served."
+    )
 }
 
 fn still_running_message(deadline: std::time::Duration) -> String {
@@ -200,8 +199,7 @@ pub fn vectors_gate_with_deadline(
         }
         // Re-probe: a fault that arrived during the wait is still a fault,
         // never a still-running refusal.
-        if let crate::io::file_lock::ProbeOutcome::Io { error } =
-            probe_activity(indexer.settings())
+        if let crate::io::file_lock::ProbeOutcome::Io { error } = probe_activity(indexer.settings())
         {
             return Err(io_message(&error));
         }
@@ -209,9 +207,7 @@ pub fn vectors_gate_with_deadline(
         return Err(no_vectors_message(count));
     }
     // A fault that arrived during the wait refuses as a fault.
-    if let crate::io::file_lock::ProbeOutcome::Io { error } =
-        probe_activity(indexer.settings())
-    {
+    if let crate::io::file_lock::ProbeOutcome::Io { error } = probe_activity(indexer.settings()) {
         return Err(io_message(&error));
     }
     Err(still_running_message(deadline))
@@ -243,7 +239,11 @@ pub fn run_without_vector_precondition(args: ExplainArgs, indexer: &IndexFacade)
     run_with_vector_check(args, indexer, false)
 }
 
-fn run_with_vector_check(args: ExplainArgs, indexer: &IndexFacade, enforce_vectors: bool) -> ExitCode {
+fn run_with_vector_check(
+    args: ExplainArgs,
+    indexer: &IndexFacade,
+    enforce_vectors: bool,
+) -> ExitCode {
     let outcome = if enforce_vectors {
         answer(&args, indexer)
     } else {
@@ -391,16 +391,16 @@ fn answer_with_vector_check(
             // Shadow-only: validate the permutation shape for audit but
             // do not permute serving rows. A malformed proposal is already
             // a gap from `rerank`; a well-formed one is recorded here.
-            let valid = permutation.len() == evidence.items.len()
-                && {
-                    let mut sorted = permutation.clone();
-                    sorted.sort_unstable();
-                    sorted.into_iter().enumerate().all(|(i, v)| i == v)
-                };
+            let valid = permutation.len() == evidence.items.len() && {
+                let mut sorted = permutation.clone();
+                sorted.sort_unstable();
+                sorted.into_iter().enumerate().all(|(i, v)| i == v)
+            };
             if valid {
                 evidence.gaps.push(Gap {
                     kind: "rerank-shadow".to_string(),
-                    detail: "chat proposed a serving order; serving deterministic order".to_string(),
+                    detail: "chat proposed a serving order; serving deterministic order"
+                        .to_string(),
                 });
                 debug_emit(
                     config.recall.debug_flow,
@@ -459,8 +459,7 @@ fn answer_with_vector_check(
         let decision = &config.models.decision;
         let decision_usable = decision.enabled
             && decision.validate().is_ok()
-            && crate::decision::backend_for(crate::decision::ModelRole::Decision, config)
-                .is_some();
+            && crate::decision::backend_for(crate::decision::ModelRole::Decision, config).is_some();
         if !chat_usable {
             model_faults.push(
                 "chat: no usable [models.chat] endpoint; the digest serves instead of prose."
@@ -687,9 +686,7 @@ pub fn compose(
         .items
         .iter()
         .enumerate()
-        .filter(|(index, item)| {
-            structural || *index == 0 || evidence::worth_serving(item, &terms)
-        })
+        .filter(|(index, item)| structural || *index == 0 || evidence::worth_serving(item, &terms))
         .map(|(_, item)| item.clone())
         .collect();
     // A caller the `Code` section already shows as a call site (file, line,
@@ -845,11 +842,7 @@ pub fn compose(
     let (docs_text, docs_cut, retained_docs) = if evidence.docs.is_empty() {
         (String::new(), false, Vec::new())
     } else if docs_budget == 0 {
-        (
-            String::new(),
-            true,
-            Vec::new(),
-        )
+        (String::new(), true, Vec::new())
     } else {
         pack_docs(&evidence.docs, docs_budget)
     };

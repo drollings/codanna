@@ -12,30 +12,17 @@ use std::time::Duration;
 // Bounds, set from the measured baseline (see the calibration report).
 // ---------------------------------------------------------------------------
 
-/// Concurrent `/mcp` requests served at once. The control workload (8
-/// clients × 4 sequential calls, all `tools/list`) peaks at 8 in flight;
-/// 64 leaves 8× headroom while bounding handler fan-out and per-request
-/// allocations on target hardware.
-pub const MAX_CONCURRENT_REQUESTS: usize = 64;
+/// Concurrent `/mcp` requests served at once (shared policy constant).
+pub const MAX_CONCURRENT_REQUESTS: usize = fluent_mcp::http::MAX_CONCURRENT_REQUESTS;
 
-/// Wall-clock bound for one `/mcp` exchange, headers and body. The control
-/// workload answers `tools/list` in under 200ms end to end; 30s is ~150×
-/// that, so a hung handler or a stalled client cannot hold a slot forever
-/// while never firing on a healthy orchestrator.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wall-clock bound for one `/mcp` exchange, headers and body.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(fluent_mcp::http::REQUEST_TIMEOUT_SECS);
 
-/// Largest accepted POST body. The largest legitimate `tools/call` in the
-/// corpus (an `explain` with a long question plus full `_meta`) is under
-/// 8KiB; 1MiB leaves two orders of magnitude of headroom while keeping one
-/// request's allocation bounded. Matches the transport default the service
-/// already enforces, so the axum layer and the transport agree.
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Largest accepted POST body (shared policy constant).
+pub const MAX_BODY_BYTES: usize = fluent_mcp::http::MAX_BODY_BYTES;
 
-/// Live legacy sessions held at once. The control workload holds 8
-/// sessions; 128 leaves 16× headroom while bounding the per-session worker
-/// and channel footprint. Past the cap the server refuses with 429, never
-/// by degrading answers.
-pub const MAX_SESSIONS: usize = 128;
+/// Live legacy sessions held at once (shared policy constant).
+pub const MAX_SESSIONS: usize = fluent_mcp::http::MAX_SESSIONS;
 
 // ---------------------------------------------------------------------------
 // Request/response failure mappings.
@@ -74,32 +61,16 @@ fn invalid_initialize_body(id: Option<serde_json::Value>) -> serde_json::Value {
 fn oversize_response() -> (axum::http::StatusCode, serde_json::Value) {
     (
         axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": {
-                "code": -32602,
-                "message": "Invalid params: request body too large",
-            },
-        }),
+        fluent_mcp::http::oversize_body(),
     )
 }
 
 /// One JSON-RPC timeout shape for framed requests: 408 with `-32602`.
-/// Written against rmcp 3.11.0, whose transport surfaces timeouts as plain
-/// text or not at all; the middleware owns the client-visible shape so both
-/// transports agree. (rmcp exposes no structured timeout code to match on.)
+/// Delegates to the shared hardening body so both transports agree.
 fn timeout_response() -> (axum::http::StatusCode, serde_json::Value) {
     (
         axum::http::StatusCode::REQUEST_TIMEOUT,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": {
-                "code": -32602,
-                "message": "Request timed out",
-            },
-        }),
+        fluent_mcp::http::timeout_body(),
     )
 }
 
@@ -166,8 +137,7 @@ pub async fn hardening_request_middleware(
     // response establishment, not the lifetime of a valid SSE stream:
     // a stalled sender cannot hold a slot past the bound while the
     // outer body-limit layer still agrees on the same 413 shape.
-    let bytes = match tokio::time::timeout(REQUEST_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await
-    {
+    let bytes = match tokio::time::timeout(REQUEST_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
             let message = e.to_string();
@@ -335,7 +305,11 @@ async fn map_transport_failures(response: axum::response::Response) -> axum::res
         );
         let counts = text
             .find('(')
-            .and_then(|start| text[start..].find(')').map(|end| text[start..=start + end].to_string()))
+            .and_then(|start| {
+                text[start..]
+                    .find(')')
+                    .map(|end| text[start..=start + end].to_string())
+            })
             .unwrap_or_default();
         let message = if counts.is_empty() {
             "server busy: session cap reached".to_string()
@@ -474,8 +448,7 @@ mod mapping_tests {
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "the cap refuses with 429, never 500\n{body}"
         );
-        let payload: serde_json::Value =
-            serde_json::from_str(&body).expect("cap body is JSON-RPC");
+        let payload: serde_json::Value = serde_json::from_str(&body).expect("cap body is JSON-RPC");
         assert_eq!(
             payload["error"]["code"], -32000,
             "capacity uses the server-busy code, never Invalid-params\n{body}"
@@ -592,9 +565,7 @@ pub enum CappedSessionError {
 /// every `Ok` would recycle one slot twice and admit past the cap.
 pub struct CappedSessionManager {
     inner: rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
-    max: usize,
-    live: std::sync::atomic::AtomicUsize,
-    live_ids: parking_lot::Mutex<std::collections::HashSet<rmcp::transport::common::server_side_http::SessionId>>,
+    sessions: fluent_mcp::http::BoundedSessions,
 }
 
 impl Default for CappedSessionManager {
@@ -608,9 +579,7 @@ impl CappedSessionManager {
     pub fn new(max: usize) -> Self {
         Self {
             inner: rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
-            max,
-            live: std::sync::atomic::AtomicUsize::new(0),
-            live_ids: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            sessions: fluent_mcp::http::BoundedSessions::new(max),
         }
     }
 }
@@ -629,21 +598,25 @@ impl rmcp::transport::streamable_http_server::session::SessionManager for Capped
         ),
         Self::Error,
     > {
-        let claimed = self.live.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        if claimed > self.max {
-            self.live.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            return Err(CappedSessionError::Cap(SessionCapError {
-                current: claimed - 1,
-                max: self.max,
-            }));
-        }
+        let slot = self.sessions.try_acquire_owned().map_err(|refused| {
+            CappedSessionError::Cap(SessionCapError {
+                current: refused.live,
+                max: refused.bound,
+            })
+        })?;
         match self.inner.create_session().await {
             Ok((id, transport)) => {
-                self.live_ids.lock().insert(id.clone());
+                if !self.sessions.register(id.as_ref(), slot) {
+                    let _ = self.inner.close_session(&id).await;
+                    return Err(CappedSessionError::Cap(SessionCapError {
+                        current: fluent_mcp::http::SessionManager::live(&self.sessions),
+                        max: fluent_mcp::http::SessionManager::bound(&self.sessions),
+                    }));
+                }
                 Ok((id, transport))
             }
             Err(e) => {
-                self.live.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                drop(slot);
                 Err(CappedSessionError::Inner(e))
             }
         }
@@ -668,11 +641,15 @@ impl rmcp::transport::streamable_http_server::session::SessionManager for Capped
         &self,
         id: &rmcp::transport::common::server_side_http::SessionId,
     ) -> Result<(), Self::Error> {
-        let result = self.inner.close_session(id).await.map_err(CappedSessionError::Inner);
+        let result = self
+            .inner
+            .close_session(id)
+            .await
+            .map_err(CappedSessionError::Inner);
         // Retire by identity exactly once: an unknown or already-closed
         // id reports `Ok` from the transport but never held a slot.
-        if result.is_ok() && self.live_ids.lock().remove(id) {
-            self.live.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if result.is_ok() {
+            let _ = self.sessions.release(id.as_ref());
         }
         result
     }
@@ -776,10 +753,7 @@ mod session_cap_tests {
                 admitted += 1;
             }
         }
-        assert_eq!(
-            admitted, 5,
-            "burst admits exactly to cap, never overshoots"
-        );
+        assert_eq!(admitted, 5, "burst admits exactly to cap, never overshoots");
     }
 
     #[tokio::test]
@@ -791,10 +765,16 @@ mod session_cap_tests {
         assert!(manager.create_session().await.is_err(), "cap holds at one");
         manager.close_session(&id).await.expect("first close ok");
         // Duplicate and unknown closes succeed at the transport but free nothing.
-        manager.close_session(&id).await.expect("duplicate close ok");
+        manager
+            .close_session(&id)
+            .await
+            .expect("duplicate close ok");
         let unknown: rmcp::transport::common::server_side_http::SessionId =
             "missing-session".into();
-        manager.close_session(&unknown).await.expect("unknown close ok");
+        manager
+            .close_session(&unknown)
+            .await
+            .expect("unknown close ok");
         // Exactly one slot freed: one new session fits, the next refuses.
         manager.create_session().await.expect("one slot freed");
         assert!(

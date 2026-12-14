@@ -312,10 +312,7 @@ fn code_section(item: &EvidenceItem) -> Option<String> {
                 String::new()
             };
             if site.text.is_empty() {
-                out.push_str(&format!(
-                    "- `{} :: {}`{location}\n",
-                    site.file, site.symbol
-                ));
+                out.push_str(&format!("- `{} :: {}`{location}\n", site.file, site.symbol));
             } else {
                 out.push_str(&format!(
                     "- `{} :: {}`{location} — `{}`\n",
@@ -445,8 +442,7 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     // ground the question, would print code that answers nothing: the
     // docs carry the answer, so the code section earns no place.
     let primary_dismissed = primary.is_some_and(|item| {
-        !answer.docs.is_empty()
-            && matches!(&item.judge, Some(mark) if mark.label == "irrelevant")
+        !answer.docs.is_empty() && matches!(&item.judge, Some(mark) if mark.label == "irrelevant")
     });
     let code = if primary_dismissed {
         None
@@ -461,8 +457,11 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     let mut related: Vec<&(EvidenceItem, usize)> = Vec::new();
     for entry in &deduped {
         let (item, _) = entry;
-        let unique_symbol =
-            deduped.iter().filter(|(other, _)| other.symbol == item.symbol).count() == 1;
+        let unique_symbol = deduped
+            .iter()
+            .filter(|(other, _)| other.symbol == item.symbol)
+            .count()
+            == 1;
         // The Code section already showed this row's source; listing it
         // again would repeat the citation for nothing.
         if code.is_some() && primary_id == Some(item.symbol_id) {
@@ -515,11 +514,7 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         }
         // Every gap kind, including the ones too internal for inline
         // caveats: trace is where suppressed kinds stay diagnosable.
-        let mut gap_kinds: Vec<String> = answer
-            .gaps
-            .iter()
-            .map(|gap| gap.kind.clone())
-            .collect();
+        let mut gap_kinds: Vec<String> = answer.gaps.iter().map(|gap| gap.kind.clone()).collect();
         for item in &answer.evidence {
             gap_kinds.extend(item.gaps.iter().map(|gap| gap.kind.clone()));
         }
@@ -556,11 +551,7 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     if answer.scope == "none" {
         out.push_str("\n---\n");
         out.push_str("Guidance: no evidence met the question; try a symbol name or run `codanna index` on the tree.\n");
-    } else if answer.docs.is_empty()
-        && answer
-            .gaps
-            .iter()
-            .any(|gap| gap.kind == "no-relevant-hit")
+    } else if answer.docs.is_empty() && answer.gaps.iter().any(|gap| gap.kind == "no-relevant-hit")
     {
         out.push_str("\n---\n");
         out.push_str("Guidance: nothing served was judged relevant; narrow with a symbol name, a file path, or a documentation heading.\n");

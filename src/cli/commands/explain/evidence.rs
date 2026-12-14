@@ -760,11 +760,7 @@ pub fn retain_grounded_appends(evidence: &mut Evidence, terms: &[String]) {
     let served = evidence.items.len();
     let mut kept_items = Vec::with_capacity(served);
     let mut kept_cites = Vec::with_capacity(evidence.citations.len());
-    for (item, citation) in evidence
-        .items
-        .drain(..)
-        .zip(evidence.citations.drain(..))
-    {
+    for (item, citation) in evidence.items.drain(..).zip(evidence.citations.drain(..)) {
         if worth_serving(&item, terms) {
             kept_items.push(item);
             kept_cites.push(citation);
@@ -951,9 +947,9 @@ pub fn collect(
                     None,
                 ) {
                     crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
-                    crate::mcp::service::SymbolResolution::Ambiguous {
-                        candidates, ..
-                    } => Some(candidates.len()),
+                    crate::mcp::service::SymbolResolution::Ambiguous { candidates, .. } => {
+                        Some(candidates.len())
+                    }
                     _ => None,
                 }
             });
@@ -1775,7 +1771,11 @@ pub fn supplement_names(
             .collect();
         if !stems.is_empty() {
             let probe: Vec<&str> = stems.iter().map(|stem| stem.as_str()).collect();
-            hits.extend(facade.search(&probe.join(" "), 1000, None, None, None).unwrap_or_default());
+            hits.extend(
+                facade
+                    .search(&probe.join(" "), 1000, None, None, None)
+                    .unwrap_or_default(),
+            );
         }
     }
     // Merge BM25 candidates with a deterministic name scan. BM25 buries
@@ -2070,7 +2070,9 @@ fn collect_ambiguous(
     if merged > 0 {
         evidence.gaps.push(Gap {
             kind: "duplicate-rows".to_string(),
-            detail: format!("{merged} candidate(s) were the same definition under a second index id"),
+            detail: format!(
+                "{merged} candidate(s) were the same definition under a second index id"
+            ),
         });
     }
     for (item, citation) in rows {
@@ -2394,8 +2396,9 @@ fn collect_recall(
     if !lexical_fired && lexical_err.is_none() {
         evidence.gaps.push(Gap {
             kind: "lexical-leg-empty".to_string(),
-            detail: "lexical rung contributed zero rows; answer serves from the vector pool or abstains"
-                .to_string(),
+            detail:
+                "lexical rung contributed zero rows; answer serves from the vector pool or abstains"
+                    .to_string(),
         });
     }
     // A vector fault behind a firing lexical leg is still a fault: the

@@ -6,7 +6,7 @@
 //! kernel on process death (including `SIGKILL`), so there is no stale-holder
 //! problem and no PID-reuse problem.
 
-pub use common_core::io::{FileLock, ProbeOutcome, probe_shared};
+pub use common_core::io::{FileLock, ProbeOutcome, SharedWaitOutcome, probe_shared};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,10 @@ impl IndexActivity {
     pub fn acquire(index_path: &Path) -> io::Result<Self> {
         let path = Self::lock_path(index_path);
         let guard = FileLock::acquire_exclusive(&path)?;
-        Ok(Self { _guard: guard, path })
+        Ok(Self {
+            _guard: guard,
+            path,
+        })
     }
 
     /// Async entry point for tokio workers: uncontended acquires return
@@ -41,7 +44,10 @@ impl IndexActivity {
     pub async fn acquire_async(index_path: PathBuf) -> io::Result<Self> {
         let path = Self::lock_path(&index_path);
         if let Some(guard) = FileLock::try_acquire_exclusive(&path)? {
-            return Ok(Self { _guard: guard, path });
+            return Ok(Self {
+                _guard: guard,
+                path,
+            });
         }
         tokio::task::spawn_blocking(move || Self::acquire(&index_path))
             .await
@@ -64,8 +70,7 @@ mod tests {
         let index_path = dir.path().to_path_buf();
         let held = IndexActivity::acquire(&index_path).expect("hold activity");
         let start = std::time::Instant::now();
-        let waiter =
-            tokio::spawn(IndexActivity::acquire_async(index_path.clone()));
+        let waiter = tokio::spawn(IndexActivity::acquire_async(index_path.clone()));
         // A concurrent read tool must answer while the activity lock is held:
         // on a single-thread runtime a worker-parking acquire would stall
         // this sleep until the guard drops.
@@ -76,7 +81,10 @@ mod tests {
             "worker parked while activity held: {elapsed:?}"
         );
         drop(held);
-        let acquired = waiter.await.expect("waiter joins").expect("acquires after release");
+        let acquired = waiter
+            .await
+            .expect("waiter joins")
+            .expect("acquires after release");
         let _ = acquired.path();
     }
 }

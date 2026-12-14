@@ -123,15 +123,14 @@ fluent-wvr = { path = "../monorepo/src/fluent-wvr", default-features = false }
 # off so no weight runtime or bundled SQLite enters this graph; the decision
 # and chat surface codanna composes needs neither).
 fluent-llm = { path = "../monorepo/src/llm", default-features = false }
+# Shared MCP federation + HTTP policy: the single home for origin/host
+# canonicalization, hardening bodies, and bounded session slots.
+fluent-mcp = { path = "../monorepo/src/fluent-mcp", default-features = false, features = ["http"] }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 testcontainers = "0.28.0"
 thread-id = "5.1.0"
-# Hermetic federation composition only: the shared transport, fan-out,
-# and merge owners for the hermetic second-consumer integration test;
-# no product code enters shared crates.
-fluent-mcp = { path = "../monorepo/src/fluent-mcp", default-features = false }
 
 [features]
 default = ["http-server"]
