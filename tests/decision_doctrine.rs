@@ -80,10 +80,12 @@ fn probe_and_audit_agree_on_endpoint_identity() {
             }
             // Probe and judges share the score shape here: the
             // probe only reads status, the judges read the answers.
+            // The legend carries numeric measures beside labels so the
+            // shared decoder can bind each mass to a rung.
             let payload = serde_json::json!({"answers": {"q1": {
                 "type": "score", "score": 100.0,
                 "probabilities": {"0": 0.03, "1": 0.04, "2": 0.93},
-                "legend": {"0": {"label": "irrelevant"}, "1": {"label": "partial"}, "2": {"label": "relevant"}},
+                "legend": {"0": {"label": "irrelevant", "score": 0}, "1": {"label": "partial", "score": 50}, "2": {"label": "relevant", "score": 100}},
                 "confidence": 0.93,
             }}}).to_string();
             let response = format!(
@@ -97,13 +99,134 @@ fn probe_and_audit_agree_on_endpoint_identity() {
     let fluent = FluentBackend::new(&url, "decision", 2000);
     // Probe agrees the endpoint speaks the contract.
     assert!(matches!(legacy.probe(), codanna::decision::ProbeOutcome::Supported));
+    // Both legs decode the same wire: winner, measures, keys and mass.
+    let a_out = legacy.judge("s", &["e".to_string()]).unwrap();
+    let b_out = fluent.judge("s", &["e".to_string()]).unwrap();
+    for out in [&a_out, &b_out] {
+        assert_eq!(out.verdicts.len(), 1, "one verdict per question key");
+        let v = &out.verdicts[0];
+        assert_eq!(v.label, "relevant", "score winner 100 maps to relevant");
+        assert!(
+            (v.confidence - 0.93).abs() < 1e-6,
+            "top-1 mass is the measured confidence"
+        );
+        assert_eq!(v.distribution.len(), 3, "every rung carries measured mass");
+        let mass = |label: &str| {
+            v.distribution
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, m)| *m)
+                .unwrap_or(-1.0)
+        };
+        assert!((mass("relevant") - 0.93).abs() < 1e-6);
+        assert!((mass("partial") - 0.04).abs() < 1e-6);
+        assert!((mass("irrelevant") - 0.03).abs() < 1e-6);
+    }
     // Audits from both clients name the same endpoint identity.
-    let a = legacy.judge("s", &["e".to_string()]).unwrap().audit;
-    let b = fluent.judge("s", &["e".to_string()]).unwrap().audit;
+    let a = a_out.audit;
+    let b = b_out.audit;
     assert_eq!(a.model_fingerprint, model_fingerprint("decision"));
     assert_eq!(a.model_fingerprint, b.model_fingerprint);
     assert_eq!(a.host, b.host);
     assert_eq!(a.host, "127.0.0.1", "audit names the endpoint host");
+}
+
+fn wire_stub(payloads: Vec<String>, statuses: Vec<String>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 7];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|t| raw.len() < t) {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        expected = Some(end + 4 + length);
+                    }
+                }
+            }
+            let body = payloads.get(index).cloned().unwrap_or_default();
+            let status = statuses.get(index).cloned().unwrap_or_else(|| "200 OK".to_string());
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // Split the framing across writes so a coalesced read cannot
+            // mask a broken parser: header and body arrive separately.
+            let bytes = response.into_bytes();
+            let split = bytes.len().min(11);
+            let _ = stream.write_all(&bytes[..split]);
+            let _ = stream.write_all(&bytes[split..]);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn wire_rejects_unmeasured_missing_and_non_timeout_faults() {
+    let _g = lock();
+    // Label-only legend carries no numeric measure: the shared leg must
+    // refuse while naming the failed rung class.
+    let label_only = serde_json::json!({"answers": {"q1": {
+        "type": "score", "score": 100.0,
+        "probabilities": {"0": 0.03, "1": 0.04, "2": 0.93},
+        "legend": {"0": {"label": "irrelevant"}, "1": {"label": "partial"}, "2": {"label": "relevant"}},
+        "confidence": 0.93,
+    }}}).to_string();
+    let url = wire_stub(vec![label_only], vec!["200 OK".to_string()]);
+    let fluent = FluentBackend::new(&url, "decision", 2000);
+    let err = fluent
+        .judge("s", &["e".to_string()])
+        .expect_err("unmeasured legend must not decode");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Decode(_)),
+        "unmeasured mass is a decode fault, got {err}"
+    );
+    assert!(
+        err.to_string().contains("measured mass"),
+        "fault names the missing measure: {err}"
+    );
+    // Missing question slot: the reply names q2 while the batch asked
+    // q1, so the first expected key is absent.
+    let wrong_slot = serde_json::json!({"answers": {"q2": {
+        "type": "score", "score": 0.0,
+        "probabilities": {"0": 0.9, "1": 0.05, "2": 0.05},
+        "legend": {"0": {"label": "irrelevant", "score": 0}, "1": {"label": "partial", "score": 50}, "2": {"label": "relevant", "score": 100}},
+        "confidence": 0.9,
+    }}}).to_string();
+    let url = wire_stub(vec![wrong_slot], vec!["200 OK".to_string()]);
+    let legacy = DecideClient::new(&url, "decision", 2000).unwrap();
+    let err = legacy
+        .judge("s", &["a".to_string()])
+        .expect_err("missing slot must not decode");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Decode(_)),
+        "missing slot is a decode fault, got {err}"
+    );
+    // Non-timeout rejection stays rejected, never a timeout or retryable
+    // transport fault.
+    let url = wire_stub(vec![String::new()], vec!["400 Bad Request".to_string()]);
+    let legacy = DecideClient::new(&url, "decision", 2000).unwrap();
+    let err = legacy
+        .judge("s", &["e".to_string()])
+        .expect_err("400 must reject");
+    assert!(
+        matches!(err, codanna::decision::DecisionFault::Rejected(_)),
+        "400 is rejected, got {err}"
+    );
 }
 
 #[test]

@@ -113,39 +113,147 @@ fn item_prompt_text(item: &EvidenceItem) -> String {
     out
 }
 
+/// Question display cap for one prompt; the model sees the capped
+/// question, the full question stays in provenance. Oversized questions
+/// are labelled, never silently cut mid-character (char-safe).
+pub const EXPLAIN_QUESTION_CHARS: usize = 500;
+
 /// Fit items into the prompt budget; dropped rows count as a gap upstream.
+///
+/// Stable ordered admission over redacted whole records in caller order
+/// (the shared ordered-fit walk, char-unit costs with separators). The
+/// redaction hook runs before the final cut so the budget binds
+/// model-visible bytes. An oversized first record is truncated by the
+/// existing excerpt policy while its leading reference survives;
+/// anything that still cannot fit is omitted whole with its identity
+/// reported, never split mid-reference.
 #[must_use]
 pub fn prompt_evidence(items: &[EvidenceItem]) -> (String, usize) {
-    let mut acc = String::new();
-    let mut dropped = 0usize;
+    let (text, dropped, _) = pack_evidence(items);
+    (text, dropped)
+}
+
+/// Ordered evidence packing with retained model-visible identities.
+/// Shared with `prompt_evidence`; the caller that gates prose uses the
+/// retained IDs as the sent reference set.
+#[must_use]
+pub fn pack_evidence(items: &[EvidenceItem]) -> (String, usize, Vec<String>) {
+    if items.is_empty() {
+        return (String::new(), 0, Vec::new());
+    }
+    let hook = fluent_llm::decision::anonymize_hook();
+    // Format whole records, then redact before measuring: the budget
+    // binds what the model actually sees. Retained IDs are bare symbol
+    // names, the same granularity the citation bar gates on.
+    let mut rendered: Vec<(String, String)> = Vec::with_capacity(items.len());
     for item in items {
-        let text = item_prompt_text(item);
-        if !acc.is_empty() && acc.len() + text.len() + 1 > EXPLAIN_EVIDENCE_BUDGET_CHARS {
-            dropped += 1;
-            continue;
+        let raw = item_prompt_text(item);
+        let redacted = hook(&raw);
+        rendered.push((item.symbol.clone(), redacted));
+    }
+    // Char-unit costs with newline separators (first record has none).
+    let order: Vec<usize> = (0..rendered.len()).collect();
+    let costs: Vec<(&str, u64, &usize)> = rendered
+        .iter()
+        .enumerate()
+        .map(|(index, (id, text))| {
+            let chars = text.chars().count() as u64;
+            let cost = chars + if index == 0 { 0 } else { 1 };
+            (id.as_str(), cost, &order[index])
+        })
+        .collect();
+    let fit = fluent_llm::ContextPacker::ordered_fit_costs(
+        &costs,
+        EXPLAIN_EVIDENCE_BUDGET_CHARS as u64,
+    );
+    // Oversized first record: keep the reference via the excerpt policy.
+    if fit.retained.is_empty() && !rendered.is_empty() {
+        let (first_id, first_text) = &rendered[0];
+        let capped = crate::decision::truncate_excerpt(first_text, EXPLAIN_EVIDENCE_BUDGET_CHARS);
+        if capped.contains(first_id.as_str()) {
+            let retained_ids = vec![first_id.clone()];
+            let dropped = rendered.len() - 1;
+            return (capped, dropped, retained_ids);
         }
+        let _omitted: Vec<String> = rendered.iter().map(|(id, _)| id.clone()).collect();
+        return (String::new(), rendered.len(), Vec::new());
+    }
+    let mut acc = String::new();
+    let mut retained_ids = Vec::with_capacity(fit.retained.len());
+    for payload in fit.retained {
+        let index = *payload;
+        let (id, text) = &rendered[index];
         if !acc.is_empty() {
             acc.push('\n');
         }
-        acc.push_str(&text);
+        acc.push_str(text);
+        retained_ids.push(id.clone());
     }
-    (acc, dropped)
+    (acc, fit.omitted, retained_ids)
 }
 
 /// Documentation block for the prompt: one labeled section per doc row,
 /// citation identity first. Returns the text plus whether the cap cut it.
+///
+/// Whole sections only, in caller order (the shared ordered-fit walk,
+/// char-unit costs). Redaction runs before the final cut so the budget
+/// binds model-visible bytes. An oversized single section is truncated
+/// by the excerpt policy while its leading citation survives; anything
+/// that still cannot fit is omitted whole with its identity reported.
 #[must_use]
 pub fn prompt_docs(docs: &[DocSection]) -> (String, bool) {
+    let (text, cut, _) = pack_docs(docs, EXPLAIN_DOC_BUDGET_CHARS);
+    (text, cut)
+}
+
+/// Ordered docs packing with retained citations for the sent set.
+#[must_use]
+pub fn pack_docs(docs: &[DocSection], budget_chars: usize) -> (String, bool, Vec<String>) {
     if docs.is_empty() {
-        return (String::new(), false);
+        return (String::new(), false, Vec::new());
     }
-    let mut acc = String::from("Documentation:\n");
+    let hook = fluent_llm::decision::anonymize_hook();
+    let mut rendered: Vec<(String, String)> = Vec::with_capacity(docs.len());
     for doc in docs {
-        acc.push_str(&format!("[{}]\n{}\n", doc.citation(), doc.text));
+        let raw = format!("[{}]\n{}\n", doc.citation(), doc.text);
+        let redacted = hook(&raw);
+        rendered.push((doc.citation(), redacted));
     }
-    let capped = crate::decision::truncate_excerpt(&acc, EXPLAIN_DOC_BUDGET_CHARS);
-    let cut = capped.len() < acc.len();
-    (capped, cut)
+    // "Documentation:\n" header plus newline separators between sections.
+    const HEADER: &str = "Documentation:\n";
+    let header_cost = HEADER.chars().count() as u64;
+    let order: Vec<usize> = (0..rendered.len()).collect();
+    let costs: Vec<(&str, u64, &usize)> = rendered
+        .iter()
+        .enumerate()
+        .map(|(index, (id, text))| {
+            let chars = text.chars().count() as u64;
+            let cost = chars + 1; // trailing newline separator
+            (id.as_str(), cost, &order[index])
+        })
+        .collect();
+    let budget = (budget_chars as u64).saturating_sub(header_cost);
+    let fit = fluent_llm::ContextPacker::ordered_fit_costs(&costs, budget);
+    if fit.retained.is_empty() && !rendered.is_empty() {
+        // Oversized first section: excerpt policy keeps the citation.
+        let (first_id, first_text) = &rendered[0];
+        let room = budget as usize;
+        let capped = crate::decision::truncate_excerpt(first_text, room.max(1));
+        if capped.contains(first_id.as_str()) {
+            return (format!("{HEADER}{capped}"), true, vec![first_id.clone()]);
+        }
+        return (String::new(), true, Vec::new());
+    }
+    let mut acc = String::from(HEADER);
+    let mut retained = Vec::with_capacity(fit.retained.len());
+    for payload in fit.retained {
+        let index = *payload;
+        let (id, text) = &rendered[index];
+        acc.push_str(text);
+        retained.push(id.clone());
+    }
+    let cut = fit.omitted > 0;
+    (acc, cut, retained)
 }
 
 /// True when the reply names at least one evidence key.
@@ -169,6 +277,82 @@ fn normalize_citation(text: &str) -> String {
         .replace(" :: ", "::")
         .replace(" ::", "::")
         .replace(":: ", "::")
+}
+
+/// Claim units of a reply: one entry per sentence-ish span in line
+/// order. Bullets and lines split first; long lines further split on
+/// sentence terminals (`.`/`!`/`?` and CJK equivalents) when followed by
+/// whitespace or the end, so `v1.2` never fragments but `First. Second`
+/// becomes two units. Units without alphanumeric content are skipped by
+/// the caller check (formatting, not claims).
+#[must_use]
+pub fn claim_units(reply: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Strip common bullet/quote markers for splitting, keep the text.
+        let body = trimmed
+            .trim_start_matches(['-', '*', '>', ' ', '\t'])
+            .trim();
+        if body.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = body.chars().collect();
+        let mut start = 0usize;
+        let mut index = 0usize;
+        while index < chars.len() {
+            let terminal = matches!(
+                chars[index],
+                '.' | '!' | '?' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}'
+            );
+            if terminal {
+                let next = chars.get(index + 1).copied();
+                let boundary = next.is_none() || next.is_some_and(|c| c.is_whitespace());
+                if boundary {
+                    let unit: String = chars[start..=index].iter().collect();
+                    if unit.chars().any(|c| c.is_alphanumeric()) {
+                        units.push(unit.trim().to_string());
+                    }
+                    start = index + 1;
+                }
+            }
+            index += 1;
+        }
+        if start < chars.len() {
+            let rest: String = chars[start..].iter().collect();
+            if rest.chars().any(|c| c.is_alphanumeric()) {
+                units.push(rest.trim().to_string());
+            }
+        }
+    }
+    units
+}
+
+/// First claim unit naming no sent reference, if any. Membership is the
+/// necessary check (exact per-unit membership in the sent set), never a
+/// proof of entailment: a unit without a citation is unwitnessable and
+/// the digest serves instead. A valid cite elsewhere never supports
+/// other claims.
+#[must_use]
+pub fn first_unsupported_claim(reply: &str, sent_keys: &[String]) -> Option<String> {
+    let live: Vec<String> = sent_keys
+        .iter()
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| normalize_citation(key))
+        .collect();
+    if live.is_empty() {
+        return Some("<no sent references>".to_string());
+    }
+    for unit in claim_units(reply) {
+        let haystack = normalize_citation(&unit);
+        if !live.iter().any(|key| haystack.contains(key)) {
+            return Some(unit);
+        }
+    }
+    None
 }
 
 /// True when the reply looks like a tool invocation rather than prose.
@@ -1006,6 +1190,27 @@ pub fn chat_usable(config: &Settings) -> bool {
     ChatClient::for_settings(config).is_some()
 }
 
+/// Cap for one composed user message (evidence + docs + envelope);
+/// compose owns joint whole-record budgeting under this cap so the
+/// final assembly never char-cuts a citation record.
+pub const USER_MESSAGE_CAP: usize = EXPLAIN_EVIDENCE_BUDGET_CHARS + EXPLAIN_ITEM_CHARS;
+
+/// Build the user message without truncation. Compose guarantees the
+/// inputs already fit jointly under [`USER_MESSAGE_CAP`] with whole
+/// records only; this assembly never cuts.
+#[must_use]
+pub fn user_message(
+    query: &str,
+    intent_label: &str,
+    scope: &str,
+    domain: &str,
+    evidence_text: &str,
+) -> String {
+    format!(
+        "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: the direct answer first, then at most three bullets that add new facts, each ending with its bracketed evidence key."
+    )
+}
+
 /// Compose the answer: model prose when configured and cited, else digest.
 /// Intent/scope/domain scope the prose so claims stay relevant to what was
 /// asked; the citation bar still binds every claim to evidence keys.
@@ -1043,12 +1248,7 @@ pub fn synthesize(
         },
         fluent_llm::ChatMessage {
             role: "user".to_string(),
-            content: crate::decision::truncate_excerpt(
-                &format!(
-                    "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: the direct answer first, then at most three bullets that add new facts, each ending with its bracketed evidence key."
-                ),
-                EXPLAIN_EVIDENCE_BUDGET_CHARS + EXPLAIN_ITEM_CHARS,
-            ),
+            content: user_message(query, intent_label, scope, domain, evidence_text),
         },
     ];
     if config.recall.debug_flow {
@@ -1118,10 +1318,28 @@ pub fn synthesize(
                         }),
                     }
                 } else if reply_cites_evidence(&reply, keys) {
-                    Synthesis {
-                        body: reply,
-                        model: Some(model),
-                        gap: None,
+                    // Per-unit membership: a valid cite elsewhere never
+                    // supports other claims. Every claim unit must name a
+                    // sent reference or the digest serves instead. This is
+                    // a necessary structural check, never proof of truth.
+                    if let Some(unsupported) = first_unsupported_claim(&reply, keys) {
+                        Synthesis {
+                            body: fallback.to_string(),
+                            model: None,
+                            gap: Some(Gap {
+                                kind: "synthesis-unsupported-claim".to_string(),
+                                detail: format!(
+                                    "model reply carried a claim without a sent citation ({}); serving deterministic digest",
+                                    crate::decision::truncate_excerpt(&unsupported, 160)
+                                ),
+                            }),
+                        }
+                    } else {
+                        Synthesis {
+                            body: reply,
+                            model: Some(model),
+                            gap: None,
+                        }
                     }
                 } else {
                     Synthesis {

@@ -708,7 +708,10 @@ dependencies = [
  "dunce",
  "fastembed",
  "figment",
+ "fluent-concurrency",
  "fluent-llm",
+ "fluent-mcp",
+ "fluent-wvr",
  "futures",
  "glob",
  "hex",
@@ -764,6 +767,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+ "vector-math",
  "walkdir",
  "webpki-root-certs",
 ]
@@ -1444,6 +1448,7 @@ dependencies = [
  "futures-util",
  "internment",
  "lru 0.13.0",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror",
@@ -1505,6 +1510,21 @@ dependencies = [
  "tokio",
  "tracing",
  "vector-search",
+]
+
+[[package]]
+name = "fluent-mcp"
+version = "0.1.0"
+dependencies = [
+ "common-core",
+ "fluent-concurrency",
+ "fluent-llm",
+ "fluent-wvr",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "vector-math",
 ]
 
 [[package]]

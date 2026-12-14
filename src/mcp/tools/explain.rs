@@ -63,13 +63,30 @@ impl CodeIntelligenceServer {
                 })
                 .await
                 .unwrap_or(false);
+                // Recheck without waiting while the read guard is held:
+                // the wait above already ran guard-free.
                 let indexer = self.facade.read().await;
-                if waited {
-                    if let Err(detail) = crate::cli::commands::explain::vectors_gate(&indexer) {
+                match crate::cli::commands::explain::gate_decision(&indexer) {
+                    crate::cli::commands::explain::GateDecision::Ready => {}
+                    crate::cli::commands::explain::GateDecision::Wait => {
+                        // The guard-free wait already ran (or failed to
+                        // acquire): name the outcome without waiting again
+                        // under the read guard. `waited` only records
+                        // whether the shared acquisition succeeded.
+                        let _ = waited;
+                        let detail = format!(
+                                "explain paused for an in-progress index operation (waited {}s) that is still running.\nWait for indexing to finish and retry, or investigate a stuck indexer; no degraded answer was served.",
+                                deadline.as_secs()
+                            );
                         return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
                     }
-                } else if let Err(detail) = crate::cli::commands::explain::vectors_gate(&indexer) {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                    other => {
+                        if let Some(detail) =
+                            crate::cli::commands::explain::refusal_for_gate(&indexer, other)
+                        {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                        }
+                    }
                 }
             }
         }

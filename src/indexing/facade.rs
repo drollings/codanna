@@ -1177,36 +1177,70 @@ impl IndexFacade {
             return Ok(GatedRows::legacy(results));
         }
         // Ladder: precise first, phrase on empty when the rung is on.
-        let mut ladder = results;
-        let mut attempted = vec![crate::query::Rung::Precise];
-        if ladder.is_empty() && cfg.ladder {
-            let terms = crate::query::significant_terms(query);
-            if !terms.is_empty() {
-                match self.document_index.search_and(
-                    &terms,
-                    limit,
-                    kind_filter,
-                    module_filter,
-                    language_filter,
-                ) {
-                    Ok(hits) if !hits.is_empty() => {
-                        attempted.push(crate::query::Rung::Phrase);
-                        ladder = hits;
+        // Selection rides the shared ordered walk; a failed phrase rung
+        // records like an empty one, while a disabled rung never runs.
+        let terms = crate::query::significant_terms(query);
+        let phrase_tried = std::cell::Cell::new(false);
+        let fired: Option<(crate::query::Rung, Vec<SearchResult>)> =
+            fluent_wvr::ladder::first_some_in_order_sync(
+                [crate::query::Rung::Precise, crate::query::Rung::Phrase],
+                |rung| match rung {
+                    crate::query::Rung::Precise => {
+                        if results.is_empty() {
+                            None
+                        } else {
+                            Some((crate::query::Rung::Precise, results.clone()))
+                        }
                     }
-                    Ok(_) => {
-                        attempted.push(crate::query::Rung::Phrase);
+                    crate::query::Rung::Phrase => {
+                        if !cfg.ladder || !results.is_empty() || terms.is_empty() {
+                            return None;
+                        }
+                        phrase_tried.set(true);
+                        match self.document_index.search_and(
+                            &terms,
+                            limit,
+                            kind_filter,
+                            module_filter,
+                            language_filter,
+                        ) {
+                            Ok(hits) if !hits.is_empty() => {
+                                Some((crate::query::Rung::Phrase, hits))
+                            }
+                            Ok(_) => None,
+                            Err(e) => {
+                                crate::query::debug_emit(
+                                    debug,
+                                    "recall.gated",
+                                    query,
+                                    &[("ladder_error", e.to_string())],
+                                );
+                                None
+                            }
+                        }
                     }
-                    Err(e) => {
-                        crate::query::debug_emit(
-                            debug,
-                            "recall.gated",
-                            query,
-                            &[("ladder_error", e.to_string())],
-                        );
-                    }
-                }
+                    _ => None,
+                },
+            );
+        let (ladder, attempted) = match fired {
+            Some((crate::query::Rung::Precise, hits)) => {
+                (hits, vec![crate::query::Rung::Precise])
             }
-        }
+            Some((crate::query::Rung::Phrase, hits)) => {
+                (
+                    hits,
+                    vec![crate::query::Rung::Precise, crate::query::Rung::Phrase],
+                )
+            }
+            _ => {
+                let attempted = if phrase_tried.get() {
+                    vec![crate::query::Rung::Precise, crate::query::Rung::Phrase]
+                } else {
+                    vec![crate::query::Rung::Precise]
+                };
+                (Vec::new(), attempted)
+            }
+        };
         Ok(self.enforce_search_rows(query, ladder, attempted))
     }
 

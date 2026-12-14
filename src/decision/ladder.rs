@@ -9,7 +9,8 @@
 
 use std::sync::Mutex;
 
-use fluent_llm::decision::{Decision, DecisionBreaker, DecisionError};
+use fluent_concurrency::cache::{Election, Singleflight};
+use fluent_llm::decision::DecisionBreaker;
 
 use super::cache::{VerdictCache, cache_key, from_decision, to_decision};
 use super::client::{
@@ -77,10 +78,18 @@ pub struct LadderOutcome {
     pub degraded: bool,
 }
 
-/// Composition over one backend with a bounded cache and a breaker.
+/// Composition over one backend with a bounded cache, a breaker, and a
+/// batch election: identical ordered miss batches coalesce to one bulk
+/// call, and one breaker trial covers each dispatched logical batch.
 pub struct Ladder {
     cache: VerdictCache,
     breaker: DecisionBreaker,
+    flights: Singleflight<String>,
+    /// Namespace prefixing every framed key: the configured backend
+    /// identity plus the index generation that produced the vectors.
+    /// A fresh scope (or a fresh ladder) can never reuse a previous
+    /// result; callers set it when the generation changes.
+    scope: parking_lot::Mutex<String>,
 }
 
 impl Ladder {
@@ -100,10 +109,36 @@ impl Ladder {
         breaker_threshold: u32,
         breaker_cooldown_ms: u64,
     ) -> Result<Self, String> {
+        Self::with_scope(
+            cache_capacity,
+            breaker_threshold,
+            breaker_cooldown_ms,
+            "default",
+        )
+    }
+
+    /// Build with explicit bounds and an identity/generation scope.
+    /// Callers sharing one ladder across index generations reset the
+    /// scope when the generation changes; verdicts framed under one
+    /// scope are never served under another.
+    pub fn with_scope(
+        cache_capacity: usize,
+        breaker_threshold: u32,
+        breaker_cooldown_ms: u64,
+        scope: &str,
+    ) -> Result<Self, String> {
         Ok(Self {
             cache: VerdictCache::new(cache_capacity)?,
             breaker: DecisionBreaker::new(breaker_threshold, breaker_cooldown_ms)?,
+            flights: Singleflight::new(),
+            scope: parking_lot::Mutex::new(scope.to_string()),
         })
+    }
+
+    /// Reset the identity/generation scope: verdicts framed before the
+    /// reset are never served after it.
+    pub fn set_scope(&self, scope: &str) {
+        *self.scope.lock() = scope.to_string();
     }
 
     /// Stored verdicts currently held.
@@ -119,7 +154,13 @@ impl Ladder {
     }
 
     /// Judge rows in input order: rule, then cache hits, then one judged
-    /// batch for the misses, then fallback for whatever faulted.
+    /// batch for the misses (coalesced across concurrent identical
+    /// batches), then fallback for whatever faulted.
+    ///
+    /// Cache hits serve without dialing even while the breaker is open;
+    /// one breaker trial covers each dispatched logical batch, recorded
+    /// exactly once at the terminal outcome; degraded verdicts and
+    /// unvalidated slots never store and never serve as judged.
     #[must_use]
     pub fn judge_rows(
         &self,
@@ -136,152 +177,232 @@ impl Ladder {
             };
         }
         let fingerprint = model_fingerprint(ctx.model);
+        let scope = self.scope.lock().clone();
         let mut verdicts: Vec<Option<ScoreVerdict>> = vec![None; excerpts.len()];
         let mut rungs = vec![Rung::Fallback; excerpts.len()];
-        let mut misses: Vec<(usize, String)> = Vec::new();
-        for (index, excerpt) in excerpts.iter().enumerate() {
-            let key = cache_key(
-                ctx.point.id(),
-                ctx.point.version(),
-                ctx.model,
-                ctx.endpoint,
-                &fingerprint,
-                state,
-                excerpt,
-            );
-            match self.cache.get(&key) {
+        // Per-row framed keys, scope-prefixed: changing any identity
+        // axis (point, version, model, endpoint, state, excerpt, scope)
+        // misses by construction.
+        let keys: Vec<String> = excerpts
+            .iter()
+            .map(|excerpt| {
+                format!(
+                    "{}:{}",
+                    scope,
+                    cache_key(
+                        ctx.point.id(),
+                        ctx.point.version(),
+                        ctx.model,
+                        ctx.endpoint,
+                        &fingerprint,
+                        state,
+                        excerpt,
+                    )
+                )
+            })
+            .collect();
+        let mut misses: Vec<usize> = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            match self.cache.get(key) {
                 Some(hit) if !hit.degraded => {
                     verdicts[index] = Some(from_decision(&hit));
                     rungs[index] = Rung::Cache;
                 }
-                _ => misses.push((index, key)),
+                _ => misses.push(index),
             }
         }
-        if !misses.is_empty() {
-            // The breaker guards sends; cache hits above already served.
-            if self.breaker.check().is_err() {
-                self.emit(ctx, &fingerprint, &rungs, true);
-                return LadderOutcome {
+        if misses.is_empty() {
+            let degraded = rungs.contains(&Rung::Fallback);
+            self.emit(ctx, &fingerprint, &rungs, degraded);
+            return LadderOutcome {
+                verdicts,
+                rungs,
+                degraded,
+            };
+        }
+        // The breaker guards sends; cache hits above already served and
+        // stay independent of breaker state. Admission happens once per
+        // dispatched batch through `acquire_trial` in the leader path:
+        // no `check` + manual `record_*` pair that could double-admit
+        // (a `check` while half-open takes the single trial itself).
+        // One election per ordered miss batch: identical ordered batches
+        // share one bulk call; distinct orders elect separately so rows
+        // can never borrow each other's verdicts.
+        let batch_key = format!(
+            "batch:{scope}:{}",
+            misses
+                .iter()
+                .map(|&i| keys[i].as_str())
+                .collect::<Vec<_>>()
+                .join("\0")
+        );
+        match fluent_llm::client::block_on(self.flights.elect(batch_key)) {
+            Election::Leader(guard) => {
+                self.judge_miss_batch_as_leader(
+                    backend,
+                    ctx,
+                    &fingerprint,
+                    state,
+                    excerpts,
+                    &keys,
+                    &misses,
+                    &mut verdicts,
+                    &mut rungs,
+                    guard,
+                )
+            }
+            Election::Waited => {
+                // The flight retired: recheck once. Hits are the leader's
+                // measured verdicts (shared as cache); rows still missing
+                // mean the leader failed, and the waiter degrades without
+                // redialing — one bulk call per logical batch.
+                for &index in &misses {
+                    match self.cache.get(&keys[index]) {
+                        Some(hit) if !hit.degraded => {
+                            verdicts[index] = Some(from_decision(&hit));
+                            rungs[index] = Rung::Cache;
+                        }
+                        _ => {
+                            rungs[index] = Rung::Fallback;
+                        }
+                    }
+                }
+                let degraded = rungs.contains(&Rung::Fallback);
+                self.emit(ctx, &fingerprint, &rungs, degraded);
+                LadderOutcome {
                     verdicts,
                     rungs,
-                    degraded: true,
-                };
-            }
-            if misses.len() == 1 {
-                let (index, key) = misses.pop().expect("single miss");
-                let excerpt = excerpts[index].clone();
-                let decide = async move {
-                    match backend.judge(state, &[excerpt]) {
-                        Ok(out) => {
-                            let verdict = out.verdicts.into_iter().next().ok_or_else(|| {
-                                DecisionError::Decode("empty judge reply".to_string())
-                            })?;
-                            to_decision(&verdict, ctx.model, ctx.point.version())
-                                .map_err(DecisionError::Decode)
-                        }
-                        Err(fault) => Err(match fault {
-                            DecisionFault::Unavailable(m) => {
-                                DecisionError::Unavailable(m)
-                            }
-                            DecisionFault::Rejected(m) => DecisionError::Rejected(m),
-                            DecisionFault::Decode(m) => DecisionError::Decode(m),
-                        }),
-                    }
-                };
-                let result: Result<Decision, DecisionError> =
-                    fluent_llm::client::block_on(
-                        self.cache.get_or_decide(key, decide),
-                    );
-                match result {
-                    Ok(decided) => {
-                        let cached = decided.cached;
-                        verdicts[index] = Some(from_decision(&decided));
-                        rungs[index] = if cached {
-                            Rung::Cache
-                        } else {
-                            Rung::Judged
-                        };
-                        if !cached {
-                            self.breaker.record_success();
-                        }
-                        let degraded = rungs.contains(&Rung::Fallback);
-                        self.emit(ctx, &fingerprint, &rungs, degraded);
-                        return LadderOutcome {
-                            verdicts,
-                            rungs,
-                            degraded,
-                        };
-                    }
-                    Err(e) => {
-                        let fault = match e {
-                            DecisionError::Unavailable(m) => {
-                                DecisionFault::Unavailable(m)
-                            }
-                            DecisionError::Rejected(m) => DecisionFault::Rejected(m),
-                            DecisionError::Decode(m) => DecisionFault::Decode(m),
-                        };
-                        match &fault {
-                            DecisionFault::Unavailable(_) => {
-                                self.breaker.record_transport_failure();
-                            }
-                            DecisionFault::Rejected(_)
-                            | DecisionFault::Decode(_) => {
-                                self.breaker.record_permanent();
-                            }
-                        }
-                        let degraded = true;
-                        self.emit(ctx, &fingerprint, &rungs, degraded);
-                        return LadderOutcome {
-                            verdicts,
-                            rungs,
-                            degraded,
-                        };
-                    }
-                }
-            }
-            let miss_texts: Vec<String> =
-                misses.iter().map(|(i, _)| excerpts[*i].clone()).collect();
-            match backend.judge(state, &miss_texts) {
-                Ok(out) => {
-                    self.breaker.record_success();
-                    for ((index, key), verdict) in
-                        misses.into_iter().zip(out.verdicts)
-                    {
-                        if let Ok(decided) = to_decision(&verdict, ctx.model, ctx.point.version())
-                        {
-                            self.cache.insert(key, decided);
-                        }
-                        verdicts[index] = Some(verdict);
-                        rungs[index] = Rung::Judged;
-                    }
-                    // A short backend reply leaves the tail unfounded:
-                    // rows without a verdict keep the fallback rung.
-                    let degraded = rungs.contains(&Rung::Fallback);
-                    self.emit(ctx, &fingerprint, &rungs, degraded);
-                    return LadderOutcome {
-                        verdicts,
-                        rungs,
-                        degraded,
-                    };
-                }
-                Err(fault) => {
-                    match &fault {
-                        DecisionFault::Unavailable(_) => {
-                            self.breaker.record_transport_failure();
-                        }
-                        DecisionFault::Rejected(_) | DecisionFault::Decode(_) => {
-                            self.breaker.record_permanent();
-                        }
-                    }
+                    degraded,
                 }
             }
         }
-        let degraded = rungs.contains(&Rung::Fallback);
-        self.emit(ctx, &fingerprint, &rungs, degraded);
-        LadderOutcome {
-            verdicts,
-            rungs,
-            degraded,
+    }
+
+    /// Leader path for one ordered miss batch: recheck after winning the
+    /// election, dispatch one bulk call under one RAII breaker trial,
+    /// validate every slot before serving it, and record the terminal
+    /// outcome exactly once. Retains individually verified slots only
+    /// when the reply aligns positionally; short tails keep the fallback
+    /// rung and extra reply rows are dropped, never served.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_miss_batch_as_leader(
+        &self,
+        backend: &dyn DecideBackend,
+        ctx: &LadderCtx<'_>,
+        fingerprint: &str,
+        state: &str,
+        excerpts: &[String],
+        keys: &[String],
+        misses: &[usize],
+        verdicts: &mut [Option<ScoreVerdict>],
+        rungs: &mut [Rung],
+        guard: fluent_concurrency::cache::FlightGuard,
+    ) -> LadderOutcome {
+        // A former leader may have filled rows while this election was
+        // arming: recheck before dispatching.
+        let mut remaining: Vec<usize> = Vec::new();
+        for &index in misses {
+            match self.cache.get(&keys[index]) {
+                Some(hit) if !hit.degraded => {
+                    verdicts[index] = Some(from_decision(&hit));
+                    rungs[index] = Rung::Cache;
+                }
+                _ => remaining.push(index),
+            }
+        }
+        if remaining.is_empty() {
+            drop(guard);
+            let degraded = rungs.contains(&Rung::Fallback);
+            self.emit(ctx, fingerprint, rungs, degraded);
+            return LadderOutcome {
+                verdicts: verdicts.to_vec(),
+                rungs: rungs.to_vec(),
+                degraded,
+            };
+        }
+        // One RAII trial for the dispatched logical batch: a dropped
+        // (canceled) trial releases without counting, so the next caller
+        // gets a fresh trial instead of wedging.
+        let trial = match self.breaker.acquire_trial() {
+            Ok(trial) => trial,
+            Err(_) => {
+                drop(guard);
+                let degraded = true;
+                self.emit(ctx, fingerprint, rungs, degraded);
+                return LadderOutcome {
+                    verdicts: verdicts.to_vec(),
+                    rungs: rungs.to_vec(),
+                    degraded,
+                };
+            }
+        };
+        let miss_texts: Vec<String> =
+            remaining.iter().map(|&i| excerpts[i].clone()).collect();
+        match backend.judge(state, &miss_texts) {
+            Ok(out) => {
+                let mut saw_invalid = false;
+                for (position, &index) in remaining.iter().enumerate() {
+                    match out.verdicts.get(position) {
+                        Some(raw) => match to_decision(raw, ctx.model, ctx.point.version()) {
+                            Ok(decided) => {
+                                self.cache.insert(keys[index].clone(), decided);
+                                // Serve the validated raw verdict: the
+                                // round-tripped form is the cache shape,
+                                // and served bytes stay identical to a
+                                // direct call.
+                                verdicts[index] = Some(raw.clone());
+                                rungs[index] = Rung::Judged;
+                            }
+                            Err(_) => {
+                                // Unvalidated slots never serve as
+                                // judged and never store.
+                                saw_invalid = true;
+                                rungs[index] = Rung::Fallback;
+                            }
+                        },
+                        None => {
+                            // A short reply leaves the tail unfounded:
+                            // named fallback, degraded.
+                            saw_invalid = true;
+                            rungs[index] = Rung::Fallback;
+                        }
+                    }
+                }
+                // Extra reply rows past the batch are dropped, never
+                // served; only validated slots count as judged.
+                let degraded = rungs.contains(&Rung::Fallback);
+                if degraded {
+                    trial.record_permanent();
+                } else {
+                    trial.record_success();
+                }
+                let _ = saw_invalid;
+                drop(guard);
+                self.emit(ctx, fingerprint, rungs, degraded);
+                LadderOutcome {
+                    verdicts: verdicts.to_vec(),
+                    rungs: rungs.to_vec(),
+                    degraded,
+                }
+            }
+            Err(fault) => {
+                match &fault {
+                    DecisionFault::Unavailable(_) => {
+                        trial.record_transport_failure();
+                    }
+                    DecisionFault::Rejected(_) | DecisionFault::Decode(_) => {
+                        trial.record_permanent();
+                    }
+                }
+                drop(guard);
+                let degraded = true;
+                self.emit(ctx, fingerprint, rungs, degraded);
+                LadderOutcome {
+                    verdicts: verdicts.to_vec(),
+                    rungs: rungs.to_vec(),
+                    degraded,
+                }
+            }
         }
     }
 

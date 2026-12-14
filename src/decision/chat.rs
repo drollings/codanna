@@ -76,12 +76,7 @@ pub struct ChatClient {
 impl ChatClient {
     /// Build against a base URL, validating loopback-or-https fail-closed.
     pub fn new(base_url: &str, model: &str, timeout_ms: u64) -> Result<Self, String> {
-        // `ring::default_provider()` deprecated since rustls 0.23.48 (no PQ);
-        // kept to match the workspace `ring` feature (no OpenSSL).
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
+        common_core::http::ensure_tls_provider();
         if let Err(reason) = crate::config::models::check_endpoint_base_url(base_url) {
             return Err(format!("chat: base_url {reason}"));
         }
@@ -186,17 +181,11 @@ impl ChatClient {
 /// outer call cap) fires first.
 ///
 /// The inner client and the outer cap carry the same configured budget,
-/// so either can fire first. A timeout that arrived as an opaque HTTP
-/// fault would skip the retry and read as a dead endpoint; the typed
-/// variant is what makes the configured budget govern.
+/// so either can fire first. The typed timeout variant is what makes
+/// the configured budget govern.
 fn map_error(error: &LlmError) -> ChatFault {
     if error.is_timeout() {
         return ChatFault::Timeout(format!("chat timed out: {error}"));
-    }
-    if let LlmError::Http(detail) = error {
-        if detail.contains("timed out") {
-            return ChatFault::Timeout(format!("chat timed out: {detail}"));
-        }
     }
     if error.is_retryable() {
         ChatFault::Unavailable(error.to_string())

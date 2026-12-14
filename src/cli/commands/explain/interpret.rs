@@ -162,7 +162,7 @@ pub fn lookup_cached(config: &Settings, intent: &str, query: &str) -> Option<Vec
     if !path.is_file() {
         return None;
     }
-    let mut cache = InterpretationCache::load(&path);
+    let cache = InterpretationCache::load(&path);
     let model_fp = model_fingerprint(&config.models.chat.model);
     let (_, card_hash) = card_context(config);
     let keys = [
@@ -176,11 +176,7 @@ pub fn lookup_cached(config: &Settings, intent: &str, query: &str) -> Option<Vec
         let hit = cache.entries.get(&key).cloned();
         if let Some(entry) = hit {
             if entry.model_fp == model_fp && entry.card_hash == card_hash {
-                let terms = entry.terms.clone();
-                cache.entries.shift_remove(&key);
-                cache.entries.insert(key, entry);
-                cache.save(&path);
-                return Some(terms);
+                return Some(entry.terms.clone());
             }
         }
     }

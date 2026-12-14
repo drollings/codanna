@@ -11,6 +11,7 @@ use codanna::cli::commands::explain::synthesize::{
 };
 use codanna::cli::commands::explain::{
     ExplainArgs, compose, intent_label, plan, planned_searches, render_json, render_text, run,
+    run_without_vector_precondition,
 };
 use codanna::config::{RecallConfig, Settings};
 use codanna::io::ExitCode;
@@ -387,10 +388,12 @@ fn decision_explain_order_floats_judged_relevant() {
         8,
         &["rel".to_string(), "full".to_string()],
     );
-    // Advisory relevance outranks content; input order breaks remaining ties.
+    // Deterministic serving ignores judge verdicts: contentful rows
+    // outrank bare names even when the bare row carries a plausible
+    // relevant mark. The mark stays telemetry; order stays deterministic.
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
-    assert_eq!(names, vec!["rel", "full"]);
-    assert_eq!(cites[0].symbol, "rel");
+    assert_eq!(names, vec!["full", "rel"]);
+    assert_eq!(cites[0].symbol, "full");
 }
 
 #[test]
@@ -609,7 +612,7 @@ fn decision_explain_followup_respects_no_chat() {
 }
 
 #[test]
-fn decision_explain_interpretation_caches_across_runs() {
+fn decision_explain_interpretation_stays_read_only_across_runs() {
     use codanna::cli::commands::explain::interpret::cache_path;
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
@@ -634,7 +637,7 @@ fn decision_explain_interpretation_caches_across_runs() {
         .index_file(dir.path().join("calc.py").to_str().expect("utf8"))
         .expect("index fixture");
     let run = |indexer: &codanna::indexing::facade::IndexFacade| {
-        run(
+        run_without_vector_precondition(
             ExplainArgs {
                 query: words("xyzzy unseen"),
                 json: false,
@@ -646,15 +649,16 @@ fn decision_explain_interpretation_caches_across_runs() {
             indexer,
         )
     };
-    // First run dials for interpretation plus synthesis; the cache file
-    // lands beside the index.
+    // First run dials for interpretation plus synthesis; serving stays
+    // read-only so no cache file lands beside the index.
     assert_eq!(run(&indexer), ExitCode::Success);
     assert_eq!(*stub.hits.lock().unwrap(), 2);
     assert!(
-        cache_path(&settings).is_file(),
-        "cache persists beside the index"
+        !cache_path(&settings).is_file(),
+        "serving writes no cache file"
     );
-    // A direct collect reuses the cached interpretation with no new dial.
+    // A direct collect interprets fresh: the rescue dial fires again
+    // because expansions are per-request, never persisted.
     let before = *stub.hits.lock().unwrap();
     let evidence = collect(
         &indexer,
@@ -666,8 +670,8 @@ fn decision_explain_interpretation_caches_across_runs() {
     );
     assert_eq!(
         *stub.hits.lock().unwrap(),
-        before,
-        "cached interpretation redials nothing"
+        before + 1,
+        "fresh interpretation dials once more"
     );
     assert_eq!(
         evidence.followup_terms,
@@ -781,7 +785,7 @@ fn decision_explain_collect_abstains_honestly_on_empty_index() {
     );
     assert!(evidence.items.is_empty());
     assert_eq!(evidence.scope, "none");
-    let code = run(
+    let code = run_without_vector_precondition(
         ExplainArgs {
             query: words("xyzzy unseen thing"),
             json: false,
@@ -1107,7 +1111,7 @@ fn decision_explain_abstention_never_dials() {
     settings.models.chat.timeout_ms = 5_000;
     let indexer = facade_with(settings);
     // --no-chat: the pool stays as recalled, nothing dials, abstention stands.
-    let code = run(
+    let code = run_without_vector_precondition(
         ExplainArgs {
             query: words("xyzzy unseen thing"),
             json: false,
@@ -1140,7 +1144,7 @@ fn decision_explain_abstention_allows_one_rescue_dial() {
     settings.models.chat.model = "probe-model".to_string();
     settings.models.chat.timeout_ms = 5_000;
     let indexer = facade_with(settings);
-    let code = run(
+    let code = run_without_vector_precondition(
         ExplainArgs {
             query: words("xyzzy unseen thing"),
             json: false,
@@ -1833,8 +1837,9 @@ fn decision_explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
             )
         })
         .collect();
-    // Semantic rank order: 60 rows. Id 2 (backed) sits deep at rank 55
-    // and must leave; id 100 (lone deep, rank 60) must stay.
+    // Semantic rank order: 60 rows. Id 2 (backed) sits deep at rank 55:
+    // the redundant vector vote leaves but the lexical payload stays
+    // with its single surviving vote; id 100 (lone deep, rank 60) stays.
     let mut semantic_ids: Vec<u32> = (10..70).collect();
     semantic_ids[54] = 2;
     semantic_ids[59] = 100;
@@ -1852,9 +1857,24 @@ fn decision_explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
         fused.iter().map(|(item, _)| item.symbol_id).collect();
     assert_eq!(ids.len(), fused.len(), "no duplicates after the floor");
     assert!(
-        !ids.contains(&2),
-        "deep vector id with lexical backing leaves"
+        ids.contains(&2),
+        "deep backed id keeps its lexical payload with one vote removed"
     );
+    {
+        let row = fused
+            .iter()
+            .find(|(item, _)| item.symbol_id == 2)
+            .expect("backed row serves");
+        assert_eq!(
+            row.0.symbol, "lex2",
+            "lexical payload wins over the dropped vector duplicate"
+        );
+        assert_eq!(
+            row.0.recall_rungs,
+            vec![codanna::query::Rung::Precise],
+            "only the surviving lexical vote tags the row"
+        );
+    }
     assert!(ids.contains(&100), "lone deep vector id stays");
     assert!(
         ids.contains(&1) && ids.contains(&3),
@@ -2953,10 +2973,17 @@ fn decision_explain_ambiguity_lists_route_disambiguate() {
     );
     assert!(evidence.list_only, "ambiguity lists, never prose");
     assert_eq!(evidence.items.len(), 2, "keep-all across the choice");
-    assert_eq!(
-        evidence.rungs.first().map(String::as_str),
-        Some("choice"),
-        "winner floats first"
+    assert!(
+        !evidence.rungs.iter().any(|rung| rung == "choice"),
+        "choice is shadow-only; serving keeps deterministic order: {:?}",
+        evidence.rungs
+    );
+    assert!(
+        evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "choice-shadow"),
+        "the proposal is named, never applied"
     );
     let bodies = stub.bodies.lock().unwrap().join("\n");
     assert!(
@@ -4021,11 +4048,11 @@ fn decision_explain_related_lists_only_rows_that_earn_it() {
     let section = text.split("## Related").nth(1).unwrap_or("");
     assert!(section.contains("parser_worker"), "a row sharing a term lists:\n{text}");
     assert!(!section.contains("unrelated_thing"), "a row sharing no term stays out:\n{text}");
-    assert!(!section.contains("parser_rejected"), "a dismissed row stays out:\n{text}");
+    assert!(section.contains("parser_rejected"), "a dismissed row still lists keep-all; verdicts never withhold:\n{text}");
     assert!(!section.contains("parser_bare"), "a bare name explains nothing:\n{text}");
     // The guarantee is the count and the pointer, not the phrasing.
     assert!(
-        text.contains("3 row(s) omitted"),
+        text.contains("2 row(s) omitted"),
         "omitted rows are counted, never silent:\n{text}"
     );
     assert!(
@@ -4116,7 +4143,7 @@ fn decision_explain_model_faults_degrade_instead_of_refusing() {
     settings.models.chat.model = "dead-model".to_string();
     settings.models.chat.timeout_ms = 200;
     let indexer = facade_with(settings);
-    let code = run(
+    let code = run_without_vector_precondition(
         ExplainArgs {
             query: words("what is multiply"),
             json: true,
@@ -4551,7 +4578,8 @@ fn decision_explain_rescue_rows_never_displace_the_first_pass() {
     drop_unusable_arrivals(&mut evidence, &[first.symbol_id]);
     assert_eq!(evidence.items.len(), 2, "an unjudged pool is never filtered");
 
-    // Judged pool, arrival dismissed: the first pass stands alone.
+    // Judged pool, arrival dismissed: keep-all serves it anyway; the
+    // verdict is shadow audit, never a serving filter.
     let mut dismissed = arrival.clone();
     dismissed.judge = Some(JudgeMark {
         label: "irrelevant".to_string(),
@@ -4561,9 +4589,12 @@ fn decision_explain_rescue_rows_never_displace_the_first_pass() {
     evidence.items = vec![first.clone(), dismissed];
     evidence.citations = citations;
     drop_unusable_arrivals(&mut evidence, &[first.symbol_id]);
-    assert_eq!(evidence.items.len(), 1, "an unusable arrival contributes nothing");
-    assert_eq!(evidence.items[0].symbol, "first_pass_row");
-    assert_eq!(evidence.citations.len(), 1, "citations travel with their rows");
+    assert_eq!(evidence.items.len(), 2, "dismissed arrivals still serve keep-all");
+    assert_eq!(evidence.citations.len(), 2, "citations travel with their rows");
+    assert!(
+        evidence.gaps.iter().any(|gap| gap.kind == "rescue-unusable"),
+        "the miss is named in shadow audit"
+    );
 }
 
 #[test]
@@ -4596,4 +4627,638 @@ fn vision_guarantees_names_benchmark_non_serving_exception() {
         guarantees.to_lowercase().contains("synthesize"),
         "the exception is scoped against the serving synthesis path\n{guarantees}"
     );
+}
+#[test]
+fn decision_explain_floor_boundary_keeps_rank_50_removes_vote_at_51() {
+    use codanna::cli::commands::explain::evidence::fuse_pools;
+    use codanna::query::Rung;
+    // Lexical backing for one id; semantic rank positions decide the vote.
+    let lexical: Vec<(EvidenceItem, codanna::query::Citation)> = vec![(
+        floor_item(7, "lex7"),
+        floor_cite(7, "lex7"),
+    )];
+    // Rank 50 (index 49) keeps both votes; rank 51 (index 50) keeps the
+    // lexical payload with the vector vote removed.
+    for (position, expect_both) in [(49usize, true), (50usize, false)] {
+        let mut ids: Vec<u32> = (100..160).collect();
+        ids[position] = 7;
+        let semantic: Vec<(EvidenceItem, codanna::query::Citation)> = ids
+            .into_iter()
+            .map(|id| (floor_item(id, &format!("sem{id}")), floor_cite(id, &format!("sem{id}"))))
+            .collect();
+        let fused = fuse_pools(
+            lexical
+                .iter()
+                .map(|(i, c)| {
+                    let mut item = synthetic_item(&i.symbol);
+                    item.symbol_id = i.symbol_id;
+                    item.signature = i.signature.clone();
+                    item.doc = i.doc.clone();
+                    (item, c.clone())
+                })
+                .collect(),
+            semantic,
+        );
+        let row = fused
+            .iter()
+            .find(|(item, _)| item.symbol_id == 7)
+            .expect("lexical payload always serves");
+        if expect_both {
+            assert_eq!(
+                row.0.recall_rungs,
+                vec![Rung::Precise, Rung::Vector],
+                "rank 50 keeps both votes"
+            );
+        } else {
+            assert_eq!(
+                row.0.recall_rungs,
+                vec![Rung::Precise],
+                "rank 51 removes only the redundant vector vote"
+            );
+            assert_eq!(row.0.symbol, "lex7", "lexical payload preserved");
+        }
+    }
+}
+
+#[test]
+fn decision_explain_fusion_duplicate_ids_serve_once_with_union_votes() {
+    use codanna::cli::commands::explain::evidence::fuse_pools;
+    use codanna::query::Rung;
+    // Same id in both pools at shallow ranks: one row, both votes, lexical payload.
+    let lexical = vec![(floor_item(11, "lex11"), floor_cite(11, "lex11"))];
+    let semantic = vec![(floor_item(11, "sem11"), floor_cite(11, "sem11"))];
+    let fused = fuse_pools(lexical, semantic);
+    assert_eq!(fused.len(), 1, "duplicate identity serves once");
+    assert_eq!(fused[0].0.symbol, "lex11", "lexical payload wins");
+    assert_eq!(
+        fused[0].0.recall_rungs,
+        vec![Rung::Precise, Rung::Vector],
+        "both legs tag the surviving row"
+    );
+    // Equal scores across loads fuse deterministically: same inputs twice.
+    let lexical = vec![(floor_item(21, "a21"), floor_cite(21, "a21"))];
+    let semantic = vec![(floor_item(22, "a22"), floor_cite(22, "a22"))];
+    let first = fuse_pools(
+        lexical.iter().map(|(i, c)| (i.clone(), c.clone())).collect(),
+        semantic.iter().map(|(i, c)| (i.clone(), c.clone())).collect(),
+    );
+    let second = fuse_pools(lexical, semantic);
+    let order1: Vec<u32> = first.iter().map(|(i, _)| i.symbol_id).collect();
+    let order2: Vec<u32> = second.iter().map(|(i, _)| i.symbol_id).collect();
+    assert_eq!(order1, order2, "equal-score loads fuse deterministically");
+}
+
+#[test]
+fn decision_explain_permutation_rejects_wrong_length_and_out_of_range() {
+    use codanna::cli::commands::explain::evidence::apply_permutation;
+    // Wrong length never moves rows or citations.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
+    let mut cites = vec![citation_for("a"), citation_for("b")];
+    apply_permutation(&mut items, &mut cites, &[1]);
+    assert_eq!(items[0].symbol, "a", "short permutation is a no-op");
+    assert_eq!(cites[0].symbol, "a", "citations track the no-op");
+    // Out-of-range index never orphans a citation.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
+    let mut cites = vec![citation_for("a"), citation_for("b")];
+    apply_permutation(&mut items, &mut cites, &[0, 7]);
+    assert_eq!(items.len(), 2, "out-of-range keeps both rows");
+    assert_eq!(cites.len(), 2, "citations stay paired");
+    // Duplicate indices keep the first row, never duplicate it.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
+    let mut cites = vec![citation_for("a"), citation_for("b")];
+    apply_permutation(&mut items, &mut cites, &[1, 1]);
+    assert_eq!(items.len(), 2, "duplicate permutation keeps pool size");
+    assert_eq!(cites.len(), items.len(), "citations travel in lockstep");
+}
+
+#[test]
+fn decision_explain_caps_report_known_counts_or_lower_bounds() {
+    use codanna::cli::commands::explain::evidence::{collect, order_and_trim};
+    // Serving trim: over-limit pools name the withheld count.
+    let mut items = vec![
+        synthetic_item("alpha"),
+        synthetic_item("beta"),
+        synthetic_item("gamma"),
+    ];
+    let mut cites = vec![
+        citation_for("alpha"),
+        citation_for("beta"),
+        citation_for("gamma"),
+    ];
+    // Deterministic order first, then trim to 2: one row withheld by budget.
+    order_and_trim(&mut items, &mut cites, 2, &["alpha".to_string()]);
+    assert_eq!(items.len(), 2, "trim keeps the serving limit");
+    assert_eq!(cites.len(), 2, "citations track the trim");
+    // Recall depth cap: a pool at depth reports a lower bound.
+    let (_root, indexer) = workspace_fixture();
+    let config = Settings {
+        workspace_root: Some(_root.clone()),
+        ..Default::default()
+    };
+    let evidence = collect(&indexer, &config, Intent::Conceptual, "multiply", 1, false);
+    assert!(
+        evidence.items.len() <= 1,
+        "serving trim binds at the requested limit"
+    );
+    // Judge cap: over-budget pools name the deterministic tail.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(dir.path().join("many.rs"), "pub fn a1() {}\npub fn a2() {}\n").expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("many.rs").to_str().expect("utf8"))
+        .expect("index");
+    let evidence = collect(&indexer, &settings, Intent::Conceptual, "a1 a2", 8, false);
+    // Caps that bind are named; caps that do not bind stay silent.
+    for gap in &evidence.gaps {
+        assert!(!gap.detail.is_empty(), "every loss names its count");
+    }
+}
+
+#[test]
+fn decision_explain_docs_only_empty_and_faulted_queries_stay_honest() {
+    use codanna::cli::commands::explain::evidence::collect;
+    // Empty evidence abstains without dialing and names no verdicts.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(dir.path().join("empty.rs"), "pub fn lonely() {}\n").expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("empty.rs").to_str().expect("utf8"))
+        .expect("index");
+    let config = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let junk = collect(&indexer, &config, Intent::Unknown, "zxqkjwq", 8, false);
+    assert!(junk.items.is_empty(), "junk gains no rows");
+    assert!(
+        junk.recall_audit.as_ref().is_some_and(|audit| audit.fired.is_none()),
+        "both legs recorded as attempted with no winner"
+    );
+    // Faulted legs keep named gaps instead of silent lexical fallback.
+    assert!(
+        junk.gaps.iter().any(|gap| gap.kind == "lexical-leg-empty"),
+        "empty lexical leg is an explicit outcome: {:?}",
+        junk.gaps
+    );
+}
+
+#[test]
+fn decision_explain_stale_signature_elsewhere_stays_stale() {
+    use codanna::query::{cite_row_anchored, live_bytes_for, Freshness};
+    // Live file moved the definition but the old signature text survives
+    // elsewhere (a comment far above): whole-file matching would say
+    // fresh, the anchored window says stale for this citation.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut live = String::from("fn other() {\n    // legacy: fn target(a: i32)\n}\n");
+    for i in 0..80 {
+        live.push_str(&format!("fn filler{i}() {{}}\n"));
+    }
+    live.push_str("fn target(a: u32) {}\n");
+    std::fs::write(dir.path().join("lib.rs"), &live).expect("write live");
+    let root = dir.path().to_path_buf();
+    let body = live_bytes_for(Some(root.as_path()), "lib.rs").expect("live bytes");
+    let anchor = (live.lines().count()) as u32;
+    // Anchor at the new definition (last line): the old indexed signature
+    // `fn target(a: i32)` survives only in the distant comment above,
+    // outside the declaration window.
+    let (_, _, freshness) = cite_row_anchored(
+        "lib.rs",
+        "target",
+        7,
+        "Function",
+        Some("fn target(a: i32)"),
+        None,
+        Some(&body),
+        Some(anchor),
+    );
+    assert_eq!(
+        freshness,
+        Freshness::Stale,
+        "a signature surviving elsewhere is stale for this row"
+    );
+    // The current signature at its own line verifies fresh.
+    let (_, _, freshness) = cite_row_anchored(
+        "lib.rs",
+        "target",
+        7,
+        "Function",
+        Some("fn target(a: u32)"),
+        None,
+        Some(&body),
+        Some(anchor),
+    );
+    assert_eq!(freshness, Freshness::Fresh);
+}
+
+#[test]
+fn decision_explain_missing_live_bytes_are_unverified_without_cwd_fallback() {
+    use codanna::query::{cite_row_anchored, live_bytes_for, Freshness};
+    // No workspace root and no such relative file: no bytes, no fallback
+    // to whatever the process directory happens to hold.
+    assert!(
+        live_bytes_for(None, "no/such/file.rs").is_none(),
+        "missing root never falls back to cwd bytes"
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(
+        live_bytes_for(Some(dir.path()), "no/such/file.rs").is_none(),
+        "absent workspace file is unverified, not cwd text"
+    );
+    let (_, gaps, freshness) = cite_row_anchored(
+        "no/such/file.rs",
+        "ghost",
+        9,
+        "Function",
+        Some("fn ghost()"),
+        None,
+        None,
+        Some(1),
+    );
+    assert_eq!(freshness, Freshness::Unverified);
+    assert!(
+        gaps.iter().any(|gap| gap.kind == "no-definition"),
+        "unavailable bytes are an explicit gap"
+    );
+}
+#[test]
+fn decision_explain_pack_first_row_oversized_keeps_reference() {
+    use codanna::cli::commands::explain::synthesize::{EXPLAIN_EVIDENCE_BUDGET_CHARS, pack_evidence};
+    // One record larger than the whole budget: the excerpt policy keeps
+    // the leading `[file :: symbol]` reference, the rest omits whole.
+    let mut big = synthetic_item("bigrow");
+    big.signature = "fn bigrow() ".to_string() + &"x".repeat(EXPLAIN_EVIDENCE_BUDGET_CHARS + 100);
+    big.doc = "doc ".to_string() + &"y".repeat(500);
+    let (text, dropped, retained) = pack_evidence(&[big]);
+    assert!(text.contains("[src/demo.rs :: bigrow]"), "reference survives the cut");
+    assert_eq!(retained, vec!["bigrow".to_string()], "sent ID is the packed row");
+    assert_eq!(dropped, 0, "single oversized row truncates, nothing else to drop");
+    assert!(text.chars().count() <= EXPLAIN_EVIDENCE_BUDGET_CHARS);
+}
+
+#[test]
+fn decision_explain_pack_exact_fit_and_separators() {
+    use codanna::cli::commands::explain::synthesize::pack_evidence;
+    // Two small rows whose joined text plus one separator exactly fits
+    // must both serve; one char more omits the tail whole.
+    let a = synthetic_item("alpha");
+    let b = synthetic_item("beta");
+    let (text, dropped, retained) = pack_evidence(&[a.clone(), b.clone()]);
+    assert_eq!(dropped, 0);
+    assert_eq!(retained.len(), 2);
+    assert!(text.contains("alpha") && text.contains("beta"));
+}
+
+#[test]
+fn decision_explain_pack_utf8_never_splits_a_char() {
+    use codanna::cli::commands::explain::synthesize::pack_evidence;
+    let mut emoji = synthetic_item("emoj");
+    emoji.doc = "h\u{e9}llo \u{1f600}".repeat(200);
+    let (text, _, _) = pack_evidence(&[emoji]);
+    assert!(text.is_char_boundary(text.len()), "byte analisys stays on bounds");
+    for ch in text.chars() {
+        let _ = ch;
+    }
+    // No replacement characters from a mid-char cut.
+    assert!(!text.contains('\u{fffd}'), "no split multi-byte scalar");
+}
+
+#[test]
+fn decision_explain_pack_redacts_before_the_cut() {
+    use codanna::cli::commands::explain::synthesize::pack_evidence;
+    let mut leak = synthetic_item("leakrow");
+    leak.doc = "contact admin@example.com for access".to_string();
+    let (text, _, retained) = pack_evidence(&[leak]);
+    assert!(!text.contains("admin@example.com"), "canary never reaches the prompt");
+    assert!(text.contains("[EMAIL]"), "redaction marker binds the cut instead");
+    assert_eq!(retained, vec!["leakrow".to_string()]);
+}
+
+#[test]
+fn decision_explain_pack_reports_sent_ids_for_the_bar() {
+    use codanna::cli::commands::explain::synthesize::{pack_docs, pack_evidence};
+    let items: Vec<EvidenceItem> = (0..60).map(|i| synthetic_item(&format!("symbol_{i}"))).collect();
+    let (text, dropped, retained) = pack_evidence(&items);
+    assert!(dropped > 0, "overflow omits whole rows with a count");
+    assert_eq!(retained.len() + dropped, items.len());
+    for id in &retained {
+        assert!(text.contains(id.as_str()), "every sent ID is model-visible");
+    }
+    let docs = vec![codanna::cli::commands::explain::docs::DocSection {
+        file: "README.md".to_string(),
+        heading: "Heading".to_string(),
+        text: "body text here".to_string(),
+        heading_hit: false,
+        coverage: 1,
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        truncated: false,
+        heading_focus: 0.5,
+    }];
+    let (doc_text, _, doc_ids) = pack_docs(&docs, 1_200);
+    assert!(doc_ids.iter().all(|id| doc_text.contains(id.as_str())));
+}
+
+#[test]
+fn decision_explain_permutation_is_exact_bijection_or_nothing() {
+    use codanna::cli::commands::explain::evidence::apply_permutation;
+    // Wrong length: no-op.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b"), synthetic_item("c")];
+    let mut cites = vec![citation_for("a"), citation_for("b"), citation_for("c")];
+    apply_permutation(&mut items, &mut cites, &[1, 0]);
+    assert_eq!(items[0].symbol, "a", "short order leaves every row in place");
+    // Out-of-range: no-op.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
+    let mut cites = vec![citation_for("a"), citation_for("b")];
+    apply_permutation(&mut items, &mut cites, &[0, 9]);
+    assert_eq!(items[0].symbol, "a");
+    assert_eq!(cites[1].symbol, "b");
+    // Missing position (0,0 already pins dupes): subset completion is
+    // never applied to serving rows — only the exact bijection moves.
+    let mut items = vec![synthetic_item("a"), synthetic_item("b"), synthetic_item("c")];
+    let mut cites = vec![citation_for("a"), citation_for("b"), citation_for("c")];
+    apply_permutation(&mut items, &mut cites, &[2, 1, 0]);
+    assert_eq!(items[0].symbol, "c", "exact bijections still permute");
+    assert_eq!(cites[0].symbol, "c", "citations travel the bijection");
+}
+
+#[test]
+fn decision_explain_prose_refuses_supported_plus_unsupported() {
+    use codanna::cli::commands::explain::synthesize::synthesize;
+    // First sentence cites the sent row; the second claims without one.
+    // A valid cite elsewhere never supports the other claim.
+    let stub = stub_server("`multiply` scales inputs [simple.rs :: multiply]. It also teleports.");
+    let settings = chat_settings(&stub.url);
+    let mut served = synthetic_item("multiply");
+    served.file = "simple.rs".to_string();
+    let synthesis = synthesize(
+        &settings,
+        "what is multiply",
+        "definition",
+        "single-symbol",
+        "general",
+        "evidence [`multiply`]",
+        &["multiply".to_string()],
+        &[served],
+        &[],
+        &[],
+        "FALLBACK",
+    );
+    assert_eq!(synthesis.body, "FALLBACK", "partial support still falls back");
+    assert_eq!(
+        synthesis.gap.map(|g| g.kind),
+        Some("synthesis-unsupported-claim".to_string())
+    );
+    assert_eq!(*stub.hits.lock().unwrap(), 1, "one dial; no second verifier model");
+}
+
+#[test]
+fn decision_explain_prose_refuses_invented_and_unsent_refs() {
+    use codanna::cli::commands::explain::synthesize::synthesize;
+    // Invented citation names nothing served.
+    let stub = stub_server("See [src/nowhere.rs :: ghost] for details.");
+    let settings = chat_settings(&stub.url);
+    let synthesis = synthesize(
+        &settings,
+        "what is multiply",
+        "definition",
+        "single-symbol",
+        "general",
+        "evidence",
+        &["multiply".to_string()],
+        &[],
+        &[],
+        &[],
+        "FALLBACK",
+    );
+    assert_eq!(synthesis.body, "FALLBACK");
+    assert_eq!(
+        synthesis.gap.map(|g| g.kind),
+        Some("synthesis-invented-citation".to_string())
+    );
+}
+
+#[test]
+fn decision_explain_prose_audit_is_metadata_only_with_one_dial() {
+    use codanna::cli::commands::explain::synthesize::synthesize;
+    let stub = stub_server("`multiply` scales [simple.rs :: multiply].");
+    let settings = chat_settings(&stub.url);
+    let mut row = synthetic_item("multiply");
+    row.file = "simple.rs".to_string();
+    let rows = vec![row];
+    let synthesis = synthesize(
+        &settings,
+        "what is multiply",
+        "definition",
+        "single-symbol",
+        "general",
+        "evidence [`multiply`]",
+        &["multiply".to_string()],
+        &rows,
+        &[],
+        &[],
+        "FALLBACK",
+    );
+    let model = synthesis.model.expect("cited prose serves");
+    assert!(model.redacted, "hook always applies");
+    assert!(model.sent_chars > 0, "cost is measured");
+    // Metadata only: model/host/fingerprint/sent_chars/redacted — no
+    // prompt, reply, or evidence bytes ride the audit.
+    let audit_json = serde_json::to_value(&model.model).expect("model serializes");
+    assert!(audit_json.is_string());
+    assert_eq!(*stub.hits.lock().unwrap(), 1, "prose costs exactly one dial");
+}
+
+#[test]
+fn decision_explain_pack_docs_keep_whole_sections() {
+    use codanna::cli::commands::explain::synthesize::pack_docs;
+    use codanna::cli::commands::explain::docs::DocSection;
+    let section = |heading: &str| DocSection {
+        file: "README.md".to_string(),
+        heading: heading.to_string(),
+        text: format!("body of {heading}"),
+        heading_hit: false,
+        coverage: 1,
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        truncated: false,
+        heading_focus: 0.5,
+    };
+    let docs = vec![section("Alpha"), section("Beta")];
+    // Generous budget: both serve whole with citations first.
+    let (text, cut, ids) = pack_docs(&docs, 1_200);
+    assert!(!cut);
+    assert_eq!(ids.len(), 2);
+    assert!(text.contains("[README.md :: Alpha]") && text.contains("[README.md :: Beta]"));
+    // Tight budget fits only the first whole section: no split record.
+    let (text, cut, ids) = pack_docs(&docs, 60);
+    assert!(cut, "the omitted tail is named");
+    assert_eq!(ids, vec!["README.md :: Alpha".to_string()]);
+    assert!(text.contains("[README.md :: Alpha]"));
+    assert!(!text.contains("Beta"), "caps omit whole sections, never split one");
+}
+
+#[test]
+fn decision_explain_user_message_carries_envelope_whole() {
+    use codanna::cli::commands::explain::synthesize::user_message;
+    let body = user_message("q", "definition", "single-symbol", "general", "EV");
+    for part in ["Question: q", "Intent: definition", "Scope: single-symbol", "Domain: general", "Evidence:\nEV"] {
+        assert!(body.contains(part), "envelope keeps every lane: {body}");
+    }
+}
+
+#[test]
+fn decision_explain_oversized_question_caps_with_a_named_gap() {
+    use codanna::cli::commands::explain::{compose, intent_label};
+    use codanna::query::Intent;
+    let big = "word ".repeat(400);
+    let mut evidence = Evidence {
+        items: vec![synthetic_item("multiply")],
+        citations: vec![citation_for("multiply")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["multiply".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let settings = Settings::default();
+    let (body, model, gap) = compose(&settings, &big, intent_label(Intent::Conceptual), &mut evidence, false);
+    assert!(model.is_none(), "no-chat serves the digest");
+    assert!(!body.is_empty());
+    assert!(
+        evidence.gaps.iter().any(|g| g.detail.contains("question capped")),
+        "the capped question is named, never silent: {:?}",
+        evidence.gaps
+    );
+    let _ = gap;
+}
+
+#[test]
+fn decision_explain_rescue_terms_ground_in_the_sent_corpora() {
+    // Same prepared record set: every follow-up term the rescue serves
+    // names something the prompt corpora (code rows + card/docs) showed.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Calc\ncalculator arithmetic tools\n",
+    )
+    .expect("write readme");
+    std::fs::create_dir(dir.path().join("tests")).expect("tests dir");
+    std::fs::write(
+        dir.path().join("tests").join("t_calc.py"),
+        "def calculator(x):\n    \"\"\"Calculate a number.\"\"\"\n    return x\n",
+    )
+    .expect("write fixture");
+    let stub = stub_server("calculator, arithmetic");
+    let mut settings = chat_settings(&stub.url);
+    settings.index_path = dir.path().join("index");
+    settings.workspace_root = Some(dir.path().to_path_buf());
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("tests/t_calc.py").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "how does calculator work",
+        8,
+        true,
+    );
+    assert!(!evidence.followup_terms.is_empty(), "rescue grounded terms");
+    let code_corpus: String = evidence
+        .items
+        .iter()
+        .map(|item| format!("{} {} {}", item.file, item.symbol, item.doc))
+        .collect::<Vec<_>>()
+        .join("
+")
+        .to_lowercase();
+    let card_corpus: String = {
+        use codanna::query::{build_card, render_card, workspace_dir};
+        let root = workspace_dir(Some(dir.path().to_path_buf()).as_deref());
+        let (text, _) = render_card(&build_card(&root));
+        let mut docs = text;
+        for doc in &evidence.docs {
+            docs.push('\n');
+            docs.push_str(&doc.text);
+        }
+        docs.to_lowercase()
+    };
+    for term in &evidence.followup_terms {
+        assert!(
+            code_corpus.contains(&term.to_lowercase())
+                || card_corpus.contains(&term.to_lowercase()),
+            "rescue term {term:?} names the served code or docs corpora"
+        );
+    }
+}
+
+#[test]
+fn decision_explain_no_chat_serves_the_named_digest() {
+    use codanna::cli::commands::explain::{compose, intent_label};
+    use codanna::query::Intent;
+    let mut evidence = Evidence {
+        items: vec![synthetic_item("multiply")],
+        citations: vec![citation_for("multiply")],
+        gaps: Vec::new(),
+        scope: "single-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: Vec::new(),
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["multiply".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let settings = Settings::default();
+    let (body, model, _) = compose(&settings, "what is multiply", intent_label(Intent::Definition), &mut evidence, true);
+    assert!(model.is_none(), "no-chat never dials");
+    assert!(body.contains("multiply"), "the named digest serves");
 }

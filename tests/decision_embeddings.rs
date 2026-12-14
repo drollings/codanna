@@ -179,3 +179,147 @@ fn local_default_serves_current_behavior() {
     assert!(!status.contains("remote"), "{status}");
     clear_env();
 }
+
+#[test]
+fn same_width_wrong_model_refuses() {
+    let _g = lock();
+    clear_env();
+    let mut stamp = stamp_remote();
+    stamp.model_name = "other-model".to_string();
+    let source = EmbeddingSource::Remote {
+        base_url: "http://127.0.0.1:9".to_string(),
+        model: "embed-x".to_string(),
+        dim: Some(512),
+    };
+    let err = check_compatible(&source, &stamp, 512).expect_err("model drift refuses");
+    assert!(err.to_string().contains("--force"));
+    clear_env();
+}
+
+#[test]
+fn legacy_remote_without_generation_is_unverifiable() {
+    let _g = lock();
+    clear_env();
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = r#"{
+        "model_name": "embed-x",
+        "backend": "remote",
+        "dimension": 512,
+        "embedding_count": 10,
+        "created_at": 1735689600,
+        "updated_at": 1735689600,
+        "version": 1
+    }"#;
+    std::fs::write(dir.path().join("metadata.json"), legacy).unwrap();
+    let stamp = codanna::semantic::SemanticMetadata::load(dir.path()).expect("legacy loads");
+    assert!(stamp.generation.is_none(), "legacy has no generation");
+    let source = EmbeddingSource::Remote {
+        base_url: "http://127.0.0.1:9".to_string(),
+        model: "embed-x".to_string(),
+        dim: Some(512),
+    };
+    let err = check_compatible(&source, &stamp, 512).expect_err("unverifiable refuses");
+    assert!(err.to_string().contains("--force"), "{err}");
+    assert!(err.to_string().contains("unverifiable") || err.to_string().contains("generation") || err.to_string().contains("predates"), "{err}");
+    clear_env();
+}
+
+#[test]
+fn corrupt_or_missing_stamp_refuses_loudly() {
+    let _g = lock();
+    clear_env();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(codanna::semantic::load_stamp(dir.path()).is_none(), "missing stamp is None");
+    std::fs::write(dir.path().join("metadata.json"), "{not json").unwrap();
+    assert!(codanna::semantic::SemanticMetadata::load(dir.path()).is_err(), "corrupt stamp errors");
+    clear_env();
+}
+
+#[test]
+fn local_generations_stay_readable_without_generation() {
+    let _g = lock();
+    clear_env();
+    let stamp = stamp_local();
+    assert!(stamp.generation.is_none());
+    let source = EmbeddingSource::Local { model: "AllMiniLML6V2".to_string() };
+    assert!(check_compatible(&source, &stamp, 384).is_ok());
+    clear_env();
+}
+
+#[test]
+fn off_loopback_without_grant_refuses_before_any_send() {
+    let _g = lock();
+    clear_env();
+    unsafe { std::env::remove_var("CODANNA_GRANT_SIGNING_KEY") };
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("signing.key");
+    unsafe { std::env::set_var("CODANNA_GRANT_SIGNING_KEY", &key_path) };
+    let mut settings = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Settings::default()
+    };
+    settings.models.embedding.enabled = true;
+    settings.models.embedding.base_url = "https://embed.example.com".to_string();
+    settings.models.embedding.model = "granite".to_string();
+    let source = resolve_embedding_source(&settings, None).unwrap();
+    assert!(source.is_remote());
+    let err = match codanna::semantic::build_from_source(&source, &settings, None) {
+        Ok(_) => panic!("off-loopback without grant refuses"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("grant"), "{msg}");
+    assert!(!msg.contains("embed.example.com/v1"), "sanitized identity, no raw path: {msg}");
+    unsafe { std::env::remove_var("CODANNA_GRANT_SIGNING_KEY") };
+    clear_env();
+}
+
+#[test]
+fn operator_grant_authorizes_the_same_target_identity() {
+    let _g = lock();
+    clear_env();
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("signing.key");
+    unsafe { std::env::set_var("CODANNA_GRANT_SIGNING_KEY", &key_path) };
+    let mut settings = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Settings::default()
+    };
+    settings.models.embedding.enabled = true;
+    settings.models.embedding.base_url = "http://127.0.0.1:1".to_string();
+    settings.models.embedding.model = "granite".to_string();
+    // Loopback stays grant-free in identity terms: the target pins the
+    // same workspace/model/endpoint the read path checks.
+    let target = codanna::semantic::remote_target_for(&settings, "http://127.0.0.1:1", "granite");
+    let store = codanna::semantic::grant_store();
+    let path = store.grant_path(&target).expect("grant path resolves");
+    assert!(path.to_string_lossy().contains(".fluent-llm"), "{path:?}");
+    unsafe { std::env::remove_var("CODANNA_GRANT_SIGNING_KEY") };
+    clear_env();
+}
+
+#[test]
+fn sanitized_identity_never_carries_paths_or_queries() {
+    let _g = lock();
+    assert_eq!(
+        codanna::semantic::sanitized_endpoint_identity("https://embed.example.com/v1/embeddings?key=secret"),
+        "embed.example.com"
+    );
+    assert_eq!(
+        codanna::semantic::sanitized_endpoint_identity("http://127.0.0.1:8100"),
+        "127.0.0.1:8100"
+    );
+    assert_eq!(codanna::semantic::sanitized_endpoint_identity("not a url"), "unknown");
+}
+
+#[test]
+fn preprocessing_identity_is_versioned_in_the_generation() {
+    let _g = lock();
+    let stamp = stamp_remote();
+    assert_eq!(
+        stamp.generation,
+        Some(codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION),
+        "checked wire/preprocessing version rides the generation"
+    );
+    assert_eq!(codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION, 1);
+}

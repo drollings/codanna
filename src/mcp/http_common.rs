@@ -222,6 +222,11 @@ pub async fn serve_streamable(
 
     let ct = CancellationToken::new();
 
+    // Owned lifetimes for every background task this transport starts
+    // (watchers, hot-reload poll, notification pump): the scope aborts
+    // and joins them on shutdown instead of leaking detached tasks.
+    let mut scope = fluent_concurrency::scope::Scope::new();
+
     let document_store_arc = crate::documents::load_from_settings(&config);
     if document_store_arc.is_some() {
         tracing::debug!(target: "mcp", "document store loaded for MCP server");
@@ -229,6 +234,7 @@ pub async fn serve_streamable(
 
     if watch || config.file_watch.enabled {
         crate::watcher::spawn_unified(
+            &mut scope,
             broadcaster.clone(),
             indexer.clone(),
             document_store_arc.clone(),
@@ -254,7 +260,7 @@ pub async fn serve_streamable(
         )
         .with_broadcaster(index_watcher_broadcaster);
 
-        tokio::spawn(async move {
+        scope.spawn(async move {
             tokio::select! {
                 _ = hot_reload_watcher.watch() => {
                     crate::log_event!("hot-reload", "ended");
@@ -281,7 +287,7 @@ pub async fn serve_streamable(
     let notification_receiver = broadcaster.subscribe();
     let notification_server = shared_service.clone();
     let notification_ct = ct.child_token();
-    tokio::spawn(async move {
+    scope.spawn(async move {
         tokio::select! {
             _ = notification_server.start_notification_listener(notification_receiver) => {},
             _ = notification_ct.cancelled() => {},
@@ -386,6 +392,10 @@ pub async fn serve_streamable(
             anyhow::bail!("HTTPS server support is not compiled in.");
         }
     }
+
+    // Owned shutdown: abort and join every background task this
+    // transport started.
+    scope.close().await;
 
     Ok(())
 }

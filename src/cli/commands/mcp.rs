@@ -1083,13 +1083,19 @@ pub async fn run(
                     preview_config: Some(config.documents.search.clone()),
                 };
 
-                // Auto-sync collections before searching — same behavior as the
-                // MCP handler; JSON mode must not return stale chunks.
-                for (name, coll_config) in &config.documents.collections {
-                    if let Err(e) =
-                        store.index_collection(name, coll_config, &config.documents.defaults)
-                    {
-                        tracing::warn!(target: "rag", "auto-sync failed for collection '{}': {}", name, e);
+                // Sync is opt-in: only when `sync_on_read` is set, and
+                // only collections whose inputs moved. Default reads
+                // never persist; staleness is named by the handler.
+                if config.documents.sync_on_read {
+                    for (name, coll_config) in &config.documents.collections {
+                        if !store.collection_has_changes(name, coll_config) {
+                            continue;
+                        }
+                        if let Err(e) =
+                            store.index_collection(name, coll_config, &config.documents.defaults)
+                        {
+                            tracing::warn!(target: "rag", "auto-sync failed for collection '{}': {}", name, e);
+                        }
                     }
                 }
 
@@ -1797,17 +1803,23 @@ pub async fn run(
                     emit_envelope_and_exit(envelope);
                 }
             } else if json && tool == "explain" {
-                // The JSON twin is explain's own machine contract: print it
-                // directly rather than re-enveloping. The request was already
-                // deserialized once above (with `format: json` defaulted).
+                // The JSON twin is explain's own machine contract: the body
+                // block is the single stdout value while note blocks ride
+                // stderr, so stdout stays one parseable JSON value.
                 let OneShotRequest::Explain(req) = &request else {
                     unreachable!("request variant follows tool")
                 };
                 match server.explain(Parameters(req.clone())).await {
                     Ok(call_result) => {
+                        let mut first = true;
                         for content in &call_result.content {
                             if let rmcp::model::ContentBlock::Text(text_content) = content {
-                                println!("{}", text_content.text);
+                                if first {
+                                    println!("{}", text_content.text);
+                                    first = false;
+                                } else {
+                                    eprintln!("{}", text_content.text);
+                                }
                             }
                         }
                         if call_result.is_error.unwrap_or(false) {

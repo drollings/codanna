@@ -69,39 +69,22 @@ impl RemoteEmbedder {
         api_key: Option<String>,
         timeout_ms: Option<u64>,
     ) -> Result<Self, SemanticSearchError> {
+        use fluent_llm::embeddings::OpenAiEmbedding as Probe;
         let effective = request_timeout_ms(timeout_ms);
-        let probe_provider = OpenAiEmbedding::builder()
-            .model(model.to_string())
-            .base_url(base_url.to_string())
-            .maybe_api_key(api_key.clone())
-            .dims(0)
-            .max_batch_size(BATCH_SIZE)
-            .timeout_ms(effective)
-            .build()
-            .build_provider()
-            .map_err(|e| {
-                SemanticSearchError::ModelInitError(format!(
-                    "Remote embedder build failed: {e}"
-                ))
-            })?;
-
-        let batch = probe_provider
-            .embed_batch_async(&["probe"])
+        // One configured client for probe and batch: the probe validates
+        // runtime width, the provider reuses the same timeout and
+        // credentials instead of building a second setup.
+        let client = common_core::http::try_http_client_with_timeout(
+            std::time::Duration::from_millis(effective),
+        )
+        .map_err(|e| {
+            SemanticSearchError::ModelInitError(format!("Remote embedder build failed: {e}"))
+        })?;
+        let actual_dim = Probe::probe_dimensions_async(base_url, model, api_key.as_deref(), &client)
             .await
             .map_err(|e| {
                 SemanticSearchError::ModelInitError(format!("Remote probe failed: {e}"))
-            })?;
-        if batch.count != 1 {
-            return Err(SemanticSearchError::ModelInitError(
-                "Remote server returned empty embedding on probe".into(),
-            ));
-        }
-        let actual_dim = batch
-            .vector(0)
-            .map_err(|e| {
-                SemanticSearchError::ModelInitError(format!("Remote probe failed: {e}"))
-            })?
-            .len();
+            })? as usize;
         if actual_dim == 0 {
             return Err(SemanticSearchError::ModelInitError(
                 "Remote server returned empty embedding on probe".into(),
@@ -129,7 +112,8 @@ impl RemoteEmbedder {
                 SemanticSearchError::ModelInitError(format!(
                     "Remote embedder build failed: {e}"
                 ))
-            })?;
+            })?
+            .with_client(client);
 
         tracing::info!(
             target: "semantic",

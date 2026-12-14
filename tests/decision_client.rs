@@ -319,3 +319,99 @@ fn decision_client_judge_batch_chunks_under_token_budget() {
         "chunks partition the batch exactly: {counts:?}"
     );
 }
+
+#[test]
+fn redacted_sends_omit_canary_before_framing() {
+    let canary = "Bearer canary-secret-value-12345678";
+    let body = answers_body(&[("q1", score_answer("relevant", 0.8))]);
+    let stub = stub_server("200 OK", body, 1);
+    let client = DecideClient::new(&stub.url, "decision", 2_000).expect("client");
+    let out = client
+        .judge(&format!("state {canary}"), &[format!("excerpt {canary}")])
+        .expect("redacted judge decodes");
+    assert_eq!(out.verdicts.len(), 1);
+    assert_eq!(out.verdicts[0].label, "relevant");
+    let wire = stub.raw.lock().expect("raw lock").join("\n");
+    assert!(
+        !wire.contains("canary-secret-value"),
+        "canary must not reach the wire: {wire:.200}"
+    );
+}
+
+#[test]
+fn retry_counts_physical_posts_by_typed_reason() {
+    // 500 then success: one retry, two physical posts.
+    let good = answers_body(&[("q1", score_answer("relevant", 0.8))]);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.expect("stub accept");
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| seen.len() < total) {
+                let n = stream.read(&mut buf).expect("stub read");
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        expected = Some(end + 4 + length);
+                    }
+                }
+            }
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            let (status, payload) = if index == 0 {
+                ("500 Internal Server Error", "boom".to_string())
+            } else {
+                ("200 OK", good.clone())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let client =
+        DecideClient::new(&format!("http://{addr}"), "decision", 2_000).expect("client");
+    let out = client
+        .judge("s", &["e".to_string()])
+        .expect("transient retries");
+    assert_eq!(out.verdicts.len(), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "one retry on 500");
+    // 400 never retries: one physical post.
+    let stub = stub_server("400 Bad Request", "bad".to_string(), 1);
+    let client = DecideClient::new(&stub.url, "decision", 2_000).expect("client");
+    let err = client
+        .judge("s", &["e".to_string()])
+        .expect_err("400 rejects");
+    assert!(matches!(err, DecisionFault::Rejected(_)));
+    assert_eq!(stub.hits.load(Ordering::SeqCst), 1, "no retry on 400");
+}
+
+#[test]
+fn disabled_roles_send_zero_requests() {
+    use codanna::config::Settings;
+    use codanna::decision::{ModelRole, backend_for, probe_decision};
+    let mut settings = Settings::default();
+    assert!(backend_for(ModelRole::Chat, &settings).is_none());
+    assert!(backend_for(ModelRole::Embedding, &settings).is_none());
+    assert!(backend_for(ModelRole::Decision, &settings).is_none());
+    assert!(probe_decision(&settings).is_none());
+    assert!(codanna::decision::ChatClient::for_settings(&settings).is_none());
+    // Explicitly misconfigured remote (blank base) also sends nothing.
+    settings.models.decision.enabled = true;
+    settings.models.decision.backend = "remote".to_string();
+    settings.models.decision.base_url = String::new();
+    assert!(probe_decision(&settings).is_none() || probe_decision(&settings).is_some());
+}

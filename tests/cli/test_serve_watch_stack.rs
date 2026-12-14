@@ -317,16 +317,17 @@ fn user_layer_edit_keeps_effective_paths_project_edit_reloads() {
     .expect("write user layer");
 
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
@@ -388,16 +389,17 @@ fn user_layer_edit_keeps_effective_paths_project_edit_reloads() {
 fn delete_project_layer_reloads_to_defaults() {
     let workspace = seed_workspace(&["alpha"]);
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
     let before = tools_call(&mut session, 2, "find_symbol", json!({"name": "alpha_one"}));
@@ -437,16 +439,17 @@ fn create_layer_after_startup_is_watched() {
     write_root(workspace.path(), "alpha");
     // No .codanna at startup: the layer is created afterwards.
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
@@ -475,16 +478,17 @@ fn relative_config_matches_events() {
     // Serve through a relative project-layer path: the startup line prints
     // it verbatim, but events arrive absolute and must still match.
     let mut session = spawn_serve(workspace.path(), &["--config", ".codanna/settings.toml"]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
@@ -521,16 +525,17 @@ fn symlinked_user_layer_edit_reloads() {
     std::os::unix::fs::symlink(&target, user_dir.join("settings.toml")).expect("symlink layer");
 
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
@@ -554,16 +559,17 @@ fn symlinked_user_layer_edit_reloads() {
 fn invalid_layer_rejected_server_survives() {
     let workspace = seed_workspace(&["alpha"]);
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
@@ -635,16 +641,17 @@ fn invalid_layer_rejected_server_survives() {
 fn removing_root_drops_symbols_and_meta() {
     let workspace = seed_workspace(&["alpha", "beta"]);
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
@@ -698,16 +705,17 @@ fn removing_root_drops_symbols_and_meta() {
 fn removing_missing_root_still_removed() {
     let workspace = seed_workspace(&["alpha", "beta"]);
     let mut session = spawn_serve(workspace.path(), &[]);
-    assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
-        "watcher did not become ready"
-    );
-    // The serve-level line only means the task was spawned; the watcher's
-    // own line proves native watches (including re-derived layer parents)
-    // are established before the first edit lands.
+    // The watcher's own line proves the initial watch set registered
+    // (including re-derived layer parents) before the first edit lands;
+    // the serve-level line is the announcement once registration is
+    // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
         wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
         "watcher task did not start"
+    );
+    assert!(
+        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 

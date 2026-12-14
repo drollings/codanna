@@ -95,6 +95,21 @@ fn normalized(raw: &str) -> String {
 
 #[must_use]
 pub fn verify_excerpt(live: Option<&str>, excerpt: Option<&str>) -> Freshness {
+    verify_excerpt_anchored(live, excerpt, None)
+}
+
+/// Verify an excerpt against the declaration window when a 1-indexed
+/// definition line is known, else against the whole file. A whole-file
+/// hit can confirm a comment or a same-named declaration instead of the
+/// cited row, so anchored callers check the window around the known
+/// definition; without an anchor the result stays whole-file for legacy
+/// callers, and missing bytes stay unverified.
+#[must_use]
+pub fn verify_excerpt_anchored(
+    live: Option<&str>,
+    excerpt: Option<&str>,
+    anchor_line: Option<u32>,
+) -> Freshness {
     let Some(text) = excerpt.map(normalized) else {
         return Freshness::Unverified;
     };
@@ -102,12 +117,37 @@ pub fn verify_excerpt(live: Option<&str>, excerpt: Option<&str>) -> Freshness {
         return Freshness::Unverified;
     }
     // Missing bytes cannot confirm; changed source wins over the index.
-    let Some(body) = live.map(normalized) else {
+    let Some(body) = live else {
         return Freshness::Unverified;
     };
-    if body.contains(&text) {
+    let Some(line) = anchor_line else {
+        let normalized_body = normalized(body);
+        return if normalized_body.contains(&text) {
+            Freshness::Fresh
+        } else {
+            Freshness::Stale
+        };
+    };
+    // Window around the known declaration (generous: signatures, attrs,
+    // and doc heads span lines). The anchor is 1-indexed; clamp to file.
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.is_empty() {
+        return Freshness::Unverified;
+    }
+    let center = (line.max(1) - 1) as usize;
+    let half: usize = 40;
+    let start = center.saturating_sub(half);
+    let end = (center + half + 1).min(lines.len());
+    if start >= end {
+        return Freshness::Unverified;
+    }
+    let window = normalized(&lines[start..end].join("\n"));
+    if window.contains(&text) {
         Freshness::Fresh
     } else {
+        // The text may survive elsewhere in the file (moved declaration,
+        // duplicated name) while the cited row itself changed: that is
+        // stale for this citation, never fresh via another row.
         Freshness::Stale
     }
 }
@@ -126,7 +166,7 @@ pub fn rollup(items: &[Freshness]) -> Freshness {
 
 #[must_use]
 pub fn cite_symbol(symbol: &Symbol, live: Option<&str>) -> (Citation, Vec<Gap>, Freshness) {
-    cite_row(
+    cite_row_anchored(
         &symbol.file_path,
         &symbol.name,
         symbol.id.value(),
@@ -134,6 +174,7 @@ pub fn cite_symbol(symbol: &Symbol, live: Option<&str>) -> (Citation, Vec<Gap>, 
         symbol.signature.as_deref(),
         symbol.doc_comment.as_deref(),
         live,
+        Some(symbol.range.start_line + 1),
     )
 }
 
@@ -147,13 +188,32 @@ pub fn cite_row(
     doc: Option<&str>,
     live: Option<&str>,
 ) -> (Citation, Vec<Gap>, Freshness) {
+    cite_row_anchored(file, name, symbol_id, kind, signature, doc, live, None)
+}
+
+/// Anchor-aware citation: when the 1-indexed definition line is known,
+/// freshness is established at that declaration window; otherwise the
+/// whole-file check applies. Missing bytes or a missing anchor for an
+/// anchored call still yields explicit gaps, never a silent fallback.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn cite_row_anchored(
+    file: &str,
+    name: &str,
+    symbol_id: u32,
+    kind: &str,
+    signature: Option<&str>,
+    doc: Option<&str>,
+    live: Option<&str>,
+    anchor_line: Option<u32>,
+) -> (Citation, Vec<Gap>, Freshness) {
     let mut parts = Vec::with_capacity(2);
     // Missing excerpts carry their own gap; only present text affects freshness.
     if signature.is_some_and(|s| !s.trim().is_empty()) {
-        parts.push(verify_excerpt(live, signature));
+        parts.push(verify_excerpt_anchored(live, signature, anchor_line));
     }
     if doc.is_some_and(|d| !d.trim().is_empty()) {
-        parts.push(verify_excerpt(live, doc));
+        parts.push(verify_excerpt_anchored(live, doc, anchor_line));
     }
     let freshness = if parts.is_empty() {
         Freshness::Unverified
@@ -192,13 +252,11 @@ pub fn cite_row(
 
 #[must_use]
 pub fn live_bytes_for(root: Option<&Path>, file_path: &str) -> Option<String> {
-    // Index paths are workspace-relative; fall back to verbatim paths.
-    if let Some(dir) = root {
-        if let Ok(body) = std::fs::read_to_string(dir.join(file_path)) {
-            return Some(body);
-        }
-    }
-    std::fs::read_to_string(file_path).ok()
+    // Index paths are workspace-relative. No cwd fallback: reading a
+    // verbatim path against the process directory can confirm bytes from
+    // an unrelated file, so a missing workspace read is unverified.
+    let dir = root?;
+    std::fs::read_to_string(dir.join(file_path)).ok()
 }
 
 #[must_use]
@@ -214,6 +272,64 @@ pub fn cite_live(
     // One lookup per row; callers cache per file when rendering lists.
     let live = live_bytes_for(root, file);
     cite_row(file, name, symbol_id, kind, signature, doc, live.as_deref())
+}
+
+/// Anchor-aware live citation: establishes identity at the known
+/// 1-indexed definition line when supplied. Without a trustworthy
+/// anchor the row is unverified, never confirmed via whole-file text.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn cite_live_anchored(
+    root: Option<&Path>,
+    file: &str,
+    name: &str,
+    symbol_id: u32,
+    kind: &str,
+    signature: Option<&str>,
+    doc: Option<&str>,
+    anchor_line: Option<u32>,
+) -> (Citation, Vec<Gap>, Freshness) {
+    let live = live_bytes_for(root, file);
+    // No bytes: no verifiable definition, even with an anchor.
+    if live.is_none() {
+        let (citation, gaps, _) =
+            cite_row_anchored(file, name, symbol_id, kind, signature, doc, None, anchor_line);
+        return (citation, gaps, Freshness::Unverified);
+    }
+    // Anchor required for a confirmed identity: present bytes plus a
+    // missing line still cannot tie the excerpt to this definition.
+    if anchor_line.is_none()
+        && (signature.is_some_and(|s| !s.trim().is_empty())
+            || doc.is_some_and(|d| !d.trim().is_empty()))
+    {
+        let (citation, mut gaps, _) = cite_row_anchored(
+            file,
+            name,
+            symbol_id,
+            kind,
+            signature,
+            doc,
+            live.as_deref(),
+            None,
+        );
+        // Mark the missing anchor explicitly: whole-file text alone is
+        // not an identity proof.
+        gaps.push(Gap {
+            kind: GAP_NO_DEFINITION.to_string(),
+            detail: format!("no anchor line for {file} :: {name}; identity unverified"),
+        });
+        return (citation, gaps, Freshness::Unverified);
+    }
+    cite_row_anchored(
+        file,
+        name,
+        symbol_id,
+        kind,
+        signature,
+        doc,
+        live.as_deref(),
+        anchor_line,
+    )
 }
 
 #[must_use]

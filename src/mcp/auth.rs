@@ -105,9 +105,8 @@ impl AuthState {
     fn verify(&self, header: Option<&str>) -> bool {
         match header.and_then(|h| h.strip_prefix("Bearer ")) {
             Some(presented) => {
-                // Constant-time comparison: the secret is not a password,
-                // but there is no reason to leak its prefix through timing.
-                constant_time_eq(presented.as_bytes(), self.secret.as_bytes())
+                // Shared constant-time compare: no prefix leaked through timing.
+                common_core::hash::constant_time_equal(presented.as_bytes(), self.secret.as_bytes())
             }
             None => false,
         }
@@ -169,17 +168,6 @@ fn random_token_from(path: &std::path::Path) -> std::io::Result<String> {
             "per-process bearer tokens require a unix target",
         ))
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Escape caller-controlled text for the authorize page. Nothing

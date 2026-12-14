@@ -400,3 +400,243 @@ fn concurrent_same_key_coalesces_to_one_backend_call() {
         "leader judges, waiter hits: {rungs:?}"
     );
 }
+
+#[test]
+fn concurrent_identical_two_miss_batches_produce_one_bulk_call() {
+    use std::sync::Arc;
+    let ladder = Arc::new(Ladder::new().unwrap());
+    // Slow backend so the two callers overlap in flight.
+    struct Slow {
+        hits: AtomicUsize,
+    }
+    impl DecideBackend for Slow {
+        fn judge(
+            &self,
+            _state: &str,
+            excerpts: &[String],
+        ) -> Result<JudgeOutput, DecisionFault> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(excerpts.len(), 2, "one bulk call carries the whole miss batch");
+            Ok(JudgeOutput {
+                verdicts: excerpts
+                    .iter()
+                    .map(|_| verdict("relevant", 0.9))
+                    .collect(),
+                audit: audit(),
+            })
+        }
+        fn backend_name(&self) -> &'static str {
+            "slow"
+        }
+    }
+    let backend = Arc::new(Slow {
+        hits: AtomicUsize::new(0),
+    });
+    let excerpts = vec!["fn f() {}".to_string(), "fn g() {}".to_string()];
+    let a_excerpts = excerpts.clone();
+    let b_excerpts = excerpts.clone();
+    let (a_ladder, b_ladder) = (Arc::clone(&ladder), Arc::clone(&ladder));
+    let (a_backend, b_backend) = (Arc::clone(&backend), Arc::clone(&backend));
+    let a = std::thread::spawn(move || {
+        a_ladder.judge_rows(&*a_backend, &ctx("m", "e"), "s", &a_excerpts)
+    });
+    let b = std::thread::spawn(move || {
+        b_ladder.judge_rows(&*b_backend, &ctx("m", "e"), "s", &b_excerpts)
+    });
+    let (a_out, b_out) = (a.join().unwrap(), b.join().unwrap());
+    assert_eq!(
+        backend.hits.load(Ordering::SeqCst),
+        1,
+        "identical concurrent miss batches elect one bulk call"
+    );
+    for out in [&a_out, &b_out] {
+        assert!(!out.degraded);
+        assert!(out.verdicts.iter().all(|v| v.as_ref().unwrap().label == "relevant"));
+    }
+    // One caller judges, the waiter shares without dialing.
+    let mut rungs = vec![a_out.rungs[0], b_out.rungs[0], a_out.rungs[1], b_out.rungs[1]];
+    rungs.sort_by_key(|r| *r as u8);
+    assert_eq!(rungs, vec![Rung::Cache, Rung::Cache, Rung::Judged, Rung::Judged]);
+}
+
+#[test]
+fn distinct_ordered_batches_do_not_share_verdicts() {
+    let _g = lock();
+    let ladder = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![("relevant", 0.9), ("irrelevant", 0.9)]);
+    let first = vec!["fn f() {}".to_string(), "fn g() {}".to_string()];
+    let out = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &first);
+    assert_eq!(out.rungs, vec![Rung::Judged, Rung::Judged]);
+    // Same members in a different order: per-row verdicts stay aligned
+    // to their own rows (g then f), never borrowed as an ordered unit.
+    // The rows hit individually since each was measured above.
+    let backend = Scripted::ok(vec![("relevant", 0.9), ("irrelevant", 0.9)]);
+    let second = vec!["fn g() {}".to_string(), "fn f() {}".to_string()];
+    let before = backend.sends();
+    let out = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &second);
+    assert_eq!(out.rungs, vec![Rung::Cache, Rung::Cache]);
+    assert_eq!(out.verdicts[0].as_ref().unwrap().label, "irrelevant");
+    assert_eq!(out.verdicts[1].as_ref().unwrap().label, "relevant");
+    assert_eq!(backend.sends(), before, "row hits redial nothing");
+    // A changed state axis misses as well.
+    let backend = Scripted::ok(vec![("relevant", 0.9), ("irrelevant", 0.9)]);
+    let out = ladder.judge_rows(&backend, &ctx("m", "e"), "other", &first);
+    assert_eq!(out.rungs, vec![Rung::Judged, Rung::Judged]);
+}
+
+#[test]
+fn malformed_slots_do_not_count_as_judged() {
+    let _g = lock();
+    // Short reply: the tail keeps the fallback rung and degrades.
+    struct Short;
+    impl DecideBackend for Short {
+        fn judge(
+            &self,
+            _state: &str,
+            excerpts: &[String],
+        ) -> Result<JudgeOutput, DecisionFault> {
+            assert_eq!(excerpts.len(), 2);
+            Ok(JudgeOutput {
+                verdicts: vec![verdict("relevant", 0.9)],
+                audit: audit(),
+            })
+        }
+        fn backend_name(&self) -> &'static str {
+            "short"
+        }
+    }
+    let ladder = Ladder::new().unwrap();
+    let out = ladder.judge_rows(
+        &Short,
+        &ctx("m", "e"),
+        "s",
+        &["fn f() {}".to_string(), "fn g() {}".to_string()],
+    );
+    assert_eq!(out.rungs, vec![Rung::Judged, Rung::Fallback]);
+    assert!(out.degraded);
+    assert!(out.verdicts[1].is_none());
+    // Extra reply rows are dropped, never served.
+    struct Extra;
+    impl DecideBackend for Extra {
+        fn judge(
+            &self,
+            _state: &str,
+            excerpts: &[String],
+        ) -> Result<JudgeOutput, DecisionFault> {
+            assert_eq!(excerpts.len(), 2);
+            Ok(JudgeOutput {
+                verdicts: vec![
+                    verdict("relevant", 0.9),
+                    verdict("irrelevant", 0.9),
+                    verdict("relevant", 0.9),
+                ],
+                audit: audit(),
+            })
+        }
+        fn backend_name(&self) -> &'static str {
+            "extra"
+        }
+    }
+    let ladder = Ladder::new().unwrap();
+    let out = ladder.judge_rows(
+        &Extra,
+        &ctx("m", "e"),
+        "s",
+        &["fn f() {}".to_string(), "fn g() {}".to_string()],
+    );
+    assert_eq!(out.verdicts.len(), 2);
+    assert_eq!(out.rungs, vec![Rung::Judged, Rung::Judged]);
+    // Non-finite mass is not a measured verdict: the slot falls back.
+    struct NonFinite;
+    impl DecideBackend for NonFinite {
+        fn judge(
+            &self,
+            _state: &str,
+            excerpts: &[String],
+        ) -> Result<JudgeOutput, DecisionFault> {
+            assert_eq!(excerpts.len(), 1);
+            Ok(JudgeOutput {
+                verdicts: vec![ScoreVerdict {
+                    label: "relevant".to_string(),
+                    confidence: f32::NAN,
+                    distribution: vec![("relevant".to_string(), f32::NAN)],
+                }],
+                audit: audit(),
+            })
+        }
+        fn backend_name(&self) -> &'static str {
+            "nonfinite"
+        }
+    }
+    let ladder = Ladder::new().unwrap();
+    let out = ladder.judge_rows(&NonFinite, &ctx("m", "e"), "s", &["fn f() {}".to_string()]);
+    assert_eq!(out.rungs, vec![Rung::Fallback]);
+    assert!(out.degraded);
+    assert!(out.verdicts[0].is_none());
+    assert_eq!(ladder.cache_len(), 0, "unvalidated slots never store");
+}
+
+#[test]
+fn fresh_facade_generation_cannot_reuse_verdicts() {
+    let _g = lock();
+    let backend = Scripted::ok(vec![("relevant", 0.9)]);
+    let excerpts = vec!["fn f() {}".to_string()];
+    let first_facade = Ladder::new().unwrap();
+    let out = first_facade.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(out.rungs, vec![Rung::Judged]);
+    // A fresh generation holds no shared verdict state.
+    let second_facade = Ladder::new().unwrap();
+    let backend = Scripted::ok(vec![("relevant", 0.9)]);
+    let out = second_facade.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
+    assert_eq!(out.rungs, vec![Rung::Judged], "fresh scope redials");
+}
+
+#[test]
+fn concurrent_identical_faults_share_one_trial_without_storing() {
+    use std::sync::Arc;
+    let ladder = Arc::new(Ladder::new().unwrap());
+    struct Down {
+        hits: AtomicUsize,
+    }
+    impl DecideBackend for Down {
+        fn judge(
+            &self,
+            _state: &str,
+            excerpts: &[String],
+        ) -> Result<JudgeOutput, DecisionFault> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(excerpts.len(), 2);
+            Err(DecisionFault::Unavailable("down".to_string()))
+        }
+        fn backend_name(&self) -> &'static str {
+            "down"
+        }
+    }
+    let backend = Arc::new(Down {
+        hits: AtomicUsize::new(0),
+    });
+    let excerpts = vec!["fn f() {}".to_string(), "fn g() {}".to_string()];
+    let a_excerpts = excerpts.clone();
+    let b_excerpts = excerpts.clone();
+    let (a_ladder, b_ladder) = (Arc::clone(&ladder), Arc::clone(&ladder));
+    let (a_backend, b_backend) = (Arc::clone(&backend), Arc::clone(&backend));
+    let a = std::thread::spawn(move || {
+        a_ladder.judge_rows(&*a_backend, &ctx("m", "e"), "s", &a_excerpts)
+    });
+    let b = std::thread::spawn(move || {
+        b_ladder.judge_rows(&*b_backend, &ctx("m", "e"), "s", &b_excerpts)
+    });
+    let (a_out, b_out) = (a.join().unwrap(), b.join().unwrap());
+    assert_eq!(
+        backend.hits.load(Ordering::SeqCst),
+        1,
+        "one trial per dispatched logical batch"
+    );
+    for out in [&a_out, &b_out] {
+        assert_eq!(out.rungs, vec![Rung::Fallback, Rung::Fallback]);
+        assert!(out.degraded);
+    }
+    assert_eq!(ladder.cache_len(), 0, "faults never store");
+}

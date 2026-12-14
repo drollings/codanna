@@ -37,39 +37,84 @@ fn twin_answer(script: &(f64, f32, f32, f32)) -> serde_json::Value {
 
 /// Stub speaking both wire shapes: legacy `text` and shared `instructions`.
 /// Unknown excerpts answer with a decodeless body so test bugs fail loud.
+/// Serves until explicit shutdown; the harness proves arrivals via `seen`.
 struct SmartStub {
     url: String,
     seen: Arc<Mutex<Vec<String>>>,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
-fn smart_stub(script: Script, requests: usize) -> SmartStub {
+impl SmartStub {
+    fn shutdown(mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake a blocked accept so the loop observes the flag.
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn sends(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for SmartStub {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn read_framed_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 7];
+    let mut expected: Option<usize> = None;
+    while expected.is_none_or(|total| raw.len() < total) {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if expected.is_none() {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                expected = Some(end + 4 + length);
+            }
+        }
+    }
+    raw
+}
+
+fn smart_stub(script: Script) -> SmartStub {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    listener.set_nonblocking(true).expect("nonblocking stub");
     let addr = listener.local_addr().expect("stub addr");
     let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen_c = Arc::clone(&seen);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(requests) {
-            let mut stream = stream.expect("stub accept");
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut expected: Option<usize> = None;
-            while expected.is_none_or(|total| raw.len() < total) {
-                let n = stream.read(&mut buf).expect("stub read");
-                if n == 0 {
-                    break;
+    let hits_c = Arc::clone(&hits);
+    let stop_c = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
                 }
-                raw.extend_from_slice(&buf[..n]);
-                if expected.is_none() {
-                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
-                        let length = head
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
-                        expected = Some(end + 4 + length);
-                    }
-                }
-            }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let raw = read_framed_request(&mut stream);
             let body_start = raw
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
@@ -77,7 +122,7 @@ fn smart_stub(script: Script, requests: usize) -> SmartStub {
             let body: serde_json::Value =
                 serde_json::from_slice(&raw[body_start..]).unwrap_or(serde_json::Value::Null);
             let mut answers = serde_json::Map::new();
-            let mut texts = Vec::new();
+            let mut ordered: Vec<(String, String)> = Vec::new();
             if let Some(questions) = body.get("questions").and_then(|q| q.as_object()) {
                 for (key, question) in questions {
                     let text = question
@@ -86,37 +131,61 @@ fn smart_stub(script: Script, requests: usize) -> SmartStub {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    texts.push(text.clone());
-                    let answer = script
-                        .get(&text)
-                        .map(twin_answer)
-                        .unwrap_or(serde_json::json!({"oops": true}));
-                    answers.insert(key.clone(), answer);
+                    ordered.push((key.clone(), text));
                 }
             }
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut texts = Vec::new();
+            for (key, text) in ordered {
+                // Legacy bodies carry the excerpt in `text` and the
+                // template plus excerpt in `instructions`; the shared leg
+                // carries the excerpt in `instructions`. Prefer the exact
+                // `text` hit, else match a suffix so a template prefix
+                // cannot hide a missing script entry.
+                let direct = script.get(&text).cloned();
+                let suffixed = script
+                    .iter()
+                    .find(|(excerpt, _)| text.ends_with(excerpt.as_str()))
+                    .map(|(_, entry)| *entry);
+                let answer = direct
+                    .or(suffixed)
+                    .map(|entry| twin_answer(&entry))
+                    .unwrap_or(serde_json::json!({"oops": true}));
+                texts.push(text.clone());
+                answers.insert(key.clone(), answer);
+            }
             seen_c.lock().expect("seen lock").extend(texts);
+            hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let payload = serde_json::json!({"answers": answers}).to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                 payload.len()
             );
-            let _ = stream.write_all(response.as_bytes());
+            // Split the framing so coalesced reads cannot mask a parser
+            // that ignores content-length.
+            let bytes = response.into_bytes();
+            let split = bytes.len().min(13);
+            let _ = stream.write_all(&bytes[..split]);
+            let _ = stream.write_all(&bytes[split..]);
         }
     });
     SmartStub {
         url: format!("http://{addr}"),
         seen,
+        hits,
+        stop,
+        handle: Some(handle),
     }
 }
 
-fn dead_stub(requests: usize) -> String {
+fn dead_stub() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
     let addr = listener.local_addr().expect("stub addr");
     std::thread::spawn(move || {
-        for stream in listener.incoming().take(requests) {
+        for stream in listener.incoming() {
             let mut stream = stream.expect("stub accept");
             let mut raw = Vec::new();
-            let mut buf = [0u8; 1024];
+            let mut buf = [0u8; 7];
             let mut expected: Option<usize> = None;
             while expected.is_none_or(|total| raw.len() < total) {
                 let n = stream.read(&mut buf).expect("stub read");
@@ -156,9 +225,9 @@ fn adapter_decode_preserves_verdict_bands() {
     script.insert("PEAKED EXCERPT".to_string(), relevant_script());
     script.insert("FLAT EXCERPT".to_string(), (100.0, 0.25, 0.35, 0.40));
     script.insert("JUNK EXCERPT".to_string(), irrelevant_script());
-    // Each filter call judges one batch: 3 legacy + 3 shared in the
-    // loop, then one shared call per named band below.
-    let stub = smart_stub(script, 9);
+    // Each filter call judges one batch; the double serves until told
+    // to stop, so chunking never starves a later call.
+    let stub = smart_stub(script);
     let legacy = DecideClient::new(&stub.url, "decision", 2000).unwrap();
     let fluent = FluentBackend::new(&stub.url, "decision", 2000);
 
@@ -195,6 +264,17 @@ fn adapter_decode_preserves_verdict_bands() {
         classify_verdict("relevant", 0.95, 0.75, 0.45),
         RowKind::Keep
     );
+    // The double proves every expected request arrived: one transcript
+    // entry per excerpt per leg plus the named-band repeats.
+    let seen = stub.seen.lock().unwrap().clone();
+    for excerpt in ["PEAKED EXCERPT", "FLAT EXCERPT", "JUNK EXCERPT"] {
+        assert!(
+            seen.iter().any(|t| t == excerpt || t.ends_with(excerpt)),
+            "transcript carries {excerpt}: {seen:?}"
+        );
+    }
+    assert!(stub.sends() >= 6, "six filter legs plus three repeats dial");
+    stub.shutdown();
 }
 
 #[test]
@@ -219,16 +299,18 @@ fn twin_agreement_green_on_frozen_goldens() {
         };
         script.insert(pair.excerpt.clone(), entry);
     }
-    let stub = smart_stub(script, groups.len() * 2);
+    let stub = smart_stub(script);
     let legacy = DecideClient::new(&stub.url, "decision", 2000).unwrap();
     let fluent = FluentBackend::new(&stub.url, "decision", 2000);
 
     let mut rows = 0;
+    let mut expected_transcript: Vec<String> = Vec::new();
     for (query, members) in &groups {
         let excerpts: Vec<String> = members
             .iter()
             .map(|gi| goldens.pairs[*gi].excerpt.clone())
             .collect();
+        expected_transcript.extend(excerpts.iter().cloned());
         let controls: Vec<bool> = members
             .iter()
             .map(|gi| goldens.pairs[*gi].control.is_some())
@@ -240,8 +322,20 @@ fn twin_agreement_green_on_frozen_goldens() {
         rows += outcome.rows;
     }
     assert!(rows > 0);
+    // The transcript proves every judged excerpt arrived at least once
+    // per leg; chunking may repeat the count, never reduce it.
+    let seen = stub.seen.lock().unwrap().clone();
+    for want in &expected_transcript {
+        assert!(
+            seen.iter().any(|t| t == want || t.ends_with(want)),
+            "transcript misses {want:?}"
+        );
+    }
+    assert!(
+        stub.sends() >= groups.len() * 2,
+        "chunked judging dials at least once per leg per group"
+    );
     // Exact controls are never judged: the stub never saw them.
-    let seen = stub.seen.lock().unwrap();
     for pair in &goldens.pairs {
         if pair.control == Some(codanna::decision::Control::Exact) {
             assert!(
@@ -251,11 +345,12 @@ fn twin_agreement_green_on_frozen_goldens() {
             );
         }
     }
+    stub.shutdown();
 }
 
 #[test]
 fn twin_degrades_open_on_fault() {
-    let url = dead_stub(2);
+    let url = dead_stub();
     let legacy = DecideClient::new(&url, "decision", 2000).unwrap();
     let fluent = FluentBackend::new(&url, "decision", 2000);
     let excerpts = vec!["fn f() {}".to_string()];
@@ -302,7 +397,7 @@ fn exact_paths_never_enter_the_twin() {
 fn adapter_audit_carries_the_triple() {
     let mut script = Script::new();
     script.insert("e".to_string(), relevant_script());
-    let stub = smart_stub(script, 2);
+    let stub = smart_stub(script);
     let fluent = FluentBackend::new(&stub.url, "judge", 2000);
     let out = fluent
         .judge("s", &["e".to_string()])
@@ -320,6 +415,7 @@ fn adapter_audit_carries_the_triple() {
         fluent.judge("s", &[]).unwrap().verdicts.as_slice(),
         []
     ));
+    stub.shutdown();
 }
 
 #[test]
@@ -329,7 +425,7 @@ fn adapter_maps_peaked_vs_flat_explicitly() {
     let mut script = Script::new();
     script.insert("p".to_string(), relevant_script());
     script.insert("f".to_string(), (100.0, 0.25, 0.35, 0.40));
-    let stub = smart_stub(script, 2);
+    let stub = smart_stub(script);
     let fluent = FluentBackend::new(&stub.url, "decision", 2000);
     let peaked = fluent.judge("s", &["p".to_string()]).unwrap();
     let flat = fluent.judge("s", &["f".to_string()]).unwrap();
@@ -337,6 +433,7 @@ fn adapter_maps_peaked_vs_flat_explicitly() {
     assert!((flat.verdicts[0].confidence - 0.40).abs() < 1e-6);
     assert_eq!(peaked.verdicts[0].label, "relevant");
     assert_eq!(flat.verdicts[0].label, "relevant");
+    stub.shutdown();
 }
 
 fn twin_intent_label(intent: codanna::query::Intent) -> &'static str {
@@ -389,7 +486,7 @@ fn twin_v1_v2_agree_on_frozen_excerpts() {
             None => groups.push((pair.query.clone(), vec![gi])),
         }
     }
-    let stub = smart_stub(script, groups.len() * 2);
+    let stub = smart_stub(script);
     let v1settings = Settings::default();
     let v1template = DecisionPoint::RecallRelevance
         .spec(&v1settings)
@@ -401,11 +498,13 @@ fn twin_v1_v2_agree_on_frozen_excerpts() {
     );
     let v1 = DecideClient::new(&stub.url, "decision", 2000)
         .unwrap()
-        .with_template(v1template);
+        .with_template(v1template.clone());
     let v2 = DecideClient::new(&stub.url, "decision", 2000)
         .unwrap()
-        .with_template(v2template);
+        .with_template(v2template.clone());
     let mut rows = 0;
+    let mut v1_transcript: Vec<String> = Vec::new();
+    let mut v2_transcript: Vec<String> = Vec::new();
     for (query, members) in &groups {
         let excerpts: Vec<String> = members
             .iter()
@@ -419,6 +518,8 @@ fn twin_v1_v2_agree_on_frozen_excerpts() {
         let second = v2.judge_batch(&v2state, &excerpts).expect("v2 judges");
         assert_eq!(first.verdicts.len(), excerpts.len());
         assert_eq!(second.verdicts.len(), excerpts.len());
+        v1_transcript.extend(excerpts.iter().cloned());
+        v2_transcript.extend(excerpts.iter().cloned());
         for ((gi, one), two) in members
             .iter()
             .zip(first.verdicts.iter())
@@ -438,7 +539,62 @@ fn twin_v1_v2_agree_on_frozen_excerpts() {
         }
     }
     assert!(rows > 0);
-    let _ = settings;
+    // Independently specified transcript: every judged excerpt arrives
+    // under both templates, in group order; chunking may add sends but
+    // never drop a question.
+    let seen = stub.seen.lock().unwrap().clone();
+    for want in v1_transcript.iter().chain(v2_transcript.iter()) {
+        assert!(
+            seen.iter().any(|t| t == want || t.ends_with(want)),
+            "transcript misses {want:?}"
+        );
+    }
+    assert!(
+        stub.sends() >= groups.len() * 2,
+        "chunked judging dials at least once per template per group"
+    );
+    let _ = (settings, v1template, v2template);
+    stub.shutdown();
+}
+
+#[test]
+fn chunked_judging_partitions_without_loss() {
+    // Twelve long excerpts force the token budget to split one batch
+    // into several framed POSTs; the stub serves until told to stop.
+    let excerpt = "DependencyGraph stores symbol relationships for traversal. ".repeat(14);
+    let excerpts: Vec<String> = (0..12).map(|i| format!("{i:02}: {excerpt}")).collect();
+    let mut script = Script::new();
+    for body in &excerpts {
+        script.insert(body.clone(), relevant_script());
+    }
+    let stub = smart_stub(script);
+    let client = DecideClient::new(&stub.url, "decision", 5_000).expect("client builds");
+    let out = client
+        .judge_batch("state", &excerpts)
+        .expect("chunked batch judges");
+    assert_eq!(out.verdicts.len(), excerpts.len(), "every row judged in order");
+    assert!(
+        out.verdicts.iter().all(|v| v.label == "relevant"),
+        "each chunk decodes to the scripted verdict"
+    );
+    assert!(
+        stub.sends() > 1,
+        "oversized batch splits into several sends, got {}",
+        stub.sends()
+    );
+    let seen = stub.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        excerpts.len(),
+        "transcript carries one question per excerpt"
+    );
+    for want in &excerpts {
+        assert!(
+            seen.iter().any(|t| t == want || t.ends_with(want)),
+            "chunked transcript misses entry"
+        );
+    }
+    stub.shutdown();
 }
 
 #[test]

@@ -12,8 +12,9 @@ mod simple;
 mod storage;
 
 pub use compat::{
-    EmbeddingSource, build_from_source, check_compatible, load_stamp, resolve_embedding_source,
-    validate_remote_base,
+    EmbeddingSource, build_from_source, check_compatible, grant_store, load_stamp,
+    provision_remote_embedding_grant, remote_target_for, resolve_embedding_source,
+    sanitized_endpoint_identity, validate_remote_base,
 };
 
 pub use metadata::{EmbeddingBackendKind, SemanticMetadata};

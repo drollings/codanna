@@ -25,8 +25,9 @@ pub use cards::{
 pub use cite::{
     Citation, CollisionEntry, Freshness, Gap, GAP_AMBIGUITY, GAP_DROPPED_NEVER_SERVED,
     GAP_NO_DEFINITION, GAP_NO_DOCSTRING, GAP_NO_MANIFEST, GAP_NO_README, GAP_STALE_EXCERPT,
-    GAP_TRUNCATED, ambiguity_gap, citation_line, cite_live, cite_row, cite_symbol,
-    collision_entries, dropped_gap, gap_line, live_bytes_for, rollup, verify_excerpt,
+    GAP_TRUNCATED, ambiguity_gap, citation_line, cite_live, cite_live_anchored, cite_row,
+    cite_row_anchored, cite_symbol, collision_entries, dropped_gap, gap_line, live_bytes_for,
+    rollup, verify_excerpt, verify_excerpt_anchored,
 };
 pub use debug::{emit as debug_emit, format_event as debug_format};
 pub use enforce::{DEMOTED_MARKER, DEMOTED_RELEVANCE, Enforced, enforce_ranking};

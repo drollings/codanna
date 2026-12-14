@@ -805,3 +805,90 @@ fn semantic_threshold_sweep_reports_operating_point() {
     );
     assert!(scored > 0, "sweep needs scored cases");
 }
+
+/// Frozen experiment inputs: dataset hashes, splits, generation pins,
+/// pre-registered bars, and seeds recorded before any candidate is
+/// inspected. Any change to a frozen input fails here first, with the
+/// reason recorded in the roadmap — never silently re-baselined.
+#[test]
+fn decision_battery_experiment_inputs_frozen() {
+    use codanna::decision::{BASELINE_RECALL as DECISION_BASELINE, load_goldens as load_decision_goldens};
+    use codanna::query::{
+        BASELINE_RECALL as RECALL_BASELINE, MDE, SWEEP_MARGIN, SWEEP_STEER,
+        load_goldens as load_recall_goldens, load_scorecard_baseline,
+    };
+    fn sha_hex(body: &str) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(body.as_bytes()))
+    }
+
+    // Versioned fixture bytes: the only scorer inputs.
+    let agent_body =
+        std::fs::read_to_string("tests/fixtures/agent_corpus.json").expect("agent corpus reads");
+    assert_eq!(
+        sha_hex(&agent_body),
+        "a9595c0c7be32fc160921cb53bfc62e409e227fe68b394746a00a373ca00ede0",
+        "agent corpus rotated: freeze the new bytes with a recorded reason"
+    );
+    let corpus: serde_json::Value = serde_json::from_str(&agent_body).expect("corpus parses");
+    assert_eq!(corpus["version"], 1);
+    let cases = corpus["cases"].as_array().expect("cases array");
+    assert_eq!(cases.len(), 60, "newcomer + verifiable cases");
+    let blind = cases
+        .iter()
+        .filter(|c| c.get("blind").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        .count();
+    assert_eq!(blind, 23, "blind holdout slice never tuned against");
+    let mut ids = std::collections::HashSet::new();
+    for case in cases {
+        assert!(ids.insert(case["id"].as_str().unwrap_or("").to_string()));
+        assert!(!case["question"].as_str().unwrap_or("").trim().is_empty());
+        assert!(matches!(
+            case["expected_intent"].as_str().unwrap_or(""),
+            "exact" | "definition" | "caller_seeking" | "conceptual" | "orientation" | "unknown"
+        ));
+        assert!(case.get("expect").is_some(), "every case carries expectations");
+    }
+
+    // Golden scorer inputs (hashes also pinned by the ratchet twins).
+    assert_eq!(
+        sha_hex(codanna::query::GOLDENS_JSON),
+        "8089e23845f813e7f3b89d00808731ec73f9a45f962d5592cbd6716fe46646f9"
+    );
+    assert_eq!(
+        sha_hex(codanna::decision::calibration::GOLDENS_JSON),
+        "c78e58ad76d07e7724a5ce9227c625055bc5deefcc6edecdf5af80a9cefc17bb"
+    );
+    assert_eq!(
+        sha_hex(codanna::query::SCORECARD_BASELINE_JSON),
+        "c98a6b8978cae859b5195f631b43e5817a355a3dbb4d38121bcf3f86ee13fe64"
+    );
+    let _ = (
+        load_recall_goldens().expect("recall goldens parse"),
+        load_decision_goldens().expect("decision goldens parse"),
+        load_scorecard_baseline().expect("scorecard baseline parses"),
+    );
+
+    // Pre-registered bars and grids: observed task bars, never mass alone.
+    assert!((MDE - 0.05).abs() < f32::EPSILON, "smallest meaningful effect");
+    assert_eq!(RECALL_BASELINE, 1.0);
+    assert_eq!(DECISION_BASELINE, 1.0);
+    assert_eq!(SWEEP_STEER, [0.6, 0.7, 0.8]);
+    assert_eq!(SWEEP_MARGIN, [0.1, 0.2, 0.3]);
+    assert_eq!(codanna::decision::calibration::SWEEP_ACTS, [0.65, 0.75, 0.85]);
+    assert_eq!(
+        codanna::decision::calibration::SWEEP_REVIEWS,
+        [0.35, 0.45, 0.55]
+    );
+
+    // Shipped operating points under test (unchanged by this roadmap).
+    let recall = codanna::config::RecallConfig::default();
+    assert!((recall.steer_threshold - 0.7).abs() < f32::EPSILON);
+    assert!((recall.vector_margin - 0.2).abs() < f32::EPSILON);
+    let decision = codanna::config::Settings::default().models.decision;
+    assert!((decision.threshold_act - 0.75).abs() < f32::EPSILON);
+    assert!((decision.threshold_review - 0.45).abs() < f32::EPSILON);
+
+    // Checked generation pins: no silent drift of the embedding input.
+    assert_eq!(codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION, 1);
+}

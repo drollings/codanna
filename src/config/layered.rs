@@ -1085,18 +1085,41 @@ fn apply_env_overrides(
         "CODANNA_DECISION_BREAKER_COOLDOWN_MS",
     ];
 
-    let mut entries = Vec::new();
     let mut warned: std::collections::HashSet<String> = std::collections::HashSet::new();
     let exemplar = exemplar_defaults_value();
+    // Gather raw overrides first so normalized-key collisions resolve by
+    // explicit precedence, never by process-environment iteration order.
+    struct RawCandidate {
+        dotted: Vec<String>,
+        raw: String,
+        priority: u8,
+        canonical: bool,
+        raw_key: String,
+    }
+    let mut raw_candidates: Vec<RawCandidate> = Vec::new();
     for (raw_key, raw_value) in std::env::vars() {
         if ENV_OPERATIONAL.contains(&raw_key.as_str()) {
             continue;
         }
+        // Canonical bearer alias wins over the generic spelling.
         if raw_key == "CODANNA_MCP_TOKEN" {
-            entries.push((
-                vec!["server".to_string(), "token".to_string()],
-                figment::value::Value::from(raw_value),
-            ));
+            raw_candidates.push(RawCandidate {
+                dotted: vec!["server".to_string(), "token".to_string()],
+                raw: raw_value,
+                priority: 3,
+                canonical: true,
+                raw_key,
+            });
+            continue;
+        }
+        if raw_key == "CI_MCP_TOKEN" {
+            raw_candidates.push(RawCandidate {
+                dotted: vec!["server".to_string(), "token".to_string()],
+                raw: raw_value,
+                priority: 1,
+                canonical: true,
+                raw_key,
+            });
             continue;
         }
         let (remainder, deprecated) = match raw_key.strip_prefix(ENV_PREFIX) {
@@ -1107,53 +1130,100 @@ fn apply_env_overrides(
             },
         };
         // Warn once per key: unknown keys and the deprecation shim.
-        let warn_once = |warned: &mut std::collections::HashSet<String>, line: String| {
-            if warned.insert(raw_key.clone()) {
-                eprintln!("Warning: {line}");
-            }
-        };
         let dotted: Vec<String> = remainder
             .to_lowercase()
             .split("__")
             .map(str::to_string)
             .collect();
-        if deprecated {
-            warn_once(
-                &mut warned,
-                format!(
-                    "{raw_key} is deprecated; use {ENV_PREFIX}{remainder} instead (the CI_ prefix still applies for one release)"
-                ),
+        if deprecated && warned.insert(raw_key.clone()) {
+            eprintln!(
+                "Warning: {raw_key} is deprecated; use {ENV_PREFIX}{remainder} instead (the CI_ prefix still applies for one release)"
             );
         }
         if !is_known_path(&dotted) {
-            warn_once(
-                &mut warned,
-                format!(
-                    "ignoring unknown env override {raw_key} (no setting claims {})",
+            if warned.insert(raw_key.clone()) {
+                eprintln!(
+                    "Warning: ignoring unknown env override {raw_key} (no setting claims {})",
                     dotted.join(".")
-                ),
-            );
+                );
+            }
             continue;
         }
         if is_table_path(&dotted) {
-            warn_once(
-                &mut warned,
-                format!(
-                    "ignoring env override {raw_key}: {} names a table, not a setting",
+            if warned.insert(raw_key.clone()) {
+                eprintln!(
+                    "Warning: ignoring env override {raw_key}: {} names a table, not a setting",
                     dotted.join(".")
-                ),
-            );
+                );
+            }
             continue;
         }
-        if is_sequence_path(&dotted) {
-            let value = sequence_value(&dotted, &raw_value)?;
-            entries.push((dotted, value));
-            continue;
+        let priority = if deprecated { 1 } else { 2 };
+        let canonical = raw_key == "CODANNA_MCP_TOKEN"
+            || (dotted == vec!["server".to_string(), "token".to_string()]
+                && raw_key == format!("{ENV_PREFIX}SERVER__TOKEN"));
+        raw_candidates.push(RawCandidate {
+            dotted,
+            raw: raw_value,
+            priority,
+            canonical,
+            raw_key,
+        });
+    }
+    // Resolve collisions by explicit precedence: higher prefix wins;
+    // the canonical bearer alias wins ties. Same-precedence aliases
+    // with differing values diagnose without printing values.
+    raw_candidates.sort_by(|a, b| {
+        a.dotted
+            .join(".")
+            .cmp(&b.dotted.join("."))
+            .then(b.priority.cmp(&a.priority))
+            .then(b.canonical.cmp(&a.canonical))
+            .then(a.raw_key.cmp(&b.raw_key))
+    });
+    let mut entries: Vec<(Vec<String>, figment::value::Value)> = Vec::new();
+    let mut index = 0;
+    while index < raw_candidates.len() {
+        let dotted_key = raw_candidates[index].dotted.join(".");
+        let mut group_end = index + 1;
+        while group_end < raw_candidates.len()
+            && raw_candidates[group_end].dotted.join(".") == dotted_key
+        {
+            group_end += 1;
         }
-        // Schema-directed: the defaults declare the TOML type, so a
-        // numeric-looking string override never becomes a number.
-        let value = coerce_scalar_value(&dotted, &raw_value, &exemplar);
-        entries.push((dotted, value));
+        let group = &raw_candidates[index..group_end];
+        let winner = &group[0];
+        let top_priority = winner.priority;
+        let contenders: Vec<&RawCandidate> = group
+            .iter()
+            .filter(|c| c.priority == top_priority)
+            .collect();
+        if contenders.len() > 1 {
+            let distinct_values: std::collections::HashSet<&str> = contenders
+                .iter()
+                .map(|c| c.raw.as_str())
+                .collect();
+            if distinct_values.len() > 1 {
+                let keys: Vec<&str> = contenders
+                    .iter()
+                    .map(|c| c.raw_key.as_str())
+                    .collect();
+                eprintln!(
+                    "Warning: ambiguous env overrides for {} from {} (values omitted); using {}",
+                    dotted_key,
+                    keys.join(", "),
+                    winner.raw_key
+                );
+            }
+        }
+        if is_sequence_path(&winner.dotted) {
+            let value = sequence_value(&winner.dotted, &winner.raw)?;
+            entries.push((winner.dotted.clone(), value));
+        } else {
+            let value = coerce_scalar_value(&winner.dotted, &winner.raw, &exemplar);
+            entries.push((winner.dotted.clone(), value));
+        }
+        index = group_end;
     }
 
     let env_hits: Vec<String> = entries
@@ -1764,5 +1834,85 @@ paths = ["docs/"]
             toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         let collections = value["documents"]["collections"].as_table().unwrap();
         assert!(!collections.contains_key("docs"));
+    }
+
+    static ENV_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env(keys: &[(&str, &str)], f: impl FnOnce()) {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prior: Vec<(&str, Option<std::ffi::OsString>)> = Vec::new();
+        for (key, _) in keys {
+            prior.push((key, std::env::var_os(key)));
+        }
+        // Scrub ambient overrides so the precedence under test is exact.
+        for (key, _) in std::env::vars() {
+            if key.starts_with("CODANNA_") || key.starts_with("CI_") {
+                unsafe { std::env::remove_var(&key) };
+            }
+        }
+        for (key, value) in keys {
+            unsafe { std::env::set_var(key, value) };
+        }
+        f();
+        for (key, _) in std::env::vars() {
+            if key.starts_with("CODANNA_") || key.starts_with("CI_") {
+                unsafe { std::env::remove_var(&key) };
+            }
+        }
+        for (key, value) in prior {
+            if let Some(value) = value {
+                unsafe { std::env::set_var(key, value) };
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_prefix_wins_over_deprecated_alias() {
+        with_env(
+            &[
+                ("CI_INDEX_PATH", "/tmp/from-ci"),
+                ("CODANNA_INDEX_PATH", "/tmp/from-canonical"),
+            ],
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let project = dir.path().join("settings.toml");
+                std::fs::write(&project, "index_path = \".codanna/index\"\n").unwrap();
+                let loaded = load_stack(Some(&project), false).expect("stack loads");
+                assert_eq!(
+                    loaded.settings.index_path.to_string_lossy(),
+                    "/tmp/from-canonical"
+                );
+                assert_eq!(
+                    loaded.provenance.get("index_path").map(String::as_str),
+                    Some("env")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn canonical_token_alias_wins_over_generic_spelling() {
+        with_env(
+            &[
+                (
+                    "CODANNA_SERVER__TOKEN",
+                    "generic-token-value-000000000000000000000000000001",
+                ),
+                (
+                    "CODANNA_MCP_TOKEN",
+                    "canonical-token-value-0000000000000000000000000002",
+                ),
+            ],
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let project = dir.path().join("settings.toml");
+                std::fs::write(&project, "index_path = \".codanna/index\"\n").unwrap();
+                let loaded = load_stack(Some(&project), false).expect("stack loads");
+                assert_eq!(
+                    loaded.settings.server.token.as_deref(),
+                    Some("canonical-token-value-0000000000000000000000000002")
+                );
+            },
+        );
     }
 }

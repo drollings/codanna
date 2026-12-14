@@ -50,13 +50,18 @@ impl RecallAudit {
 }
 
 /// RRF fuse over rank-ordered id lists; score-desc, id-asc, bitwise stable.
+///
+/// Rank math delegates to the leaf kernel with a one-based basis; the
+/// adapter keeps its f32 rounding before the lexical tie-break so exact
+/// ties behave exactly as before.
 #[must_use]
 pub fn rrf_fuse(lists: &[Vec<String>]) -> Vec<(String, f32)> {
+    use vector_math::{RankBasis, rrf_term};
     let mut scores: HashMap<&str, f64> = HashMap::new();
     for list in lists {
-        for (index, id) in list.iter().enumerate() {
-            let rank = index as f64 + 1.0;
-            *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (RRF_K + rank);
+        for (position, id) in list.iter().enumerate() {
+            let rank = RankBasis::OneBased.rank(position);
+            *scores.entry(id.as_str()).or_insert(0.0) += rrf_term(RRF_K, rank);
         }
     }
     let mut fused: Vec<(String, f32)> = scores
@@ -89,44 +94,197 @@ pub fn apply_rank_floor(
 }
 
 /// First-non-empty-wins; later rungs never execute once one fires.
-pub fn recall_with(
-    precise: Vec<RecallHit>,
+/// Selection rides the shared ordered walk so the short-circuit rule
+/// lives in one place; the audit still names every attempted rung.
+pub fn recall_with(    precise: Vec<RecallHit>,
     phrase: impl FnOnce() -> Vec<RecallHit>,
     vector: impl FnOnce() -> Vec<RecallHit>,
 ) -> (Vec<RecallHit>, RecallAudit) {
-    if !precise.is_empty() {
-        return (
-            precise,
-            RecallAudit {
-                attempted: vec![Rung::Precise],
-                fired: Some(Rung::Precise),
-                suppressed: vec![Rung::Phrase, Rung::Vector],
-            },
-        );
-    }
-    let phrase_hits = phrase();
-    if !phrase_hits.is_empty() {
-        return (
-            phrase_hits,
-            RecallAudit {
-                attempted: vec![Rung::Precise, Rung::Phrase],
-                fired: Some(Rung::Phrase),
-                suppressed: vec![Rung::Vector],
-            },
-        );
-    }
-    let vector_hits = vector();
-    let fired = if vector_hits.is_empty() {
-        None
-    } else {
-        Some(Rung::Vector)
-    };
-    (
-        vector_hits,
-        RecallAudit {
-            attempted: vec![Rung::Precise, Rung::Phrase, Rung::Vector],
-            fired,
-            suppressed: Vec::new(),
+    use fluent_wvr::ladder::first_some_in_order_sync;
+    let mut phrase = Some(phrase);
+    let mut vector = Some(vector);
+    let fired: Option<(Rung, Vec<RecallHit>)> = first_some_in_order_sync(
+        [Rung::Precise, Rung::Phrase, Rung::Vector],
+        |rung| match rung {
+            Rung::Precise => {
+                if precise.is_empty() {
+                    None
+                } else {
+                    Some((Rung::Precise, precise.clone()))
+                }
+            }
+            Rung::Phrase => {
+                let hits = phrase.take().map(|f| f()).unwrap_or_default();
+                if hits.is_empty() {
+                    None
+                } else {
+                    Some((Rung::Phrase, hits))
+                }
+            }
+            Rung::Vector => {
+                let hits = vector.take().map(|f| f()).unwrap_or_default();
+                if hits.is_empty() {
+                    None
+                } else {
+                    Some((Rung::Vector, hits))
+                }
+            }
         },
-    )
+    );
+    match fired {
+        Some((rung, hits)) => match rung {
+            Rung::Precise => (
+                hits,
+                RecallAudit {
+                    attempted: vec![Rung::Precise],
+                    fired: Some(Rung::Precise),
+                    suppressed: vec![Rung::Phrase, Rung::Vector],
+                },
+            ),
+            Rung::Phrase => (
+                hits,
+                RecallAudit {
+                    attempted: vec![Rung::Precise, Rung::Phrase],
+                    fired: Some(Rung::Phrase),
+                    suppressed: vec![Rung::Vector],
+                },
+            ),
+            Rung::Vector => (
+                hits,
+                RecallAudit {
+                    attempted: vec![Rung::Precise, Rung::Phrase, Rung::Vector],
+                    fired: Some(Rung::Vector),
+                    suppressed: Vec::new(),
+                },
+            ),
+        },
+        None => (
+            Vec::new(),
+            RecallAudit {
+                attempted: vec![Rung::Precise, Rung::Phrase, Rung::Vector],
+                fired: None,
+                suppressed: Vec::new(),
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+mod characterization {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn hit(id: &str) -> RecallHit {
+        RecallHit {
+            id: id.to_string(),
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn fuse_empty_single_and_repeated_votes() {
+        assert!(rrf_fuse(&[]).is_empty());
+        assert!(rrf_fuse(&[vec![]]).is_empty());
+        let single = rrf_fuse(&[vec!["a".to_string()]]);
+        assert_eq!(single.len(), 1);
+        let repeated = rrf_fuse(&[vec!["a".to_string()], vec!["a".to_string()]]);
+        let single_score = single[0].1;
+        assert!(repeated[0].1 > single_score, "repeated votes accumulate");
+    }
+
+    #[test]
+    fn fuse_ties_break_by_id_with_string_order() {
+        // "10" sorts before "2" as strings; the tie-break is lexical.
+        let fused = rrf_fuse(&[vec!["2".to_string()], vec!["10".to_string()]]);
+        assert_eq!(fused.len(), 2);
+        assert!(fused[0].1 == fused[1].1, "symmetric single votes tie");
+        assert_eq!(fused[0].0, "10");
+        assert_eq!(fused[1].0, "2");
+    }
+
+    #[test]
+    fn fuse_rounding_ties_break_lexically() {
+        // Two very deep ranks differ in f64 but coincide after the f32
+        // cast; the adapter tie-break then decides by id.
+        let deep_a: Vec<String> = (0..2000).map(|i| format!("pad-a-{i}")).collect();
+        let deep_b: Vec<String> = (0..2000).map(|i| format!("pad-b-{i}")).collect();
+        let mut list_a = deep_a;
+        list_a.push("alpha".to_string());
+        let mut list_b = deep_b;
+        list_b.push("beta".to_string());
+        let fused = rrf_fuse(&[list_a, list_b]);
+        let alpha = fused.iter().find(|(id, _)| id == "alpha").unwrap().1;
+        let beta = fused.iter().find(|(id, _)| id == "beta").unwrap().1;
+        assert_eq!(alpha, beta, "deep votes round to the same f32");
+    }
+
+    #[test]
+    fn cosine_degenerate_inputs_read_as_zero() {
+        assert_eq!(vector_math::cosine_similarity_f32(&[], &[]), 0.0);
+        assert_eq!(
+            vector_math::cosine_similarity_f32(&[1.0, 0.0], &[1.0]),
+            0.0
+        );
+        assert_eq!(
+            vector_math::cosine_similarity_f32(&[0.0, 0.0], &[1.0, 0.0]),
+            0.0
+        );
+    }
+
+    #[test]
+    fn truncate_zero_and_unicode_caps() {
+        assert_eq!(common_core::string::truncate_chars("hello", 0), "");
+        assert_eq!(common_core::string::truncate_chars("héllo", 2), "hé");
+        assert_eq!(common_core::string::truncate_chars("hi", 10), "hi");
+    }
+
+    #[test]
+    fn later_rungs_run_only_when_reached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let phrase_runs = Arc::new(AtomicUsize::new(0));
+        let vector_runs = Arc::new(AtomicUsize::new(0));
+        let phrase_c = Arc::clone(&phrase_runs);
+        let vector_c = Arc::clone(&vector_runs);
+        let (hits, audit) = recall_with(
+            vec![hit("p1")],
+            move || {
+                phrase_c.fetch_add(1, Ordering::SeqCst);
+                vec![hit("q1")]
+            },
+            move || {
+                vector_c.fetch_add(1, Ordering::SeqCst);
+                vec![hit("v1")]
+            },
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(audit.fired, Some(Rung::Precise));
+        assert_eq!(phrase_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(vector_runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failed_vector_rung_records_attempt_without_hits() {
+        let (hits, audit) = recall_with(Vec::new(), Vec::new, Vec::new);
+        assert!(hits.is_empty());
+        assert_eq!(
+            audit.attempted,
+            vec![Rung::Precise, Rung::Phrase, Rung::Vector]
+        );
+        assert_eq!(audit.fired, None);
+    }
+
+    #[test]
+    fn rank_floor_keeps_lone_deep_votes() {
+        let lexical: HashSet<String> = ["a".to_string()].into_iter().collect();
+        let vector_ids: Vec<String> =
+            (1..=60).map(|i| format!("v{i}")).collect();
+        let mut with_backing = vector_ids.clone();
+        with_backing.push("a".to_string());
+        let dropped = apply_rank_floor(&with_backing, &lexical, 50);
+        assert_eq!(dropped, vec!["a".to_string()]);
+        let lone: Vec<String> = vec!["solo".to_string()];
+        let kept = apply_rank_floor(&lone, &HashSet::new(), 50);
+        assert!(kept.is_empty(), "lone deep votes are never floor-dropped");
+    }
 }

@@ -24,6 +24,7 @@ const SUBCOMMANDS: &[&str] = &[
     "plugin",
     "documents",
     "profile",
+    "grant-remote-embedding",
 ];
 
 #[test]

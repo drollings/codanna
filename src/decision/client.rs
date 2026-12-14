@@ -504,19 +504,14 @@ pub struct DecideClient {
 impl DecideClient {
     /// Build against a base URL; normalizes to the systemone path.
     pub fn new(base_url: &str, model: &str, timeout_ms: u64) -> Result<Self, String> {
-        // Same provider setup as the remote embedder: no caller setup needed.
-        // `ring::default_provider()` is deprecated since rustls 0.23.48 (no
-        // PQ); kept to match the workspace `ring` feature (no OpenSSL).
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
+        // Shared TLS provider setup; no caller setup needed.
+        common_core::http::ensure_tls_provider();
         let endpoint = decision_url(base_url);
         let host = endpoint_host(&endpoint);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(timeout_ms.max(1)))
-            .build()
-            .map_err(|e| format!("decision client build failed: {e}"))?;
+        let client = common_core::http::try_http_client_with_timeout(Duration::from_millis(
+            timeout_ms.max(1),
+        ))
+        .map_err(|e| format!("decision client build failed: {e}"))?;
         Ok(Self {
             client,
             endpoint,
@@ -568,6 +563,11 @@ impl DecideClient {
     /// faults wholesale even though each excerpt alone judges fine.
     /// Chunk verdicts concatenate in input order; any chunk fault fails
     /// the batch exactly as a single-POST fault did.
+    ///
+    /// Untrusted fields redact before budgeting and framing: the hook
+    /// runs on the full text first so a secret is scrubbed whole, never
+    /// truncated into a leaking fragment; the budget then accounts the
+    /// prepared (redacted) cost.
     pub fn judge_batch(&self, state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
         if excerpts.is_empty() {
             return Ok(JudgeOutput {
@@ -575,16 +575,19 @@ impl DecideClient {
                 audit: self.audit_skeleton(),
             });
         }
-        let ranges = self.chunk_ranges(state, excerpts);
+        let hook = fluent_llm::decision::anonymize_hook();
+        let redacted_state = hook(state);
+        let redacted: Vec<String> = excerpts.iter().map(|e| hook(e)).collect();
+        let ranges = self.chunk_ranges(&redacted_state, &redacted);
         if ranges.len() == 1 {
-            return self.judge_chunk(state, excerpts);
+            return self.judge_chunk(&redacted_state, &redacted);
         }
         let mut verdicts = Vec::with_capacity(excerpts.len());
         let mut request_bytes = 0usize;
         let mut response_bytes = 0usize;
         let mut first_audit: Option<AuditRecord> = None;
         for range in ranges {
-            let out = self.judge_chunk(state, &excerpts[range])?;
+            let out = self.judge_chunk(&redacted_state, &redacted[range])?;
             request_bytes += out.audit.request_bytes;
             response_bytes += out.audit.response_bytes;
             if first_audit.is_none() {
@@ -643,6 +646,8 @@ impl DecideClient {
     /// Judge one best-of-N choice over positional candidate excerpts.
     /// One shared state, one question, N labeled options; the winner key
     /// selects. Empty or single-candidate inputs judge nothing.
+    /// Redaction precedes framing here as well: keys stay opaque
+    /// position labels while excerpts scrub before the wire body builds.
     pub fn judge_choice(
         &self,
         state: &str,
@@ -655,7 +660,13 @@ impl DecideClient {
                 audit: self.audit_skeleton(),
             });
         }
-        let body = choice_wire_body(&self.model, state, candidates, instructions);
+        let hook = fluent_llm::decision::anonymize_hook();
+        let redacted_state = hook(state);
+        let redacted: Vec<(String, String)> = candidates
+            .iter()
+            .map(|(key, excerpt)| (key.clone(), hook(excerpt)))
+            .collect();
+        let body = choice_wire_body(&self.model, &redacted_state, &redacted, instructions);
         let bytes = serde_json::to_vec(&body).map_err(|e| {
             DecisionFault::Decode(format!("batch serialize failed: {e}"))
         })?;
@@ -880,15 +891,11 @@ impl DecideBackend for DecideClient {
 }
 
 /// Char-capped excerpt; the single truncation both backends share.
+/// Delegates to the shared char truncation; the wrapper preserves its
+/// empty-on-zero and short-input contract.
 #[must_use]
 pub fn truncate_excerpt(text: &str, cap: usize) -> String {
-    if cap == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= cap {
-        return text.to_string();
-    }
-    text.chars().take(cap).collect()
+    common_core::string::truncate_chars(text, cap)
 }
 
 /// Estimated-token budget per systemone POST in [`DecideClient::judge_batch`].

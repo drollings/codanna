@@ -75,6 +75,7 @@ fn create_custom_help() -> String {
     help.push_str("  plugin        Manage Claude Code plugins\n");
     help.push_str("  documents     Index and search document collections\n");
     help.push_str("  profile       Initialize and manage project profiles\n");
+    help.push_str("  grant-remote-embedding  Authorize remote embeddings for this workspace\n");
     help.push_str("  help          Print this message or the help of the given subcommand(s)\n\n");
 
     help.push_str("See 'codanna help <command>' for more information on a specific command.\n\n");
@@ -376,20 +377,12 @@ pub enum Commands {
         http: bool,
 
         /// Enable HTTPS server mode with TLS
-        #[arg(
-            long,
-            conflicts_with = "http",
-            help = "Run as HTTPS server with TLS support"
-        )]
+        #[arg(long, help = "Run as HTTPS server with TLS support")]
         https: bool,
 
         /// Bind address for HTTP/HTTPS server
-        #[arg(
-            long,
-            default_value = "127.0.0.1:8080",
-            help = "Address to bind HTTP/HTTPS server to"
-        )]
-        bind: String,
+        #[arg(long, help = "Address to bind HTTP/HTTPS server to")]
+        bind: Option<String>,
     },
 
     /// Test MCP connection
@@ -534,6 +527,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: crate::profiles::commands::ProfileAction,
     },
+
+    /// Authorize the configured off-loopback remote embedding endpoint for this workspace (operator only)
+    #[command(
+        name = "grant-remote-embedding",
+        about = "Authorize remote embeddings for this workspace",
+        long_about = "Persist a workspace grant for the configured off-loopback remote embedding target. Operator only: never exposed over MCP, never automatic.",
+        after_help = "Examples:\n  codanna grant-remote-embedding"
+    )]
+    GrantRemoteEmbedding,
 }
 
 /// Plugin management actions

@@ -45,11 +45,22 @@ pub struct SemanticMetadata {
 
     /// Version of the metadata format
     pub version: u32,
+
+    /// Checked remote generation: wire row mapping plus preprocessing
+    /// version that produced the stored vectors. `None` for local indexes
+    /// (always readable) and for remote indexes written before the check
+    /// existed (unverifiable: require an explicit rebuild, never silently
+    /// serve or migrate).
+    #[serde(default)]
+    pub generation: Option<u32>,
 }
 
 impl SemanticMetadata {
     /// Current metadata version
     const CURRENT_VERSION: u32 = 1;
+
+    /// Checked remote generation written by new remote indexes.
+    pub const CHECKED_REMOTE_GENERATION: u32 = 1;
 
     /// Create new metadata for a local fastembed index.
     pub fn new(model_name: String, dimension: usize, embedding_count: usize) -> Self {
@@ -62,6 +73,7 @@ impl SemanticMetadata {
             created_at: now,
             updated_at: now,
             version: Self::CURRENT_VERSION,
+            generation: None,
         }
     }
 
@@ -76,6 +88,7 @@ impl SemanticMetadata {
             created_at: now,
             updated_at: now,
             version: Self::CURRENT_VERSION,
+            generation: Some(Self::CHECKED_REMOTE_GENERATION),
         }
     }
 

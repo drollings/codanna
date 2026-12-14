@@ -1,7 +1,7 @@
 //! Explain command: locally orchestrated codebase answers, read-only.
 //!
 //! Pipeline: classify intent → resolve or recall evidence → advisory
-//! judge (reorders only) → model prose when configured and cited, else
+//! judge (shadow only) → model prose when configured and cited, else
 //! deterministic digest. Nothing here edits, persists, or reindexes.
 
 pub mod docs;
@@ -18,7 +18,8 @@ use crate::config::Settings;
 use crate::indexing::IndexFacade;
 use crate::io::ExitCode;
 use crate::query::{
-    GAP_TRUNCATED, Gap, GroundedHit, Intent, apply_budget, classify, row_names_subject,
+    GAP_TRUNCATED, Gap, GroundedHit, Intent, apply_budget, classify, debug_emit,
+    row_names_subject,
 };
 
 use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence, collect};
@@ -26,8 +27,9 @@ use render::{
     Answer, DoctrineProvenance, Provenance, Substantiation, render_answer_json, render_markdown,
 };
 use synthesize::{
-    EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS, ModelAudit, Synthesis,
-    deterministic_digest, file_digest, prompt_docs, prompt_evidence, synthesize,
+    EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS, EXPLAIN_QUESTION_CHARS,
+    ModelAudit, Synthesis, USER_MESSAGE_CAP, deterministic_digest, file_digest, pack_docs,
+    pack_evidence, synthesize, user_message,
 };
 
 /// Arguments for the explain command.
@@ -156,6 +158,20 @@ fn still_running_message(deadline: std::time::Duration) -> String {
     )
 }
 
+/// Refusal text for a settled gate outcome: the single map behind the
+/// CLI wait path, the MCP recheck, and the in-answer precondition so
+/// every surface names the same cause. `Ready` and `Wait` have no
+/// settled refusal here (`Wait` means the caller still owes a wait).
+#[must_use]
+pub fn refusal_for_gate(_indexer: &IndexFacade, decision: GateDecision) -> Option<String> {
+    match decision {
+        GateDecision::Ready | GateDecision::Wait => None,
+        GateDecision::Incompatible => Some("explain requires working embeddings, but the persisted semantic index is incompatible with the configured embedding backend.\nRe-index embeddings with: codanna index <path> --force".to_string()),
+        GateDecision::NoVectors { count } => Some(no_vectors_message(count)),
+        GateDecision::Io { error } => Some(io_message(&error)),
+    }
+}
+
 /// CLI/direct gate: blocks up to `deadline` when an index operation is
 /// running, without holding any facade guard (the caller owns that discipline).
 pub fn vectors_gate_with_deadline(
@@ -216,7 +232,24 @@ pub struct ExplainOutput {
 
 /// Run the explain command: plan, collect, synthesize, render.
 pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
-    match answer(&args, indexer) {
+    run_with_vector_check(args, indexer, true)
+}
+
+/// Deterministic fixture runner: same rendering without the vector
+/// precondition. Tests covering recall, synthesis, and rendering opt in
+/// explicitly; serving paths always use `run`.
+#[doc(hidden)]
+pub fn run_without_vector_precondition(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
+    run_with_vector_check(args, indexer, false)
+}
+
+fn run_with_vector_check(args: ExplainArgs, indexer: &IndexFacade, enforce_vectors: bool) -> ExitCode {
+    let outcome = if enforce_vectors {
+        answer(&args, indexer)
+    } else {
+        answer_without_vector_precondition(&args, indexer)
+    };
+    match outcome {
         Err(detail) => {
             eprintln!("Error: {detail}");
             ExitCode::GeneralError
@@ -248,6 +281,26 @@ pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
 /// and the MCP `explain` tool. `Err` carries the one-line diagnostic the
 /// CLI prints as `Error: {detail}` and MCP returns as a tool error.
 pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput, String> {
+    answer_with_vector_check(args, indexer, true)
+}
+
+/// Deterministic fixture seam: the same pipeline without the vector
+/// precondition. Integration tests covering recall, synthesis, and
+/// rendering opt in explicitly here so a strict production gate cannot
+/// be bypassed silently from serving paths, which always use `answer`.
+#[doc(hidden)]
+pub fn answer_without_vector_precondition(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+) -> Result<ExplainOutput, String> {
+    answer_with_vector_check(args, indexer, false)
+}
+
+fn answer_with_vector_check(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+    enforce_vectors: bool,
+) -> Result<ExplainOutput, String> {
     if args.plan_only {
         return match plan(&args.query) {
             Err(detail) => Err(detail),
@@ -268,6 +321,22 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
     }
+    // Shared precondition: a genuine vector fault refuses even if lexical
+    // retrieval would succeed, so bypassing the outer wait adapter cannot
+    // silently serve a lexical-only full answer. No waiting here; the
+    // caller owns the wait discipline and the guard release around it.
+    // Deterministic fixtures opt out explicitly through the seam above.
+    if enforce_vectors {
+        match gate_decision(indexer) {
+            GateDecision::Ready => {}
+            GateDecision::Wait => return Err(still_running_message(INDEX_ACTIVITY_WAIT)),
+            other => {
+                if let Some(detail) = refusal_for_gate(indexer, other) {
+                    return Err(detail);
+                }
+            }
+        }
+    }
     let config: &Settings = indexer.settings();
     let verdict = classify(&query);
     let limit = args
@@ -283,7 +352,9 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
         !args.no_chat,
     );
     let route = route_of(verdict.intent, &evidence);
-    let mut reranked = false;
+    // Shadow-only rerank proposals never flip this: serving order stays
+    // deterministic, so `reranked` reports whether serving reordered.
+    let reranked = false;
     // Model legs are advisory: a leg that fails to respond costs its
     // contribution (judged order, chat permutation, prose) and is named,
     // never the answer. (`--no-chat` skips the chat legs outright;
@@ -291,6 +362,12 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
     // without dialing.)
     let model_expected = !args.no_chat && !args.plan_only;
     let mut model_faults: Vec<String> = Vec::new();
+    // Chat rerank proposal over the served set: recorded in shadow
+    // only. Serving order stays deterministic even when a configured
+    // model emits a plausible permutation: the proposal is validated
+    // (verified-permutes) for audit, named in gaps/debug, never applied
+    // to items/citations. Keep-all by construction; invalid replies fall
+    // back to deterministic order.
     if !args.no_chat
         && (evidence.recall_rung.is_some() || evidence.list_only)
         && evidence.items.len() > 1
@@ -311,8 +388,30 @@ pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput
             evidence.gaps.push(gap);
         }
         if let Some(permutation) = order {
-            evidence::apply_permutation(&mut evidence.items, &mut evidence.citations, &permutation);
-            reranked = true;
+            // Shadow-only: validate the permutation shape for audit but
+            // do not permute serving rows. A malformed proposal is already
+            // a gap from `rerank`; a well-formed one is recorded here.
+            let valid = permutation.len() == evidence.items.len()
+                && {
+                    let mut sorted = permutation.clone();
+                    sorted.sort_unstable();
+                    sorted.into_iter().enumerate().all(|(i, v)| i == v)
+                };
+            if valid {
+                evidence.gaps.push(Gap {
+                    kind: "rerank-shadow".to_string(),
+                    detail: "chat proposed a serving order; serving deterministic order".to_string(),
+                });
+                debug_emit(
+                    config.recall.debug_flow,
+                    "chat.rerank.shadow",
+                    &query,
+                    &[
+                        ("proposed", format!("{permutation:?}")),
+                        ("served", "deterministic".to_string()),
+                    ],
+                );
+            }
         }
     }
     let (body, model, extra_gap) = compose(
@@ -635,16 +734,17 @@ pub fn compose(
     let fallback = match &evidence.card_text {
         Some(card) => card.clone(),
         None if evidence.scope == "file" => file_digest(&evidence.items),
-        // Documentation answers and the code pool was dismissed: leading
-        // the body with a row the judge rejected would read as the answer.
-        // The `Docs` section carries it; the rows stay in JSON.
+        // Documentation answers and an ungrounded code pool: leading the
+        // body with a code row that shares no term would read as the
+        // answer. The `Docs` section carries it; the rows stay in JSON.
+        // Deterministic coverage decides, never a judge verdict.
         None if !evidence.docs.is_empty()
-            && evidence
+            && !evidence
                 .items
-                .first()
-                .is_some_and(evidence::is_dismissed) =>
+                .iter()
+                .any(|item| evidence::coverage_of(item, &terms) > 0) =>
         {
-            "No code row was judged relevant; the documentation sections below answer this."
+            "No code row grounds the question; the documentation sections below answer this."
                 .to_string()
         }
         None => deterministic_digest(&digest_rows),
@@ -686,7 +786,23 @@ pub fn compose(
             }
         }
     }
-    let (mut evidence_text, dropped) = match &evidence.card_text {
+    // Joint whole-record budgeting under one cap: the question display
+    // is capped first (labelled), then evidence keeps whole redacted
+    // records in order, then docs keep whole sections in the remainder.
+    // Nothing char-cuts a citation record; over-budget tails are omitted
+    // whole with known counts. Budgets bind model-visible bytes
+    // (redacted before the cut); retained IDs are the sent set prose
+    // must cite.
+    let question_capped = crate::decision::truncate_excerpt(query, EXPLAIN_QUESTION_CHARS);
+    if question_capped.chars().count() < query.chars().count() {
+        evidence.gaps.push(Gap {
+            kind: GAP_TRUNCATED.to_string(),
+            detail: format!(
+                "question capped at {EXPLAIN_QUESTION_CHARS} chars for the prompt; full question stays in provenance"
+            ),
+        });
+    }
+    let (mut evidence_text, dropped, retained_rows) = match &evidence.card_text {
         Some(card) => {
             let capped = crate::decision::truncate_excerpt(card, EXPLAIN_EVIDENCE_BUDGET_CHARS);
             let cut = capped.len() < card.len();
@@ -701,21 +817,57 @@ pub fn compose(
                     evidence.card_files.join(", ")
                 )
             };
-            (format!("{capped}{sources}"), usize::from(cut))
+            (format!("{capped}{sources}"), usize::from(cut), Vec::new())
         }
-        None => prompt_evidence(&prompt_rows),
+        None => {
+            let (text, dropped, ids) = pack_evidence(&prompt_rows);
+            (text, dropped, ids)
+        }
     };
+    // Envelope overhead for the joint cap: format with empty evidence
+    // and measure, so docs fit the remainder whole.
+    let overhead = user_message(
+        &question_capped,
+        intent,
+        &evidence.scope,
+        &evidence.domain,
+        "",
+    )
+    .len();
+    let docs_room = USER_MESSAGE_CAP
+        .saturating_sub(overhead)
+        .saturating_sub(evidence_text.len())
+        .saturating_sub(1);
+    let docs_budget = docs_room.min(EXPLAIN_DOC_BUDGET_CHARS);
     // Documentation sections join the prompt under their own budget, so
     // prose can cite `file :: heading` the same way it cites code rows.
-    let (docs_text, docs_cut) = prompt_docs(&evidence.docs);
+    // Whole sections only; a cut tail is omitted whole, never split.
+    let (docs_text, docs_cut, retained_docs) = if evidence.docs.is_empty() {
+        (String::new(), false, Vec::new())
+    } else if docs_budget == 0 {
+        (
+            String::new(),
+            true,
+            Vec::new(),
+        )
+    } else {
+        pack_docs(&evidence.docs, docs_budget)
+    };
     if docs_cut {
         evidence.gaps.push(Gap {
             kind: GAP_TRUNCATED.to_string(),
             detail: format!(
-                "documentation block capped at {EXPLAIN_DOC_BUDGET_CHARS} chars for the prompt"
+                "documentation block capped at {docs_budget} chars for the prompt; whole sections only"
             ),
         });
     }
+    let mut sent_keys: Vec<String> = retained_rows;
+    if evidence.card_text.is_some() {
+        sent_keys.extend(evidence.answer_keys.iter().cloned());
+    }
+    sent_keys.extend(retained_docs.iter().cloned());
+    sent_keys.sort();
+    sent_keys.dedup();
     if !docs_text.is_empty() {
         evidence_text = format!("{evidence_text}\n{docs_text}");
     }
@@ -725,14 +877,24 @@ pub fn compose(
             detail: format!("{dropped} evidence row(s) beyond the prompt budget"),
         });
     }
+    debug_emit(
+        config.recall.debug_flow,
+        "prompt.pack",
+        &question_capped,
+        &[
+            ("retained", sent_keys.join(",")),
+            ("evidence_chars", evidence_text.len().to_string()),
+            ("question_capped", question_capped.len().to_string()),
+        ],
+    );
     let Synthesis { body, model, gap } = synthesize(
         config,
-        query,
+        &question_capped,
         intent,
         &evidence.scope,
         &evidence.domain,
         &evidence_text,
-        &evidence.answer_keys,
+        &sent_keys,
         &evidence.items,
         &evidence.docs,
         &evidence.card_files,

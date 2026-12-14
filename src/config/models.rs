@@ -119,6 +119,8 @@ impl Default for DecisionModelConfig {
 
 impl DecisionModelConfig {
     /// Fail-closed validation; inert when disabled.
+    /// Threshold ordering reuses the shared set validator so the gate and
+    /// the config reject the same pairs; diagnostics stay in config terms.
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -156,17 +158,13 @@ impl DecisionModelConfig {
                     .to_string(),
             );
         }
-        if !(0.0..=1.0).contains(&self.threshold_act)
-            || !(0.0..=1.0).contains(&self.threshold_review)
-        {
+        let thresholds = fluent_llm::decision::ThresholdSet {
+            act: f64::from(self.threshold_act),
+            review: f64::from(self.threshold_review),
+        };
+        if let Err(reason) = thresholds.validate() {
             return Err(format!(
-                "models.decision: thresholds out of range (threshold_review={} threshold_act={}); need 0<=threshold_review<=threshold_act<=1",
-                self.threshold_review, self.threshold_act
-            ));
-        }
-        if self.threshold_review > self.threshold_act {
-            return Err(format!(
-                "models.decision: threshold_review ({}) must not exceed threshold_act ({}); need 0<=threshold_review<=threshold_act<=1",
+                "models.decision: thresholds invalid (threshold_review={} threshold_act={}): {reason}; need 0<=threshold_review<=threshold_act<=1",
                 self.threshold_review, self.threshold_act
             ));
         }
@@ -306,21 +304,19 @@ impl PointThresholds {
             review: default_decision_threshold_review(),
         }
     }
-    /// Same ordering rule as the gate, naming the point.
+    /// Same ordering rule as the gate, naming the point. Reuses the
+    /// shared set validator; the message stays in config terms.
     pub fn validate(&self, name: &str) -> Result<(), String> {
-        if !(0.0..=1.0).contains(&self.act) || !(0.0..=1.0).contains(&self.review) {
-            return Err(format!(
-                "models: points.{name} thresholds out of range (threshold_review={} threshold_act={}); need 0<=threshold_review<=threshold_act<=1",
+        let set = fluent_llm::decision::ThresholdSet {
+            act: f64::from(self.act),
+            review: f64::from(self.review),
+        };
+        set.validate().map_err(|reason| {
+            format!(
+                "models: points.{name} thresholds invalid (threshold_review={} threshold_act={}): {reason}; need 0<=threshold_review<=threshold_act<=1",
                 self.review, self.act
-            ));
-        }
-        if self.review > self.act {
-            return Err(format!(
-                "models: points.{name} threshold_review ({}) must not exceed threshold_act ({}); need 0<=threshold_review<=threshold_act<=1",
-                self.review, self.act
-            ));
-        }
-        Ok(())
+            )
+        })
     }
 }
 

@@ -152,9 +152,114 @@ pub fn validate_remote_base(base_url: &str) -> Result<(), String> {
         .map_err(|reason| format!("embedding: remote base_url {reason}"))
 }
 
+/// Sanitized endpoint identity for logs and diagnostics: host (and port
+/// when present), never query strings, paths carrying secrets, or raw
+/// URLs from untrusted configuration.
+#[must_use]
+pub fn sanitized_endpoint_identity(base_url: &str) -> String {
+    if !base_url.contains("://") {
+        return "unknown".to_string();
+    }
+    let (host, port) = fluent_llm::url::extract_host_and_port(base_url);
+    if host.is_empty() {
+        return "unknown".to_string();
+    }
+    match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+/// Whether the endpoint is loopback and therefore grant-free.
+fn is_loopback_base(base_url: &str) -> bool {
+    let (host, _) = fluent_llm::url::extract_host_and_port(base_url);
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    if let Some(stripped) = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if stripped == "::1" {
+            return true;
+        }
+    }
+    let octets: Vec<&str> = lower.split('.').collect();
+    octets.len() == 4 && octets[0] == "127" && octets.iter().all(|o| o.parse::<u8>().is_ok())
+}
+
+/// Workspace roots bound into the remote grant: the configured workspace
+/// root when set, else the current directory.
+fn grant_workspace_roots(settings: &Settings) -> Vec<std::path::PathBuf> {
+    if let Some(root) = settings.workspace_root.clone() {
+        return vec![root];
+    }
+    vec![std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))]
+}
+
+/// Signing-key path for the grant store: hermetic override for tests,
+/// else the user-level key.
+fn grant_signing_key_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CODANNA_GRANT_SIGNING_KEY") {
+        return std::path::PathBuf::from(path);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("codanna")
+        .join("grant-signing.key")
+}
+
+/// Grant store for remote embedding targets.
+#[must_use]
+pub fn grant_store() -> fluent_llm::grants::RemoteEmbeddingAuthorizationStore {
+    fluent_llm::grants::RemoteEmbeddingAuthorizationStore::with_signing_key_path(
+        grant_signing_key_path(),
+    )
+}
+
+/// Remote target for the grant gate: same provider/model/endpoint
+/// identity checked on read and pinned at issuance.
+#[must_use]
+pub fn remote_target_for(
+    settings: &Settings,
+    base_url: &str,
+    model: &str,
+) -> fluent_llm::grants::RemoteEmbeddingTarget {
+    fluent_llm::grants::RemoteEmbeddingTarget::new(
+        grant_workspace_roots(settings),
+        "openai",
+        model,
+        base_url,
+    )
+}
+
+/// Operator-only provisioning: persist a grant for the configured remote
+/// target. Never called from serving or MCP paths; the operator runs it
+/// explicitly when a new workspace/model/endpoint triple is approved.
+pub fn provision_remote_embedding_grant(
+    settings: &Settings,
+) -> Result<std::path::PathBuf, String> {
+    let source = resolve_embedding_source(settings, None)?;
+    let (base_url, model) = match source {
+        EmbeddingSource::Remote { base_url, model, .. } => (base_url, model),
+        EmbeddingSource::Local { .. } => {
+            return Err("no remote embedding target configured: nothing to authorize".to_string());
+        }
+    };
+    let target = remote_target_for(settings, &base_url, &model);
+    let store = grant_store();
+    let path = store
+        .grant_path(&target)
+        .map_err(|e| format!("grant path failed: {e}"))?;
+    crate::semantic::remote::run_async(async move { store.grant(&target).await })
+        .map_err(|e| format!("grant store failed: {e}"))?;
+    Ok(path)
+}
+
 /// Compatibility gate: model id, backend kind, and dimension all match the
 /// stamp, else loud refusal naming the drifted axis and the fix. The
 /// metric is code-fixed cosine and cannot drift by configuration.
+/// Remote stamps additionally require the checked generation: a legacy
+/// remote stamp without one is unverifiable and needs an explicit
+/// rebuild rather than silent service.
 pub fn check_compatible(
     source: &EmbeddingSource,
     stamp: &SemanticMetadata,
@@ -166,6 +271,13 @@ pub fn check_compatible(
             if stamp.is_remote() { "remote" } else { "local" },
             if source.is_remote() { "remote" } else { "local" },
         )));
+    }
+    if source.is_remote()
+        && stamp.generation != Some(SemanticMetadata::CHECKED_REMOTE_GENERATION)
+    {
+        return Err(SemanticSearchError::ModelInitError(
+            "Remote embedding generation is unverifiable (index predates checked row mapping). Re-index with: codanna index <path> --force".to_string(),
+        ));
     }
     if source.model() != stamp.model_name {
         return Err(SemanticSearchError::ModelInitError(format!(
@@ -198,6 +310,11 @@ pub fn load_stamp(semantic_dir: &Path) -> Option<SemanticMetadata> {
 
 /// Build the backend for a resolved source: validates the remote URL,
 /// probes the remote dimension, and gates on the stamp when present.
+///
+/// Off-loopback remote targets require a stored workspace grant before
+/// any send including the probe; loopback stays grant-free. Serving
+/// never elicits and never one-shots: absent grants refuse with the
+/// grant path named.
 pub fn build_from_source(
     source: &EmbeddingSource,
     settings: &Settings,
@@ -208,10 +325,29 @@ pub fn build_from_source(
     match source {
         EmbeddingSource::Remote { base_url, model, dim } => {
             validate_remote_base(base_url).map_err(IndexError::General)?;
+            if !is_loopback_base(base_url) {
+                let target = remote_target_for(settings, base_url, model);
+                let store = grant_store();
+                let granted = store.has_grant(&target).map_err(|e| {
+                    IndexError::General(format!("remote embedding grant check failed: {e}"))
+                })?;
+                if !granted {
+                    let path = store.grant_path(&target).map_err(|e| {
+                        IndexError::General(format!("remote embedding grant check failed: {e}"))
+                    })?;
+                    return Err(IndexError::General(format!(
+                        "remote embedding is not authorized for {}/{} (grant path: {}). Run `codanna grant-remote-embedding` as the operator to authorize this workspace, or use local search only.",
+                        target.provider,
+                        target.model,
+                        path.display()
+                    )));
+                }
+            }
             let api_key = std::env::var("CODANNA_EMBED_API_KEY").ok();
             tracing::info!(
                 target: "semantic",
-                "Using remote embedding backend: url={base_url} model={model} auth={}",
+                "Using remote embedding backend: host={} model={model} auth={}",
+                sanitized_endpoint_identity(base_url),
                 if api_key.is_some() { "bearer" } else { "none" }
             );
             let url_owned = base_url.clone();

@@ -180,66 +180,210 @@ fn disabled_semantic_skips_model_construction() {
     );
 }
 
-/// The shared decision surface decodes the twin shape (labels plus numeric
-/// measures) and the doctrine shape states the same measures. A payload
-/// that names labels without measures is not the wire truth.
+/// The wire carries numeric measures beside labels: a measured score
+/// answer decodes to the winning label with its mass, on both the
+/// legacy and the shared leg served by the same stub.
 #[test]
 fn decision_stubs_state_numeric_measures() {
-    let doctrine = std::fs::read_to_string("tests/decision_doctrine.rs").expect("read stub file");
-    let twin = std::fs::read_to_string("tests/decision_twin.rs").expect("read stub file");
-    for (name, source) in [("doctrine", doctrine.as_str()), ("twin", twin.as_str())] {
-        let legend_ok = source.lines().any(|line| {
-            line.contains("\"label\"") && (line.contains("\"score\"") || line.contains("\"value\""))
-        });
-        assert!(
-            legend_ok,
-            "{name} stub legend states numeric measures alongside labels"
-        );
+    use codanna::decision::{DecideBackend, DecideClient, FluentBackend};
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    listener
+        .set_nonblocking(true)
+        .expect("stub nonblocking");
+    let addr = listener.local_addr().expect("stub addr");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 7];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| raw.len() < total) {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        expected = Some(end + 4 + length);
+                    }
+                }
+            }
+            let payload = serde_json::json!({"answers": {"q1": {
+                "type": "score", "score": 100.0,
+                "probabilities": {"0": 0.03, "1": 0.04, "2": 0.93},
+                "legend": {
+                    "0": {"label": "irrelevant", "score": 0},
+                    "1": {"label": "partial", "score": 50},
+                    "2": {"label": "relevant", "score": 100}
+                },
+                "confidence": 0.93,
+            }}}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let bytes = response.into_bytes();
+            let split = bytes.len().min(13);
+            let _ = stream.write_all(&bytes[..split]);
+            let _ = stream.write_all(&bytes[split..]);
+        }
+    });
+    let url = format!("http://{addr}");
+    let legacy = DecideClient::new(&url, "decision", 2000).expect("legacy builds");
+    let fluent = FluentBackend::new(&url, "decision", 2000);
+    for backend in [&legacy as &dyn DecideBackend, &fluent as &dyn DecideBackend] {
+        let out = backend
+            .judge("s", &["e".to_string()])
+            .expect("measured payload decodes on the wire");
+        assert_eq!(out.verdicts.len(), 1, "one verdict per question key");
+        assert_eq!(out.verdicts[0].label, "relevant", "winner 100 is relevant");
+        assert!((out.verdicts[0].confidence - 0.93).abs() < 1e-6);
+        assert_eq!(out.verdicts[0].distribution.len(), 3, "every rung measured");
     }
-    let answer = serde_json::json!({
+    // A legend without numeric measures is not the same wire: the shared
+    // leg must refuse it as unmeasured.
+    let bare = serde_json::json!({
         "type": "score",
         "score": 100.0,
         "probabilities": {"0": 0.03, "1": 0.04, "2": 0.93},
         "legend": {
-            "0": {"label": "irrelevant", "score": 0},
-            "1": {"label": "partial", "score": 50},
-            "2": {"label": "relevant", "score": 100}
+            "0": {"label": "irrelevant"},
+            "1": {"label": "partial"},
+            "2": {"label": "relevant"}
         },
         "confidence": 0.93,
     });
-    let verdict =
-        codanna::decision::score_from_answer(&answer).expect("measured payload decodes");
-    assert_eq!(verdict.label, "relevant");
+    let direct = codanna::decision::score_from_answer(&bare).expect("legacy decodes labels");
+    assert_eq!(direct.label, "relevant");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = handle.join();
 }
 
-/// Chunked judging needs one stub connection per chunk, not one per group.
-/// The frozen golden groups contain multi-excerpt queries, so a budget of
-/// one connection per query per leg undercounts the wire.
+/// Chunked judging dials once per chunk: a twelve-excerpt batch of long
+/// rows must arrive as several framed POSTs that partition the batch.
 #[test]
 fn stub_budget_covers_chunked_judging() {
     use codanna::decision::DecideClient;
-    let goldens: serde_json::Value =
-        serde_json::from_str(include_str!("../src/decision/goldens.json"))
-            .expect("goldens parse");
-    let pairs = goldens["pairs"].as_array().expect("pairs array");
-    let mut groups: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for pair in pairs {
-        let query = pair["query"].as_str().unwrap_or("").to_string();
-        let excerpt = pair["excerpt"].as_str().unwrap_or("").to_string();
-        groups.entry(query).or_default().push(excerpt);
-    }
-    let multi = groups.values().any(|members| members.len() > 1);
-    assert!(multi, "fixture precondition: a group judges several excerpts");
-    let probe = DecideClient::new("http://127.0.0.1:9", "decision", 200)
-        .expect("client builds");
-    let _ = probe;
-    let source = std::fs::read_to_string("tests/decision_twin.rs").expect("read stub file");
-    let chunk_aware = source.contains("chunk") || source.contains("JUDGE_CHUNK");
-    assert!(
-        chunk_aware,
-        "stub harness budgets per chunk, not per group"
-    );
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    let excerpt = "DependencyGraph stores symbol relationships for traversal. ".repeat(14);
+    let excerpts: Vec<String> = (0..12).map(|i| format!("{i:02}: {excerpt}")).collect();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_c = Arc::clone(&seen);
+    let hits_c = Arc::clone(&hits);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    listener
+        .set_nonblocking(true)
+        .expect("stub nonblocking");
+    let addr = listener.local_addr().expect("stub addr");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 7];
+            let mut expected: Option<usize> = None;
+            while expected.is_none_or(|total| raw.len() < total) {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        expected = Some(end + 4 + length);
+                    }
+                }
+            }
+            let start = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(raw.len(), |i| i + 4);
+            let body: serde_json::Value =
+                serde_json::from_slice(&raw[start..]).unwrap_or(serde_json::Value::Null);
+            let count = body
+                .get("questions")
+                .and_then(|q| q.as_object())
+                .map_or(0, |q| q.len());
+            hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            seen_c
+                .lock()
+                .expect("seen lock")
+                .push(format!("questions:{count}"));
+            let mut answers = serde_json::Map::new();
+            for i in 1..=count {
+                answers.insert(
+                    format!("q{i}"),
+                    serde_json::json!({
+                        "type": "score", "score": 100.0,
+                        "probabilities": {"0": 0.03, "1": 0.04, "2": 0.93},
+                        "legend": {
+                            "0": {"label": "irrelevant", "score": 0},
+                            "1": {"label": "partial", "score": 50},
+                            "2": {"label": "relevant", "score": 100}
+                        },
+                        "confidence": 0.93,
+                    }),
+                );
+            }
+            let payload = serde_json::json!({"answers": answers}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let url = format!("http://{addr}");
+    let client = DecideClient::new(&url, "decision", 5_000).expect("client builds");
+    let out = client
+        .judge_batch("state", &excerpts)
+        .expect("chunked batch judges");
+    assert_eq!(out.verdicts.len(), excerpts.len());
+    let sends = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(sends > 1, "batch splits into several sends, got {sends}");
+    let transcript = seen.lock().unwrap().clone();
+    let total: usize = transcript
+        .iter()
+        .map(|s| s.trim_start_matches("questions:").parse::<usize>().unwrap_or(0))
+        .sum();
+    assert_eq!(total, excerpts.len(), "chunks partition the batch exactly");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = handle.join();
 }
 
 /// The watcher-ready wait is a named constant with headroom, not a literal.

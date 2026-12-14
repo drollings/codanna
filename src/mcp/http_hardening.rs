@@ -162,9 +162,14 @@ pub async fn hardening_request_middleware(
                 .expect("hardening oversize builds"));
         }
     }
-    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(e) => {
+    // Deadline starts before ingress buffering and covers handler
+    // response establishment, not the lifetime of a valid SSE stream:
+    // a stalled sender cannot hold a slot past the bound while the
+    // outer body-limit layer still agrees on the same 413 shape.
+    let bytes = match tokio::time::timeout(REQUEST_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
             let message = e.to_string();
             // The buffering bound itself reports the limit; anything else is
             // an unreadable body (truncated `Content-Length`, reset stream).
@@ -191,6 +196,14 @@ pub async fn hardening_request_middleware(
                     .to_string(),
                 ))
                 .expect("hardening 400 builds"));
+        }
+        Err(_) => {
+            let (status, payload) = timeout_response();
+            return Ok(axum::http::Response::builder()
+                .status(status)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("hardening 408 builds"));
         }
     };
 
@@ -570,12 +583,18 @@ pub enum CappedSessionError {
 /// A `LocalSessionManager` with a bound on live sessions. Every method
 /// delegates; `create_session` claims a local slot before delegating and
 /// refuses past [`MAX_SESSIONS`] with a typed [`SessionCapError`] the response
-/// mapper turns into 429. Slots release on delegation error and on
-/// `close_session`, so the bound is hard without touching rmcp internals.
+/// mapper turns into 429. Slots release on delegation error and on the first
+/// definitive `close_session` for a live session identity, so the bound is
+/// hard without touching rmcp internals.
+///
+/// Release is by session identity, never by `Ok` count: the transport
+/// reports a missing session as a successful close, so decrementing on
+/// every `Ok` would recycle one slot twice and admit past the cap.
 pub struct CappedSessionManager {
     inner: rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
     max: usize,
     live: std::sync::atomic::AtomicUsize,
+    live_ids: parking_lot::Mutex<std::collections::HashSet<rmcp::transport::common::server_side_http::SessionId>>,
 }
 
 impl Default for CappedSessionManager {
@@ -591,6 +610,7 @@ impl CappedSessionManager {
             inner: rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
             max,
             live: std::sync::atomic::AtomicUsize::new(0),
+            live_ids: parking_lot::Mutex::new(std::collections::HashSet::new()),
         }
     }
 }
@@ -618,7 +638,10 @@ impl rmcp::transport::streamable_http_server::session::SessionManager for Capped
             }));
         }
         match self.inner.create_session().await {
-            Ok(session) => Ok(session),
+            Ok((id, transport)) => {
+                self.live_ids.lock().insert(id.clone());
+                Ok((id, transport))
+            }
             Err(e) => {
                 self.live.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 Err(CappedSessionError::Inner(e))
@@ -646,7 +669,9 @@ impl rmcp::transport::streamable_http_server::session::SessionManager for Capped
         id: &rmcp::transport::common::server_side_http::SessionId,
     ) -> Result<(), Self::Error> {
         let result = self.inner.close_session(id).await.map_err(CappedSessionError::Inner);
-        if result.is_ok() {
+        // Retire by identity exactly once: an unknown or already-closed
+        // id reports `Ok` from the transport but never held a slot.
+        if result.is_ok() && self.live_ids.lock().remove(id) {
             self.live.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
         result
@@ -754,6 +779,27 @@ mod session_cap_tests {
         assert_eq!(
             admitted, 5,
             "burst admits exactly to cap, never overshoots"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_close_releases_exactly_once() {
+        // The transport reports a missing session as success; the cap
+        // must retire by identity, so a second close cannot recycle.
+        let manager = CappedSessionManager::new(1);
+        let (id, _transport) = manager.create_session().await.expect("first fits");
+        assert!(manager.create_session().await.is_err(), "cap holds at one");
+        manager.close_session(&id).await.expect("first close ok");
+        // Duplicate and unknown closes succeed at the transport but free nothing.
+        manager.close_session(&id).await.expect("duplicate close ok");
+        let unknown: rmcp::transport::common::server_side_http::SessionId =
+            "missing-session".into();
+        manager.close_session(&unknown).await.expect("unknown close ok");
+        // Exactly one slot freed: one new session fits, the next refuses.
+        manager.create_session().await.expect("one slot freed");
+        assert!(
+            manager.create_session().await.is_err(),
+            "no double recycle past the cap"
         );
     }
 }

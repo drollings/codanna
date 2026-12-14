@@ -303,6 +303,32 @@ async fn main() {
         config.recall.debug_flow = true;
     }
 
+    // Plan previews classify only: dispatch after settings validation but
+    // before facade creation, sync, or model probing so `--plan` never
+    // touches the index or dials.
+    if let Commands::Explain {
+        query, json, plan, ..
+    } = &cli.command
+    {
+        if *plan {
+            use codanna::cli::commands::explain::{plan as plan_route, render_json, render_text};
+            match plan_route(query) {
+                Err(detail) => {
+                    eprintln!("Error: {detail}");
+                    std::process::exit(codanna::io::ExitCode::GeneralError as i32);
+                }
+                Ok(current) => {
+                    if *json {
+                        println!("{}", render_json(&current));
+                    } else {
+                        println!("{}", render_text(&current));
+                    }
+                    std::process::exit(codanna::io::ExitCode::Success as i32);
+                }
+            }
+        }
+    }
+
     // Initialize logging with config (supports RUST_LOG env var override)
     // All logging goes to stderr to avoid polluting stdout (JSON output, piping)
     codanna::logging::init_with_config(&config.logging);
@@ -330,6 +356,7 @@ async fn main() {
             | Commands::Plugin { .. }
             | Commands::Documents { .. }
             | Commands::Profile { .. }
+            | Commands::GrantRemoteEmbedding
     );
 
     // Initialize project resolution providers (only if needed)
@@ -502,6 +529,7 @@ async fn main() {
                         ..
                     }
                 ) && config.server.mode != "http"
+                    && config.server.mode != "https"
                 {
                     codanna::cli::commands::serve::run_stale_stdio(stored, current).await;
                 }
@@ -516,6 +544,22 @@ async fn main() {
     // index directory, so persistence.exists() afterwards cannot tell a
     // real index from one this process just created.
     let index_preexisted = persistence.exists();
+
+    // Full `explain` never creates an index: without persisted state it
+    // reports the configured roots awaiting explicit indexing instead
+    // of manufacturing an empty facade (plan already exited above).
+    if matches!(cli.command, Commands::Explain { .. }) && !index_preexisted {
+        if config.indexing.indexed_paths.is_empty() {
+            eprintln!("Error: no index found. Run 'codanna index <path>' to build one.");
+        } else {
+            let roots: Vec<String> = config.indexing.indexed_paths.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "Error: no index found for configured root(s) {}; run 'codanna index' to build vectors before asking.",
+                roots.join(", ")
+            );
+        }
+        std::process::exit(codanna::io::ExitCode::BlockingError as i32);
+    }
 
     // The force and emission-heal lanes clear the persisted index during
     // facade creation, before the rebuild sources are validated; a
@@ -621,8 +665,13 @@ async fn main() {
     };
 
     if let Some(ref mut idx) = indexer {
-        // Only enable semantic search for commands that need it
+        // Only enable semantic search for commands that need it.
+        // `explain` never auto-enables: a facade without usable vectors
+        // refuses through the gate with the reindex remedy instead of
+        // paying model cost on the serving path.
+        let is_explain = matches!(cli.command, Commands::Explain { .. });
         if needs_semantic_search
+            && !is_explain
             && config.semantic_search.enabled
             && !idx.has_semantic_search()
             && !idx.is_semantic_incompatible()
@@ -780,7 +829,12 @@ async fn main() {
         matches!(cli.command, Commands::Index { .. }) && !index_preexisted;
 
     if let Some(ref mut idx) = indexer {
-        if persistence.exists() && !is_force_index && !index_command_fresh_index {
+        // Serving reads never sync, persist, or reindex: full `explain`
+        // re-checks a read snapshot after the activity gate instead of
+        // mutating startup state. Indexing stays an explicit
+        // `codanna index` (or watcher) operation.
+        let is_read_only_serve = matches!(cli.command, Commands::Explain { .. });
+        if !is_read_only_serve && persistence.exists() && !is_force_index && !index_command_fresh_index {
             // Load stored indexed_paths from metadata
             match IndexMetadata::load(&config.index_path) {
                 Ok(metadata) => {
@@ -1226,6 +1280,18 @@ async fn main() {
 
         Commands::Profile { action } => {
             codanna::cli::commands::profile::run(action);
+        }
+
+        Commands::GrantRemoteEmbedding => {
+            match codanna::semantic::provision_remote_embedding_grant(&config) {
+                Ok(path) => {
+                    println!("Granted remote embeddings; grant written to {}", path.display());
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }

@@ -1,8 +1,10 @@
 //! Evidence collection: intent-routed searches plus advisory judging.
 //!
-//! Deterministic recall serves every row; the judge only reorders.
-//! Nothing is withheld on an uncalibrated signal — drops need a
-//! calibration this command does not claim.
+//! Deterministic recall serves every row in deterministic order; judge
+//! verdicts, choice proposals, and rerank proposals are shadow audit
+//! only and never reorder, drop, or gloss served rows. Nothing is
+//! withheld on an uncalibrated signal — drops need a calibration this
+//! command does not claim.
 
 use crate::config::Settings;
 use crate::decision::{
@@ -13,9 +15,9 @@ use crate::indexing::IndexFacade;
 use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 use crate::query::{
     Citation, Freshness, Gap, Intent, RecallAudit, Rung, ambiguity_gap, apply_rank_floor,
-    build_card, capability_of_query, capability_table, cite_row, classify_symbol, debug_emit,
-    is_path_query, live_bytes_for, render_card, rrf_fuse, significant_terms, steer_is_subject,
-    steering_target, workspace_dir,
+    build_card, capability_of_query, capability_table, cite_row_anchored, classify_symbol,
+    debug_emit, is_path_query, live_bytes_for, render_card, rrf_fuse, significant_terms,
+    steer_is_subject, steering_target, workspace_dir,
 };
 
 use super::docs::{DocSection, EXPLAIN_DOC_ROWS, grep as grep_docs};
@@ -445,7 +447,9 @@ fn item_from_symbol(
     let root = config.workspace_root.as_deref();
     let live = live_bytes_for(root, &file);
     // Stale rows keep their gaps; the citation only borrows trust.
-    let (citation, gaps, freshness) = cite_row(
+    // Identity is established at the known declaration line: a signature
+    // surviving elsewhere in the file must not confirm this row.
+    let (citation, gaps, freshness) = cite_row_anchored(
         &file,
         &name,
         id,
@@ -453,6 +457,7 @@ fn item_from_symbol(
         symbol.signature.as_deref(),
         symbol.doc_comment.as_deref(),
         live.as_deref(),
+        Some(symbol.range.start_line + 1),
     );
     let caller_refs: Vec<&str> = callers.iter().map(String::as_str).collect();
     let excerpt = build_excerpt(
@@ -634,9 +639,10 @@ fn judge_advisory(
             rung: "deterministic".to_string(),
         });
     }
-    // Advisory order applies here, after marks land: relevant first,
-    // then contentful rows (bare names explain nothing), input order
-    // within ties. Citations travel the same permutation as their rows.
+    // Marks are advisory only: serving order is fixed deterministically
+    // in `sort_by_rank`/`order_and_trim`, which ignore judge labels and
+    // confidence. The rungs below report how each row was judged for
+    // audit; they never reorder rows here.
     let rungs = items
         .iter()
         .filter_map(|item| item.judge.as_ref().map(|mark| mark.rung.clone()))
@@ -658,15 +664,20 @@ pub fn order_and_trim(
     citations.truncate(limit.max(1));
 }
 
-/// Sort rows and citations by the advisory rank, in lockstep. Sorting is
-/// stable, so equal keys keep input order.
+/// Sort rows and citations by the deterministic rank, in lockstep.
+/// Sorting is stable with an explicit id tie-break, so equal keys keep
+/// a deterministic order regardless of pool insertion order.
 pub fn sort_by_rank(
     items: &mut Vec<EvidenceItem>,
     citations: &mut Vec<Citation>,
     terms: &[String],
 ) {
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|&a, &b| rank_key(&items[b], terms).cmp(&rank_key(&items[a], terms)));
+    order.sort_by(|&a, &b| {
+        rank_key(&items[b], terms)
+            .cmp(&rank_key(&items[a], terms))
+            .then_with(|| items[a].symbol_id.cmp(&items[b].symbol_id))
+    });
     let mut next_items = Vec::with_capacity(items.len());
     let mut next_cites = Vec::with_capacity(citations.len());
     for index in order {
@@ -725,15 +736,14 @@ pub fn coverage_of(item: &EvidenceItem, terms: &[String]) -> usize {
 }
 
 /// True when a row earns its place in the answer beyond the primary one:
-/// it explains something, the judge did not dismiss it, and it shares a
-/// term with the question or arrived through the implementer lane no
-/// query can name. Everything else is a candidate that would only add
-/// noise; callers count what they leave out instead of dropping silently.
+/// it explains something and it shares a term with the question or
+/// arrived through the implementer lane no query can name. Judge verdicts
+/// never withhold rows: an `irrelevant` mark is telemetry for audit, not
+/// a serving filter, until calibration earns a drop policy. Everything
+/// else is a candidate that would only add noise; callers count what
+/// they leave out instead of dropping silently.
 #[must_use]
 pub fn worth_serving(item: &EvidenceItem, terms: &[String]) -> bool {
-    if matches!(judge_label(item), Some("irrelevant")) {
-        return false;
-    }
     if item.signature.is_empty() && item.doc.is_empty() && item.callers.is_empty() {
         return false;
     }
@@ -790,26 +800,22 @@ fn case_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Advisory rank: relevant outranks the rest; contentful outranks bare
-/// names (a row with no signature or docstring explains nothing); a
-/// definition outranks a field, constant, or variable (a question about
-/// how something works is answered by the thing, not by a member that
-/// mentions it); production code outranks tests and fixtures; implementer
-/// arrivals outrank same-tier vocabulary rows (no query can name them, so
-/// coverage alone would bury them); wider term coverage outranks
-/// single-term grounding; ties keep input order.
-/// Confidence mass deliberately excluded: uncalibrated self-doubt must
-/// not steer served order, only calibrated relevance earns the top key.
+/// Deterministic rank: contentful outranks bare names (a row with no
+/// signature or docstring explains nothing); a definition outranks a
+/// field, constant, or variable (a question about how something works is
+/// answered by the thing, not by a member that mentions it); production
+/// code outranks tests and fixtures; implementer arrivals outrank
+/// same-tier vocabulary rows (no query can name them, so coverage alone
+/// would bury them); wider term coverage outranks single-term grounding;
+/// ties keep input order. Judge labels and confidence mass never steer
+/// served order: uncalibrated producer self-doubt is telemetry, and even
+/// a plausible verdict stays advisory until calibration earns it. The
+/// judge marks still ride per-row for audit; ordering ignores them.
 /// Never withholds: every row serves somewhere.
-fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, u8, u8, u8, usize) {
-    let relevant = match &item.judge {
-        Some(mark) if mark.label == "relevant" => 1,
-        _ => 0,
-    };
+fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, u8, u8, usize) {
     let content = u8::from(!item.signature.is_empty() || !item.doc.is_empty());
     let coverage = coverage_of(item, terms);
     (
-        relevant,
         content,
         u8::from(is_definition_kind(&item.kind)),
         u8::from(path_penalty(&item.file, &item.symbol) == 0),
@@ -850,30 +856,38 @@ pub fn path_penalty(file: &str, name: &str) -> u8 {
 }
 
 /// Apply a caller-provided permutation to rows and their citations in
-/// lockstep. The permutation must cover every index exactly once; the
-/// caller verifies that (a broken permutation would orphan citations).
+/// lockstep. The permutation must be an exact bijection over positions
+/// (every index exactly once); anything else — wrong length, duplicate,
+/// out-of-range, or missing positions — leaves both vectors untouched so
+/// a broken proposal can never orphan, duplicate, or drop a citation.
+/// Atomic preserve-all: all or nothing.
 pub fn apply_permutation(
     items: &mut Vec<EvidenceItem>,
     citations: &mut Vec<Citation>,
     order: &[usize],
 ) {
-    if order.len() != items.len() {
+    if order.len() != items.len() || citations.len() != items.len() {
+        return;
+    }
+    let mut seen = vec![false; items.len()];
+    for index in order {
+        if *index >= items.len() || seen[*index] {
+            return;
+        }
+        seen[*index] = true;
+    }
+    if seen.iter().any(|used| !used) {
         return;
     }
     let mut next_items = Vec::with_capacity(items.len());
     let mut next_cites = Vec::with_capacity(citations.len());
     for index in order {
-        if let Some(item) = items.get(*index) {
-            next_items.push(item.clone());
-        }
-        if let Some(citation) = citations.get(*index) {
-            next_cites.push(citation.clone());
-        }
+        // Bounds and uniqueness already verified above.
+        next_items.push(items[*index].clone());
+        next_cites.push(citations[*index].clone());
     }
-    if next_items.len() == items.len() {
-        *items = next_items;
-        *citations = next_cites;
-    }
+    *items = next_items;
+    *citations = next_cites;
 }
 
 /// Collect evidence for one classified question; read-only throughout.
@@ -964,19 +978,14 @@ pub fn collect(
         evidence.scope = scope_of(intent, evidence.items.len(), false).to_string();
         return evidence;
     }
-    // Early interpretation for recall intents: cached grounded terms before
-    // any judging. Lookup only, never a dial here — the follow-up below
-    // owns the single allowed dial, so a run costs at most one chat call.
+    // Early interpretation for recall intents: no cache on the serving
+    // path (read-only). The single rescue dial below owns expansion;
+    // reuse across requests waits for an earned policy.
     let mut interpreted_fresh = false;
-    if allow_model && matches!(intent, Intent::Conceptual | Intent::Unknown) {
-        let label = format!("{:?}", intent);
-        if let Some(cached) = super::interpret::lookup_cached(config, &label, query) {
-            evidence.followup_terms = cached;
-        }
-    }
     // Recall rows gain one-hop Defines/Calls neighbors before judging, so
     // mechanism answers reach callees and type answers reach members that
-    // share no query term. Capped, deduped, keep-all.
+    // share no query term. Capped, deduped, keep-all. Caps report known
+    // counts with an explicit lower bound when the budget binds.
     let mut graph_ids = Vec::new();
     let mut name_ids = Vec::new();
     if evidence.recall_rung.is_some() {
@@ -993,6 +1002,14 @@ pub fn collect(
             .collect();
         let mut extra = Vec::new();
         graph_ids = expand_graph(facade, config, &seeds, &mut seen, excerpt_cap, &mut extra);
+        if graph_ids.len() >= EXPLAIN_GRAPH_ROWS {
+            evidence.gaps.push(Gap {
+                kind: "recall-capped".to_string(),
+                detail: format!(
+                    "graph expansion reached {EXPLAIN_GRAPH_ROWS} rows; served lower bound, remainder unknown"
+                ),
+            });
+        }
         for (item, citation) in extra {
             evidence.items.push(item);
             evidence.citations.push(citation);
@@ -1009,6 +1026,14 @@ pub fn collect(
             excerpt_cap,
             &mut named,
         );
+        if name_ids.len() >= EXPLAIN_NAME_ROWS {
+            evidence.gaps.push(Gap {
+                kind: "recall-capped".to_string(),
+                detail: format!(
+                    "name supplement reached {EXPLAIN_NAME_ROWS} rows; served lower bound, remainder unknown"
+                ),
+            });
+        }
         for (item, citation) in named {
             evidence.items.push(item);
             evidence.citations.push(citation);
@@ -1033,7 +1058,7 @@ pub fn collect(
         });
     }
     // Deterministic order first, so the judge budget lands on the rows
-    // that would serve anyway.
+    // that would serve anyway. Order ignores judge marks by construction.
     sort_by_rank(
         &mut evidence.items,
         &mut evidence.citations,
@@ -1048,6 +1073,37 @@ pub fn collect(
     evidence.judged = judged;
     evidence.auth = auth;
     evidence.degraded = degraded;
+    // Judge cap accounting: rows past the configured candidate budget
+    // carry deterministic marks without a verdict. Known counts, never
+    // silent.
+    {
+        let cap = config.models.decision.max_candidates.max(1);
+        if evidence.items.len() > cap && evidence.scope != "file" {
+            evidence.gaps.push(Gap {
+                kind: "judge-capped".to_string(),
+                detail: format!(
+                    "judge budget {cap}; {} row(s) served deterministically beyond it",
+                    evidence.items.len() - cap
+                ),
+            });
+        }
+        // Row excerpt cap accounting: excerpts that hit the configured
+        // budget are truncated and labelled. Count them, do not invent
+        // bytes for untouched rows.
+        let capped_excerpts = evidence
+            .items
+            .iter()
+            .filter(|item| item.excerpt.len() >= excerpt_cap)
+            .count();
+        if capped_excerpts > 0 {
+            evidence.gaps.push(Gap {
+                kind: "excerpt-capped".to_string(),
+                detail: format!(
+                    "{capped_excerpts} excerpt(s) capped at {excerpt_cap} chars; labelled, never silent"
+                ),
+            });
+        }
+    }
     // Docs-grounded second chance, one round only: when the pool
     // substantiates nothing, recall once more with interpreted terms.
     // Early terms are reused without redialing; only an empty early
@@ -1069,7 +1125,6 @@ pub fn collect(
             evidence.degraded = evidence.degraded || degraded;
         } else {
             let (llm_context, grounding, docs) = followup_context(config, intent, &evidence);
-            let label = format!("{:?}", intent);
             let (terms, dialed, gap) =
                 super::interpret::interpret_live(config, query, &llm_context, &grounding, &docs);
             if let Some(gap) = gap {
@@ -1084,7 +1139,6 @@ pub fn collect(
                     // interpret_live already recorded why.
                 }
             } else {
-                super::interpret::store_terms(config, &label, query, &terms);
                 evidence.followup_terms = terms.clone();
                 rescue_recall(facade, config, &terms, limit, excerpt_cap, &mut evidence);
                 dedup_rows(&mut evidence);
@@ -1100,19 +1154,14 @@ pub fn collect(
                 evidence.degraded = evidence.degraded || degraded;
             }
         }
-        // A second round may only add: rows it brought in that the judge
-        // still finds unusable are dropped, so a rescue that guesses wrong
-        // can never displace the first pass it was meant to improve.
+        // A second round may only add: arrivals the judge finds unusable
+        // still serve keep-all; the verdict is shadow audit, never a
+        // serving filter, so a rescue that guesses wrong can never
+        // displace the first pass it was meant to improve. Follow-up
+        // terms stay as per-request provenance of the rescue attempt,
+        // even when the round adds no new rows.
         let arrivals_before = evidence.items.len();
-        let rescued_nothing = drop_unusable_arrivals(&mut evidence, &first_pass);
-        if rescued_nothing && !evidence.followup_terms.is_empty() {
-            // The terms that produced nothing are not worth remembering:
-            // storing the empty result makes the next run interpret again
-            // with the context this round lacked.
-            let label = format!("{intent:?}");
-            super::interpret::store_terms(config, &label, query, &[]);
-            evidence.followup_terms.clear();
-        }
+        let _had_arrivals = drop_unusable_arrivals(&mut evidence, &first_pass);
         debug_emit(
             config.recall.debug_flow,
             "recall.rescue",
@@ -1126,24 +1175,38 @@ pub fn collect(
         );
     }
     evidence.interpreted_fresh = interpreted_fresh;
-    // Recall pools at depth; order and trim to the serving limit here so
-    // relevant rows below the lexical cutoff still surface. Resolved arms
-    // already cap, so the trim is a no-op for them.
-    order_and_trim(
-        &mut evidence.items,
-        &mut evidence.citations,
-        limit,
-        &order_terms(query),
-    );
-    // Choice rerank over the served set: one bulk relative judgment,
-    // winner floats first, everyone else keeps order. Advisory and
-    // keep-all by construction; an unanswered choice changes nothing.
+    // Recall pools at depth; order and trim to the serving limit here.
+    // Resolved arms already cap, so the trim is a no-op for them. A trim
+    // that bites is named with known counts, never silent.
+    {
+        let before = evidence.items.len();
+        order_and_trim(
+            &mut evidence.items,
+            &mut evidence.citations,
+            limit,
+            &order_terms(query),
+        );
+        let dropped = before.saturating_sub(evidence.items.len());
+        if dropped > 0 {
+            evidence.gaps.push(Gap {
+                kind: crate::query::GAP_TRUNCATED.to_string(),
+                detail: format!(
+                    "serving trim kept {} of {before} rows at limit {limit}; {dropped} beyond-cap row(s) withheld by budget",
+                    evidence.items.len(),
+                ),
+            });
+        }
+    }
+    // Choice proposal over the served set: one bulk relative judgment,
+    // recorded in shadow only. Serving order stays deterministic even
+    // when a configured model emits a plausible winner: the proposal is
+    // named in gaps/debug, never permuted into items/citations. Keep-all
+    // by construction; an unanswered choice changes nothing.
     // Ambiguity lists choose through the disambiguation spec (rotate
     // spreads the id-order bias same-named candidates carry); recall
     // pools keep the rerank spec. Shadow posture both sides: no
     // registry entry is created or consulted.
     // (Chat rerank, if any, runs later in run() and verified-permutes.)
-    let mut choice_winner: Option<u32> = None;
     if (evidence.recall_rung.is_some() || evidence.list_only) && evidence.items.len() > 1 {
         if let Some(backend) = backend_for(ModelRole::Decision, config) {
             let pool: Vec<String> = evidence
@@ -1183,7 +1246,22 @@ pub fn collect(
                 judge_choice_best(&backend, config, &state, &pool)
             };
             if let Some(position) = winner {
-                choice_winner = evidence.items.get(position).map(|item| item.symbol_id);
+                // Shadow-only: record the proposal, do not float.
+                evidence.gaps.push(Gap {
+                    kind: "choice-shadow".to_string(),
+                    detail: format!(
+                        "choice proposed position {position}; serving deterministic order"
+                    ),
+                });
+                debug_emit(
+                    config.recall.debug_flow,
+                    "decision.choice.shadow",
+                    &state,
+                    &[
+                        ("proposed", position.to_string()),
+                        ("served", "deterministic".to_string()),
+                    ],
+                );
             } else if backend.kind() == "remote" {
                 // A remote backend that declines to choose did not
                 // respond (transport fault, unknown label, degenerate
@@ -1192,23 +1270,8 @@ pub fn collect(
             }
         }
     }
-    // Graph, name, and choice rows keep their entry rung unless freshly
-    // judged: the mark says how it ranked, the rung says how it arrived.
-    // The choice winner floats first (everyone else keeps order); a
-    // winner always has a mark, since judging precedes choosing.
-    if let Some(winner) =
-        choice_winner.and_then(|id| evidence.items.iter().position(|item| item.symbol_id == id))
-    {
-        if winner > 0 {
-            let mut order: Vec<usize> = (0..evidence.items.len()).collect();
-            order.remove(winner);
-            order.insert(0, winner);
-            apply_permutation(&mut evidence.items, &mut evidence.citations, &order);
-        }
-        if let Some(mark) = evidence.items[0].judge.as_mut() {
-            mark.rung = "choice".to_string();
-        }
-    }
+    // Graph and name rows keep their entry rung unless freshly judged:
+    // the mark says how it ranked, the rung says how it arrived.
     if !graph_ids.is_empty() || !name_ids.is_empty() {
         for item in &mut evidence.items {
             let arrival = if graph_ids.contains(&item.symbol_id) {
@@ -1275,7 +1338,10 @@ pub fn collect(
             .map(|item| item.symbol.clone())
             .collect();
     }
-    evidence.degraded = degraded;
+    // Degradation accumulates across passes: the first-pass flag plus any
+    // rescue-pass degradation. Never overwrite with the first pass alone,
+    // or a faulty rescue dial would vanish from audit.
+    evidence.degraded = evidence.degraded || degraded;
     // Documentation leg, last so its citations join whatever answer keys
     // the serving arm already fixed. Deterministic grep over live bytes;
     // the shared term rule and coverage measure decide what serves.
@@ -1316,14 +1382,27 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
     let root = workspace_dir(config.workspace_root.as_deref());
     let terms = order_terms(query);
     let mut docs = grep_docs(&root, query, EXPLAIN_DOC_ROWS);
+    if docs.len() >= EXPLAIN_DOC_ROWS {
+        evidence.gaps.push(Gap {
+            kind: "docs-capped".to_string(),
+            detail: format!(
+                "documentation grep reached {EXPLAIN_DOC_ROWS} sections; served lower bound, remainder unknown"
+            ),
+        });
+    }
     // The card already rendered its own sources; a section from the same
     // file would repeat the answer the card just gave.
     docs.retain(|doc| !evidence.card_files.contains(&doc.file));
     evidence.docs = docs;
+    // Deterministic admission: docs earn the answer when the code pool
+    // lacks term grounding — never on a judge verdict. A section sharing
+    // query terms beside code rows that already ground the question is
+    // commentary at best, and concision is the point. Judge labels stay
+    // telemetry; they never admit or withhold docs.
     let code_answers = evidence
         .items
         .iter()
-        .any(|item| matches!(judge_label(item), Some("relevant" | "partial")));
+        .any(|item| coverage_of(item, &terms) > 0);
     let maximally_on_topic = evidence
         .docs
         .first()
@@ -1337,13 +1416,12 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
         .extend(evidence.docs.iter().map(DocSection::citation));
 }
 
-/// Drop rows a rescue round brought in that the judge still finds
-/// unusable. Rows and citations travel in lockstep; the first pass is
-/// untouched, so a second round can only add or contribute nothing.
-///
-/// Only a pool that carries verdicts is filtered: with no judge behind
-/// the rows there is no signal to drop on, and keep-all is the doctrine
-/// for an unjudged pool.
+/// Keep-all for rescue arrivals: a second round may only add, never
+/// remove. Judge verdicts on arrivals are telemetry for shadow audit,
+/// not a serving filter — an arrival the judge dismisses still serves
+/// (the first pass stands, the arrival contributes nothing new but is
+/// not withheld). Returns whether arrivals existed, for rescue
+/// accounting; never drops rows or citations.
 /// Make the rule reachable from integration tests.
 pub fn drop_unusable_arrivals(evidence: &mut Evidence, first_pass: &[u32]) -> bool {
     let arrivals: Vec<u32> = evidence
@@ -1355,37 +1433,30 @@ pub fn drop_unusable_arrivals(evidence: &mut Evidence, first_pass: &[u32]) -> bo
     if arrivals.is_empty() {
         return false;
     }
+    // Shadow-only verdict note: arrivals dismissed by the judge stay
+    // served; the miss is named so audit can see the proposal quality.
     let judged = evidence.items.iter().any(|item| {
         matches!(
             judge_label(item),
             Some("relevant" | "partial" | "irrelevant")
         )
     });
-    if !judged {
-        return false;
-    }
-    let usable_arrival = evidence.items.iter().any(|item| {
-        arrivals.contains(&item.symbol_id)
-            && matches!(judge_label(item), Some("relevant" | "partial"))
-    });
-    if usable_arrival {
-        return false;
-    }
-    let mut items = Vec::with_capacity(evidence.items.len());
-    let mut citations = Vec::with_capacity(evidence.citations.len());
-    for (item, citation) in evidence
-        .items
-        .drain(..)
-        .zip(evidence.citations.drain(..))
-    {
-        if arrivals.contains(&item.symbol_id) {
-            continue;
+    if judged {
+        let usable_arrival = evidence.items.iter().any(|item| {
+            arrivals.contains(&item.symbol_id)
+                && matches!(judge_label(item), Some("relevant" | "partial"))
+        });
+        if !usable_arrival {
+            evidence.gaps.push(Gap {
+                kind: "rescue-unusable".to_string(),
+                detail: format!(
+                    "{} rescue arrival(s) judged unusable; served keep-all for audit",
+                    arrivals.len()
+                ),
+            });
         }
-        items.push(item);
-        citations.push(citation);
     }
-    evidence.items = items;
-    evidence.citations = citations;
+    // Keep-all: report that arrivals existed without removing them.
     true
 }
 
@@ -2070,11 +2141,24 @@ pub fn fuse_pools(
     let semantic_set: std::collections::HashSet<String> = semantic_ids.iter().cloned().collect();
     // Relative admission first: the rank floor drops deep vector votes
     // that already matched lexically. The absolute cosine cutoff stays
-    // a backstop downstream; margins travel, cutoffs do not.
+    // a backstop downstream; margins travel, cutoffs do not. Only
+    // eligible postings reach the kernel, at their original rank basis:
+    // the floor suppresses the vector posting alone, never the lexical
+    // payload, and lone deep ids stay (redundancy leaves, coverage stays).
     let dropped: std::collections::HashSet<String> =
         apply_rank_floor(&semantic_ids, &lexical_set, DEFAULT_VECTOR_RANK_FLOOR)
             .into_iter()
             .collect();
+    // Eligible inputs only: dropped vector postings never enter the
+    // kernel, so a removed vote cannot steal rank mass from the
+    // survivors. Lexical postings always enter: the floor removes the
+    // redundant vector vote, never the lexical payload that earned it.
+    let eligible_lexical: Vec<String> = lexical_ids.clone();
+    let eligible_semantic: Vec<String> = semantic_ids
+        .iter()
+        .filter(|id| !dropped.contains(id.as_str()))
+        .cloned()
+        .collect();
     let mut by_id: std::collections::HashMap<u32, Row> = std::collections::HashMap::new();
     for (item, citation) in lexical_pooled {
         by_id.insert(item.symbol_id, (item, citation));
@@ -2083,19 +2167,19 @@ pub fn fuse_pools(
         by_id.entry(item.symbol_id).or_insert((item, citation));
     }
     let mut fused_rows: Vec<Row> = Vec::new();
-    for (id_text, _) in rrf_fuse(&[lexical_ids, semantic_ids]) {
-        if dropped.contains(&id_text) {
-            continue;
-        }
+    for (id_text, _) in rrf_fuse(&[eligible_lexical, eligible_semantic]) {
         let Ok(id) = id_text.parse::<u32>() else {
             continue;
         };
         if let Some((mut item, citation)) = by_id.remove(&id) {
+            // A dropped vector vote leaves the lexical payload with its
+            // single surviving vote: the row stays, the redundant leg tag
+            // goes.
             let mut voted = Vec::new();
             if lexical_set.contains(&id_text) {
                 voted.push(Rung::Precise);
             }
-            if semantic_set.contains(&id_text) {
+            if semantic_set.contains(&id_text) && !dropped.contains(&id_text) {
                 voted.push(Rung::Vector);
             }
             item.recall_rungs = voted;
@@ -2104,11 +2188,28 @@ pub fn fuse_pools(
     }
     // Any id the kernel drops (never: every input id scores) and every
     // surviving id still serves — keep-all means a union, never a cut.
-    for (id, row) in by_id {
-        if dropped.contains(&id.to_string()) {
+    // Leftovers drain in stable id order: HashMap iteration is not a
+    // ranking input. Dropped vector-only postings never resurface, but a
+    // dropped id with lexical backing still serves its lexical payload
+    // with the single surviving vote.
+    let mut leftover: Vec<(u32, Row)> = by_id.into_iter().collect();
+    leftover.sort_by_key(|(id, _)| *id);
+    for (id, (mut item, citation)) in leftover {
+        let id_text = id.to_string();
+        if dropped.contains(&id_text) && !lexical_set.contains(&id_text) {
             continue;
         }
-        fused_rows.push(row);
+        if item.recall_rungs.is_empty() {
+            let mut voted = Vec::new();
+            if lexical_set.contains(&id_text) {
+                voted.push(Rung::Precise);
+            }
+            if semantic_set.contains(&id_text) && !dropped.contains(&id_text) {
+                voted.push(Rung::Vector);
+            }
+            item.recall_rungs = voted;
+        }
+        fused_rows.push((item, citation));
     }
     fused_rows
 }
@@ -2259,6 +2360,26 @@ fn collect_recall(
     }
     let semantic_ms = semantic_start.elapsed().as_millis();
     let semantic_fired = !semantic_pooled.is_empty();
+    // Per-leg outcomes, one per attempted leg: empty, capped, faulted,
+    // contributed, or skipped — never overwritten, accumulated as gaps.
+    // Caps report known counts or an explicit lower bound when the store
+    // stops before enumeration (limit reached means unknown remainder).
+    if lexical_pooled.len() >= depth {
+        evidence.gaps.push(Gap {
+            kind: "recall-capped".to_string(),
+            detail: format!(
+                "lexical pool reached depth {depth}; served lower bound, remainder unknown"
+            ),
+        });
+    }
+    if semantic_pooled.len() >= depth {
+        evidence.gaps.push(Gap {
+            kind: "recall-capped".to_string(),
+            detail: format!(
+                "vector pool reached depth {depth}; served lower bound, remainder unknown"
+            ),
+        });
+    }
     // Belt and braces: when a semantic index is loaded but the vector leg
     // contributes zero rows to this query, name the narrowing in place so it
     // stays visible even if the gate is relaxed later. Hermetic indexes with
@@ -2268,6 +2389,22 @@ fn collect_recall(
             kind: "vector-leg-empty".to_string(),
             detail: "vector rung contributed zero rows; answer serves from the lexical pool"
                 .to_string(),
+        });
+    }
+    if !lexical_fired && lexical_err.is_none() {
+        evidence.gaps.push(Gap {
+            kind: "lexical-leg-empty".to_string(),
+            detail: "lexical rung contributed zero rows; answer serves from the vector pool or abstains"
+                .to_string(),
+        });
+    }
+    // A vector fault behind a firing lexical leg is still a fault: the
+    // fused pool is narrower than requested. Name it degraded rather
+    // than swallowing it because lexical covered the answer.
+    if lexical_fired && let Some(detail) = semantic_err.clone() {
+        evidence.gaps.push(Gap {
+            kind: "recall-degraded".to_string(),
+            detail: format!("semantic recall unavailable behind lexical pool: {detail}"),
         });
     }
     // First round pins the audit; follow-up rounds append rows but keep
@@ -2314,9 +2451,23 @@ fn collect_recall(
         });
     }
     if lexical_fired {
+        // Doctrine accumulates across legs, never overwrites: both legs
+        // ran, both verdicts stay visible.
         if let Some((abstained, reasons)) = lexical_doctrine.clone() {
-            evidence.doctrine_abstained = abstained;
-            evidence.doctrine_reasons = reasons;
+            evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
+            for reason in reasons {
+                if !evidence.doctrine_reasons.contains(&reason) {
+                    evidence.doctrine_reasons.push(reason);
+                }
+            }
+        }
+        if let Some((abstained, reasons)) = semantic_doctrine.clone() {
+            evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
+            for reason in reasons {
+                if !evidence.doctrine_reasons.contains(&reason) {
+                    evidence.doctrine_reasons.push(reason);
+                }
+            }
         }
         // Fuse: the semantic attempt stops being record-only — every
         // row from either leg joins the pool, RRF-ordered, deduped by
@@ -2328,12 +2479,20 @@ fn collect_recall(
         return;
     }
     if let Some((abstained, reasons)) = lexical_doctrine {
-        evidence.doctrine_abstained = abstained;
-        evidence.doctrine_reasons = reasons;
+        evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
+        for reason in reasons {
+            if !evidence.doctrine_reasons.contains(&reason) {
+                evidence.doctrine_reasons.push(reason);
+            }
+        }
     }
     if let Some((abstained, reasons)) = semantic_doctrine {
-        evidence.doctrine_abstained = abstained;
-        evidence.doctrine_reasons = reasons;
+        evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
+        for reason in reasons {
+            if !evidence.doctrine_reasons.contains(&reason) {
+                evidence.doctrine_reasons.push(reason);
+            }
+        }
     }
     if let Some(detail) = semantic_err {
         // Lexical ran dry, so the semantic outcome (even a failure)
@@ -2359,7 +2518,9 @@ fn item_from_search(
     let kind = format!("{:?}", hit.kind);
     let root = config.workspace_root.as_deref();
     let live = live_bytes_for(root, &file);
-    let (citation, gaps, freshness) = cite_row(
+    // Lexical hits carry their 1-indexed definition line; anchor there so
+    // a signature surviving elsewhere cannot confirm this row.
+    let (citation, gaps, freshness) = cite_row_anchored(
         &file,
         &hit.name,
         hit.symbol_id.value(),
@@ -2367,6 +2528,7 @@ fn item_from_search(
         hit.signature.as_deref(),
         hit.doc_comment.as_deref(),
         live.as_deref(),
+        Some(hit.line),
     );
     let excerpt = build_excerpt(
         hit.signature.as_deref(),

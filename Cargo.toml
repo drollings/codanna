@@ -112,6 +112,9 @@ webpki-root-certs = "1.0.12"
 sysinfo = "0.40.4"
 indexmap = { version = "2.14.2", features = ["serde"] }
 common-core = { path = "../monorepo/src/common-core" }
+fluent-concurrency = { path = "../monorepo/src/fluent-concurrency" }
+vector-math = { path = "../monorepo/src/vector-math" }
+fluent-wvr = { path = "../monorepo/src/fluent-wvr", default-features = false }
 # Decision plane: shared LLM capability crate (path dependency, not vendored).
 # Layout assumption (checked by scripts/check-decision-deps.sh): fluent-llm
 # lives at ../monorepo/src/llm relative to this crate, resolves its
@@ -125,6 +128,10 @@ fluent-llm = { path = "../monorepo/src/llm", default-features = false }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 testcontainers = "0.28.0"
 thread-id = "5.1.0"
+# Hermetic federation composition only: the shared transport, fan-out,
+# and merge owners for the hermetic second-consumer integration test;
+# no product code enters shared crates.
+fluent-mcp = { path = "../monorepo/src/fluent-mcp", default-features = false }
 
 [features]
 default = ["http-server"]

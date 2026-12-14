@@ -454,11 +454,27 @@ impl CodeIntelligenceServer {
         // No transactional promise across roots: Phase-1 rows for roots
         // before a refusal are already committed, so resolve their deferred
         // work instead of stranding it; the outside root indexes nothing.
-        {
+        // A resolution failure is a visible partial write: report the
+        // committed phase-one counts with the named incomplete step
+        // instead of claiming a clean reindex.
+        let resolve_error = {
             let mut indexer = self.facade.write().await;
-            if let Err(e) = indexer.resolve_deferred(&pending) {
-                tracing::warn!("Reindex resolution failed: {e}");
-            }
+            indexer.resolve_deferred(&pending).err()
+        };
+        if let Some(error) = resolve_error {
+            let duration_ms = start.elapsed().as_millis() as u64;
+            let symbols = {
+                let indexer = self.facade.read().await;
+                indexer.symbol_count()
+            };
+            return Ok(CustomResult(serde_json::json!({
+                "reindexed": total_reindexed,
+                "symbols": symbols,
+                "duration_ms": duration_ms,
+                "failed_roots": failed_roots,
+                "incomplete_step": "resolve-deferred",
+                "error": error.to_string(),
+            })));
         }
         if let Some(scope) = outside {
             return Err(McpError::new(

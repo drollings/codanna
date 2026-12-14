@@ -4,6 +4,9 @@
 //! Uses streamable HTTP transport which is compatible with Claude Code.
 
 #[cfg(feature = "https-server")]
+use anyhow::Context;
+
+#[cfg(feature = "https-server")]
 pub async fn serve_https(
     config: crate::Settings,
     watch: bool,

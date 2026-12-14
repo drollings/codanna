@@ -65,12 +65,48 @@ pub struct ServeArgs {
     pub watch_interval: u64,
     pub http: bool,
     pub https: bool,
-    pub bind: String,
+    pub bind: Option<String>,
     /// The explicit project file (`--config`), so watchers reload the same
     /// stack startup loaded.
     pub config_file: Option<PathBuf>,
     /// Whether the user layer participates (`false` with `--no-user-config`).
     pub include_user: bool,
+}
+
+/// Explicit flags win over the configured layer value; an explicit
+/// HTTPS flag wins over an explicit HTTP flag when both are given.
+/// A configured `https` selects the same mode as the flag.
+#[must_use]
+pub fn effective_mode(http_flag: bool, https_flag: bool, config_mode: &str) -> &'static str {
+    if https_flag {
+        "https"
+    } else if http_flag {
+        "http"
+    } else if config_mode == "https" {
+        "https"
+    } else if config_mode == "http" {
+        "http"
+    } else {
+        "stdio"
+    }
+}
+
+/// An explicit CLI bind always wins, even when it spells the plain
+/// default. Otherwise the configured bind wins, except an unspecified
+/// bind under HTTPS keeps the historical 8443 default.
+#[must_use]
+pub fn effective_bind(
+    explicit: Option<&str>,
+    config_bind: &str,
+    mode: &str,
+) -> String {
+    if let Some(bind) = explicit {
+        return bind.to_string();
+    }
+    if mode == "https" && config_bind == "127.0.0.1:8080" {
+        return "127.0.0.1:8443".to_string();
+    }
+    config_bind.to_string()
 }
 
 /// Run the serve command.
@@ -95,30 +131,8 @@ pub async fn run(
         include_user,
     };
 
-    // Determine server mode:
-    // 1. CLI --https flag takes highest precedence
-    // 2. CLI --http flag takes second precedence
-    // 3. Otherwise, check config.server.mode
-    let server_mode = if https {
-        "https"
-    } else if http || config.server.mode == "http" {
-        "http"
-    } else {
-        "stdio"
-    };
-
-    // Use bind address from CLI if provided, otherwise from config
-    // For HTTPS, default to port 8443 if using default bind
-    let bind_address = if bind != "127.0.0.1:8080" {
-        // CLI flag was explicitly set (not default)
-        bind
-    } else if https {
-        // For HTTPS, use port 8443 by default
-        "127.0.0.1:8443".to_string()
-    } else {
-        // Use config value
-        config.server.bind.clone()
-    };
+    let server_mode = effective_mode(http, https, &config.server.mode);
+    let bind_address = effective_bind(bind.as_deref(), &config.server.bind, server_mode);
 
     // Use watch interval from CLI if provided, otherwise from config
     let actual_watch_interval = if watch_interval != 5 {
@@ -244,7 +258,14 @@ async fn run_stdio_server(
         server
     };
 
-    // If watch mode is enabled, start the hot-reload watcher
+    // Owned lifetimes for every background task this transport starts
+    // (watchers, notification pump): the scope aborts and joins them on
+    // shutdown instead of leaking detached tasks.
+    let mut scope = fluent_concurrency::scope::Scope::new();
+
+    // If watch mode is enabled, start the hot-reload watcher.
+    // Owned by the serve scope: shutdown aborts and joins it instead
+    // of leaking a detached task.
     if watch {
         use crate::watcher::HotReloadWatcher;
         use std::time::Duration;
@@ -256,21 +277,22 @@ async fn run_stdio_server(
             Duration::from_secs(actual_watch_interval),
         );
 
-        // Spawn watcher in background
-        tokio::spawn(async move {
+        scope.spawn(async move {
             watcher.watch().await;
         });
 
         eprintln!("Hot-reload watcher started");
     }
 
-    // Start unified file watcher if enabled
+    // Start unified file watcher if enabled. Owned by the same scope;
+    // readiness here means the initial watch set actually registered.
     if watch || config.file_watch.enabled {
         let facade_arc = server.get_facade_arc();
         let notification_receiver = broadcaster.subscribe();
         let notification_server = server.clone();
 
         let started = crate::watcher::spawn_unified(
+            &mut scope,
             broadcaster.clone(),
             facade_arc,
             document_store_arc.clone(),
@@ -280,9 +302,10 @@ async fn run_stdio_server(
         )
         .await;
 
-        // Start notification listener to forward events to MCP client
+        // Start notification listener to forward events to MCP client.
+        // Same scope: it ends with the transport instead of outliving it.
         if started {
-            tokio::spawn(async move {
+            scope.spawn(async move {
                 notification_server
                     .start_notification_listener(notification_receiver)
                     .await;
@@ -305,11 +328,13 @@ async fn run_stdio_server(
         }
     };
 
-    // Wait for server to complete
+    // Wait for server to complete, then own the shutdown: abort and
+    // join every background task the transport started.
     if let Err(e) = service.waiting().await {
         eprintln!("MCP server error: {e}");
         std::process::exit(1);
     }
+    scope.close().await;
 }
 
 /// Serve a degraded stdio MCP session for a gate-refused index.
@@ -411,6 +436,49 @@ fn probe_tolerant_stdio(
 mod serve_lock_tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn explicit_flags_win_over_configured_mode() {
+        assert_eq!(effective_mode(false, true, "stdio"), "https");
+        assert_eq!(effective_mode(false, true, "http"), "https");
+        assert_eq!(effective_mode(true, false, "stdio"), "http");
+        assert_eq!(effective_mode(true, true, "stdio"), "https");
+    }
+
+    #[test]
+    fn configured_modes_select_without_flags() {
+        assert_eq!(effective_mode(false, false, "https"), "https");
+        assert_eq!(effective_mode(false, false, "http"), "http");
+        assert_eq!(effective_mode(false, false, "stdio"), "stdio");
+    }
+
+    #[test]
+    fn explicit_bind_wins_even_when_spelling_the_default() {
+        assert_eq!(
+            effective_bind(Some("127.0.0.1:8080"), "127.0.0.1:8080", "https"),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            effective_bind(Some("127.0.0.1:9000"), "127.0.0.1:8080", "https"),
+            "127.0.0.1:9000"
+        );
+    }
+
+    #[test]
+    fn unspecified_https_bind_keeps_its_default() {
+        assert_eq!(
+            effective_bind(None, "127.0.0.1:8080", "https"),
+            "127.0.0.1:8443"
+        );
+        assert_eq!(
+            effective_bind(None, "127.0.0.1:9000", "https"),
+            "127.0.0.1:9000"
+        );
+        assert_eq!(
+            effective_bind(None, "127.0.0.1:8080", "http"),
+            "127.0.0.1:8080"
+        );
+    }
 
     #[test]
     fn acquire_writes_pid_diagnostic_and_releases_on_drop() {

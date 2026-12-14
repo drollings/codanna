@@ -59,6 +59,10 @@ pub struct UnifiedWatcher {
     /// the directories under them do not register natively. Every other
     /// backend registers one non-recursive watch per directory.
     recursive_roots: bool,
+    /// One-shot readiness: signaled once after the initial watch set
+    /// registers. `None` in unit tests, which drive `watch()` directly
+    /// and assert on the registry instead.
+    ready_tx: Option<tokio::sync::oneshot::Sender<bool>>,
     /// Roots registered recursively. Survives `PathRegistry::rebuild`, so
     /// an index reload never registers a root twice.
     native_roots: Vec<PathBuf>,
@@ -120,6 +124,13 @@ impl UnifiedWatcher {
         }
 
         self.register_watch_set(&new_dirs).await;
+
+        // Actual registration happened above: signal readiness now, not
+        // at spawn. A missing receiver means the spawner went away;
+        // watching continues regardless.
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(true);
+        }
 
         // Subscribe to broadcaster for IndexReloaded events
         let mut broadcast_rx = self.broadcaster.subscribe();
@@ -1072,7 +1083,15 @@ pub struct UnifiedWatcherBuilder {
     index_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     debounce_ms: u64,
+    ready_tx: Option<tokio::sync::oneshot::Sender<bool>>,
 }
+
+/// How long `spawn_unified` waits for the watcher to finish its initial
+/// registration before reporting not-ready. Registration is handler
+/// refresh plus native watch registration (no indexing); the bound is
+/// generous headroom, never a readiness measure — readiness is the
+/// actual registration signal, not this timeout.
+pub const WATCHER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl UnifiedWatcherBuilder {
     /// Create a new builder with defaults.
@@ -1086,7 +1105,16 @@ impl UnifiedWatcherBuilder {
             index_path: None,
             workspace_root: None,
             debounce_ms: 500,
+            ready_tx: None,
         }
+    }
+
+    /// Report actual initial registration through `tx` once the first
+    /// watch set is registered. `spawn_unified` awaits this instead of
+    /// treating a spawned task as ready.
+    pub fn signal_ready(mut self, tx: tokio::sync::oneshot::Sender<bool>) -> Self {
+        self.ready_tx = Some(tx);
+        self
     }
 
     /// Add a handler.
@@ -1181,6 +1209,7 @@ impl UnifiedWatcherBuilder {
             native_roots: Vec::new(),
             admitted_dirs: BTreeSet::new(),
             recreation_ancestors: HashSet::new(),
+            ready_tx: self.ready_tx,
         })
     }
 }
@@ -1226,11 +1255,17 @@ fn render_roots(roots: &[PathBuf]) -> String {
 }
 
 /// Own the unified watcher wiring for every transport: handler construction,
-/// `builder.build()`, spawn, and the startup announcement. Transports differ
+/// `builder.build()`, spawn under the caller's [`Scope`](fluent_concurrency::scope::Scope),
+/// readiness wait, and the startup announcement. Transports differ
 /// only in how they print the announcement (stdio `eprintln!`, HTTP/HTTPS
 /// `log_event!`), so the difference arrives as a `print` closure rather than
-/// a third copy.
+/// a third copy. `scope` owns the watcher task for the transport's
+/// lifetime: the caller closes the scope on shutdown instead of leaking
+/// a detached task. Returns true only when the watcher actually
+/// registered its initial watch set; a build failure or a readiness
+/// timeout reports false and watching stays off.
 pub async fn spawn_unified(
+    scope: &mut fluent_concurrency::scope::Scope,
     broadcaster: Arc<NotificationBroadcaster>,
     facade: Arc<RwLock<IndexFacade>>,
     store: Option<Arc<RwLock<DocumentStore>>>,
@@ -1254,13 +1289,18 @@ pub async fn spawn_unified(
         )
     };
 
+    // Readiness is the watcher's own signal after its initial
+    // registration — not the spawn. The scope owns the task for the
+    // transport's lifetime; cancellation still flows through `ct`.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let facade_for_code = facade.clone();
     let mut builder = UnifiedWatcher::builder()
         .broadcaster(broadcaster)
         .indexer(facade)
         .index_path(index_path)
         .workspace_root(workspace_root.clone())
-        .debounce_ms(debounce_ms);
+        .debounce_ms(debounce_ms)
+        .signal_ready(ready_tx);
 
     builder = builder.handler(CodeFileHandler::new(
         facade_for_code,
@@ -1288,7 +1328,7 @@ pub async fn spawn_unified(
 
     match builder.build() {
         Ok(unified_watcher) => {
-            tokio::spawn(async move {
+            scope.spawn(async move {
                 tokio::select! {
                     result = unified_watcher.watch() => {
                         if let Err(e) = result {
@@ -1300,6 +1340,11 @@ pub async fn spawn_unified(
                     }
                 }
             });
+            // Await actual registration, bounded: the timeout is
+            // headroom, never the readiness measure.
+            let registered = tokio::time::timeout(WATCHER_READY_TIMEOUT, ready_rx)
+                .await
+                .is_ok_and(|received| received.unwrap_or(false));
             let watched = crate::watcher::stack_watch_paths(
                 source.explicit.as_deref(),
                 source.include_user,
@@ -1318,7 +1363,10 @@ pub async fn spawn_unified(
                     .join(", ")
             };
             print(format!("debounce: {debounce_ms}ms, config: {watched}"));
-            true
+            if !registered {
+                tracing::warn!("[watcher] initial registration not confirmed; continuing degraded");
+            }
+            registered
         }
         Err(e) => {
             tracing::warn!("[watcher] failed to start: {e}");
@@ -2411,5 +2459,75 @@ mod tests {
         std::fs::write(sub.join("b3.py"), "def b3():\n    pass\n").unwrap();
         watcher.handle_created_directory(&sub).await;
         assert!(watcher.debouncer.has_pending());
+    }
+
+    #[tokio::test]
+    async fn readiness_fires_after_actual_registration_not_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watcher = watcher_over(dir.path(), dir.path()).await;
+        watcher.handlers = vec![Box::new(TrackedPaths {
+            files: vec![PathBuf::from("one/a.rs")],
+            roots: Vec::new(),
+        })];
+        // The tap spawn_unified relies on: signaled after the initial
+        // watch set registers, never at spawn.
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        watcher.ready_tx = Some(ready_tx);
+        let log = record_registrations(&mut watcher);
+        let mut running = Box::pin(watcher.watch());
+        // Drive until the readiness signal lands (bounded): receiving it
+        // proves registration happened — a bare spawn proves nothing.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            std::future::poll_fn(|cx| {
+                let _ = running.as_mut().poll(cx);
+                match ready_rx.try_recv() {
+                    Ok(_) => std::task::Poll::Ready(()),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        std::task::Poll::Ready(())
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("readiness fires after registration");
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.commits, 1,
+            "registration actually happened before the signal: {:?}",
+            log.batches
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_owns_watcher_lifetime_cancel_and_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.py"), "def alpha():\n    pass\n").unwrap();
+        let mut watcher = watcher_over(dir.path(), &root).await;
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        watcher.ready_tx = Some(ready_tx);
+        let mut scope = fluent_concurrency::scope::Scope::new();
+        scope.spawn(async move {
+            let _ = watcher.watch().await;
+        });
+        // Registration proves the task is actually running, not merely
+        // spawned; close then aborts and joins it with a full account.
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx)
+            .await
+            .expect("watcher registers")
+            .expect("signal value");
+        let report = scope.close().await;
+        assert!(report.panicked.is_empty(), "clean shutdown: {report:?}");
+        assert_eq!(
+            report.completed + report.cancelled,
+            1,
+            "every spawned task is accounted: {report:?}"
+        );
     }
 }
