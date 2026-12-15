@@ -89,7 +89,12 @@ pub(super) fn default_decision_model() -> String {
     "decision".to_string()
 }
 pub(super) fn default_decision_timeout_ms() -> u64 {
-    2000
+    // 5 s, not 2 s: a cold decision model behind an idle-unloading router
+    // needs the headroom, and a working-but-slow judge beats a timed-out
+    // one (timeouts flip rows to Fallback/unjudged and change served
+    // order). A dead endpoint fails fast on refused connections, so the
+    // extra budget only binds when a model is actually warming up.
+    5000
 }
 pub(super) fn default_decision_mode() -> String {
     "shadow".to_string()

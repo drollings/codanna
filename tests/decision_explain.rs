@@ -75,6 +75,7 @@ fn synthetic_item(symbol: &str) -> EvidenceItem {
         excerpt: format!("fn {symbol}()"),
         recall_rungs: Vec::new(),
         implements_arrival: false,
+        fused_standing: 0,
         snippet: None,
         usage: Vec::new(),
     }
@@ -369,6 +370,31 @@ fn decision_explain_order_prefers_wider_coverage() {
     let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
     assert_eq!(names, vec!["python_parser", "parser"]);
     assert_eq!(cites[0].symbol, "python_parser");
+}
+
+#[test]
+fn decision_explain_order_ignores_fused_standing() {
+    use codanna::cli::commands::explain::evidence::order_and_trim;
+    // Retrieval standing is recorded per row for audit but deliberately
+    // not ranked: a clean bench A/B showed dominant standing reorders
+    // toward fused errors, so kind and coverage decide here.
+    let mut field_row = synthetic_item("version");
+    field_row.kind = "Field".to_string();
+    field_row.fused_standing = u16::MAX;
+    let mut fn_row = synthetic_item("d1_format");
+    fn_row.kind = "Function".to_string();
+    fn_row.fused_standing = 0;
+    let mut items = vec![field_row, fn_row];
+    let mut cites = vec![citation_for("version"), citation_for("d1_format")];
+    order_and_trim(
+        &mut items,
+        &mut cites,
+        8,
+        &["format".to_string(), "version".to_string()],
+    );
+    let names: Vec<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
+    assert_eq!(names, vec!["d1_format", "version"]);
+    assert_eq!(cites[0].symbol, "d1_format");
 }
 
 #[test]
@@ -2973,17 +2999,24 @@ fn decision_explain_ambiguity_lists_route_disambiguate() {
     );
     assert!(evidence.list_only, "ambiguity lists, never prose");
     assert_eq!(evidence.items.len(), 2, "keep-all across the choice");
+    // Order-only float: the disambiguated winner serves first, membership
+    // never moves. The stub picks "second", so b.rs leads.
     assert!(
-        !evidence.rungs.iter().any(|rung| rung == "choice"),
-        "choice is shadow-only; serving keeps deterministic order: {:?}",
+        evidence.items[0].file.ends_with("b.rs"),
+        "disambiguated winner floats first: {:?}",
+        evidence.items.iter().map(|item| &item.file).collect::<Vec<_>>()
+    );
+    assert!(
+        evidence.rungs.iter().any(|rung| rung == "choice"),
+        "winner carries the choice rung: {:?}",
         evidence.rungs
     );
     assert!(
         evidence
             .gaps
             .iter()
-            .any(|gap| gap.kind == "choice-shadow"),
-        "the proposal is named, never applied"
+            .any(|gap| gap.kind == "choice-floated"),
+        "the float is named, nothing dropped"
     );
     let bodies = stub.bodies.lock().unwrap().join("\n");
     assert!(
@@ -5026,6 +5059,42 @@ fn decision_explain_prose_refuses_supported_plus_unsupported() {
     assert_eq!(
         synthesis.gap.map(|g| g.kind),
         Some("synthesis-unsupported-claim".to_string())
+    );
+    assert_eq!(*stub.hits.lock().unwrap(), 1, "one dial; no second verifier model");
+}
+
+#[test]
+fn decision_explain_prose_serves_honest_refusal() {
+    use codanna::cli::commands::explain::synthesize::synthesize;
+    // An honest refusal asserts nothing checkable: it serves as prose
+    // with a named gap instead of falling back to a digest that would
+    // serve rows where the model judged there is no answer.
+    let stub = stub_server("I can't answer this from the available evidence.");
+    let settings = chat_settings(&stub.url);
+    let synthesis = synthesize(
+        &settings,
+        "how do I deploy to Kubernetes with Helm",
+        "conceptual",
+        "general",
+        "general",
+        "evidence",
+        &[],
+        &[],
+        &[],
+        &[],
+        "FALLBACK",
+    );
+    assert_eq!(
+        synthesis.body, "I can't answer this from the available evidence.",
+        "refusals serve, never fall back"
+    );
+    assert!(
+        synthesis.model.is_some(),
+        "served prose carries the model audit"
+    );
+    assert_eq!(
+        synthesis.gap.map(|g| g.kind),
+        Some("synthesis-refused".to_string())
     );
     assert_eq!(*stub.hits.lock().unwrap(), 1, "one dial; no second verifier model");
 }

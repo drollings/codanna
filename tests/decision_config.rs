@@ -76,7 +76,7 @@ fn decision_config_defaults_disabled() {
     assert!(cfg.base_url.is_empty());
     assert!(cfg.local_model.is_empty());
     assert_eq!(cfg.model, "decision");
-    assert_eq!(cfg.timeout_ms, 2000);
+    assert_eq!(cfg.timeout_ms, 5000);
     assert_eq!(cfg.mode, "shadow");
     assert!((cfg.threshold_act - 0.75).abs() < f32::EPSILON);
     assert!((cfg.threshold_review - 0.45).abs() < f32::EPSILON);

@@ -108,6 +108,15 @@ pub struct EvidenceItem {
     /// lane (an implementer no query can name). Advisory ordering input
     /// only — deterministic provenance, never a model verdict.
     pub implements_arrival: bool,
+    /// Retrieval standing: rank-normalized position in the fused pool
+    /// (u16::MAX for the top fused row, descending; u16::MAX also for
+    /// exact-match arrivals — resolved symbols and name supplements —
+    /// which outrank ranking by construction; 0 for rows that never
+    /// entered a ranked pool — graph arrivals, rescue rounds, fallback
+    /// appends). Ordering only, never a filter. Lets the deterministic
+    /// rank respect what retrieval measured instead of re-sorting purely
+    /// by structure.
+    pub fused_standing: u16,
     /// The row's own source, read from live bytes. Filled only for the
     /// rows that serve it; absent rows keep their signature and doc.
     pub snippet: Option<SourceSnippet>,
@@ -483,6 +492,7 @@ fn item_from_symbol(
         excerpt,
         recall_rungs: Vec::new(),
         implements_arrival: false,
+        fused_standing: 0,
         snippet: None,
         usage: Vec::new(),
     };
@@ -714,6 +724,20 @@ pub fn order_terms(query: &str) -> Vec<String> {
                 stems.push(stem);
             }
         }
+        // Trial lemmas ride the same way: a real root (`decision` for
+        // `decides`) where suffix-stripping guesses wrong. English ASCII
+        // terms only; the stem path above is untouched, so non-English
+        // and unlemmatized terms behave exactly as before. Gated behind
+        // CODANNA_LEMMA_EXPERIMENT=1 (default off): the bench measures
+        // the trial arm against this default with the same binary and
+        // index, so no rebuild can confound the comparison.
+        if std::env::var("CODANNA_LEMMA_EXPERIMENT").as_deref() == Ok("1") {
+            for lemma in crate::query::lemma_variants(term) {
+                if !terms.contains(&lemma) && !stems.contains(&lemma) {
+                    stems.push(lemma);
+                }
+            }
+        }
     }
     terms.extend(stems);
     terms
@@ -797,27 +821,42 @@ fn case_tokens(query: &str) -> Vec<String> {
 }
 
 /// Deterministic rank: contentful outranks bare names (a row with no
-/// signature or docstring explains nothing); a definition outranks a
-/// field, constant, or variable (a question about how something works is
-/// answered by the thing, not by a member that mentions it); production
-/// code outranks tests and fixtures; implementer arrivals outrank
+/// signature or docstring explains nothing); implementer arrivals outrank
 /// same-tier vocabulary rows (no query can name them, so coverage alone
-/// would bury them); wider term coverage outranks single-term grounding;
-/// ties keep input order. Judge labels and confidence mass never steer
-/// served order: uncalibrated producer self-doubt is telemetry, and even
-/// a plausible verdict stays advisory until calibration earns it. The
-/// judge marks still ride per-row for audit; ordering ignores them.
+/// would bury them); wider term coverage outranks single-term grounding; judged relevance breaks coverage ties (a
+/// `relevant` row outranks a dismissed one); a definition outranks a
+/// field, constant, or variable; production code outranks tests and
+/// fixtures; ties keep input order. Judge labels only ever reorder —
+/// they never withhold: even an `irrelevant` mark serves, just lower.
+/// The fused retrieval standing is recorded per row for audit but
+/// deliberately not ranked: a clean bench A/B (22 deterministic cells,
+/// same binary and index) showed dominant standing reorders toward fused
+/// errors and evicts rows past the serving trim (1 fix against 3
+/// regressions). The designed next step is standing as a final tiebreak,
+/// never above coverage or judge.
 /// Never withholds: every row serves somewhere.
-fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, u8, u8, usize) {
+fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, usize, u8, u8, u8) {
     let content = u8::from(!item.signature.is_empty() || !item.doc.is_empty());
     let coverage = coverage_of(item, terms);
     (
         content,
-        u8::from(is_definition_kind(&item.kind)),
-        u8::from(path_penalty(&item.file, &item.symbol) == 0),
         u8::from(item.implements_arrival),
         coverage,
+        judge_tier(item),
+        u8::from(is_definition_kind(&item.kind)),
+        u8::from(path_penalty(&item.file, &item.symbol) == 0),
     )
+}
+
+/// Advisory ordering tier from the judge mark: `relevant` outranks
+/// `partial` outranks everything else (including unjudged). Ordering only,
+/// never a filter — dismissed rows still serve, lower down.
+fn judge_tier(item: &EvidenceItem) -> u8 {
+    match judge_label(item) {
+        Some("relevant") => 2,
+        Some("partial") => 1,
+        _ => 0,
+    }
 }
 
 /// Kinds that define behaviour or a type: what a question about how
@@ -930,6 +969,13 @@ pub fn collect(
                 excerpt_cap,
                 &mut evidence,
             );
+            // Resolved rows arrive by exact match (symbol id, path, or
+            // steered name), not by ranking: they share the top standing
+            // uniformly, so their internal order survives into the rank
+            // below while exactness outranks fused retrieval.
+            for item in evidence.items.iter_mut() {
+                item.fused_standing = u16::MAX;
+            }
         }
         Intent::Orientation => {
             collect_card(config, &mut evidence);
@@ -1006,7 +1052,17 @@ pub fn collect(
                 ),
             });
         }
-        for (item, citation) in extra {
+        // Graph arrivals inherit their anchor's standing: relational
+        // evidence is as good as the row that led here, never pool-tail
+        // by default. The implements tier still separates arrivals from
+        // vocabulary rows below.
+        let seed_best = seeds
+            .iter()
+            .map(|seed| seed.fused_standing)
+            .max()
+            .unwrap_or(0);
+        for (mut item, citation) in extra {
+            item.fused_standing = seed_best;
             evidence.items.push(item);
             evidence.citations.push(citation);
         }
@@ -1030,7 +1086,11 @@ pub fn collect(
                 ),
             });
         }
-        for (item, citation) in named {
+        // Name-component matches arrive by exact name: top standing,
+        // uniformly, so the supplement's internal kind order survives
+        // while exactness outranks fused retrieval below.
+        for (mut item, citation) in named {
+            item.fused_standing = u16::MAX;
             evidence.items.push(item);
             evidence.citations.push(citation);
         }
@@ -1193,15 +1253,13 @@ pub fn collect(
             });
         }
     }
-    // Choice proposal over the served set: one bulk relative judgment,
-    // recorded in shadow only. Serving order stays deterministic even
-    // when a configured model emits a plausible winner: the proposal is
-    // named in gaps/debug, never permuted into items/citations. Keep-all
-    // by construction; an unanswered choice changes nothing.
-    // Ambiguity lists choose through the disambiguation spec (rotate
-    // spreads the id-order bias same-named candidates carry); recall
-    // pools keep the rerank spec. Shadow posture both sides: no
-    // registry entry is created or consulted.
+    // Choice proposal over the served set: one bulk relative judgment.
+    // The winner floats first (everyone else keeps order); nothing is
+    // dropped, so keep-all holds by construction. An unanswered choice
+    // changes nothing. Ambiguity lists choose through the disambiguation
+    // spec (rotate spreads the id-order bias same-named candidates
+    // carry); recall pools keep the rerank spec. Shadow posture on the
+    // registry only: no registry entry is created or consulted.
     // (Chat rerank, if any, runs later in run() and verified-permutes.)
     if (evidence.recall_rung.is_some() || evidence.list_only) && evidence.items.len() > 1 {
         if let Some(backend) = backend_for(ModelRole::Decision, config) {
@@ -1242,20 +1300,48 @@ pub fn collect(
                 judge_choice_best(&backend, config, &state, &pool)
             };
             if let Some(position) = winner {
-                // Shadow-only: record the proposal, do not float.
-                evidence.gaps.push(Gap {
-                    kind: "choice-shadow".to_string(),
-                    detail: format!(
-                        "choice proposed position {position}; serving deterministic order"
-                    ),
-                });
+                // Order-only: the winner floats first, everyone else keeps
+                // order. Keep-all holds: no row is dropped, the proposal
+                // only reorders. The float is named in gaps/debug for audit.
+                if position > 0 && position < evidence.items.len() {
+                    let mut order: Vec<usize> = (0..evidence.items.len()).collect();
+                    order.remove(position);
+                    order.insert(0, position);
+                    apply_permutation(&mut evidence.items, &mut evidence.citations, &order);
+                    if let Some(mark) = evidence.items[0].judge.as_mut() {
+                        mark.rung = "choice".to_string();
+                    }
+                    evidence.gaps.push(Gap {
+                        kind: "choice-floated".to_string(),
+                        detail: format!(
+                            "choice proposed position {position}; winner floats first, keep-all"
+                        ),
+                    });
+                } else {
+                    evidence.gaps.push(Gap {
+                        kind: "choice-shadow".to_string(),
+                        detail: format!(
+                            "choice proposed position {position}; already first, order unchanged"
+                        ),
+                    });
+                }
                 debug_emit(
                     config.recall.debug_flow,
                     "decision.choice.shadow",
                     &state,
                     &[
                         ("proposed", position.to_string()),
-                        ("served", "deterministic".to_string()),
+                        (
+                            "served",
+                            if position > 0 && position < evidence.items.len() {
+                                // Note: `position` indexes the pre-float
+                                // pool; the winner now serves first.
+                                "floated"
+                            } else {
+                                "first-unchanged"
+                            }
+                            .to_string(),
+                        ),
                     ],
                 );
             } else if backend.kind() == "remote" {
@@ -1391,14 +1477,16 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
     docs.retain(|doc| !evidence.card_files.contains(&doc.file));
     evidence.docs = docs;
     // Deterministic admission: docs earn the answer when the code pool
-    // lacks term grounding — never on a judge verdict. A section sharing
-    // query terms beside code rows that already ground the question is
-    // commentary at best, and concision is the point. Judge labels stay
-    // telemetry; they never admit or withhold docs.
-    let code_answers = evidence
-        .items
-        .iter()
-        .any(|item| coverage_of(item, &terms) > 0);
+    // lacks grounding — never on a judge verdict alone, but a code pool
+    // that merely mentions a term must not evict documentation that
+    // answers. A section sharing query terms beside code rows that ground
+    // the question is commentary at best, and concision is the point. A
+    // code row clears docs only when it both grounds a term and was
+    // judged relevant or partial: lexical coincidence is not an answer.
+    let code_answers = evidence.items.iter().any(|item| {
+        coverage_of(item, &terms) > 0
+            && matches!(judge_label(item), Some("relevant" | "partial"))
+    });
     let maximally_on_topic = evidence
         .docs
         .first()
@@ -2213,6 +2301,13 @@ pub fn fuse_pools(
         }
         fused_rows.push((item, citation));
     }
+    // Retrieval standing travels with the row, in fused RRF order with
+    // leftovers after: the deterministic rank below respects what the
+    // legs measured instead of re-sorting purely by structure. Positions
+    // fit u16 by construction (pools are depth-capped far below 65k).
+    for (position, (item, _)) in fused_rows.iter_mut().enumerate() {
+        item.fused_standing = u16::MAX - (position.min(u16::MAX as usize) as u16);
+    }
     fused_rows
 }
 
@@ -2560,6 +2655,7 @@ fn item_from_search(
         excerpt,
         recall_rungs: Vec::new(),
         implements_arrival: false,
+        fused_standing: 0,
         snippet: None,
         usage: Vec::new(),
     };

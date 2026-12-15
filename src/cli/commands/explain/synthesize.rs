@@ -357,6 +357,33 @@ pub fn first_unsupported_claim(reply: &str, sent_keys: &[String]) -> Option<Stri
     None
 }
 
+/// True when the reply declines to answer rather than answering. Mirrors
+/// the abstention vocabulary the bench scores on: a refusal carries no
+/// checkable claim, so the citation bars must not veto it into a digest
+/// that serves rows. Kept conservative: only explicit decline phrasing
+/// counts, never hedged prose that goes on to assert something.
+#[must_use]
+fn is_refusal(reply: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "can't answer",
+        "cannot answer",
+        "cannot determine",
+        "no evidence",
+        "no code row",
+        "nothing served was judged relevant",
+        "does not contain",
+        "unanswerable",
+        "no such thing",
+        "don't know",
+        "do not know",
+        "not in the repository",
+        "not part of this",
+        "not indexed",
+    ];
+    let lower = reply.to_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// True when the reply looks like a tool invocation rather than prose.
 /// Tool-tuned models emit `[bash(...)]`/`[tool(...)]` when asked "who
 /// calls"; the citation bar would still pass on the symbol substring,
@@ -1302,6 +1329,23 @@ pub fn synthesize(
                         gap: Some(Gap {
                             kind: "synthesis-uncited".to_string(),
                             detail: "model reply carried no prose after tidying; serving deterministic digest"
+                                .to_string(),
+                        }),
+                    }
+                } else if is_refusal(&reply) && !reply_cites_evidence(&reply, keys) {
+                    // An honest refusal asserts nothing checkable: serve it
+                    // as prose with a named gap. Falling back to the digest
+                    // here would be strictly worse — the digest serves rows
+                    // where the model judged there is no answer. The
+                    // citation bars do not apply to a refusal: there is no
+                    // claim to witness, only a decline to record. A refusal
+                    // that also names evidence goes through the normal bars.
+                    Synthesis {
+                        body: reply,
+                        model: Some(model),
+                        gap: Some(Gap {
+                            kind: "synthesis-refused".to_string(),
+                            detail: "model declined to answer; serving the refusal as prose"
                                 .to_string(),
                         }),
                     }

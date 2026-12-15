@@ -114,6 +114,7 @@ pub fn fence_language(file: &str) -> &'static str {
     }
 }
 
+
 /// Line-comment prefix for a path; empty when the language has none, in
 /// which case the elision marker renders bare.
 #[must_use]

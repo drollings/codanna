@@ -123,6 +123,11 @@ fluent-wvr = { path = "../monorepo/src/fluent-wvr", default-features = false }
 # off so no weight runtime or bundled SQLite enters this graph; the decision
 # and chat surface codanna composes needs neither).
 fluent-llm = { path = "../monorepo/src/llm", default-features = false }
+# Trial: rule-based English lemmatizer (embedded tables, no model weights,
+# no downloads) as an upgrade for hand-rolled stem variants in query
+# vocabulary. Scoped to ASCII terms with stem fallback; non-English text
+# never reaches the English tables. See src/query/vocabulary.rs.
+spacy-rs = { path = "../monorepo/src/spacy-rs" }
 # Shared MCP federation + HTTP policy: the single home for origin/host
 # canonicalization, hardening bodies, and bounded session slots.
 fluent-mcp = { path = "../monorepo/src/fluent-mcp", default-features = false, features = ["http"] }

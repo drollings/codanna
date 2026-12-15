@@ -352,9 +352,11 @@ fn answer_with_vector_check(
         !args.no_chat,
     );
     let route = route_of(verdict.intent, &evidence);
-    // Shadow-only rerank proposals never flip this: serving order stays
-    // deterministic, so `reranked` reports whether serving reordered.
-    let reranked = false;
+    // Advisory rerank over the served set: positions only, keep-all by
+    // construction. A verified permutation reorders serving rows; an
+    // invalid or missing one keeps deterministic order. Nothing is ever
+    // dropped: ordering is the only thing the model may change.
+    let mut reranked = false;
     // Model legs are advisory: a leg that fails to respond costs its
     // contribution (judged order, chat permutation, prose) and is named,
     // never the answer. (`--no-chat` skips the chat legs outright;
@@ -362,12 +364,11 @@ fn answer_with_vector_check(
     // without dialing.)
     let model_expected = !args.no_chat && !args.plan_only;
     let mut model_faults: Vec<String> = Vec::new();
-    // Chat rerank proposal over the served set: recorded in shadow
-    // only. Serving order stays deterministic even when a configured
-    // model emits a plausible permutation: the proposal is validated
-    // (verified-permutes) for audit, named in gaps/debug, never applied
-    // to items/citations. Keep-all by construction; invalid replies fall
-    // back to deterministic order.
+    // Chat rerank over the served set: positions only, keep-all by
+    // construction. A verified permutation is applied to items/citations
+    // in lockstep and reported; an invalid or missing one keeps
+    // deterministic order. Intent scopes relevance; judge labels steer,
+    // never bind.
     if !args.no_chat
         && (evidence.recall_rung.is_some() || evidence.list_only)
         && evidence.items.len() > 1
@@ -388,27 +389,29 @@ fn answer_with_vector_check(
             evidence.gaps.push(gap);
         }
         if let Some(permutation) = order {
-            // Shadow-only: validate the permutation shape for audit but
-            // do not permute serving rows. A malformed proposal is already
-            // a gap from `rerank`; a well-formed one is recorded here.
+            // Verified-permutes: the proposal must be a permutation of
+            // the served positions, else it is ignored (the gap from
+            // `rerank` already names the miss). A well-formed proposal
+            // reorders serving rows; nothing is dropped.
             let valid = permutation.len() == evidence.items.len() && {
                 let mut sorted = permutation.clone();
                 sorted.sort_unstable();
                 sorted.into_iter().enumerate().all(|(i, v)| i == v)
             };
             if valid {
-                evidence.gaps.push(Gap {
-                    kind: "rerank-shadow".to_string(),
-                    detail: "chat proposed a serving order; serving deterministic order"
-                        .to_string(),
-                });
+                evidence::apply_permutation(
+                    &mut evidence.items,
+                    &mut evidence.citations,
+                    &permutation,
+                );
+                reranked = true;
                 debug_emit(
                     config.recall.debug_flow,
-                    "chat.rerank.shadow",
+                    "chat.rerank.applied",
                     &query,
                     &[
                         ("proposed", format!("{permutation:?}")),
-                        ("served", "deterministic".to_string()),
+                        ("served", "reranked".to_string()),
                     ],
                 );
             }
@@ -728,21 +731,48 @@ pub fn compose(
             ),
         });
     }
+    // Whether a doc section decides the question on its own: a top
+    // section that is maximally on-topic (heading hit plus every query
+    // term), or documentation standing alone beside a code pool that
+    // shares no term at all. Beside such sections the code pool is
+    // commentary; without one, served docs are context, not an answer.
+    let docs_carry = evidence.docs.first().is_some_and(|doc| {
+        doc.heading_hit && doc.coverage >= terms.len().max(1)
+    }) || (!evidence.docs.is_empty()
+        && !evidence
+            .items
+            .iter()
+            .any(|item| evidence::coverage_of(item, &terms) > 0));
+    // Nothing confirmed anywhere: the gate abstained or the judge
+    // dismissed every served row.
+    let unanswered = evidence.doctrine_abstained
+        || evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "no-relevant-hit");
     let fallback = match &evidence.card_text {
         Some(card) => card.clone(),
         None if evidence.scope == "file" => file_digest(&evidence.items),
         // Documentation answers and an ungrounded code pool: leading the
         // body with a code row that shares no term would read as the
         // answer. The `Docs` section carries it; the rows stay in JSON.
-        // Deterministic coverage decides, never a judge verdict.
-        None if !evidence.docs.is_empty()
-            && !evidence
-                .items
-                .iter()
-                .any(|item| evidence::coverage_of(item, &terms) > 0) =>
-        {
+        // A top section that is maximally on-topic decides; otherwise
+        // the miss is named below, even with docs present.
+        None if docs_carry => {
             "No code row grounds the question; the documentation sections below answer this."
                 .to_string()
+        }
+        // Refusal in the body, not just the margins: when nothing served
+        // is confirmed and no doc section decides the question, the digest
+        // says so up front in plain abstention vocabulary. The rows (and
+        // any served sections) still render below for audit; only the
+        // narrative is withheld. A JSON consumer reading `answer` sees
+        // the doubt, not just the Markdown margins.
+        None if unanswered => {
+            format!(
+                "No code row was judged relevant; treat the rows below as best-effort candidates.\n\n{}",
+                deterministic_digest(&digest_rows)
+            )
         }
         None => deterministic_digest(&digest_rows),
     };

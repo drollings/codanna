@@ -14,9 +14,49 @@ pub(super) const FILLER: &[&str] = &[
 /// Cap to bound downstream matching work.
 pub const TERM_CAP: usize = 48;
 
+/// Rule-based English lemmas for one term (trial): verb/noun/adjective
+/// readings from spacy-rs's embedded tables — no model, no downloads,
+/// no dials. ASCII-alphabetic terms only: non-English text never reaches
+/// the English tables and keeps the stem path. Returns distinct lemmas
+/// of three or more characters that differ from the surface form; empty
+/// when nothing fires, and callers keep the stem variants regardless, so
+/// a silent lemmatizer degrades to today's behaviour, never worse.
+#[must_use]
+pub fn lemma_variants(term: &str) -> Vec<String> {
+    if term.len() > 32 || !term.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    static LEMMATIZER: std::sync::OnceLock<spacy_rs::lemmatizer::Lemmatizer> =
+        std::sync::OnceLock::new();
+    let lemmatizer =
+        LEMMATIZER.get_or_init(spacy_rs::lemmatizer::Lemmatizer::english_rule);
+    let lower = term.to_lowercase();
+    let mut out = Vec::new();
+    for pos in [
+        spacy_rs::labels::Upos::Verb,
+        spacy_rs::labels::Upos::Noun,
+        spacy_rs::labels::Upos::Adj,
+    ] {
+        for lemma in lemmatizer.lemmatize(&lower, pos, 0) {
+            let lemma = lemma.to_lowercase();
+            if lemma.len() >= 3 && lemma != lower && !out.contains(&lemma) {
+                out.push(lemma);
+            }
+        }
+    }
+    out
+}
+
 /// True for filler atoms, digits, and short fragments.
 #[must_use]
 pub fn is_filler(term: &str) -> bool {
+    // Byte length, deliberately: for CJK scripts the tokenizer emits
+    // single characters (3 bytes each), and those singles are load-bearing
+    // query terms — counting characters would drop every one of them and
+    // leave pure-CJK questions termless. For ASCII the two measures agree.
+    // Measured on the bench (batch9): char-counting changed nothing on the
+    // deterministic arm and cost a rank on a Russian paraphrase, so the
+    // byte rule stands until CJK gets real multi-char tokenization.
     term.len() < 3 || term.chars().all(|c| c.is_ascii_digit()) || FILLER.contains(&term)
 }
 
@@ -157,3 +197,30 @@ pub fn stem_variants(term: &str) -> Vec<String> {
     out
 }
 
+
+#[cfg(test)]
+mod lemma_trial_tests {
+    use super::lemma_variants;
+
+    #[test]
+    fn lemmas_fire_on_english_verbs_and_nouns() {
+        let indexing = lemma_variants("indexing");
+        assert!(
+            indexing.contains(&"index".to_string()),
+            "indexing -> index, got {indexing:?}"
+        );
+        let decisions = lemma_variants("decisions");
+        assert!(
+            decisions.contains(&"decision".to_string()),
+            "decisions -> decision, got {decisions:?}"
+        );
+    }
+
+    #[test]
+    fn lemmas_stay_silent_off_english() {
+        assert!(lemma_variants("конфигурации").is_empty());
+        assert!(lemma_variants("設定").is_empty());
+        assert!(lemma_variants("resolve_symbol_or_id").is_empty());
+        assert!(lemma_variants("reinventing").iter().all(|l| l.len() >= 3));
+    }
+}

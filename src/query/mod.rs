@@ -47,6 +47,6 @@ pub use recall::{
     recall_with, rrf_fuse,
 };
 pub use vocabulary::{
-    TERM_CAP, is_exact_id_query, is_filler, significant_terms, split_camel_token, stem_variants,
-    tokens_with_camel_subtokens,
+    TERM_CAP, is_exact_id_query, is_filler, lemma_variants, significant_terms, split_camel_token,
+    stem_variants, tokens_with_camel_subtokens,
 };
