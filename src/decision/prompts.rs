@@ -52,6 +52,17 @@ pub fn choice_batch_body(
 #[must_use]
 pub fn recall_batch_body(settings: &Settings, state: &str, excerpts: &[String]) -> Value {
     let spec = DecisionPoint::RecallRelevance.spec(settings);
+    recall_batch_body_for_spec(settings, &spec, state, excerpts)
+}
+
+/// Build the recall wire body for any pinned relevance spec.
+#[must_use]
+pub fn recall_batch_body_for_spec(
+    settings: &Settings,
+    spec: &QuestionSpec,
+    state: &str,
+    excerpts: &[String],
+) -> Value {
     debug_assert_eq!(spec.id, "recall.relevance");
     let model = settings.models.decision.model.clone();
     super::client::batch_body_with_instructions(&model, state, excerpts, &spec.prompt_template)

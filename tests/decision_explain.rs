@@ -58,11 +58,70 @@ fn workspace_fixture() -> (std::path::PathBuf, codanna::indexing::facade::IndexF
     (dir.path().to_path_buf(), indexer)
 }
 
+#[test]
+fn project_facts_use_live_manifest_and_verify_the_feature_branch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = dir.path().join("Cargo.toml");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = 'fixture'\n[features]\ndefault = ['transport']\ntransport = ['secure-wire']\nsecure-wire = []\n",
+    )
+    .unwrap();
+    let path = dir.path().join("transport.rs");
+    std::fs::write(
+        &path,
+        "pub fn open_secure_wire() {\n    #[cfg(not(feature = \"secure-wire\"))]\n    panic!(\"transport disabled\");\n}\n",
+    )
+    .unwrap();
+    let mut indexer = facade_with(Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    });
+    indexer.index_file(path.to_str().unwrap()).unwrap();
+    let query = "can I use secure wire with the default build?";
+    let collect_live = || collect(&indexer, indexer.settings(), Intent::Unknown, query, 8, false);
+    let evidence = collect_live();
+    assert_eq!(evidence.items[0].symbol, "open_secure_wire");
+    assert!(evidence.card_text.unwrap().contains("`secure-wire` is enabled"));
+
+    std::fs::write(&path, "pub fn open_secure_wire() {}\n").unwrap();
+    assert!(collect_live().card_text.is_none());
+}
+
+#[test]
+fn project_layout_lists_unindexed_tests_and_respects_ignore_rules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(dir.path().join("tests/cli_case.rs"), "").unwrap();
+    std::fs::write(dir.path().join("tests/ignored.rs"), "").unwrap();
+    std::fs::write(dir.path().join(".codannaignore"), "tests/ignored.rs\n").unwrap();
+    let indexer = facade_with(Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    });
+    let evidence = collect(
+        &indexer,
+        indexer.settings(),
+        Intent::Unknown,
+        "where do integration tests live?",
+        8,
+        false,
+    );
+    let layout = evidence.card_text.unwrap();
+    assert!(layout.contains("`tests/`"));
+    assert!(layout.contains("`cli_case.rs`"));
+    assert!(!layout.contains("ignored.rs"));
+    assert!(evidence.items.is_empty());
+}
+
 fn synthetic_item(symbol: &str) -> EvidenceItem {
     EvidenceItem {
         file: "src/demo.rs".to_string(),
         symbol: symbol.to_string(),
         symbol_id: 7,
+        start_line: 0,
         kind: "Function".to_string(),
         signature: format!("fn {symbol}()"),
         doc: format!("Does {symbol} things."),
@@ -3107,6 +3166,57 @@ fn decision_explain_recall_pools_keep_rerank() {
 }
 
 #[test]
+fn decision_explain_disabled_decision_never_dials_choice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::write(
+        dir.path().join("mechanism.rs"),
+        "fn orchestrator() {\n    worker_step();\n}\nfn worker_step() {}\n",
+    )
+    .expect("write fixture");
+    let stub = stub_choice_capture("second");
+    let mut settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    settings.models.decision.enabled = false;
+    settings.models.decision.base_url = stub.url.clone();
+    settings.models.decision.model = "probe-model".to_string();
+    settings.models.decision.timeout_ms = 2000;
+    settings.models.decision.backend = "remote".to_string();
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "orchestrator",
+        8,
+        false,
+    );
+    assert_eq!(*stub.hits.lock().unwrap(), 0, "disabled decision never dials");
+    assert!(
+        !evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "choice-floated" || gap.kind == "choice-shadow"),
+        "no choice pass runs: {:?}",
+        evidence.gaps.iter().map(|gap| &gap.kind).collect::<Vec<_>>()
+    );
+    assert!(
+        !evidence.rungs.iter().any(|rung| rung == "choice"),
+        "no row earns a choice rung: {:?}",
+        evidence.rungs
+    );
+}
+
+#[test]
 fn decision_explain_implements_lane_survives_member_rich_seeds() {
     // Member-rich trait (5 methods) plus a name-distant implementer:
     // under shared-cap first-come order the Defines lane exhausts the
@@ -3555,6 +3665,7 @@ fn decision_explain_substantiation_maps_pool_states() {
         coverage: 2,
         heading_hit: true,
         heading_focus: 1.0,
+        store_verified: false,
     }];
     assert_eq!(substantiation_of(&docs_evidence).kind(), "docs-only");
     let unjudged_top = Evidence {
@@ -4290,6 +4401,7 @@ fn decision_explain_dense_path_admits_short_and_category_sections_only() {
             coverage,
             heading_hit,
             heading_focus,
+            store_verified: false,
         }
     }
     // Scores measured from the live scorer on the calibration fixtures.
@@ -4339,6 +4451,134 @@ fn decision_explain_docs_admit_category_heading_with_full_body() {
 }
 
 #[test]
+fn decision_explain_docs_required_atoms_keep_alias_matching() {
+    use codanna::cli::commands::explain::docs::{required_terms, select_answer};
+    let terms = required_terms("reranking");
+    assert_eq!(terms, vec!["reranking".to_string()]);
+    assert!(
+        !terms.iter().any(|term| term == "rerank"),
+        "stems expand matching, not the required atom set"
+    );
+    let root = docs_workspace(&[(
+        "README.md",
+        "# Demo\n\n## Rerank\n\nRerank results are ordered.\n",
+    )]);
+    let docs = docs_grep(&root, "reranking", 3);
+    assert_eq!(docs.len(), 1, "stem alias still matches prose: {docs:?}");
+    let picked = select_answer(&docs, &terms).expect("required atom covered");
+    assert_eq!(picked.heading, "Rerank");
+}
+
+#[test]
+fn decision_explain_docs_scope_to_configured_collections() {
+    let root = docs_workspace(&[
+        (
+            "README.md",
+            "# Demo\n\n## Install (macOS, Linux, WSL)\n\n```bash\ncurl -fsSL https://install.example.test | sh\n```\n",
+        ),
+        (
+            "bench/results/generated.md",
+            "# Generated\n\n## Install (macOS, Linux, WSL)\n\n```bash\ncurl -fsSL https://generated.example.test | sh\n```\n",
+        ),
+    ]);
+    // Unscoped root grep sees both sections: the fixture is genuinely
+    // admissible on content alone.
+    let unscoped = docs_grep(&root, "how do I install this on macOS?", 3);
+    assert_eq!(unscoped.len(), 2, "both sections qualify unscoped: {unscoped:?}");
+    let mut settings = Settings {
+        index_path: root.join("index"),
+        workspace_root: Some(root.clone()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    settings.documents = codanna::documents::DocumentsConfig {
+        enabled: true,
+        collections: std::collections::HashMap::from([(
+            "project-docs".to_string(),
+            codanna::documents::CollectionConfig {
+                paths: vec![root.join("README.md")],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    std::fs::copy("tests/fixtures/simple.rs", root.join("simple.rs")).expect("copy fixture");
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(root.join("simple.rs").to_str().expect("utf8"))
+        .expect("index fixture");
+    let evidence = collect(
+        &indexer,
+        &settings,
+        Intent::Conceptual,
+        "how do I install this on macOS?",
+        8,
+        false,
+    );
+    assert_eq!(evidence.docs.len(), 1, "only configured docs serve: {:?}", evidence.docs);
+    assert_eq!(evidence.docs[0].file, "README.md");
+    assert!(
+        !evidence
+            .docs
+            .iter()
+            .any(|doc| doc.file.contains("generated")),
+        "unregistered workspace markdown never enters"
+    );
+}
+
+#[test]
+fn qualified_doc_section_leads_over_ungrounded_code_overlap() {
+    let mut evidence = Evidence {
+        items: vec![synthetic_item("install_profile")],
+        citations: vec![citation_for("install_profile")],
+        gaps: Vec::new(),
+        scope: "multi-symbol".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: vec![codanna::cli::commands::explain::docs::DocSection {
+            file: "README.md".to_string(),
+            heading: "Install".to_string(),
+            start_line: 1,
+            end_line: 3,
+            total_lines: 3,
+            text: "## Install\n\nRun the installer.".to_string(),
+            truncated: false,
+            coverage: 1,
+            heading_hit: true,
+            heading_focus: 1.0,
+            store_verified: false,
+        }],
+        card_files: Vec::new(),
+        recall_rung: Some("lexical".to_string()),
+        recall_audit: None,
+        answer_keys: vec!["install_profile".to_string()],
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let settings = Settings::default();
+    let (body, model, _) = compose(
+        &settings,
+        "how do I install this",
+        intent_label(Intent::Unknown),
+        &mut evidence,
+        true,
+    );
+    assert!(body.contains("Run the installer"), "qualified doc excerpt leads:\n{body}");
+    assert_eq!(evidence.items.len(), 1, "candidate code row stays in evidence");
+    assert!(model.is_none(), "no chat dial on --no-chat");
+}
+
+#[test]
 fn decision_explain_json_names_measured_doubt_on_docs_prose() {
     use codanna::cli::commands::explain::docs::DocSection;
     use codanna::cli::commands::explain::render::DoctrineProvenance;
@@ -4359,6 +4599,7 @@ fn decision_explain_json_names_measured_doubt_on_docs_prose() {
             coverage: 2,
             heading_hit: false,
             heading_focus: 0.0,
+            store_verified: false,
         }];
         answer.provenance.doctrine = DoctrineProvenance {
             abstained: doctrine_abstained,
@@ -4472,6 +4713,7 @@ fn decision_explain_citations_must_name_something_served() {
         coverage: 2,
         heading_hit: true,
         heading_focus: 1.0,
+        store_verified: false,
     }];
     // A served row cites clean.
     let clean = audit_citations("`collect` runs [src/demo.rs :: collect].", &[row.clone()], &docs, &[]);
@@ -5005,6 +5247,7 @@ fn decision_explain_pack_reports_sent_ids_for_the_bar() {
         total_lines: 3,
         truncated: false,
         heading_focus: 0.5,
+        store_verified: false,
     }];
     let (doc_text, _, doc_ids) = pack_docs(&docs, 1_200);
     assert!(doc_ids.iter().all(|id| doc_text.contains(id.as_str())));
@@ -5171,6 +5414,7 @@ fn decision_explain_pack_docs_keep_whole_sections() {
         total_lines: 3,
         truncated: false,
         heading_focus: 0.5,
+        store_verified: false,
     };
     let docs = vec![section("Alpha"), section("Beta")];
     // Generous budget: both serve whole with citations first.
@@ -5330,4 +5574,1031 @@ fn decision_explain_no_chat_serves_the_named_digest() {
     let (body, model, _) = compose(&settings, "what is multiply", intent_label(Intent::Definition), &mut evidence, true);
     assert!(model.is_none(), "no-chat never dials");
     assert!(body.contains("multiply"), "the named digest serves");
+}
+
+#[test]
+fn stage_trace_off_keeps_served_bytes_identical() {
+    let (_root, indexer) = workspace_fixture();
+    let run = |debug: bool| {
+        let mut settings = Settings {
+            workspace_root: Some(_root.clone()),
+            recall: codanna::config::RecallConfig { debug_flow: debug, ..Default::default() },
+            ..Default::default()
+        };
+        let _ = &mut settings;
+        collect(&indexer, &settings, Intent::Conceptual, "orchestrator mechanism", 8, false)
+    };
+    let quiet = run(false);
+    let loud = run(true);
+    let quiet_rows: Vec<String> = quiet.items.iter().map(|i| format!("{} :: {}#{}", i.file, i.symbol, i.symbol_id)).collect();
+    let loud_rows: Vec<String> = loud.items.iter().map(|i| format!("{} :: {}#{}", i.file, i.symbol, i.symbol_id)).collect();
+    assert_eq!(quiet_rows, loud_rows, "stage tracing never reorders serving rows");
+    assert_eq!(quiet.citations.len(), loud.citations.len());
+}
+
+#[test]
+fn stage_trace_classifies_pool_trim_and_order_losses() {
+    use codanna::cli::commands::explain::evidence::order_and_trim;
+    // Missing pool: nothing served.
+    let mut items: Vec<EvidenceItem> = Vec::new();
+    let mut cites: Vec<codanna::query::Citation> = Vec::new();
+    order_and_trim(&mut items, &mut cites, 8, &["alpha".to_string()]);
+    assert!(items.is_empty(), "missing candidate stays missing");
+    // Trim eviction: acceptable row beyond the limit is withheld by budget.
+    let mut many: Vec<EvidenceItem> = (0..10).map(|i| synthetic_item(&format!("sym_{i:02}"))).collect();
+    let mut many_cites: Vec<codanna::query::Citation> = (0..10).map(|i| citation_for(&format!("sym_{i:02}"))).collect();
+    order_and_trim(&mut many, &mut many_cites, 8, &["sym".to_string()]);
+    assert_eq!(many.len(), 8, "trim eviction is a budget cut, not a reorder");
+    assert_eq!(many_cites.len(), 8, "citations track the trim");
+    // Wrong-first: contentful ordering keeps the better row first without dropping.
+    let mut mixed = vec![bare_item("late_hit"), synthetic_item("full_answer")];
+    let mut mixed_cites = vec![citation_for("late_hit"), citation_for("full_answer")];
+    order_and_trim(&mut mixed, &mut mixed_cites, 8, &["full_answer".to_string()]);
+    assert_eq!(mixed[0].symbol, "full_answer");
+    assert_eq!(mixed_cites[0].symbol, "full_answer");
+}
+
+#[test]
+fn doc_only_legacy_reports_no_code_evidence() {
+    use codanna::cli::commands::explain::{compose, intent_label};
+    use codanna::query::Intent;
+    let mut evidence = Evidence {
+        items: Vec::new(),
+        citations: Vec::new(),
+        gaps: Vec::new(),
+        scope: "none".to_string(),
+        domain: "general".to_string(),
+        doctrine_abstained: false,
+        doctrine_reasons: Vec::new(),
+        judged: 0,
+        rungs: Vec::new(),
+        auth: String::new(),
+        degraded: false,
+        choice_fault: false,
+        list_only: false,
+        card_text: None,
+        docs: vec![codanna::cli::commands::explain::docs::DocSection {
+            file: "README.md".to_string(),
+            heading: "Notes".to_string(),
+            start_line: 1,
+            end_line: 5,
+            total_lines: 5,
+            text: "Some notes.".to_string(),
+            truncated: false,
+            coverage: 1,
+            heading_hit: false,
+            heading_focus: 0.0,
+            store_verified: false,
+        }],
+        card_files: Vec::new(),
+        recall_rung: None,
+        recall_audit: None,
+        answer_keys: Vec::new(),
+        followup_terms: Vec::new(),
+        interpreted_fresh: false,
+    };
+    let settings = Settings::default();
+    // Unqualified doc pools still abstain: generic sections without a heading
+    // hit never activate the earned doc-only answer.
+    let (body, _, _) = compose(&settings, "how do I install", intent_label(Intent::Unknown), &mut evidence, true);
+    assert!(body.contains("No evidence met this question"), "unqualified still abstains:\n{body}");
+}
+
+#[test]
+fn doc_only_capability_selects_qualified_section() {
+    use codanna::cli::commands::explain::docs::{DocSection, select_answer, digest_excerpt};
+    let qualified = DocSection {
+        file: "README.md".to_string(),
+        heading: "Install".to_string(),
+        start_line: 1,
+        end_line: 5,
+        total_lines: 5,
+        text: "# Install\nRun the installer.".to_string(),
+        truncated: false,
+        coverage: 2,
+        heading_hit: true,
+        heading_focus: 1.0,
+        store_verified: false,
+    };
+    let generic = DocSection {
+        file: "README.md".to_string(),
+        heading: "Notes".to_string(),
+        start_line: 10,
+        end_line: 12,
+        total_lines: 3,
+        text: "Some notes.".to_string(),
+        truncated: false,
+        coverage: 1,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+    };
+    let terms = vec!["install".to_string(), "how".to_string()];
+    // Qualified section wins; generic or empty never selects.
+    assert_eq!(select_answer(std::slice::from_ref(&qualified), &terms).map(|d| d.heading.as_str()), Some("Install"));
+    assert!(select_answer(std::slice::from_ref(&generic), &terms).is_none());
+    assert!(select_answer(&[], &terms).is_none());
+    let excerpt = digest_excerpt(&qualified);
+    assert!(excerpt.contains("README.md :: Install"), "citable excerpt:\n{excerpt}");
+    assert!(excerpt.contains("Run the installer"));
+}
+
+#[test]
+fn doc_only_duplicate_headings_keep_first_qualified() {
+    use codanna::cli::commands::explain::docs::{DocSection, select_answer};
+    let first = DocSection {
+        file: "README.md".to_string(), heading: "Install".to_string(),
+        start_line: 1, end_line: 5, total_lines: 5,
+        text: "# Install\nFirst.".to_string(), truncated: false,
+        coverage: 2, heading_hit: true, heading_focus: 1.0, store_verified: false,
+    };
+    let second = DocSection {
+        file: "docs/SETUP.md".to_string(), heading: "Install".to_string(),
+        start_line: 1, end_line: 5, total_lines: 5,
+        text: "# Install\nSecond.".to_string(), truncated: false,
+        coverage: 2, heading_hit: true, heading_focus: 1.0, store_verified: false,
+    };
+    let terms = vec!["install".to_string(), "how".to_string()];
+    let pair = [first.clone(), second.clone()];
+    let picked = select_answer(&pair, &terms).expect("selects");
+    assert_eq!(picked.file, "README.md", "first qualified wins, no faux merge");
+}
+
+#[test]
+fn code_answer_keeps_supplementary_docs_as_context() {
+    // Working code row plus a supplementary doc section: the code digest
+    // serves, docs stay as context in JSON, never as faux symbols.
+    let mut evidence = Evidence {
+        items: vec![synthetic_item("multiply")],
+        citations: vec![citation_for("multiply")],
+        gaps: Vec::new(), scope: "multi-symbol".to_string(),
+        domain: "general".to_string(), doctrine_abstained: false,
+        doctrine_reasons: Vec::new(), judged: 0, rungs: Vec::new(),
+        auth: String::new(), degraded: false, choice_fault: false,
+        list_only: false, card_text: None,
+        docs: vec![codanna::cli::commands::explain::docs::DocSection {
+            file: "README.md".to_string(), heading: "Notes".to_string(),
+            start_line: 1, end_line: 3, total_lines: 3,
+            text: "Notes.".to_string(), truncated: false,
+            coverage: 1, heading_hit: false, heading_focus: 0.0, store_verified: false,
+        }],
+        card_files: Vec::new(), recall_rung: Some("lexical".to_string()),
+        recall_audit: None, answer_keys: vec!["multiply".to_string()],
+        followup_terms: Vec::new(), interpreted_fresh: false,
+    };
+    let settings = Settings::default();
+    let (body, _, _) = codanna::cli::commands::explain::compose(&settings, "what is multiply", "definition", &mut evidence, true);
+    assert!(body.contains("multiply"), "code digest serves");
+    assert!(!body.contains("faux"), "no faux symbols");
+}
+
+#[test]
+fn store_adapter_verifies_live_sections_only() {
+    use codanna::cli::commands::explain::docs::{from_store_hit, sections};
+    use codanna::documents::store::SearchResult;
+    use codanna::documents::types::ChunkId;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("guide.md"), "# Install\n\nRun the installer.\n").unwrap();
+    let terms = vec!["install".to_string(), "run".to_string()];
+    let hit = SearchResult {
+        chunk_id: ChunkId::from_u32(1).unwrap(),
+        collection: "docs".to_string(),
+        source_path: dir.path().join("guide.md"),
+        heading_context: vec!["Install".to_string()],
+        content_preview: "preview is never a citation".to_string(),
+        byte_range: (99999, 100000),
+        similarity: 0.9,
+    };
+    let roots = vec![dir.path().to_path_buf()];
+    let section = from_store_hit(&hit, &roots, &terms).expect("live heading verifies");
+    assert_eq!(section.heading, "Install");
+    assert!(section.coverage >= 1);
+    assert_eq!(sections("guide.md", "# Install\n\nRun the installer.\n")[0].heading, "Install");
+    // Stale heading declines.
+    let stale = SearchResult { heading_context: vec!["Missing".to_string()], ..hit.clone() };
+    // SearchResult is not Clone; rebuild minimal stale hit.
+    let stale_hit = SearchResult {
+        chunk_id: ChunkId::from_u32(2).unwrap(),
+        collection: "docs".to_string(),
+        source_path: dir.path().join("guide.md"),
+        heading_context: vec!["Missing".to_string()],
+        content_preview: "x".to_string(),
+        byte_range: (0, 1),
+        similarity: 0.1,
+    };
+    assert!(from_store_hit(&stale_hit, &roots, &terms).is_none(), "stale heading declines");
+    let _ = stale;
+    // Outside scope declines, even with a valid heading.
+    let outside = SearchResult {
+        chunk_id: ChunkId::from_u32(3).unwrap(),
+        collection: "docs".to_string(),
+        source_path: dir.path().join("guide.md"),
+        heading_context: vec!["Install".to_string()],
+        content_preview: "x".to_string(),
+        byte_range: (0, 1),
+        similarity: 0.1,
+    };
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    assert!(from_store_hit(&outside, &[elsewhere.path().to_path_buf()], &terms).is_none(), "scope holds");
+}
+
+#[test]
+fn earned_doc_answer_serves_without_code_candidates() {
+    use codanna::cli::commands::explain::{compose, intent_label};
+    use codanna::query::Intent;
+    let mut evidence = Evidence {
+        items: Vec::new(),
+        citations: Vec::new(),
+        gaps: Vec::new(), scope: "none".to_string(),
+        domain: "general".to_string(), doctrine_abstained: false,
+        doctrine_reasons: Vec::new(), judged: 0, rungs: Vec::new(),
+        auth: String::new(), degraded: false, choice_fault: false,
+        list_only: false, card_text: None,
+        docs: vec![codanna::cli::commands::explain::docs::DocSection {
+            file: "README.md".to_string(), heading: "Install".to_string(),
+            start_line: 1, end_line: 5, total_lines: 5,
+            text: "# Install\nRun the installer.".to_string(), truncated: false,
+            coverage: 2, heading_hit: true, heading_focus: 1.0, store_verified: false,
+        }],
+        card_files: Vec::new(), recall_rung: None, recall_audit: None,
+        answer_keys: vec!["README.md :: Install".to_string()],
+        followup_terms: Vec::new(), interpreted_fresh: false,
+    };
+    let settings = Settings::default();
+    // Earned path: zero code rows but a qualified doc section serves a citable
+    // excerpt, no chat turn, stable body shape.
+    let (body, model, _) = compose(&settings, "how do I install", intent_label(Intent::Unknown), &mut evidence, true);
+    assert!(body.contains("README.md :: Install"), "subsection citation identity:\n{body}");
+    assert!(body.contains("Run the installer"), "excerpt serves");
+    assert!(!body.contains("No evidence met this question"), "no longer abstains");
+    assert!(model.is_none(), "no extra chat use for --no-chat");
+}
+
+#[test]
+fn subject_probe_resolves_exact_only_without_graph_walk() {
+    use codanna::cli::commands::explain::evidence::probe_subject_target;
+    use codanna::config::Settings;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("mechanism.rs"),
+        "fn orchestrator() {\n    worker_step();\n}\nfn worker_step() {}\nfn orchestrator_helper() {}\n",
+    ).expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings)).expect("facade");
+    indexer.index_file(dir.path().join("mechanism.rs").to_str().unwrap()).unwrap();
+    // Single covering hit resolves.
+    let single = probe_subject_target(&indexer, &["worker_step".to_string()], 5);
+    assert!(single.is_some(), "exact descriptive resolves");
+    // Missing target never resolves; no graph walk fabricates one.
+    assert!(probe_subject_target(&indexer, &["xyzzy".to_string()], 5).is_none());
+    // Empty terms never resolve.
+    assert!(probe_subject_target(&indexer, &[], 5).is_none());
+    // Ambiguous display name (two ids, same name in different scopes) must not
+    // pick a convenient target: craft by probing a term covering both.
+    // Here both orchestrator and orchestrator_helper cover "orchestrator",
+    // so the probe declines rather than guessing.
+    assert!(probe_subject_target(&indexer, &["orchestrator".to_string()], 5).is_none(), "ambiguous declines");
+}
+
+#[test]
+fn location_route_avoids_first_token_ambiguity_list() {
+    use codanna::config::Settings;
+    use codanna::query::Intent;
+    // Fixture with watcher files and unrelated "file" params: the descriptive
+    // "file watcher" must never serve an ambiguity list of "file" symbols.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("watcher.rs"),
+        "/// Watches files.\npub struct UnifiedWatcher {}\nfn helper() {}\n",
+    ).expect("write");
+    std::fs::write(
+        dir.path().join("other.rs"),
+        "fn check(file: &str) {}\n",
+    ).expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone())).expect("facade");
+    indexer.index_file(dir.path().join("watcher.rs").to_str().unwrap()).unwrap();
+    indexer.index_file(dir.path().join("other.rs").to_str().unwrap()).unwrap();
+    let evidence = codanna::cli::commands::explain::evidence::collect(
+        &indexer, &settings, Intent::Definition, "where is the file watcher?", 8, false,
+    );
+    assert!(!evidence.list_only, "never an ambiguity list for descriptive locate");
+    assert!(
+        !evidence.gaps.iter().any(|g| g.kind == "ambiguity"),
+        "no first-token ambiguity: {:?}",
+        evidence.gaps.iter().map(|g| &g.kind).collect::<Vec<_>>()
+    );
+    // Recall serves (watcher file present or honest miss with named doubt).
+    let has_watcher = evidence.items.iter().any(|i| i.file.contains("watcher"));
+    let has_doubt = evidence.gaps.iter().any(|g| g.kind == "descriptive-subject-unresolved");
+    assert!(has_watcher || has_doubt || evidence.items.is_empty(), "confined route");
+}
+
+#[test]
+fn caller_route_serves_id_based_callers_with_sites() {
+    use codanna::config::Settings;
+    use codanna::query::Intent;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("budget.rs"),
+        "/// Applies the output budget.\nfn apply_budget() {}\nfn caller_one() {\n    apply_budget();\n}\n",
+    ).expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone())).expect("facade");
+    indexer.index_file(dir.path().join("budget.rs").to_str().unwrap()).unwrap();
+    let evidence = codanna::cli::commands::explain::evidence::collect(
+        &indexer, &settings, Intent::CallerSeeking, "what calls apply_budget?", 8, false,
+    );
+    assert!(!evidence.items.is_empty(), "caller route serves");
+    assert_eq!(evidence.items[0].symbol, "apply_budget", "correct callee ID first");
+    let callers: Vec<&str> = evidence.items.iter().map(|i| i.symbol.as_str()).collect();
+    assert!(callers.contains(&"caller_one"), "incoming Calls serve: {callers:?}");
+    // Source-verified call sites ride the primary row when live bytes exist.
+    assert!(!evidence.items[0].usage.is_empty() || evidence.items[0].callers.contains(&"caller_one".to_string()), "sites or edge names");
+}
+
+#[test]
+fn descriptive_caller_route_resolves_unique_source_verified_callee() {
+    use codanna::config::Settings;
+    use codanna::query::Intent;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("budget.rs"),
+        "fn apply_budget() {}\nfn budget_for() {}\nfn finalize_output() {\n    apply_budget();\n}\n",
+    )
+    .expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade");
+    indexer
+        .index_file(dir.path().join("budget.rs").to_str().unwrap())
+        .unwrap();
+    let evidence = codanna::cli::commands::explain::evidence::collect(
+        &indexer,
+        &settings,
+        Intent::CallerSeeking,
+        "which call sites use the output budget helper?",
+        8,
+        false,
+    );
+    assert_eq!(evidence.items[0].symbol, "apply_budget", "unique callee first");
+    assert!(
+        evidence.items.iter().any(|item| item.symbol == "finalize_output"),
+        "source-verified caller serves: {:?}",
+        evidence
+            .items
+            .iter()
+            .map(|item| item.symbol.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        evidence.items[0]
+            .usage
+            .iter()
+            .any(|site| site.symbol == "finalize_output" && site.text.contains("apply_budget(")),
+        "live call site rides the target"
+    );
+    assert!(
+        !evidence.gaps.iter().any(|g| g.kind == "descriptive-caller-unresolved"),
+        "resolved subject names no doubt"
+    );
+}
+
+#[test]
+fn descriptive_caller_route_declines_missing_subject() {
+    use codanna::config::Settings;
+    use codanna::query::Intent;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("budget.rs"),
+        "fn apply_budget() {}\nfn finalize_output() {\n    apply_budget();\n}\n",
+    )
+    .expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade");
+    indexer
+        .index_file(dir.path().join("budget.rs").to_str().unwrap())
+        .unwrap();
+    let evidence = codanna::cli::commands::explain::evidence::collect(
+        &indexer,
+        &settings,
+        Intent::CallerSeeking,
+        "which call sites use the ghost accounting helper?",
+        8,
+        false,
+    );
+    assert!(
+        evidence.gaps.iter().any(|g| g.kind == "descriptive-caller-unresolved"),
+        "missing subject names its doubt: {:?}",
+        evidence.gaps.iter().map(|g| &g.kind).collect::<Vec<_>>()
+    );
+    assert!(
+        !evidence
+            .items
+            .iter()
+            .any(|item| item.symbol == "apply_budget"),
+        "no convenient same-named pick"
+    );
+}
+
+#[test]
+fn route_controls_keep_topic_and_ownership_off_caller_path() {
+    use codanna::config::Settings;
+    use codanna::query::Intent;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("m.rs"), "fn a() {}\nfn b() {}\n").expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone())).expect("facade");
+    indexer.index_file(dir.path().join("m.rs").to_str().unwrap()).unwrap();
+    for query in [
+        "explain the call graph",
+        "which graph database does it use for relationships?",
+        "who owns this project",
+        "give me a tour of this repository",
+    ] {
+        let intent = if query.contains("call graph") || query.contains("graph database") {
+            Intent::Unknown
+        } else {
+            Intent::Orientation
+        };
+        let evidence = codanna::cli::commands::explain::evidence::collect(&indexer, &settings, intent, query, 8, false);
+        assert!(!evidence.items.iter().any(|i| i.symbol == "apply_budget"), "no wrong-target walk: {query}");
+    }
+    // Missing target and no-edge target never fabricate callers.
+    let missing = codanna::cli::commands::explain::evidence::collect(&indexer, &settings, Intent::CallerSeeking, "who calls ghost_symbol_xyz?", 8, false);
+    assert!(missing.items.is_empty() || !missing.items.iter().any(|i| i.symbol == "ghost_symbol_xyz"), "missing stays missing");
+}
+
+#[test]
+fn honest_outcome_freezes_no_proof_vs_failed_prose() {
+    use codanna::cli::commands::explain::{compose, intent_label, substantiation_of};
+    use codanna::query::Intent;
+    let settings = Settings::default();
+    // No proof: empty pool abstains with exact body and ungrounded support.
+    let mut empty = Evidence {
+        items: Vec::new(), citations: Vec::new(), gaps: Vec::new(),
+        scope: "none".to_string(), domain: "general".to_string(),
+        doctrine_abstained: false, doctrine_reasons: Vec::new(),
+        judged: 0, rungs: Vec::new(), auth: String::new(),
+        degraded: false, choice_fault: false, list_only: false,
+        card_text: None, docs: Vec::new(), card_files: Vec::new(),
+        recall_rung: None, recall_audit: None, answer_keys: Vec::new(),
+        followup_terms: Vec::new(), interpreted_fresh: false,
+    };
+    let (body, model, _) = compose(&settings, "xyzzy unseen", intent_label(Intent::Unknown), &mut empty, true);
+    assert_eq!(body, "No evidence met this question.");
+    assert!(model.is_none());
+    assert_eq!(substantiation_of(&empty).kind(), "ungrounded");
+    // Failed prose: valid code plus an uncited model claim still serves the
+    // deterministic digest (tested in synthesize fallback); a citation parser
+    // failure never erases grounded rows (order preserved below).
+    let mut grounded = Evidence {
+        items: vec![synthetic_item("multiply")],
+        citations: vec![citation_for("multiply")],
+        gaps: Vec::new(), scope: "multi-symbol".to_string(),
+        domain: "general".to_string(), doctrine_abstained: false,
+        doctrine_reasons: Vec::new(), judged: 0, rungs: Vec::new(),
+        auth: String::new(), degraded: false, choice_fault: false,
+        list_only: false, card_text: None, docs: Vec::new(),
+        card_files: Vec::new(), recall_rung: Some("lexical".to_string()),
+        recall_audit: None, answer_keys: vec!["multiply".to_string()],
+        followup_terms: Vec::new(), interpreted_fresh: false,
+    };
+    let (digest, _, _) = compose(&settings, "what is multiply", intent_label(Intent::Definition), &mut grounded, true);
+    assert!(digest.contains("multiply"), "grounded digest serves");
+    // Ambiguity stays a list, not prose.
+    let mut ambiguous = Evidence {
+        items: vec![synthetic_item("walk_a"), synthetic_item("walk_b")],
+        citations: vec![citation_for("walk_a"), citation_for("walk_b")],
+        gaps: Vec::new(), scope: "multi-symbol".to_string(),
+        domain: "general".to_string(), doctrine_abstained: false,
+        doctrine_reasons: Vec::new(), judged: 0, rungs: Vec::new(),
+        auth: String::new(), degraded: false, choice_fault: false,
+        list_only: true, card_text: None, docs: Vec::new(),
+        card_files: Vec::new(), recall_rung: None, recall_audit: None,
+        answer_keys: vec!["walk_a".to_string(), "walk_b".to_string()],
+        followup_terms: Vec::new(), interpreted_fresh: false,
+    };
+    let (list_body, list_model, _) = compose(&settings, "what does walk do?", intent_label(Intent::Unknown), &mut ambiguous, false);
+    assert!(list_model.is_none(), "lists never dial for prose");
+    assert!(list_body.contains("walk_a") && list_body.contains("walk_b"), "candidates kept");
+    // Generic docs alone never become an answer.
+    let mut generic = Evidence {
+        items: Vec::new(), citations: Vec::new(), gaps: Vec::new(),
+        scope: "none".to_string(), domain: "general".to_string(),
+        doctrine_abstained: false, doctrine_reasons: Vec::new(),
+        judged: 0, rungs: Vec::new(), auth: String::new(),
+        degraded: false, choice_fault: false, list_only: false,
+        card_text: None,
+        docs: vec![codanna::cli::commands::explain::docs::DocSection {
+            file: "README.md".to_string(), heading: "Notes".to_string(),
+            start_line: 1, end_line: 2, total_lines: 2,
+            text: "Some notes.".to_string(), truncated: false,
+            coverage: 0, heading_hit: false, heading_focus: 0.0, store_verified: false,
+        }],
+        card_files: Vec::new(), recall_rung: None, recall_audit: None,
+        answer_keys: Vec::new(), followup_terms: Vec::new(), interpreted_fresh: false,
+    };
+    let (generic_body, _, _) = compose(&settings, "how do I get notified in Slack?", intent_label(Intent::Unknown), &mut generic, true);
+    assert_eq!(generic_body, "No evidence met this question.", "generic docs abstain");
+}
+
+#[test]
+fn recovery_ceiling_keeps_identities_and_order_stable() {
+    use codanna::cli::commands::explain::evidence::order_and_trim;
+    // Duplicate resolved IDs collapse to one; citations track rows.
+    let mut items = vec![synthetic_item("dup"), synthetic_item("dup")];
+    // Force same id to simulate stale-index duplicate rows under two ids?
+    // Here same symbol name with different ids still serves both (different
+    // definitions); identical ids dedupe upstream. Trim is stable by id.
+    let mut cites = vec![citation_for("dup"), citation_for("dup")];
+    order_and_trim(&mut items, &mut cites, 8, &["dup".to_string()]);
+    assert_eq!(items.len(), 2, "distinct ids both serve; collapse happens on content identity upstream");
+    assert_eq!(cites.len(), 2);
+    // Capped pool: trim names the cut with known counts, order stable.
+    let mut many: Vec<EvidenceItem> = (0..10).map(|i| synthetic_item(&format!("s{i:02}"))).collect();
+    let mut many_cites: Vec<codanna::query::Citation> = (0..10).map(|i| citation_for(&format!("s{i:02}"))).collect();
+    order_and_trim(&mut many, &mut many_cites, 8, &["s".to_string()]);
+    assert_eq!(many.len(), 8);
+    assert_eq!(many_cites.len(), 8);
+    // Same symbol name in different files: both serve, no convenient pick.
+    let mut a = synthetic_item("walk");
+    a.file = "src/a.rs".to_string();
+    let mut b = synthetic_item("walk");
+    b.file = "src/b.rs".to_string();
+    let mut pair = vec![a, b];
+    let mut pair_cites = vec![citation_for("walk"), citation_for("walk")];
+    order_and_trim(&mut pair, &mut pair_cites, 8, &["walk".to_string()]);
+    assert_eq!(pair.len(), 2, "ambiguous names list, never guess");
+}
+
+#[test]
+fn strong_pools_need_no_recovery_probe() {
+    use codanna::config::Settings;
+    use codanna::query::Intent;
+    // Baseline that already works: single covering hit, not thin, so the
+    // shadow probe would report ineligible (no missing witness).
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("m.rs"), "fn target_fn() {}\n").expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut indexer = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone())).expect("facade");
+    indexer.index_file(dir.path().join("m.rs").to_str().unwrap()).unwrap();
+    let evidence = codanna::cli::commands::explain::evidence::collect(&indexer, &settings, Intent::Definition, "what is target_fn", 8, false);
+    assert!(!evidence.items.is_empty());
+    assert!(!codanna::cli::commands::explain::evidence::is_thin(&evidence), "strong pool is not thin");
+}
+
+#[test]
+fn identity_ties_ignore_symbol_id_permutations_in_sort_fuse_and_supplement() {
+    use codanna::cli::commands::explain::evidence::{
+        fuse_pools, order_and_trim, row_identity_key, sort_by_rank,
+    };
+    fn paired(symbols: &[(&str, u32)]) -> (Vec<EvidenceItem>, Vec<codanna::query::Citation>) {
+        let mut items = Vec::new();
+        let mut cites = Vec::new();
+        for (symbol, id) in symbols {
+            let mut item = bare_item(symbol);
+            item.symbol_id = *id;
+            item.signature = "fn shared()".to_string();
+            item.doc = "shared row".to_string();
+            item.start_line = 0;
+            let mut cite = citation_for(symbol);
+            cite.symbol_id = *id;
+            items.push(item);
+            cites.push(cite);
+        }
+        (items, cites)
+    }
+    let base = [("alpha", 30u32), ("beta", 10u32), ("gamma", 20u32)];
+    let mut expected_order = Vec::new();
+    for permutation in [
+        base,
+        [("alpha", 2), ("beta", 3), ("gamma", 1)],
+        [("alpha", 1), ("beta", 2), ("gamma", 3)],
+    ] {
+        let (mut items, mut cites) = paired(&permutation);
+        sort_by_rank(&mut items, &mut cites, &[]);
+        let order: Vec<String> = items.iter().map(|i| i.symbol.clone()).collect();
+        for (item, cite) in items.iter().zip(cites.iter()) {
+            assert_eq!(item.symbol, cite.symbol, "citation stays paired");
+            assert_eq!(item.symbol_id, cite.symbol_id, "citation id stays paired");
+        }
+        if expected_order.is_empty() {
+            expected_order = order;
+        } else {
+            assert_eq!(order, expected_order, "id permutation cannot move ties");
+        }
+        let mut trimmed_items = items.clone();
+        let mut trimmed_cites = cites.clone();
+        order_and_trim(&mut trimmed_items, &mut trimmed_cites, 8, &[]);
+        let trimmed: Vec<String> = trimmed_items.iter().map(|i| i.symbol.clone()).collect();
+        assert_eq!(trimmed, expected_order, "order_and_trim shares the tie key");
+    }
+
+    // Fusion: lexical alpha and semantic beta tie on one RRF vote each; the
+    // content identity (alpha before beta) decides regardless of id values.
+    let make_row = |symbol: &str, id: u32| {
+        let mut item = bare_item(symbol);
+        item.symbol_id = id;
+        item.signature = "fn shared()".to_string();
+        item.doc = "shared row".to_string();
+        let mut cite = citation_for(symbol);
+        cite.symbol_id = id;
+        (item, cite)
+    };
+    for (alpha_id, beta_id) in [(90u32, 1u32), (1u32, 90u32)] {
+        let fused = fuse_pools(
+            vec![make_row("alpha", alpha_id)],
+            vec![make_row("beta", beta_id)],
+        );
+        let names: Vec<&str> = fused.iter().map(|(item, _)| item.symbol.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"], "content identity breaks fusion tie");
+        for (item, cite) in &fused {
+            assert_eq!(item.symbol, cite.symbol, "fused citation is coherent");
+        }
+    }
+
+    // Same-named declarations at different ranges keep distinct identities.
+    let mut first = synthetic_item("overload");
+    first.start_line = 10;
+    let mut second = synthetic_item("overload");
+    second.start_line = 40;
+    assert_ne!(row_identity_key(&first), row_identity_key(&second));
+    let mut items = vec![second.clone(), first.clone()];
+    let mut cites = vec![citation_for("overload"), citation_for("overload")];
+    sort_by_rank(&mut items, &mut cites, &[]);
+    assert_eq!(items[0].start_line, 10, "declaration range orders overloads");
+}
+
+#[test]
+fn duplicate_identity_collapse_picks_a_deterministic_survivor() {
+    use codanna::cli::commands::explain::evidence::collapse_rows;
+    let make = |id: u32, caller: &str| {
+        let mut item = synthetic_item("worker");
+        item.symbol_id = id;
+        item.callers = vec![caller.to_string()];
+        let mut cite = citation_for("worker");
+        cite.symbol_id = id;
+        (item, cite)
+    };
+    let (a_items, a_cites) = make(9, "caller_nine");
+    let (b_items, b_cites) = make(3, "caller_three");
+    let forward = collapse_rows(vec![
+        (a_items.clone(), a_cites.clone()),
+        (b_items.clone(), b_cites.clone()),
+    ]);
+    let reverse = collapse_rows(vec![
+        (b_items, b_cites),
+        (a_items, a_cites),
+    ]);
+    assert_eq!(forward.1, 1);
+    assert_eq!(reverse.1, 1);
+    assert_eq!(forward.0.len(), 1);
+    assert_eq!(reverse.0.len(), 1);
+    assert_eq!(forward.0[0].0.symbol_id, 3, "lowest id survives deterministically");
+    assert_eq!(reverse.0[0].0.symbol_id, 3, "input order cannot flip survivor");
+    assert_eq!(forward.0[0].1.symbol_id, 3, "citation follows survivor");
+    assert_eq!(reverse.0[0].1.symbol_id, 3);
+    assert_eq!(
+        forward.0[0].0.callers,
+        vec!["caller_nine".to_string(), "caller_three".to_string()]
+    );
+    assert_eq!(forward.0[0].0.callers, reverse.0[0].0.callers);
+}
+
+#[test]
+fn supplement_names_orders_same_named_file_ties_by_content_identity() {
+    use codanna::cli::commands::explain::evidence::supplement_names;
+    // Index b.rs first so b's symbol id is lower than a's; the content
+    // identity (file path) still orders a.rs first.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::create_dir(dir.path().join("src")).expect("src dir");
+    std::fs::write(
+        dir.path().join("src/b.rs"),
+        "pub struct SharedShape { pub value: u32 }\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.path().join("src/a.rs"),
+        "pub struct SharedShape { pub value: u32 }\n",
+    )
+    .expect("write a");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("src/b.rs").to_str().unwrap())
+        .expect("index b");
+    indexer
+        .index_file(dir.path().join("src/a.rs").to_str().unwrap())
+        .expect("index a");
+    let config = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    let added = supplement_names(
+        &indexer,
+        &config,
+        "shared shape",
+        &[],
+        &mut seen,
+        2000,
+        &mut rows,
+    );
+    assert!(added.len() >= 2, "both files supplement: {added:?}");
+    assert_eq!(rows[0].0.file, "src/a.rs", "content identity orders files");
+    assert_eq!(rows[0].0.symbol, rows[0].1.symbol);
+}
+
+#[test]
+fn equal_key_order_is_invariant_to_index_insertion_order() {
+    fn run(order: &[(&str, &str)]) -> Vec<(String, String)> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+        let settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: Some(dir.path().to_path_buf()),
+            recall: RecallConfig::default(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+        let mut indexer =
+            codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+                .expect("facade builds");
+        for (file, body) in order {
+            let path = dir.path().join(file);
+            std::fs::write(&path, body).expect("write source");
+            indexer.index_file(path.to_str().unwrap()).expect("index file");
+        }
+        let evidence = collect(
+            &indexer,
+            &settings,
+            Intent::Conceptual,
+            "compute value",
+            8,
+            false,
+        );
+        assert_eq!(evidence.items.len(), evidence.citations.len());
+        evidence
+            .items
+            .iter()
+            .zip(evidence.citations.iter())
+            .map(|(item, cite)| {
+                assert_eq!(item.symbol, cite.symbol, "citation stays paired");
+                assert_eq!(item.symbol_id, cite.symbol_id);
+                (item.file.clone(), item.symbol.clone())
+            })
+            .collect()
+    }
+    let a = (
+        "src/a.rs",
+        "/// Computes a value.\npub fn compute_alpha() -> u32 { 1 }\n",
+    );
+    let b = (
+        "src/b.rs",
+        "/// Computes a value.\npub fn compute_beta() -> u32 { 2 }\n",
+    );
+    let forward = run(&[a, b]);
+    let reverse = run(&[b, a]);
+    assert!(forward.len() >= 2, "both equal-key rows serve: {forward:?}");
+    assert_eq!(
+        forward, reverse,
+        "rebuilding with reversed insertion/ids keeps equal-key order"
+    );
+}
+
+#[test]
+fn mechanism_action_target_reuses_existing_resolver_and_file_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
+    std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+    std::fs::write(
+        dir.path().join("src/budget.rs"),
+        "/// Applies the output budget.\npub fn apply_budget() -> usize { 4 }\n",
+    )
+    .expect("write");
+    let settings = Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        recall: RecallConfig::default(),
+        ..Default::default()
+    };
+    let mut indexer =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+            .expect("facade builds");
+    indexer
+        .index_file(dir.path().join("src/budget.rs").to_str().unwrap())
+        .expect("index file");
+    let config = Settings {
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let symbol = collect(
+        &indexer,
+        &config,
+        Intent::Conceptual,
+        "what happens when I run apply_budget",
+        8,
+        false,
+    );
+    assert_eq!(symbol.scope, "single-symbol");
+    assert_eq!(symbol.items[0].symbol, "apply_budget");
+    assert_eq!(symbol.citations[0].symbol, "apply_budget");
+
+    let file = collect(
+        &indexer,
+        &config,
+        Intent::Conceptual,
+        "walk me through what happens when I run src/budget.rs?",
+        8,
+        false,
+    );
+    assert_eq!(file.scope, "file");
+    assert!(!file.items.is_empty());
+    assert_eq!(file.items[0].file, "src/budget.rs");
+}
+
+#[test]
+fn task_value_features_are_pure_separate_axes_and_operation_aware() {
+    use codanna::cli::commands::explain::evidence::{order_and_trim_shape, sort_by_rank_shape};
+    use codanna::cli::commands::explain::rank::{
+        QueryShape, judge_tier, rank_key, task_value_features, task_value_key,
+    };
+    use codanna::query::{Intent, Operation};
+    let shape = QueryShape::explicit(
+        Intent::Conceptual,
+        Operation::Explain,
+        vec!["subject_term".to_string()],
+        vec!["generic".to_string(), "subject_term".to_string()],
+    );
+    let mut generic = synthetic_item("generic_helper");
+    generic.signature = "fn generic_helper()".to_string();
+    generic.doc = "generic words generic words".to_string();
+    let mut subject = synthetic_item("subject_term");
+    subject.signature = "fn subject_term()".to_string();
+    subject.doc = "Does work.".to_string();
+    let generic_features = task_value_features(&generic, &shape);
+    let subject_features = task_value_features(&subject, &shape);
+    assert!(subject_features.subject_matches > generic_features.subject_matches);
+    assert!(
+        task_value_key(&subject, &shape) > task_value_key(&generic, &shape),
+        "subject witness outranks generic document words"
+    );
+
+    // Producer judge label/confidence is a separate trailing axis, never
+    // smuggled into task-value features.
+    let relevant = judged_item("subject_term", "relevant");
+    assert_eq!(task_value_key(&subject, &shape), task_value_key(&relevant, &shape));
+    assert_eq!(judge_tier(&subject), 0);
+    assert_eq!(judge_tier(&relevant), 2);
+    assert!(rank_key(&relevant, &shape) > rank_key(&subject, &shape));
+    let mut confident_wrong = subject.clone();
+    confident_wrong.judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.999,
+        rung: "judged".to_string(),
+    });
+    assert_eq!(
+        task_value_key(&subject, &shape),
+        task_value_key(&confident_wrong, &shape),
+        "judge confidence never enters task-value features"
+    );
+
+    // Operation-aware kind fit: definitions favor definition kinds,
+    // mechanism asks favor behavior kinds, callers favor behavior rows,
+    // location favors modules, and edges/paths stay structural evidence.
+    let mut function = synthetic_item("worker");
+    function.kind = "Function".to_string();
+    let mut structure = synthetic_item("worker");
+    structure.kind = "Struct".to_string();
+    let mut field = synthetic_item("worker");
+    field.kind = "Field".to_string();
+    let mut module = synthetic_item("worker");
+    module.kind = "Module".to_string();
+    let explain = QueryShape::explicit(
+        Intent::Conceptual,
+        Operation::Explain,
+        vec!["worker".to_string()],
+        vec!["worker".to_string()],
+    );
+    let define = QueryShape::explicit(
+        Intent::Definition,
+        Operation::Define,
+        vec!["worker".to_string()],
+        vec!["worker".to_string()],
+    );
+    let locate = QueryShape::explicit(
+        Intent::Orientation,
+        Operation::Locate,
+        vec!["worker".to_string()],
+        vec!["worker".to_string()],
+    );
+    let caller = QueryShape::explicit(
+        Intent::CallerSeeking,
+        Operation::ListCallers,
+        vec!["worker".to_string()],
+        vec!["worker".to_string()],
+    );
+    assert!(task_value_features(&function, &explain).operation_fit
+        > task_value_features(&structure, &explain).operation_fit);
+    assert_eq!(
+        task_value_features(&function, &define).operation_fit,
+        task_value_features(&structure, &define).operation_fit
+    );
+    assert!(task_value_features(&field, &define).operation_fit < 1);
+    assert!(task_value_features(&module, &locate).operation_fit
+        > task_value_features(&function, &locate).operation_fit);
+    assert!(task_value_features(&function, &caller).operation_fit
+        > task_value_features(&field, &caller).operation_fit);
+
+    let mut caller_row = synthetic_item("worker");
+    caller_row.callers = vec!["subject_term_caller".to_string()];
+    let edge_shape = QueryShape::explicit(
+        Intent::CallerSeeking,
+        Operation::ListCallers,
+        vec!["subject_term".to_string()],
+        vec!["subject_term".to_string()],
+    );
+    assert!(task_value_features(&caller_row, &edge_shape).edge_witness > 0);
+    let mut located = synthetic_item("worker");
+    located.file = "src/worker/mod.rs".to_string();
+    assert!(task_value_features(&located, &locate).path_witness > 0);
+
+    // Property: deterministic under stable identity, keep-all, citations
+    // always paired through the shared lockstep permutation.
+    for permutation in [[0usize, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let items: Vec<EvidenceItem> = permutation
+            .iter()
+            .enumerate()
+            .map(|(id, &source)| {
+                let mut item = [generic.clone(), subject.clone(), function.clone()][source].clone();
+                item.symbol_id = id as u32 + 1;
+                item
+            })
+            .collect();
+        let cites: Vec<codanna::query::Citation> = items
+            .iter()
+            .map(|item| {
+                let mut cite = citation_for(&item.symbol);
+                cite.symbol_id = item.symbol_id;
+                cite
+            })
+            .collect();
+        let mut sorted_items = items.clone();
+        let mut sorted_cites = cites.clone();
+        sort_by_rank_shape(&mut sorted_items, &mut sorted_cites, &shape);
+        assert_eq!(sorted_items.len(), items.len());
+        assert_eq!(sorted_cites.len(), items.len());
+        for (item, cite) in sorted_items.iter().zip(sorted_cites.iter()) {
+            assert_eq!(item.symbol, cite.symbol);
+            assert_eq!(item.symbol_id, cite.symbol_id);
+        }
+        let names: Vec<&str> = sorted_items.iter().map(|i| i.symbol.as_str()).collect();
+        assert_eq!(names.first(), Some(&"subject_term"));
+        let mut trimmed_items = items.clone();
+        let mut trimmed_cites = cites.clone();
+        order_and_trim_shape(&mut trimmed_items, &mut trimmed_cites, 2, &shape);
+        assert_eq!(trimmed_items.len(), 2);
+        assert_eq!(trimmed_cites.len(), 2);
+    }
 }

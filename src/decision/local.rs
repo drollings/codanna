@@ -133,6 +133,15 @@ impl LocalDecideBackend {
         self
     }
 
+    /// Attribute subsequent judgments to a complete pinned spec (id and
+    /// version travel together).
+    #[must_use]
+    pub fn with_spec(mut self, spec: &fluent_llm::decision::QuestionSpec) -> Self {
+        self.point = spec.id.clone();
+        self.spec_version = spec.version;
+        self
+    }
+
     /// Audit skeleton for this judge; byte counts filled at the call site.
     fn audit(&self, request_bytes: usize, response_bytes: usize) -> AuditRecord {
         AuditRecord {

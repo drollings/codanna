@@ -203,6 +203,19 @@ pub fn authorize_point(
     point: DecisionPoint,
     fingerprint: &str,
 ) -> AuthOutcome {
+    authorize_versioned_point(registry, point, point.version(), fingerprint)
+}
+
+/// Versioned authorization: the registry triple must match the exact
+/// question/prompt version requested; an older version's entry fails
+/// closed to shadow for a newer spec.
+#[must_use]
+pub fn authorize_versioned_point(
+    registry: Option<&CalibrationRegistry>,
+    point: DecisionPoint,
+    version: u64,
+    fingerprint: &str,
+) -> AuthOutcome {
     use fluent_llm::decision::CalibrationStatus;
     let Some(registry) = registry else {
         return AuthOutcome::Shadow {
@@ -213,7 +226,7 @@ pub fn authorize_point(
         registry,
         point.id(),
         fingerprint,
-        point.version(),
+        version,
         &goldens_hash(),
     ) {
         CalibrationStatus::Calibrated(thresholds) => AuthOutcome::Authorized {
@@ -246,4 +259,3 @@ pub fn effective_config(base: &DecisionModelConfig, auth: &AuthOutcome) -> Decis
         },
     }
 }
-

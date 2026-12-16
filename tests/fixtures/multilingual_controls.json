@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "notes": "Tokenization control cohort: CJK splits into bounded single-character units; English, German, and Ukrainian tokens stay byte-identical.",
+  "cases": [
+    {
+      "id": "mandarin-question",
+      "query": "配置文件在哪里解析？",
+      "expected_tokens": ["配", "置", "文", "件", "在", "哪", "里", "解", "析"]
+    },
+    {
+      "id": "japanese-mixed-question",
+      "query": "設定ファイルはどこで解析されますか?",
+      "expected_tokens": ["設", "定", "フ", "ァ", "イ", "ル", "は", "ど", "こ", "で", "解", "析", "さ", "れ", "ま", "す", "か"]
+    },
+    {
+      "id": "mixed-script",
+      "query": "Wo wird die Konfiguration gelesen? 設定ファイルはどこで解析されますか?",
+      "expected_tokens": ["wo", "wird", "die", "konfiguration", "gelesen", "設", "定", "フ", "ァ", "イ", "ル", "は", "ど", "こ", "で", "解", "析", "さ", "れ", "ま", "す", "か"]
+    },
+    {
+      "id": "german-control",
+      "query": "Wo wird die Konfiguration gelesen?",
+      "expected_tokens": ["wo", "wird", "die", "konfiguration", "gelesen"]
+    },
+    {
+      "id": "ukrainian-control",
+      "query": "Де розбирається файл конфігурації?",
+      "expected_tokens": ["де", "розбирається", "файл", "конфігурації"]
+    },
+    {
+      "id": "english-camel-control",
+      "query": "createWriterWithRetry",
+      "expected_tokens": ["createwriterwithretry", "create", "writer", "with", "retry"]
+    },
+    {
+      "id": "english-snake-control",
+      "query": "resolve_symbol_or_id",
+      "expected_tokens": ["resolve_symbol_or_id", "resolve", "symbol", "or", "id"]
+    },
+    {
+      "id": "emoji-empty-control",
+      "query": "🚀 設定 🚀",
+      "expected_tokens": ["設", "定"]
+    }
+  ]
+}

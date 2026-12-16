@@ -81,6 +81,7 @@ fn ctx<'a>(model: &'a str, endpoint: &'a str) -> LadderCtx<'a> {
         model,
         endpoint,
         bypass: false,
+        spec_version: 1,
     }
 }
 
@@ -290,6 +291,7 @@ fn rung_audit_names_every_row() {
         model: "m",
         endpoint: "e",
         bypass: true,
+        spec_version: 1,
     };
     let ruled = ladder.judge_rows(&backend, &bypass, "s", &["x".to_string()]);
     assert_eq!(ruled.rungs, vec![Rung::Rule]);

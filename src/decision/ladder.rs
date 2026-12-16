@@ -65,6 +65,8 @@ pub struct LadderCtx<'a> {
     pub endpoint: &'a str,
     /// Structural bypass: exact paths skip judging entirely.
     pub bypass: bool,
+    /// Pinned spec version judged under (cache/audit identity).
+    pub spec_version: u64,
 }
 
 /// One ladder call outcome; verdicts align with the input rows that have
@@ -191,7 +193,7 @@ impl Ladder {
                     scope,
                     cache_key(
                         ctx.point.id(),
-                        ctx.point.version(),
+                        ctx.spec_version,
                         ctx.model,
                         ctx.endpoint,
                         &fingerprint,
@@ -343,7 +345,7 @@ impl Ladder {
                 let mut saw_invalid = false;
                 for (position, &index) in remaining.iter().enumerate() {
                     match out.verdicts.get(position) {
-                        Some(raw) => match to_decision(raw, ctx.model, ctx.point.version()) {
+                        Some(raw) => match to_decision(raw, ctx.model, ctx.spec_version) {
                             Ok(decided) => {
                                 self.cache.insert(keys[index].clone(), decided);
                                 // Serve the validated raw verdict: the
@@ -425,7 +427,7 @@ impl Ladder {
             "{}",
             rung_line(
                 ctx.point.id(),
-                ctx.point.version(),
+                ctx.spec_version,
                 fingerprint,
                 rule,
                 cache,
@@ -507,7 +509,7 @@ impl DecideBackend for LadderBackend<'_> {
                 request_bytes: 0,
                 response_bytes: 0,
                 point: self.ctx.point.id().to_string(),
-                spec_version: self.ctx.point.version(),
+                spec_version: self.ctx.spec_version,
                 model_fingerprint: model_fingerprint(self.ctx.model),
             },
         })
@@ -528,10 +530,26 @@ pub fn recall_pair(settings: &Settings) -> (String, String) {
 
 /// Recall ladder context over borrowed model/endpoint legs.
 pub fn recall_ctx<'a>(model: &'a str, endpoint: &'a str, bypass: bool) -> LadderCtx<'a> {
+    recall_ctx_spec(
+        model,
+        endpoint,
+        bypass,
+        DecisionPoint::RecallRelevance.version(),
+    )
+}
+
+/// Recall ladder context with an explicit pinned spec version.
+pub fn recall_ctx_spec<'a>(
+    model: &'a str,
+    endpoint: &'a str,
+    bypass: bool,
+    spec_version: u64,
+) -> LadderCtx<'a> {
     LadderCtx {
         point: DecisionPoint::RecallRelevance,
         model,
         endpoint,
         bypass,
+        spec_version,
     }
 }

@@ -3,9 +3,11 @@
 //! Judges once per backend, sweeps the shared rule, selects at most
 //! one pair; without live judgments nothing is selected or persisted.
 
+use serde::{Deserialize, Serialize};
+
 use super::client::DecideBackend;
 use super::filter::classify_verdict;
-use serde::{Deserialize, Serialize};
+use super::points::DecisionPoint;
 
 /// Checked-in golden set; the only scorer input.
 pub const GOLDENS_JSON: &str = include_str!("goldens.json");
@@ -115,44 +117,6 @@ pub fn load_goldens() -> Result<GoldenSet, String> {
     })
 }
 
-/// Frozen intent label per judged golden id; the v2 rubric reads these.
-/// Exact controls never judge, so they are absent by construction.
-pub const INTENT_LABELS_JSON: &str = include_str!("intent_labels.json");
-
-/// Load and validate the frozen intent labels. Every label must name a
-/// classifier-vocabulary intent; coverage against the golden set (every
-/// judged id labeled) is asserted by the twin tests beside the live
-/// classifier, so routing-table drift fails loudly.
-pub fn load_intent_labels() -> Result<std::collections::HashMap<String, String>, String> {
-    #[derive(serde::Deserialize)]
-    struct LabelsFile {
-        version: u32,
-        labels: std::collections::HashMap<String, String>,
-    }
-    let file: LabelsFile = serde_json::from_str(INTENT_LABELS_JSON)
-        .map_err(|e| format!("intent labels parse: {e}"))?;
-    if file.version != 1 {
-        return Err(format!("intent labels version {} unsupported", file.version));
-    }
-    const KNOWN: &[&str] = &[
-        "exact",
-        "definition",
-        "caller_seeking",
-        "conceptual",
-        "orientation",
-        "unknown",
-    ];
-    for (id, label) in &file.labels {
-        if !KNOWN.contains(&label.as_str()) {
-            return Err(format!("intent label {id} outside classifier vocabulary: {label:?}"));
-        }
-    }
-    if file.labels.is_empty() {
-        return Err("intent labels set is empty".to_string());
-    }
-    Ok(file.labels)
-}
-
 /// One judged golden with its live verdict.
 struct Judged {
     expected: Expected,
@@ -247,7 +211,7 @@ impl CalibrationReport {
     /// until more points earn calibration.
     #[must_use]
     pub fn spec_split(&self) -> serde_json::Value {
-        let point = super::points::DecisionPoint::RecallRelevance;
+        let point = DecisionPoint::RecallRelevance;
         serde_json::json!({
             format!("{}@v{}", point.id(), point.version()): {
                 "backend": self.backend,
@@ -292,8 +256,8 @@ pub fn run_report(
     model: &str,
 ) -> CalibrationReport {
     let started = std::time::Instant::now();
-    // One packed row per state: verdicts stay ordered, and judging never
-    // repeats a state the endpoint may have cached.
+    // One packed row per state: verdicts stay ordered, and judging
+    // never repeats a state the endpoint may have cached.
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (gi, pair) in goldens.pairs.iter().enumerate() {
         if pair.control == Some(Control::Exact) {

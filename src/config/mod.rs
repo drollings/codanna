@@ -435,6 +435,7 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_max_candidates")]
     pub max_candidates: usize,
 
+
     /// Emit JSONL recall-flow diagnostics to stderr (CLI --debug only)
     #[serde(skip)]
     pub debug_flow: bool,
@@ -845,6 +846,7 @@ impl Settings {
         self.recall.validate()?;
         self.maintain.validate()?;
         self.dead_code.validate()?;
+        self.documents.validate()?;
         self.indexing.validate()?;
         self.server.validate()?;
         self.logging.validate()?;
@@ -1549,7 +1551,9 @@ max_chunk_chars = 2500
         // When no [documents] section exists, defaults should apply
         let settings = Settings::default();
 
-        assert!(!settings.documents.enabled);
+        assert!(settings.documents.enabled);
+        assert!(settings.documents.sync_on_read);
+        assert!(settings.documents.store_fallback);
         assert_eq!(settings.documents.defaults.min_chunk_chars, 200);
         assert_eq!(settings.documents.defaults.max_chunk_chars, 1500);
         assert_eq!(settings.documents.defaults.overlap_chars, 100);

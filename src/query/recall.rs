@@ -56,6 +56,23 @@ impl RecallAudit {
 /// ties behave exactly as before.
 #[must_use]
 pub fn rrf_fuse(lists: &[Vec<String>]) -> Vec<(String, f32)> {
+    rrf_fuse_with_tie_key(lists, |id| id.to_string())
+}
+
+/// RRF fuse with a caller-supplied stable tie key. The rank math and
+/// rounding are identical to [`rrf_fuse`]; only equal-score ordering
+/// projects through `tie_key` before the final id fallback for byte-equal
+/// identities. One kernel serves both legacy id-tie callers and content-
+/// identity callers.
+#[must_use]
+pub fn rrf_fuse_with_tie_key<K, F>(
+    lists: &[Vec<String>],
+    tie_key: F,
+) -> Vec<(String, f32)>
+where
+    K: Ord,
+    F: Fn(&str) -> K,
+{
     use vector_math::{RankBasis, rrf_term};
     let mut scores: HashMap<&str, f64> = HashMap::new();
     for list in lists {
@@ -70,6 +87,7 @@ pub fn rrf_fuse(lists: &[Vec<String>]) -> Vec<(String, f32)> {
         .collect();
     fused.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
+            .then_with(|| tie_key(&a.0).cmp(&tie_key(&b.0)))
             .then_with(|| a.0.cmp(&b.0))
     });
     fused

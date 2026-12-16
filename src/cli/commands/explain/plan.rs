@@ -22,14 +22,7 @@ pub struct ExplainPlan {
 /// Stable label for one routing target.
 #[must_use]
 pub fn intent_label(intent: Intent) -> &'static str {
-    match intent {
-        Intent::Exact => "exact",
-        Intent::Definition => "definition",
-        Intent::CallerSeeking => "caller_seeking",
-        Intent::Conceptual => "conceptual",
-        Intent::Orientation => "orientation",
-        Intent::Unknown => "unknown",
-    }
+    intent.label()
 }
 
 /// Searches serving one intent; fixed table, never a model verdict.

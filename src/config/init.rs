@@ -186,6 +186,9 @@ impl Settings {
                 } else {
                     result.push_str("\n# Max candidates judged per call; rest pass unjudged\n");
                 }
+
+
+
             } else if line.starts_with("max_excerpt_chars = ") {
                 result
                     .push_str("\n# Max excerpt chars per candidate, identical for both backends\n");
@@ -453,6 +456,8 @@ impl Settings {
                 continue;
             } else if in_documents_section && line.starts_with("sync_on_read = ") {
                 result.push_str("# Sync-on-read opt-in (default false): true lets search_documents index moved collections under a scoped write guard; false serves the existing index and names staleness as a gap\n");
+            } else if in_documents_section && line.starts_with("store_fallback = ") {
+                result.push_str("# Bounded read-only indexed-document fallback for how-to asks; never creates or syncs a store\n");
             } else if line.starts_with("strategy = ") {
                 result.push_str(
                     "# Chunking strategy: \"hybrid\" (paragraph-based with size constraints)\n",

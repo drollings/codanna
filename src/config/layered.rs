@@ -352,7 +352,12 @@ fn is_known_path(path: &[String]) -> bool {
         ["guidance", "variables", _] => true,
         ["documents", key] => matches!(
             *key,
-            "enabled" | "sync_on_read" | "defaults" | "search" | "collections"
+            "enabled"
+                | "sync_on_read"
+                | "store_fallback"
+                | "defaults"
+                | "search"
+                | "collections"
         ),
         ["documents", "defaults", key] => matches!(
             *key,

@@ -375,14 +375,45 @@ impl DocumentStore {
         let index_path = base_path.join("tantivy");
         std::fs::create_dir_all(&index_path)?;
 
+        Self::open_shared(base_path, index_path, true, dimension)
+    }
+
+    /// Open an existing store without creating anything.
+    ///
+    /// Read-only entry for serving paths: a missing or raced-away store
+    /// refuses instead of manufacturing an empty index. Never creates
+    /// directories, never writes state, never warms providers.
+    pub fn open_existing(base_path: impl AsRef<Path>) -> StoreResult<Self> {
+        let base_path = base_path.as_ref().to_path_buf();
+        let index_path = base_path.join("tantivy");
+        // No creation: absence is a refusal, not an empty store.
+        if !index_path.join("meta.json").exists() {
+            return Err(DocumentStoreError::Index(format!(
+                "no document index at {}",
+                index_path.display()
+            )));
+        }
+        // Dimension is stored metadata when available; fall back to a
+        // placeholder that lexical search never reads.
+        let dimension = VectorDimension::new(4)
+            .expect("placeholder dimension is valid and never used for vectors");
+        Self::open_shared(base_path, index_path, false, dimension)
+    }
+
+    fn open_shared(
+        base_path: PathBuf,
+        index_path: PathBuf,
+        created: bool,
+        dimension: VectorDimension,
+    ) -> StoreResult<Self> {
         let (tantivy_schema, document_schema) = DocumentSchema::build();
 
         // Create or open tantivy index
-        let index = if index_path.join("meta.json").exists() {
-            Index::open_in_dir(&index_path)?
-        } else {
+        let index = if created && !index_path.join("meta.json").exists() {
             let dir = MmapDirectory::open(&index_path)?;
             Index::create(dir, tantivy_schema, IndexSettings::default())?
+        } else {
+            Index::open_in_dir(&index_path)?
         };
 
         let reader = index
@@ -420,6 +451,91 @@ impl DocumentStore {
             dimension,
             heap_size: 50_000_000, // 50MB default
         })
+    }
+
+    /// Bounded lexical lookup over an existing store: read-only, no sync,
+    /// no refresh, no embeddings.
+    ///
+    /// Reuses the collection/document filters, the `content` field with its
+    /// existing text analyzer, and the shared result construction. Query
+    /// atoms are literal lowercased alphanumeric tokens combined as an
+    /// explicit content match, so punctuation in a question cannot change
+    /// the query grammar. Historical metadata-only `search` output is
+    /// preserved; this is the separate text-ranked path.
+    pub fn search_lexical(&self, query: &SearchQuery) -> StoreResult<Vec<SearchResult>> {
+        use tantivy::query::{BooleanQuery, Occur, TermQuery};
+        if query.text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let mut must: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
+        must.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.schema.doc_type, "chunk"),
+                tantivy::schema::IndexRecordOption::Basic,
+            )),
+        ));
+        if let Some(ref collection) = query.collection {
+            must.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.collection_name, collection),
+                    tantivy::schema::IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(ref doc_path) = query.document {
+            must.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(
+                        self.schema.source_path,
+                        doc_path.to_string_lossy().as_ref(),
+                    ),
+                    tantivy::schema::IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        // Literal atoms: alphanumeric runs, lowercased to match the indexed
+        // analysis, length-gated to avoid single-character noise. Each atom
+        // is a TermQuery on `content`; punctuation never reaches the parser
+        // because no parser is used.
+        let mut atoms: Vec<String> = Vec::new();
+        for raw in query.text.split(|c: char| !c.is_alphanumeric()) {
+            let atom = raw.to_lowercase();
+            if atom.len() >= 2 && !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
+        if atoms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut should: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
+        for atom in atoms {
+            should.push((
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.content, &atom),
+                    tantivy::schema::IndexRecordOption::WithFreqs,
+                )),
+            ));
+        }
+        must.push((Occur::Must, Box::new(BooleanQuery::new(should))));
+        let lexical = BooleanQuery::new(must);
+        let top = searcher.search(
+            &lexical,
+            &TopDocs::with_limit(query.limit.max(1)).order_by_score(),
+        )?;
+        let scored: Vec<(ChunkId, f32)> = top
+            .into_iter()
+            .filter_map(|(score, addr)| {
+                let doc: Document = searcher.doc(addr).ok()?;
+                let id = doc.get_first(self.schema.chunk_id)?.as_u64()? as u32;
+                ChunkId::from_u32(id).map(|chunk| (chunk, score))
+            })
+            .collect();
+        self.build_search_results(scored, query)
     }
 
     /// Enable embedding generation for semantic search.
@@ -1661,5 +1777,168 @@ mod tests {
         let beta = store.collection_stats("beta").unwrap();
         assert_eq!(alpha.file_count, 2, "alpha file_count not scoped");
         assert_eq!(beta.file_count, 2, "beta file_count not scoped");
+    }
+
+    fn two_doc_store() -> (TempDir, TempDir, DocumentStore) {
+        use crate::documents::config::{ChunkingConfig, CollectionConfig};
+        let store_dir = TempDir::new().unwrap();
+        let docs_dir = TempDir::new().unwrap();
+        let pad = "Padding sentence to clear the minimum chunk size threshold. ".repeat(8);
+        std::fs::write(
+            docs_dir.path().join("install.md"),
+            format!("# Install\n\nRun the installer with default settings.\n{pad}"),
+        )
+        .unwrap();
+        std::fs::write(
+            docs_dir.path().join("guide.md"),
+            format!("# Integration\n\nGeneric client notes without the query terms.\n{pad}"),
+        )
+        .unwrap();
+        let cfg = CollectionConfig {
+            paths: vec![docs_dir.path().to_path_buf()],
+            patterns: vec!["**/*.md".to_string()],
+            ..Default::default()
+        };
+        let mut store =
+            DocumentStore::new(store_dir.path(), test_dimension()).expect("store opens");
+        store
+            .index_collection("docs", &cfg, &ChunkingConfig::default())
+            .expect("index works");
+        (store_dir, docs_dir, store)
+    }
+
+    #[test]
+    fn no_embedding_search_is_metadata_filtered_not_text_ranked() {
+        use crate::documents::store::SearchQuery;
+        let (_store_dir, _docs_dir, mut store) = two_doc_store();
+        // Same collection, different texts: identical candidate order proves no
+        // text ranking in the no-embedding path.
+        let first = store
+            .search(SearchQuery {
+                text: "installer default settings".to_string(),
+                collection: Some("docs".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("search works");
+        let second = store
+            .search(SearchQuery {
+                text: "xyzzy unseen terms".to_string(),
+                collection: Some("docs".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("search works");
+        assert!(!first.is_empty(), "collection serves");
+        let first_ids: Vec<u32> = first.iter().map(|r| r.chunk_id.get()).collect();
+        let second_ids: Vec<u32> = second.iter().map(|r| r.chunk_id.get()).collect();
+        assert_eq!(
+            first_ids, second_ids,
+            "text does not reorder no-embedding results"
+        );
+        // Wrong collection serves nothing; shape is stable for existing callers.
+        let wrong = store
+            .search(SearchQuery {
+                text: "installer".to_string(),
+                collection: Some("missing".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("search works");
+        assert!(wrong.is_empty(), "wrong collection is empty");
+    }
+
+    #[test]
+    fn absent_store_path_is_pinned_for_read_only_followup() {
+        let missing = std::env::temp_dir().join(format!(
+            "codanna-absent-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!missing.exists(), "precondition: path absent");
+        // Current constructor creates; the read-only followup must not.
+        // Pin the current behavior so the new open-existing path is a
+        // deliberate, tested change.
+        let created = DocumentStore::new(&missing, test_dimension());
+        assert!(created.is_ok(), "new() currently creates");
+        assert!(missing.exists(), "creation is visible");
+        // The read-only opener refuses instead of manufacturing state.
+        let absent = std::env::temp_dir().join(format!(
+            "codanna-absent-ro-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(
+            DocumentStore::open_existing(&absent).is_err(),
+            "no-create on read"
+        );
+        assert!(!absent.exists(), "refusal leaves nothing behind");
+    }
+
+    #[test]
+    fn lexical_lookup_ranks_text_and_ignores_punctuation() {
+        use crate::documents::store::SearchQuery;
+        let (store_dir, _docs_dir, mut store) = two_doc_store();
+        // Snapshot store files: the read-only path must leave them identical.
+        let mut before: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for entry in walkdir::WalkDir::new(store_dir.path()) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                before.push((entry.path().to_path_buf(), entry.metadata().unwrap().len()));
+            }
+        }
+        let reader = DocumentStore::open_existing(store_dir.path()).expect("open existing");
+        let matching = reader
+            .search_lexical(&SearchQuery {
+                text: "installer default settings".to_string(),
+                collection: Some("docs".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("lexical works");
+        assert!(!matching.is_empty(), "text match serves");
+        assert!(
+            matching
+                .iter()
+                .any(|r| r.source_path.to_string_lossy().contains("install")),
+            "installer doc ranks: {:?}",
+            matching.iter().map(|r| &r.source_path).collect::<Vec<_>>()
+        );
+        let missing = reader
+            .search_lexical(&SearchQuery {
+                text: "xyzzy qqqqq zzzzz".to_string(),
+                collection: Some("docs".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("lexical works");
+        assert!(missing.is_empty(), "unseen terms serve nothing");
+        // Punctuation cannot change the grammar: atoms are literal.
+        let punct = reader
+            .search_lexical(&SearchQuery {
+                text: "installer (default) OR \"settings\"".to_string(),
+                collection: Some("docs".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("lexical works");
+        assert_eq!(
+            matching.len(),
+            punct.len(),
+            "punctuation adds no extra grammar"
+        );
+        let mut after: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for entry in walkdir::WalkDir::new(store_dir.path()) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                after.push((entry.path().to_path_buf(), entry.metadata().unwrap().len()));
+            }
+        }
+        assert_eq!(before, after, "read-only lookup writes nothing");
+        let _ = &mut store;
     }
 }

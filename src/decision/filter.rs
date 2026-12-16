@@ -101,6 +101,62 @@ pub fn build_excerpt(
     super::client::truncate_excerpt(&parts.join("\n"), cap)
 }
 
+/// Task-oriented versioned judge excerpt: identity first, signature/doc
+/// head, direction-labeled caller/callee edges, and bounded source only
+/// when the caller has already verified it. Shares truncation with
+/// [`build_excerpt`] and returns the same single capped string shape.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_task_excerpt(
+    signature: Option<&str>,
+    doc: Option<&str>,
+    callers: &[&str],
+    callees: &[&str],
+    identity: &str,
+    verified_source: Option<&str>,
+    cap: usize,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !identity.trim().is_empty() {
+        parts.push(format!("identity: {}", identity.trim()));
+    }
+    if let Some(sig) = signature {
+        if !sig.trim().is_empty() {
+            parts.push(sig.trim().to_string());
+        }
+    }
+    if let Some(doc) = doc {
+        for line in doc.lines().take(3) {
+            if !line.trim().is_empty() {
+                parts.push(line.trim().to_string());
+            }
+        }
+    }
+    let clean = |values: &[&str]| -> Vec<String> {
+        values
+            .iter()
+            .take(3)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let callers = clean(callers);
+    if !callers.is_empty() {
+        parts.push(format!("callers: {}", callers.join(", ")));
+    }
+    let callees = clean(callees);
+    if !callees.is_empty() {
+        parts.push(format!("callees: {}", callees.join(", ")));
+    }
+    if let Some(source) = verified_source {
+        if !source.trim().is_empty() {
+            parts.push(format!("source:\n{}", source.trim()));
+        }
+    }
+    super::client::truncate_excerpt(&parts.join("\n"), cap)
+}
+
 /// Judge capped excerpts; shadow serves input order, enforce partitions.
 /// Label-aware middle: keep confident relevance, drop confident
 /// irrelevance, demote everything unsure between them.

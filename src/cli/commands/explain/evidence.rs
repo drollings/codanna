@@ -8,19 +8,25 @@
 
 use crate::config::Settings;
 use crate::decision::{
-    AuthOutcome, Ladder, ModelRole, authorize_point, backend_for, build_excerpt, disambiguate_best,
-    fingerprint_for, judge_choice_best, load_registry, recall_ctx, recall_pair, truncate_excerpt,
+    AuthOutcome, Ladder, ModelRole, authorize_versioned_point, backend_for,
+    backend_for_relevance_spec, build_excerpt, disambiguate_best, fingerprint_for,
+    judge_choice_best, load_registry, recall_ctx_spec, recall_pair, truncate_excerpt,
 };
 use crate::indexing::IndexFacade;
 use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 use crate::query::{
-    Citation, Freshness, Gap, Intent, RecallAudit, Rung, ambiguity_gap, apply_rank_floor,
-    build_card, capability_of_query, capability_table, cite_row_anchored, classify_symbol,
-    debug_emit, is_path_query, live_bytes_for, render_card, rrf_fuse, significant_terms,
-    steer_is_subject, steering_target, workspace_dir,
+    Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung,
+    ambiguity_gap, apply_rank_floor, build_card, capability_of_query, capability_table,
+    cite_row_anchored, classify_symbol, debug_emit, interpret_structure, is_path_query,
+    live_bytes_for, mechanism_action_target, render_card, rrf_fuse_with_tie_key,
+    significant_terms, steer_is_subject, steering_target, workspace_dir,
 };
 
-use super::docs::{DocSection, EXPLAIN_DOC_ROWS, grep as grep_docs};
+use crate::query::{is_procedure_frame, is_procedure_frame_query};
+use super::docs::{
+    DocSection, EXPLAIN_DOC_ROWS, admits_store_direct, grep_scoped as grep_docs_scoped,
+    qualifies, required_terms as doc_required_terms,
+};
 use super::snippet::{CallSite, SourceSnippet, call_sites, source_snippet};
 
 /// Default evidence items served per answer; `--limit` overrides.
@@ -81,6 +87,10 @@ pub struct EvidenceItem {
     pub symbol: String,
     /// Stable symbol identity.
     pub symbol_id: u32,
+    /// 0-indexed definition start line from the symbol/declaration range.
+    /// Part of the content identity so overloads and same-named symbols
+    /// order by declaration position, never by mutable index id.
+    pub start_line: u32,
     /// Symbol kind label.
     pub kind: String,
     /// Truncated signature.
@@ -480,6 +490,7 @@ fn item_from_symbol(
         file,
         symbol: name.clone(),
         symbol_id: id,
+        start_line: symbol.range.start_line,
         kind,
         signature: truncate_excerpt(&signature, EXPLAIN_ITEM_CHARS),
         doc: truncate_excerpt(&doc, EXPLAIN_ITEM_CHARS),
@@ -505,6 +516,7 @@ fn item_from_symbol(
 /// rows keep `judge: None` and the file-scope auth line.
 fn judge_advisory(
     config: &Settings,
+    _query: &str,
     state: &str,
     items: &mut [EvidenceItem],
     file_scope: bool,
@@ -531,7 +543,12 @@ fn judge_advisory(
             false,
         );
     }
-    let Some(judge) = backend_for(ModelRole::Decision, config) else {
+    let registry = load_registry(config);
+    let (model, endpoint) = recall_pair(config);
+    let fingerprint = fingerprint_for(&model);
+    let spec = crate::decision::DecisionPoint::RecallRelevance.spec(config);
+    let spec_version = spec.version;
+    let Some(judge) = backend_for_relevance_spec(config, &spec) else {
         // No backend still marks every row: provenance stays per-row.
         for item in items.iter_mut() {
             item.judge = Some(JudgeMark {
@@ -565,11 +582,11 @@ fn judge_advisory(
             );
         }
     };
-    let (model, endpoint) = recall_pair(config);
-    let auth = authorize_point(
-        load_registry(config).as_ref(),
+    let auth = authorize_versioned_point(
+        registry.as_ref(),
         crate::decision::DecisionPoint::RecallRelevance,
-        &fingerprint_for(&model),
+        spec_version,
+        &fingerprint,
     );
     let auth_line = match &auth {
         AuthOutcome::Authorized { .. } => "authorized (advisory: keep-all)".to_string(),
@@ -581,6 +598,7 @@ fn judge_advisory(
     // chunks into enough POSTs that a slow backend faults the whole call.
     let cap = decision.max_candidates.max(1);
     let judged_len = items.len().min(cap);
+    let judge_state = state.to_string();
     let excerpts: Vec<String> = items
         .iter()
         .take(judged_len)
@@ -591,7 +609,7 @@ fn judge_advisory(
     // channel for mis-constructed prompts.
     if config.recall.debug_flow {
         let hook = fluent_llm::decision::anonymize_hook();
-        let redacted_state = crate::decision::truncate_excerpt(&hook(state), 500);
+        let redacted_state = crate::decision::truncate_excerpt(&hook(&judge_state), 500);
         let mut heads = Vec::new();
         for excerpt in excerpts.iter().take(3) {
             heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
@@ -602,7 +620,7 @@ fn judge_advisory(
             &redacted_state,
             &[
                 ("point", "recall.relevance".to_string()),
-                ("version", "1".to_string()),
+                ("version", spec_version.to_string()),
                 ("state", redacted_state.clone()),
                 ("excerpts_n", excerpts.len().to_string()),
                 ("excerpts_head", heads.join(" || ")),
@@ -611,8 +629,8 @@ fn judge_advisory(
     }
     let outcome = ladder.judge_rows(
         judge.as_backend(),
-        &recall_ctx(&model, &endpoint, false),
-        state,
+        &recall_ctx_spec(&model, &endpoint, false, spec_version),
+        &judge_state,
         &excerpts,
     );
     let mut judged = 0usize;
@@ -657,7 +675,34 @@ fn judge_advisory(
         .iter()
         .filter_map(|item| item.judge.as_ref().map(|mark| mark.rung.clone()))
         .collect();
+    debug_emit(
+        config.recall.debug_flow,
+        "evidence.judge",
+        state,
+        &[
+            ("judged", judged.to_string()),
+            ("cap", cap.to_string()),
+            ("auth", auth_line.clone()),
+            ("degraded", outcome.degraded.to_string()),
+            ("pool", trace_identities(items, 8)),
+        ],
+    );
     (judged, rungs, auth_line, outcome.degraded)
+}
+
+/// Bounded identity list for stage traces: file plus symbol plus stable id.
+/// Capped so diagnostics stay small; counts carry the remainder. No
+/// verdicts, expectations, or prompt bytes travel here.
+fn trace_identities(items: &[EvidenceItem], cap: usize) -> String {
+    let mut parts: Vec<String> = items
+        .iter()
+        .take(cap)
+        .map(|item| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
+        .collect();
+    if items.len() > cap {
+        parts.push(format!("…+{}", items.len() - cap));
+    }
+    parts.join(",")
 }
 
 /// Order rows and citations by one shared permutation, then trim both to
@@ -675,18 +720,32 @@ pub fn order_and_trim(
 }
 
 /// Sort rows and citations by the deterministic rank, in lockstep.
-/// Sorting is stable with an explicit id tie-break, so equal keys keep
+/// Sorting is stable with content-identity tie-break, so equal keys keep
 /// a deterministic order regardless of pool insertion order.
 pub fn sort_by_rank(
     items: &mut Vec<EvidenceItem>,
     citations: &mut Vec<Citation>,
     terms: &[String],
 ) {
+    let shape = super::rank::QueryShape::legacy(terms);
+    sort_by_rank_shape(items, citations, &shape);
+}
+
+/// Sort using an explicit query shape (recall task-value profile or the
+/// legacy compatibility profile). Rows/citations stay in lockstep.
+pub fn sort_by_rank_shape(
+    items: &mut Vec<EvidenceItem>,
+    citations: &mut Vec<Citation>,
+    shape: &super::rank::QueryShape,
+) {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
-        rank_key(&items[b], terms)
-            .cmp(&rank_key(&items[a], terms))
-            .then_with(|| items[a].symbol_id.cmp(&items[b].symbol_id))
+        super::rank::rank_key(&items[b], shape)
+            .cmp(&super::rank::rank_key(&items[a], shape))
+            // Equal ranking keys order by content identity (file, symbol,
+            // kind, declaration line, signature, doc), never by the mutable
+            // index id, so index rebuilds cannot flip ties.
+            .then_with(|| row_identity_key(&items[a]).cmp(&row_identity_key(&items[b])))
     });
     let mut next_items = Vec::with_capacity(items.len());
     let mut next_cites = Vec::with_capacity(citations.len());
@@ -702,11 +761,20 @@ pub fn sort_by_rank(
     *citations = next_cites;
 }
 
-/// Coverage atoms for advisory ordering: shared significant terms plus
-/// the query's own case-carrying tokens. The gate keeps its filler-blind
-/// floor; ordering may use finer atoms since it withholds nothing.
-#[must_use]
-pub fn order_terms(query: &str) -> Vec<String> {
+/// Order/trim with an explicit query shape; same lockstep guarantees as
+/// [`order_and_trim`].
+pub fn order_and_trim_shape(
+    items: &mut Vec<EvidenceItem>,
+    citations: &mut Vec<Citation>,
+    limit: usize,
+    shape: &super::rank::QueryShape,
+) {
+    sort_by_rank_shape(items, citations, shape);
+    items.truncate(limit.max(1));
+    citations.truncate(limit.max(1));
+}
+
+fn order_terms_from(query: &str) -> Vec<String> {
     let mut terms = significant_terms(query);
     for token in case_tokens(query) {
         let lower = token.to_lowercase();
@@ -724,23 +792,22 @@ pub fn order_terms(query: &str) -> Vec<String> {
                 stems.push(stem);
             }
         }
-        // Trial lemmas ride the same way: a real root (`decision` for
-        // `decides`) where suffix-stripping guesses wrong. English ASCII
-        // terms only; the stem path above is untouched, so non-English
-        // and unlemmatized terms behave exactly as before. Gated behind
-        // CODANNA_LEMMA_EXPERIMENT=1 (default off): the bench measures
-        // the trial arm against this default with the same binary and
-        // index, so no rebuild can confound the comparison.
-        if std::env::var("CODANNA_LEMMA_EXPERIMENT").as_deref() == Ok("1") {
-            for lemma in crate::query::lemma_variants(term) {
-                if !terms.contains(&lemma) && !stems.contains(&lemma) {
-                    stems.push(lemma);
-                }
-            }
-        }
     }
     terms.extend(stems);
     terms
+}
+
+/// Coverage atoms for retrieval/ordering.
+#[must_use]
+pub fn order_terms(query: &str) -> Vec<String> {
+    order_terms_from(query)
+}
+
+/// Original-question ordering terms for displayed metadata/provenance,
+/// never changed by the focus experiment.
+#[must_use]
+pub fn order_terms_original(query: &str) -> Vec<String> {
+    order_terms_from(query)
 }
 
 /// How many query terms one row grounds as whole words, over its name,
@@ -748,15 +815,7 @@ pub fn order_terms(query: &str) -> Vec<String> {
 /// and the listing gate both read it.
 #[must_use]
 pub fn coverage_of(item: &EvidenceItem, terms: &[String]) -> usize {
-    let hit = crate::query::GroundedHit {
-        id: item.symbol_id.to_string(),
-        name: item.symbol.clone(),
-        content: item.signature.clone(),
-        doc: item.doc.clone(),
-        vector_score: None,
-        edge_names: [item.callers.clone(), item.callees.clone()].concat(),
-    };
-    crate::query::word_grounded_atoms(terms, &hit)
+    crate::query::word_grounded_atoms(terms, &super::rank::grounded_hit(item))
 }
 
 /// True when a row earns its place in the answer beyond the primary one:
@@ -820,44 +879,7 @@ fn case_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Deterministic rank: contentful outranks bare names (a row with no
-/// signature or docstring explains nothing); implementer arrivals outrank
-/// same-tier vocabulary rows (no query can name them, so coverage alone
-/// would bury them); wider term coverage outranks single-term grounding; judged relevance breaks coverage ties (a
-/// `relevant` row outranks a dismissed one); a definition outranks a
-/// field, constant, or variable; production code outranks tests and
-/// fixtures; ties keep input order. Judge labels only ever reorder —
-/// they never withhold: even an `irrelevant` mark serves, just lower.
-/// The fused retrieval standing is recorded per row for audit but
-/// deliberately not ranked: a clean bench A/B (22 deterministic cells,
-/// same binary and index) showed dominant standing reorders toward fused
-/// errors and evicts rows past the serving trim (1 fix against 3
-/// regressions). The designed next step is standing as a final tiebreak,
-/// never above coverage or judge.
-/// Never withholds: every row serves somewhere.
-fn rank_key(item: &EvidenceItem, terms: &[String]) -> (u8, u8, usize, u8, u8, u8) {
-    let content = u8::from(!item.signature.is_empty() || !item.doc.is_empty());
-    let coverage = coverage_of(item, terms);
-    (
-        content,
-        u8::from(item.implements_arrival),
-        coverage,
-        judge_tier(item),
-        u8::from(is_definition_kind(&item.kind)),
-        u8::from(path_penalty(&item.file, &item.symbol) == 0),
-    )
-}
 
-/// Advisory ordering tier from the judge mark: `relevant` outranks
-/// `partial` outranks everything else (including unjudged). Ordering only,
-/// never a filter — dismissed rows still serve, lower down.
-fn judge_tier(item: &EvidenceItem) -> u8 {
-    match judge_label(item) {
-        Some("relevant") => 2,
-        Some("partial") => 1,
-        _ => 0,
-    }
-}
 
 /// Kinds that define behaviour or a type: what a question about how
 /// something works is answered by. Members, constants, and locals
@@ -926,16 +948,8 @@ pub fn apply_permutation(
 }
 
 /// Collect evidence for one classified question; read-only throughout.
-pub fn collect(
-    facade: &IndexFacade,
-    config: &Settings,
-    intent: Intent,
-    query: &str,
-    limit: usize,
-    allow_model: bool,
-) -> Evidence {
-    let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
-    let mut evidence = Evidence {
+fn new_evidence(query: &str) -> Evidence {
+    Evidence {
         items: Vec::new(),
         citations: Vec::new(),
         gaps: Vec::new(),
@@ -957,7 +971,43 @@ pub fn collect(
         interpreted_fresh: false,
         docs: Vec::new(),
         card_files: Vec::new(),
-    };
+    }
+}
+
+pub fn collect(
+    facade: &IndexFacade,
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    limit: usize,
+    allow_model: bool,
+) -> Evidence {
+    let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
+    let mut evidence = new_evidence(query);
+    if wants_docs(intent) {
+        let root = workspace_dir(config.workspace_root.as_deref());
+        if let Some(facts) = super::project::cargo_features(
+            &root,
+            facade,
+            query,
+            config.recall.max_candidates.max(1),
+        ) {
+            evidence.card_files.push(super::project::CARGO_MANIFEST.to_string());
+            evidence.card_text = Some(facts.summary);
+            if let Some(source) = facts.source {
+                collect_single(facade, config, intent, limit, excerpt_cap, &mut evidence, &source);
+                enrich_sources(facade, config, &mut evidence.items, &order_terms(query));
+            }
+            evidence.scope = "project".to_string();
+            return evidence;
+        }
+        if let Some(summary) = super::project::build_or_test_layout(&root, query) {
+            evidence.card_text = Some(summary);
+            evidence.scope = "project".to_string();
+            evidence.list_only = true;
+            return evidence;
+        }
+    }
     match intent {
         Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
             collect_resolved(
@@ -1012,7 +1062,61 @@ pub fn collect(
             }
         }
         Intent::Conceptual | Intent::Unknown => {
-            collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+            let mut routed = false;
+            if intent == Intent::Conceptual
+                && let Some(subject) = mechanism_action_target(query)
+            {
+                use crate::query::Subject;
+                match subject {
+                    Subject::Exact(target) if is_path_query(&target) => {
+                        collect_file(facade, config, &target, limit, excerpt_cap, &mut evidence);
+                        routed = true;
+                    }
+                    Subject::Exact(name) => {
+                        if let Some(id) =
+                            probe_subject_target(facade, std::slice::from_ref(&name), limit)
+                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                        {
+                            collect_single(
+                                facade,
+                                config,
+                                intent,
+                                limit,
+                                excerpt_cap,
+                                &mut evidence,
+                                &symbol,
+                            );
+                            for item in evidence.items.iter_mut() {
+                                item.fused_standing = u16::MAX;
+                            }
+                            routed = true;
+                        }
+                    }
+                    Subject::Descriptive(terms) => {
+                        if let Some(id) = probe_subject_target(facade, &terms, limit)
+                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                        {
+                            collect_single(
+                                facade,
+                                config,
+                                intent,
+                                limit,
+                                excerpt_cap,
+                                &mut evidence,
+                                &symbol,
+                            );
+                            for item in evidence.items.iter_mut() {
+                                item.fused_standing = u16::MAX;
+                            }
+                            routed = true;
+                        }
+                    }
+                    Subject::Unresolved => {}
+                }
+            }
+            if !routed {
+                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+            }
         }
     }
     if intent == Intent::Orientation {
@@ -1114,14 +1218,12 @@ pub fn collect(
         });
     }
     // Deterministic order first, so the judge budget lands on the rows
-    // that would serve anyway. Order ignores judge marks by construction.
-    sort_by_rank(
-        &mut evidence.items,
-        &mut evidence.citations,
-        &order_terms(query),
-    );
+    // that would serve anyway.
+    let terms = order_terms(query);
+    sort_by_rank(&mut evidence.items, &mut evidence.citations, &terms);
     let (judged, _, auth, degraded) = judge_advisory(
         config,
+        query,
         &state,
         &mut evidence.items,
         evidence.scope == "file",
@@ -1166,13 +1268,17 @@ pub fn collect(
     // result triggers one rescue dial with the richer post-recall context.
     // Ungrounded terms never reach recall.
     let first_pass: Vec<u32> = evidence.items.iter().map(|item| item.symbol_id).collect();
-    if allow_model && matches!(intent, Intent::Conceptual | Intent::Unknown) && is_thin(&evidence) {
+    if allow_model
+        && matches!(intent, Intent::Conceptual | Intent::Unknown)
+        && is_thin(&evidence)
+    {
         if !evidence.followup_terms.is_empty() {
             let cached = evidence.followup_terms.clone();
             rescue_recall(facade, config, &cached, limit, excerpt_cap, &mut evidence);
             dedup_rows(&mut evidence);
             let (judged, _, _, degraded) = judge_advisory(
                 config,
+                query,
                 &state,
                 &mut evidence.items,
                 evidence.scope == "file",
@@ -1202,6 +1308,7 @@ pub fn collect(
                 // is one bounded batch, never an open loop.
                 let (judged, _, _, degraded) = judge_advisory(
                     config,
+                    query,
                     &state,
                     &mut evidence.items,
                     evidence.scope == "file",
@@ -1229,6 +1336,12 @@ pub fn collect(
                 ("followup", evidence.followup_terms.join(",")),
             ],
         );
+        // Independent shadow recovery (no serving effect): one bounded
+        // no-model lexical probe on the structured subject, gated by
+        // first-pass doubt plus a missing independent witness. A single
+        // partial judge mark never decides alone. Emits opportunity only;
+        // the existing rescue slot above still owns any serving mutation.
+        shadow_recovery_probe(facade, config, query, &evidence, &first_pass);
     }
     evidence.interpreted_fresh = interpreted_fresh;
     // Recall pools at depth; order and trim to the serving limit here.
@@ -1236,11 +1349,32 @@ pub fn collect(
     // that bites is named with known counts, never silent.
     {
         let before = evidence.items.len();
+        debug_emit(
+            config.recall.debug_flow,
+            "evidence.pre_trim",
+            query,
+            &[
+                ("pool", trace_identities(&evidence.items, 8)),
+                ("count", before.to_string()),
+                ("limit", limit.to_string()),
+            ],
+        );
+        let terms = order_terms(query);
         order_and_trim(
             &mut evidence.items,
             &mut evidence.citations,
             limit,
-            &order_terms(query),
+            &terms,
+        );
+        debug_emit(
+            config.recall.debug_flow,
+            "evidence.served",
+            query,
+            &[
+                ("served", trace_identities(&evidence.items, 8)),
+                ("count", evidence.items.len().to_string()),
+                ("limit", limit.to_string()),
+            ],
         );
         let dropped = before.saturating_sub(evidence.items.len());
         if dropped > 0 {
@@ -1262,7 +1396,12 @@ pub fn collect(
     // registry only: no registry entry is created or consulted.
     // (Chat rerank, if any, runs later in run() and verified-permutes.)
     if (evidence.recall_rung.is_some() || evidence.list_only) && evidence.items.len() > 1 {
-        if let Some(backend) = backend_for(ModelRole::Decision, config) {
+        // Choice is a decision-model leg: a disabled gate is inert on every
+        // transport and dials nothing, matching relevance judging.
+        if config.models.decision.is_active()
+            && let Some(backend) = backend_for(ModelRole::Decision, config)
+        {
+            let choice_state = state.clone();
             let pool: Vec<String> = evidence
                 .items
                 .iter()
@@ -1276,7 +1415,8 @@ pub fn collect(
             };
             if config.recall.debug_flow {
                 let hook = fluent_llm::decision::anonymize_hook();
-                let redacted_state = crate::decision::truncate_excerpt(&hook(&state), 500);
+                let redacted_state =
+                    crate::decision::truncate_excerpt(&hook(&choice_state), 500);
                 let mut heads = Vec::new();
                 for excerpt in pool.iter().take(3) {
                     heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
@@ -1287,23 +1427,23 @@ pub fn collect(
                     &redacted_state,
                     &[
                         ("point", point.id().to_string()),
-                        ("version", "1".to_string()),
+                        ("version", point.version().to_string()),
                         ("state", redacted_state.clone()),
                         ("candidates_n", pool.len().to_string()),
                         ("candidates_head", heads.join(" || ")),
                     ],
                 );
             }
-            let winner = if evidence.list_only {
+            let position = if evidence.list_only {
                 disambiguate_best(&backend, config, &state, &pool)
             } else {
                 judge_choice_best(&backend, config, &state, &pool)
             };
-            if let Some(position) = winner {
-                // Order-only: the winner floats first, everyone else keeps
-                // order. Keep-all holds: no row is dropped, the proposal
-                // only reorders. The float is named in gaps/debug for audit.
+            if let Some(position) = position {
                 if position > 0 && position < evidence.items.len() {
+                    // Order-only: the winner floats first, everyone else keeps
+                    // order. Keep-all holds: no row is dropped, the proposal
+                    // only reorders. The float is named in gaps/debug for audit.
                     let mut order: Vec<usize> = (0..evidence.items.len()).collect();
                     order.remove(position);
                     order.insert(0, position);
@@ -1317,6 +1457,15 @@ pub fn collect(
                             "choice proposed position {position}; winner floats first, keep-all"
                         ),
                     });
+                    debug_emit(
+                        config.recall.debug_flow,
+                        "decision.choice.shadow",
+                        &choice_state,
+                        &[
+                            ("proposed", position.to_string()),
+                            ("served", "floated".to_string()),
+                        ],
+                    );
                 } else {
                     evidence.gaps.push(Gap {
                         kind: "choice-shadow".to_string(),
@@ -1324,26 +1473,16 @@ pub fn collect(
                             "choice proposed position {position}; already first, order unchanged"
                         ),
                     });
+                    debug_emit(
+                        config.recall.debug_flow,
+                        "decision.choice.shadow",
+                        &choice_state,
+                        &[
+                            ("proposed", position.to_string()),
+                            ("served", "first-unchanged".to_string()),
+                        ],
+                    );
                 }
-                debug_emit(
-                    config.recall.debug_flow,
-                    "decision.choice.shadow",
-                    &state,
-                    &[
-                        ("proposed", position.to_string()),
-                        (
-                            "served",
-                            if position > 0 && position < evidence.items.len() {
-                                // Note: `position` indexes the pre-float
-                                // pool; the winner now serves first.
-                                "floated"
-                            } else {
-                                "first-unchanged"
-                            }
-                            .to_string(),
-                        ),
-                    ],
-                );
             } else if backend.kind() == "remote" {
                 // A remote backend that declines to choose did not
                 // respond (transport fault, unknown label, degenerate
@@ -1457,13 +1596,321 @@ fn wants_docs(intent: Intent) -> bool {
 /// (heading hit plus every query term). Beside code rows that already
 /// answer, a section sharing two words of a three-word question is
 /// commentary at best, and concision is the point.
+/// Shadow indexed fallback probe: one bounded read-only lookup for
+/// calibration only. Never mutates evidence, never syncs, never creates a
+/// store, never warms providers. Records trigger opportunity (live miss vs
+/// store hit) and selection (verified sections) via `debug_emit` so a
+/// later receipt can measure opportunity precision/recall separately from
+/// served-answer precision/recall while shadow bytes stay identical.
+fn shadow_store_probe(config: &Settings, query: &str) {
+    if !config.recall.debug_flow {
+        return;
+    }
+    // Explicit budgets pinned before any A/B: one lookup, bounded
+    // candidates/files/bytes/time, stable identity, no refresh.
+    const SHADOW_LIMIT: usize = 5;
+    const SHADOW_TIME_MS: u128 = 500;
+    if !config.documents.enabled || config.documents.collections.is_empty() {
+        debug_emit(
+            true,
+            "evidence.store_shadow",
+            query,
+            &[
+                ("eligible", "false".to_string()),
+                ("reason", "no configured collections".to_string()),
+            ],
+        );
+        return;
+    }
+    let store_path = config.index_path.join("documents");
+    let started = std::time::Instant::now();
+    let store = match crate::documents::DocumentStore::open_existing(&store_path) {
+        Ok(store) => store,
+        Err(detail) => {
+            debug_emit(
+                true,
+                "evidence.store_shadow",
+                query,
+                &[
+                    ("eligible", "false".to_string()),
+                    ("reason", format!("absent store: {detail}")),
+                ],
+            );
+            return;
+        }
+    };
+    let terms = doc_required_terms(query);
+    // Allowed roots: configured collection paths (existing dirs/files only).
+    // Reads never widen outside these roots; the adapter enforces containment.
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut collections: Vec<String> = Vec::new();
+    for (name, collection) in &config.documents.collections {
+        collections.push(name.clone());
+        for path in &collection.paths {
+            if path.exists() {
+                roots.push(path.clone());
+            }
+        }
+    }
+    if let Some(workspace) = config.workspace_root.as_deref() {
+        if workspace.exists() {
+            roots.push(workspace.to_path_buf());
+        }
+    }
+    if roots.is_empty() {
+        debug_emit(
+            true,
+            "evidence.store_shadow",
+            query,
+            &[
+                ("eligible", "false".to_string()),
+                ("reason", "no existing allowed roots".to_string()),
+            ],
+        );
+        return;
+    }
+    let mut verified = 0usize;
+    let mut checked = 0usize;
+    // One lookup per eligible request: try collections in sorted order,
+    // stop at the first verified section to bound work.
+    let mut sorted = collections.clone();
+    sorted.sort();
+    for collection in sorted.iter().take(2) {
+        if started.elapsed().as_millis() > SHADOW_TIME_MS {
+            break;
+        }
+        let found = match store.search_lexical(&crate::documents::SearchQuery {
+            text: query.to_string(),
+            collection: Some(collection.clone()),
+            limit: SHADOW_LIMIT,
+            ..Default::default()
+        }) {
+            Ok(found) => found,
+            Err(detail) => {
+                debug_emit(
+                    true,
+                    "evidence.store_shadow",
+                    query,
+                    &[
+                        ("eligible", "true".to_string()),
+                        ("collection", collection.clone()),
+                        ("fault", format!("{detail}")),
+                    ],
+                );
+                continue;
+            }
+        };
+        for hit in found.iter().take(SHADOW_LIMIT) {
+            checked += 1;
+            if crate::cli::commands::explain::docs::from_store_hit(hit, &roots, &terms).is_some() {
+                verified += 1;
+                break;
+            }
+        }
+        if verified > 0 {
+            break;
+        }
+    }
+    debug_emit(
+        true,
+        "evidence.store_shadow",
+        query,
+        &[
+            ("eligible", "true".to_string()),
+            ("checked", checked.to_string()),
+            ("verified", verified.to_string()),
+            ("limit", SHADOW_LIMIT.to_string()),
+            ("elapsed_ms", started.elapsed().as_millis().to_string()),
+        ],
+    );
+}
+
+/// Existing allowed paths for live documentation reads. Configured
+/// collection paths are the knowledge-base scope; when no collection
+/// carries paths, fall back to the workspace root (the legacy behavior
+/// for unconfigured checkouts and tests). Missing configured paths are
+/// skipped, never silently widened back to the whole workspace.
+fn configured_doc_paths(
+    config: &Settings,
+    root: &std::path::Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    let mut configured = false;
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut names: Vec<&String> = config.documents.collections.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(collection) = config.documents.collections.get(name) else {
+            continue;
+        };
+        for path in &collection.paths {
+            configured = true;
+            let absolute = if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(path)
+            };
+            if absolute.exists() {
+                paths.push(absolute.canonicalize().unwrap_or(absolute));
+            }
+        }
+    }
+    if !configured {
+        return None;
+    }
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
+/// Budgets for the bounded read-only indexed-document fallback.
+const STORE_FALLBACK_HITS: usize = 5;
+const STORE_FALLBACK_TIME_MS: u128 = 500;
+const STORE_FALLBACK_COLLECTIONS: usize = 2;
+const STORE_FALLBACK_CANDIDATES: usize = 5;
+
+/// True when a fresh code row covers every required base term; such a
+/// confirmed code answer keeps precedence over indexed documentation.
+/// Task-value evidence only: judge labels/confidence never enter.
+#[must_use]
+pub fn has_healthy_code_answer(evidence: &Evidence, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let need = terms.len();
+    evidence.items.iter().any(|item| {
+        item.freshness == Freshness::Fresh && coverage_of(item, terms) >= need
+    })
+}
+
+/// Eligibility for the bounded read-only document fallback: how-to
+/// procedure-frame asks with no healthy code answer witness. Task-value
+/// evidence only (judge labels/confidence never enter); structural routes
+/// stay off the store path.
+#[must_use]
+pub fn store_fallback_eligible(
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    evidence: &Evidence,
+    terms: &[String],
+) -> bool {
+    if !config.documents.store_fallback || !config.documents.enabled {
+        return false;
+    }
+    if !matches!(intent, Intent::Conceptual | Intent::Unknown) {
+        return false;
+    }
+    if evidence.list_only || evidence.card_text.is_some() || evidence.scope == "file" {
+        return false;
+    }
+    if terms.is_empty() {
+        return false;
+    }
+    let structure = interpret_structure(query);
+    if !matches!(structure.operation, Operation::Explain | Operation::Unknown) {
+        return false;
+    }
+    if !is_procedure_frame_query(query) {
+        return false;
+    }
+    !has_healthy_code_answer(evidence, terms)
+}
+
+/// One bounded read-only lexical lookup over an existing document store,
+/// verified against live bytes inside configured collection roots. Never
+/// creates or syncs a store and never dials a provider. Returns at most one
+/// directly answering section, or empty when none qualifies.
+fn store_fallback_sections(
+    config: &Settings,
+    root: &std::path::Path,
+    allowed: &[std::path::PathBuf],
+    terms: &[String],
+) -> Vec<DocSection> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let store_path = config.index_path.join("documents");
+    let Ok(store) = crate::documents::DocumentStore::open_existing(&store_path) else {
+        return Vec::new();
+    };
+    let mut collections: Vec<String> = config
+        .documents
+        .collections
+        .iter()
+        .filter(|(_, collection)| {
+            collection.paths.iter().any(|path| {
+                let absolute = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    root.join(path)
+                };
+                absolute.exists()
+            })
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    collections.sort();
+    // Query the lookup with content terms only: generic how-to frame nouns
+    // and question fillers would otherwise dominate the literal-term match
+    // with chunks that merely repeat them.
+    let search_text = terms
+        .iter()
+        .filter(|term| !is_procedure_frame(term))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if search_text.is_empty() {
+        return Vec::new();
+    }
+    let started = std::time::Instant::now();
+    let mut checked = 0usize;
+    for collection in collections.iter().take(STORE_FALLBACK_COLLECTIONS) {
+        if started.elapsed().as_millis() > STORE_FALLBACK_TIME_MS {
+            break;
+        }
+        let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
+            text: search_text.clone(),
+            collection: Some(collection.clone()),
+            limit: STORE_FALLBACK_HITS,
+            ..Default::default()
+        }) else {
+            continue;
+        };
+        for hit in found.iter().take(STORE_FALLBACK_HITS) {
+            if checked >= STORE_FALLBACK_CANDIDATES {
+                return Vec::new();
+            }
+            checked += 1;
+            let Some(mut section) =
+                super::docs::from_store_hit_with_workspace(hit, allowed, Some(root), terms)
+            else {
+                continue;
+            };
+            if !admits_store_direct(&section, terms) {
+                continue;
+            }
+            section.store_verified = true;
+            return vec![section];
+        }
+    }
+    Vec::new()
+}
+
 fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut Evidence) {
     if !wants_docs(intent) || evidence.list_only {
         return;
     }
+    // Query text is used as-is; no preamble focus transform.
+    // Shadow indexed fallback (no serving effect): one bounded read-only
+    // lookup whose trigger/selection is recorded for calibration while the
+    // served `evidence.docs` still come from the live grep below. Keeps the
+    // previous bytes identical by construction — no mutation here.
+    shadow_store_probe(config, query);
     let root = workspace_dir(config.workspace_root.as_deref());
-    let terms = order_terms(query);
-    let mut docs = grep_docs(&root, query, EXPLAIN_DOC_ROWS);
+    let allowed = configured_doc_paths(config, &root);
+    let code_terms = order_terms(query);
+    let doc_terms = doc_required_terms(query);
+    let mut docs = grep_docs_scoped(&root, allowed.as_deref(), query, EXPLAIN_DOC_ROWS);
     if docs.len() >= EXPLAIN_DOC_ROWS {
         evidence.gaps.push(Gap {
             kind: "docs-capped".to_string(),
@@ -1475,6 +1922,28 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
     // The card already rendered its own sources; a section from the same
     // file would repeat the answer the card just gave.
     docs.retain(|doc| !evidence.card_files.contains(&doc.file));
+    let live_qualified = docs.iter().any(|doc| qualifies(doc, &doc_terms));
+    if !live_qualified
+        && store_fallback_eligible(config, intent, query, evidence, &doc_terms)
+        && let Some(allowed_paths) = allowed.as_deref()
+    {
+        let fallback = store_fallback_sections(config, &root, allowed_paths, &doc_terms);
+        if !fallback.is_empty() {
+            let mut merged = fallback;
+            for doc in docs {
+                if merged.len() >= EXPLAIN_DOC_ROWS {
+                    break;
+                }
+                if !merged
+                    .iter()
+                    .any(|m| m.file == doc.file && m.heading == doc.heading)
+                {
+                    merged.push(doc);
+                }
+            }
+            docs = merged;
+        }
+    }
     evidence.docs = docs;
     // Deterministic admission: docs earn the answer when the code pool
     // lacks grounding — never on a judge verdict alone, but a code pool
@@ -1484,13 +1953,13 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
     // code row clears docs only when it both grounds a term and was
     // judged relevant or partial: lexical coincidence is not an answer.
     let code_answers = evidence.items.iter().any(|item| {
-        coverage_of(item, &terms) > 0
+        coverage_of(item, &code_terms) > 0
             && matches!(judge_label(item), Some("relevant" | "partial"))
     });
     let maximally_on_topic = evidence
         .docs
         .first()
-        .is_some_and(|doc| doc.heading_hit && doc.coverage >= terms.len());
+        .is_some_and(|doc| qualifies(doc, &doc_terms));
     if code_answers && !maximally_on_topic {
         evidence.docs.clear();
         return;
@@ -1553,7 +2022,7 @@ fn dedup_rows(evidence: &mut Evidence) {
     let mut items = Vec::with_capacity(evidence.items.len());
     let mut citations = Vec::with_capacity(evidence.citations.len());
     for (item, citation) in evidence.items.drain(..).zip(evidence.citations.drain(..)) {
-        if seen.insert(item.symbol_id) {
+        if seen.insert(row_identity_key(&item)) {
             items.push(item);
             citations.push(citation);
         }
@@ -1562,18 +2031,32 @@ fn dedup_rows(evidence: &mut Evidence) {
     evidence.citations = citations;
 }
 
-/// Content identity of one row: same file, symbol, kind, signature, and
-/// doc means the same code, whatever index id carried it. The single
-/// definition; presentation-side merging keys off the same tuple.
+/// Stable content identity of one row: file, symbol, kind, declaration
+/// start line, signature, and doc. Same fields mean the same code whatever
+/// mutable index id carried it; distinct overloads at different declaration
+/// lines keep distinct identities. This is the single identity projection
+/// used by tie ordering, duplicate collapse, fusion, and name supplements.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RowIdentity {
+    pub file: String,
+    pub symbol: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub signature: String,
+    pub doc: String,
+}
+
+/// Build the shared content identity for one row.
 #[must_use]
-pub fn row_identity_key(item: &EvidenceItem) -> (&str, &str, &str, &str, &str) {
-    (
-        item.file.as_str(),
-        item.symbol.as_str(),
-        item.kind.as_str(),
-        item.signature.as_str(),
-        item.doc.as_str(),
-    )
+pub fn row_identity_key(item: &EvidenceItem) -> RowIdentity {
+    RowIdentity {
+        file: item.file.clone(),
+        symbol: item.symbol.clone(),
+        kind: item.kind.clone(),
+        start_line: item.start_line,
+        signature: item.signature.clone(),
+        doc: item.doc.clone(),
+    }
 }
 
 /// Collapse rows that are the same code under different index ids.
@@ -1594,20 +2077,31 @@ pub fn collapse_rows(
         match out.iter().position(|kept| row_identity_key(&kept.0) == key) {
             Some(index) => {
                 merged += 1;
-                let kept = &mut out[index].0;
-                let mut callers = kept.callers.clone();
-                callers.extend(item.callers.iter().cloned());
+                // Same content identity under a second index id: choose the
+                // canonical survivor deterministically (lowest symbol id) so
+                // pool insertion order cannot flip which citation survives,
+                // then union edges and let staleness win.
+                let old = out[index].clone();
+                let (mut survivor, survivor_citation, other) =
+                    if item.symbol_id < old.0.symbol_id {
+                        (item, citation, old.0)
+                    } else {
+                        (old.0, old.1, item)
+                    };
+                let mut callers = survivor.callers.clone();
+                callers.extend(other.callers.iter().cloned());
                 callers.sort();
                 callers.dedup();
-                kept.callers = callers;
-                let mut callees = kept.callees.clone();
-                callees.extend(item.callees.iter().cloned());
+                survivor.callers = callers;
+                let mut callees = survivor.callees.clone();
+                callees.extend(other.callees.iter().cloned());
                 callees.sort();
                 callees.dedup();
-                kept.callees = callees;
-                if item.freshness == Freshness::Stale {
-                    kept.freshness = Freshness::Stale;
+                survivor.callees = callees;
+                if other.freshness == Freshness::Stale {
+                    survivor.freshness = Freshness::Stale;
                 }
+                out[index] = (survivor, survivor_citation);
             }
             None => out.push((item, citation)),
         }
@@ -1652,13 +2146,6 @@ fn expand_graph(
         };
         let deps = facade.get_dependencies(id);
         let dents = facade.get_dependents(id);
-        // Reverse edges first: implementers and users share no query
-        // terms by construction, so they are the rows recall cannot
-        // reach any other way. Forward structure follows; the shared
-        // cap still bounds the pool and every arrival keeps the graph
-        // label. Fixed kind order keeps expansion deterministic.
-        // The first lane additionally tags implementer arrivals for
-        // advisory ordering (rank_key input, never a verdict).
         let lanes = [
             (
                 true,
@@ -1679,7 +2166,9 @@ fn expand_graph(
             ),
             (
                 false,
-                deps.get(&RelationKind::Calls).cloned().unwrap_or_default(),
+                deps.get(&RelationKind::Calls)
+                    .cloned()
+                    .unwrap_or_default(),
             ),
         ];
         for (is_implements, mut neighbors) in lanes {
@@ -1770,6 +2259,216 @@ pub fn supplement_kind_rank(kind: &str) -> u8 {
     }
 }
 
+/// Bounded descriptive-subject probe: one candidate lookup, exact identity.
+/// Returns the symbol id when a single gated hit covers the descriptive
+/// terms; ambiguous (two ids sharing a display name), missing, or unresolved
+/// subjects return `None` with no graph walk. Existing caps only.
+#[must_use]
+pub fn probe_subject_target(
+    facade: &IndexFacade,
+    terms: &[String],
+    depth: usize,
+) -> Option<u32> {
+    if terms.is_empty() {
+        return None;
+    }
+    let query = terms.join(" ");
+    let rows = facade
+        .search_gated(&query, depth.clamp(1, 10), None, None, None)
+        .ok()?;
+    let hits: Vec<&crate::storage::tantivy::SearchResult> = rows
+        .kept
+        .iter()
+        .chain(rows.demoted.iter())
+        .chain(rows.unjudged.iter())
+        .collect();
+    if hits.is_empty() {
+        return None;
+    }
+    // Exact identity only: a hit must cover every term in its name; two ids
+    // sharing a display name never resolve to a convenient pick.
+    let mut candidates = Vec::new();
+    for hit in hits {
+        let lower = hit.name.to_lowercase();
+        if terms.iter().all(|term| lower.contains(&term.to_lowercase())) {
+            candidates.push(hit.symbol_id.value());
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    None
+}
+
+/// Bounded descriptive-caller probe: resolve a whole behavioral subject to
+/// one callee, then prove an incoming Calls edge with a live call site.
+/// A term may be covered by the candidate's own name or by the name of a
+/// caller whose call line is verified against current bytes. Exactly one
+/// qualified candidate wins; ambiguity, a missing caller, or an unverified
+/// call site returns `None` and no graph walk.
+#[must_use]
+pub fn probe_caller_target(
+    facade: &IndexFacade,
+    config: &Settings,
+    terms: &[String],
+    depth: usize,
+) -> Option<u32> {
+    if terms.is_empty() {
+        return None;
+    }
+    let query = terms.join(" ");
+    let rows = facade
+        .search_gated(&query, depth.clamp(5, 20), None, None, None)
+        .ok()?;
+    let mut ids: Vec<u32> = rows
+        .kept
+        .iter()
+        .chain(rows.demoted.iter())
+        .chain(rows.unjudged.iter())
+        .map(|hit| hit.symbol_id.value())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let root = config.workspace_root.as_deref();
+    let mut qualified = Vec::new();
+    for id in ids.into_iter().take(24) {
+        let Some(symbol) = facade.get_symbol(crate::SymbolId(id)) else {
+            continue;
+        };
+        let kind = format!("{:?}", symbol.kind);
+        if !matches!(kind.as_str(), "Function" | "Method") {
+            continue;
+        }
+        let name = symbol.name.to_string();
+        let file = symbol.file_path.to_string();
+        if path_penalty(&file, &name) > 0 {
+            continue;
+        }
+        // Source-verified incoming calls only: the call line must still
+        // read as `callee(` in the live file.
+        let sites = call_sites(
+            facade,
+            root,
+            symbol.id,
+            &name,
+            EXPLAIN_USAGE_SITES,
+            EXPLAIN_USAGE_CHARS,
+        );
+        let verified_callers: Vec<String> = sites
+            .into_iter()
+            .filter(|site| !site.text.trim().is_empty())
+            .map(|site| site.symbol)
+            .collect();
+        if verified_callers.is_empty() {
+            continue;
+        }
+        let covers = |term: &str, candidate: &str| -> bool {
+            use std::collections::HashSet;
+            let mut query_forms: Vec<String> = vec![term.to_lowercase()];
+            for stem in crate::query::stem_variants(term) {
+                if stem.len() >= 3 && !query_forms.contains(&stem) {
+                    query_forms.push(stem);
+                }
+            }
+            let mut candidate_forms: HashSet<String> = HashSet::new();
+            for token in crate::query::tokens_with_camel_subtokens(candidate) {
+                candidate_forms.insert(token.clone());
+                for stem in crate::query::stem_variants(&token) {
+                    candidate_forms.insert(stem);
+                }
+            }
+            query_forms
+                .iter()
+                .any(|form| candidate_forms.contains(form))
+        };
+        let covered = terms.iter().all(|term| {
+            covers(term, &name) || verified_callers.iter().any(|caller| covers(term, caller))
+        });
+        if covered {
+            qualified.push(id);
+        }
+    }
+    debug_emit(
+        config.recall.debug_flow,
+        "evidence.caller_probe",
+        &query,
+        &[
+            ("qualified", qualified.len().to_string()),
+            (
+                "ids",
+                qualified
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ],
+    );
+    if qualified.len() == 1 {
+        qualified.first().copied()
+    } else {
+        None
+    }
+}
+
+fn shadow_recovery_probe(
+    facade: &IndexFacade,
+    config: &Settings,
+    query: &str,
+    evidence: &Evidence,
+    first_pass: &[u32],
+) {
+    if !config.recall.debug_flow {
+        return;
+    }
+    use crate::query::{Operation, Subject, interpret_structure};
+    let structured = interpret_structure(query);
+    let doubt = is_thin(evidence);
+    let terms: Vec<String> = match structured.subject {
+        Subject::Descriptive(terms) => terms,
+        Subject::Exact(name) => vec![name],
+        Subject::Unresolved => Vec::new(),
+    };
+    // Independent witness: the first pass already names the subject.
+    let witnessed = if terms.is_empty() {
+        false
+    } else {
+        evidence.items.iter().any(|item| {
+            let lower = item.symbol.to_lowercase();
+            terms.iter().all(|term| lower.contains(&term.to_lowercase()))
+        })
+    };
+    let eligible = doubt && !terms.is_empty() && !witnessed;
+    // One bounded operation, existing fresh rows only, no graph walk.
+    let mut opportunity: Option<u32> = None;
+    if eligible && !matches!(structured.operation, Operation::Unknown) {
+        if let Some(id) = probe_subject_target(facade, &terms, 5) {
+            if !first_pass.contains(&id)
+                && !evidence.items.iter().any(|item| item.symbol_id == id)
+            {
+                opportunity = Some(id);
+            }
+        }
+    }
+    debug_emit(
+        true,
+        "evidence.recovery_shadow",
+        query,
+        &[
+            ("eligible", eligible.to_string()),
+            ("doubt_thin", doubt.to_string()),
+            ("witnessed", witnessed.to_string()),
+            (
+                "operation",
+                format!("{:?}", structured.operation),
+            ),
+            ("opportunity", opportunity.map(|id| id.to_string()).unwrap_or_default()),
+        ],
+    );
+}
+
 /// Name-component matches the BM25 order buries: one indexed probe over
 /// the subject terms, kept only when a row's name contains a term.
 /// Ranked by query-term coverage first — interpreted follow-up terms may
@@ -1789,6 +2488,7 @@ pub fn supplement_names(
     // The question's own atoms first, then the grounded follow-up terms.
     // Each group keeps its own budget, so an interpreted term can never
     // crowd a question term out of the probe.
+    // Query text is used as-is; no preamble focus transform.
     let mut query_terms: Vec<String> = Vec::new();
     for term in significant_terms(query) {
         if term.len() >= 2 && !query_terms.contains(&term) {
@@ -1879,6 +2579,7 @@ pub fn supplement_names(
         cov: usize,
         case_hit: bool,
         kind: String,
+        identity: RowIdentity,
     }
     let mut pool: Vec<Candidate> = Vec::new();
     for hit in hits.iter() {
@@ -1891,6 +2592,21 @@ pub fn supplement_names(
             continue;
         }
         let case_hit = cased.iter().any(|term| hit.name.contains(term.as_str()));
+        let kind = format!("{:?}", hit.kind);
+        let identity = RowIdentity {
+            file: hit.file_path.clone(),
+            symbol: hit.name.clone(),
+            kind: kind.clone(),
+            start_line: hit.line.saturating_sub(1),
+            signature: truncate_excerpt(
+                hit.signature.as_deref().unwrap_or("").trim(),
+                EXPLAIN_ITEM_CHARS,
+            ),
+            doc: truncate_excerpt(
+                hit.doc_comment.as_deref().unwrap_or("").trim(),
+                EXPLAIN_ITEM_CHARS,
+            ),
+        };
         pool.push(Candidate {
             id: hit.symbol_id.value(),
             name: hit.name.clone(),
@@ -1898,7 +2614,8 @@ pub fn supplement_names(
             query_cov: query_cov(&lower),
             cov,
             case_hit,
-            kind: format!("{:?}", hit.kind),
+            kind,
+            identity,
         });
     }
     let _ = facade.for_each_symbol(
@@ -1915,14 +2632,31 @@ pub fn supplement_names(
             let cov = query_cov(&lower) + extra_cov(&lower);
             if cov >= 2 {
                 let case_hit = cased.iter().any(|term| name.contains(term.as_str()));
+                let kind = format!("{:?}", symbol.kind);
+                let file = symbol.file_path.to_string();
+                let identity = RowIdentity {
+                    file: file.clone(),
+                    symbol: name.clone(),
+                    kind: kind.clone(),
+                    start_line: symbol.range.start_line,
+                    signature: truncate_excerpt(
+                        symbol.signature.as_deref().unwrap_or("").trim(),
+                        EXPLAIN_ITEM_CHARS,
+                    ),
+                    doc: truncate_excerpt(
+                        symbol.doc_comment.as_deref().unwrap_or("").trim(),
+                        EXPLAIN_ITEM_CHARS,
+                    ),
+                };
                 pool.push(Candidate {
                     id,
                     name,
-                    file: symbol.file_path.to_string(),
+                    file,
                     query_cov: query_cov(&lower),
                     cov,
                     case_hit,
-                    kind: format!("{:?}", symbol.kind),
+                    kind,
+                    identity,
                 });
             }
             Ok(())
@@ -1936,6 +2670,7 @@ pub fn supplement_names(
             .then_with(|| (b.case_hit as u8).cmp(&(a.case_hit as u8)))
             .then_with(|| supplement_kind_rank(&a.kind).cmp(&supplement_kind_rank(&b.kind)))
             .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.identity.cmp(&b.identity))
             .then_with(|| a.id.cmp(&b.id))
     });
     let mut added = Vec::new();
@@ -2010,6 +2745,84 @@ fn collect_resolved(
     if is_path_query(query) {
         collect_file(facade, config, query.trim(), limit, excerpt_cap, evidence);
         return;
+    }
+    // Proved location route: a Locate operation with a descriptive subject
+    // resolves the whole subject or it does not steer at all. The legacy
+    // first-token steer (`file` for `file watcher`) plus one-of-two subject
+    // check misroutes to an ambiguity list of the wrong noun; this path
+    // probes the full subject with exact identity and otherwise falls back
+    // to recall with named doubt, never a convenient same-named target.
+    {
+        use crate::query::{Operation, Subject, interpret_structure};
+        let structured = interpret_structure(query);
+        if structured.operation == Operation::Locate {
+            if let Subject::Descriptive(terms) = structured.subject {
+                if let Some(id) = probe_subject_target(facade, &terms, limit) {
+                    if let Some(symbol) = facade.get_symbol(crate::SymbolId(id)) {
+                        // Exact identity only: the probed id must still resolve.
+                        collect_single(
+                            facade,
+                            config,
+                            intent,
+                            limit,
+                            excerpt_cap,
+                            evidence,
+                            &symbol,
+                        );
+                        for item in evidence.items.iter_mut() {
+                            item.fused_standing = u16::MAX;
+                        }
+                        return;
+                    }
+                }
+                // No convenient first-token target: record the miss and run
+                // recall below instead of an ambiguity list for one noun.
+                evidence.gaps.push(Gap {
+                    kind: "descriptive-subject-unresolved".to_string(),
+                    detail: format!(
+                        "locate subject '{}' has no single exact target; serving recall instead of first-token steer",
+                        terms.join(" ")
+                    ),
+                });
+                collect_recall(facade, query, limit, excerpt_cap, config, evidence);
+                return;
+            }
+        }
+        // Descriptive caller route: `which call sites use the output budget
+        // helper?` names a target by behaviour, not by one token. Resolve
+        // the whole subject to one callee and prove an incoming Calls edge
+        // with a live call site before expanding; ambiguity or a miss serves
+        // bounded recall with named doubt, never a same-named pick.
+        if structured.operation == Operation::ListCallers {
+            if let Subject::Descriptive(terms) = structured.subject {
+                if let Some(id) = probe_caller_target(facade, config, &terms, limit) {
+                    if let Some(symbol) = facade.get_symbol(crate::SymbolId(id)) {
+                        collect_single(
+                            facade,
+                            config,
+                            intent,
+                            limit,
+                            excerpt_cap,
+                            evidence,
+                            &symbol,
+                        );
+                        for item in evidence.items.iter_mut() {
+                            item.fused_standing = u16::MAX;
+                        }
+                        return;
+                    }
+                }
+                evidence.gaps.push(Gap {
+                    kind: "descriptive-caller-unresolved".to_string(),
+                    detail: format!(
+                        "caller subject '{}' has no single source-verified callee; serving recall instead of a same-named pick",
+                        terms.join(" ")
+                    ),
+                });
+                collect_recall(facade, query, limit, excerpt_cap, config, evidence);
+                return;
+            }
+        }
     }
     // Steering lowercases; the original-case token keeps its case, so
     // retrying it recovers `IndexFacade`-style names the steer misses.
@@ -2256,8 +3069,28 @@ pub fn fuse_pools(
     for (item, citation) in semantic_pooled {
         by_id.entry(item.symbol_id).or_insert((item, citation));
     }
+    let identities: std::collections::HashMap<u32, RowIdentity> = by_id
+        .iter()
+        .map(|(id, (item, _))| (*id, row_identity_key(item)))
+        .collect();
+    let identity_for = |id_text: &str| -> RowIdentity {
+        id_text
+            .parse::<u32>()
+            .ok()
+            .and_then(|id| identities.get(&id).cloned())
+            .unwrap_or(RowIdentity {
+                file: String::new(),
+                symbol: String::new(),
+                kind: String::new(),
+                start_line: u32::MAX,
+                signature: String::new(),
+                doc: id_text.to_string(),
+            })
+    };
     let mut fused_rows: Vec<Row> = Vec::new();
-    for (id_text, _) in rrf_fuse(&[eligible_lexical, eligible_semantic]) {
+    for (id_text, _) in
+        rrf_fuse_with_tie_key(&[eligible_lexical, eligible_semantic], identity_for)
+    {
         let Ok(id) = id_text.parse::<u32>() else {
             continue;
         };
@@ -2283,7 +3116,11 @@ pub fn fuse_pools(
     // dropped id with lexical backing still serves its lexical payload
     // with the single surviving vote.
     let mut leftover: Vec<(u32, Row)> = by_id.into_iter().collect();
-    leftover.sort_by_key(|(id, _)| *id);
+    leftover.sort_by(|(a_id, a_row), (b_id, b_row)| {
+        row_identity_key(&a_row.0)
+            .cmp(&row_identity_key(&b_row.0))
+            .then_with(|| a_id.cmp(b_id))
+    });
     for (id, (mut item, citation)) in leftover {
         let id_text = id.to_string();
         if dropped.contains(&id_text) && !lexical_set.contains(&id_text) {
@@ -2350,6 +3187,19 @@ fn collect_recall(
     config: &Settings,
     evidence: &mut Evidence,
 ) {
+    let retrieval = query;
+    if retrieval != query {
+        debug_emit(
+            config.recall.debug_flow,
+            "query.focus",
+            query,
+            &[
+                ("focused", retrieval.to_string()),
+                ("original_chars", query.chars().count().to_string()),
+                ("focused_chars", retrieval.chars().count().to_string()),
+            ],
+        );
+    }
     let depth = config.recall.max_candidates.max(limit).max(1);
     // Rows pool at depth; the shared order-and-trim in `collect` aligns
     // citations and cuts to the serving limit after advisory ordering.
@@ -2366,7 +3216,7 @@ fn collect_recall(
     let mut lexical_pooled: Vec<Row> = Vec::new();
     let mut lexical_doctrine: Option<(bool, Vec<String>)> = None;
     let mut lexical_err: Option<String> = None;
-    match facade.search_gated(query, depth, None, None, None) {
+    match facade.search_gated(retrieval, depth, None, None, None) {
         Ok(rows) => {
             lexical_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
             let mut seen = std::collections::HashSet::new();
@@ -2389,7 +3239,7 @@ fn collect_recall(
     // very row the question is about. A second gated search over the stems
     // joins the same lexical pool, ranked behind the literal hits. One
     // extra indexed read, no new rung, no new kernel.
-    let stems: Vec<String> = significant_terms(query)
+    let stems: Vec<String> = significant_terms(retrieval)
         .iter()
         .flat_map(|term| crate::query::stem_variants(term))
         .filter(|stem| stem.len() >= 4)
@@ -2427,7 +3277,7 @@ fn collect_recall(
     // entry first; this only removes what the margin already passed
     // but the cutoff refuses. No new constants, no new config keys.
     match facade.semantic_search_docs_gated(
-        query,
+        retrieval,
         depth,
         Some(config.semantic_search.threshold),
         None,
@@ -2542,6 +3392,52 @@ fn collect_recall(
             ("semantic_ms", semantic_ms.to_string()),
         ],
     );
+    debug_emit(
+        config.recall.debug_flow,
+        "evidence.leg_pool",
+        query,
+        &[
+            ("depth", depth.to_string()),
+            (
+                "lexical",
+                lexical_pooled
+                    .iter()
+                    .take(8)
+                    .map(|(item, _)| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (
+                "semantic",
+                semantic_pooled
+                    .iter()
+                    .take(8)
+                    .map(|(item, _)| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (
+                "per_leg",
+                format!(
+                    "lexical:{} semantic:{}",
+                    if lexical_fired {
+                        "fired"
+                    } else if lexical_err.is_some() {
+                        "fault"
+                    } else {
+                        "empty"
+                    },
+                    if semantic_fired {
+                        "fired"
+                    } else if semantic_err.is_some() {
+                        "fault"
+                    } else {
+                        "empty"
+                    },
+                ),
+            ),
+        ],
+    );
     if let Some(detail) = lexical_err {
         evidence.gaps.push(Gap {
             kind: "recall-degraded".to_string(),
@@ -2639,6 +3535,7 @@ fn item_from_search(
         file,
         symbol: hit.name.clone(),
         symbol_id: hit.symbol_id.value(),
+        start_line: hit.line.saturating_sub(1),
         kind,
         signature: truncate_excerpt(hit.signature.as_deref().unwrap_or(""), EXPLAIN_ITEM_CHARS),
         doc: truncate_excerpt(hit.doc_comment.as_deref().unwrap_or(""), EXPLAIN_ITEM_CHARS),

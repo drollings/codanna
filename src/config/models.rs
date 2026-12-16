@@ -13,7 +13,8 @@ use super::defaults::{
     default_decision_backend, default_decision_base_url, default_decision_enabled,
     default_decision_local_model, default_decision_max_candidates,
     default_decision_max_excerpt_chars, default_decision_mode, default_decision_model,
-    default_decision_threshold_act, default_decision_threshold_review, default_decision_timeout_ms,
+    default_decision_threshold_act, default_decision_threshold_review,
+    default_decision_timeout_ms,
 };
 
 /// Timeout for the chat role; no legacy value exists (chat is new here).
@@ -316,7 +317,8 @@ impl PointThresholds {
                 "models: points.{name} thresholds invalid (threshold_review={} threshold_act={}): {reason}; need 0<=threshold_review<=threshold_act<=1",
                 self.review, self.act
             )
-        })
+        })?;
+        Ok(())
     }
 }
 

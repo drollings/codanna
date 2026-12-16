@@ -522,11 +522,22 @@ impl DecideClient {
         })
     }
 
-    /// Render the served wire through a pinned spec template (the v2
+    /// Render the served wire through a pinned spec template (the v2/v3
     /// rubric); unset keeps the frozen legacy words byte-identical.
     #[must_use]
     pub fn with_template(mut self, template: String) -> Self {
         self.template = Some(template);
+        self
+    }
+
+    /// Attribute and render through a complete pinned spec: template,
+    /// point id, and spec version move together so cache/audit identity
+    /// can never disagree with the prompt bytes.
+    #[must_use]
+    pub fn with_spec(mut self, spec: &fluent_llm::decision::QuestionSpec) -> Self {
+        self.point = spec.id.clone();
+        self.spec_version = spec.version;
+        self.template = Some(spec.prompt_template.clone());
         self
     }
 
@@ -628,7 +639,11 @@ impl DecideClient {
         let mut start = 0usize;
         let mut cost = state_cost;
         for (index, excerpt) in excerpts.iter().enumerate() {
-            let question_cost = template_cost + estimate_tokens(excerpt);
+            // The wire body carries each excerpt twice: once in `text` and
+            // once inside the model-visible `instructions` channel. Budget
+            // both copies plus the rubric repeated per question.
+            let excerpt_cost = estimate_tokens(excerpt);
+            let question_cost = template_cost + excerpt_cost.saturating_mul(2);
             if index > start && cost + question_cost > JUDGE_CHUNK_TOKEN_BUDGET {
                 ranges.push(start..index);
                 start = index;
@@ -960,5 +975,39 @@ mod canonicalizer_sweep_tests {
             !code.contains("matches(':').count() == 1"),
             "no hand-rolled port strip in endpoint host parsing"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod chunk_budget_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_ranges_account_for_duplicated_excerpt_wire_bytes() {
+        let client = DecideClient::new("http://127.0.0.1:1", "decision", 1_000)
+            .expect("client builds")
+            .with_template("Rate the relevance of the excerpt.".to_string());
+        // Choose an excerpt whose single-copy cost would have fit two per
+        // budget while its actual doubled wire cost fits only one.
+        let excerpt = "token ".repeat(120);
+        let templates =
+            estimate_tokens("Rate the relevance of the excerpt.") + JUDGE_QUESTION_OVERHEAD_TOKENS;
+        let single = estimate_tokens(&excerpt);
+        let doubled = templates + single.saturating_mul(2);
+        assert!(
+            templates + single <= JUDGE_CHUNK_TOKEN_BUDGET / 2 + 30,
+            "sanity: one-copy cost is small"
+        );
+        assert!(
+            doubled * 2 > JUDGE_CHUNK_TOKEN_BUDGET,
+            "two doubled questions exceed the budget"
+        );
+        let excerpts = vec![excerpt; 3];
+        let ranges = client.chunk_ranges("state", &excerpts);
+        assert_eq!(ranges.len(), 3, "each duplicated excerpt gets its own POST");
+        assert!(ranges.iter().all(|r| r.len() == 1));
+        // Every question is partitioned exactly once.
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), 3);
     }
 }

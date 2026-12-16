@@ -204,6 +204,7 @@ fn exact_paths_bypass_the_ladder_without_sends() {
         model: "m",
         endpoint: "e",
         bypass: true,
+        spec_version: 1,
     };
     let composed = LadderBackend::new(&ladder, &backend, bypass);
     let out = composed.judge("symbol_id:42", &["x".to_string()]).unwrap();

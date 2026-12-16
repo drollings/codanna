@@ -14,49 +14,15 @@ pub(super) const FILLER: &[&str] = &[
 /// Cap to bound downstream matching work.
 pub const TERM_CAP: usize = 48;
 
-/// Rule-based English lemmas for one term (trial): verb/noun/adjective
-/// readings from spacy-rs's embedded tables — no model, no downloads,
-/// no dials. ASCII-alphabetic terms only: non-English text never reaches
-/// the English tables and keeps the stem path. Returns distinct lemmas
-/// of three or more characters that differ from the surface form; empty
-/// when nothing fires, and callers keep the stem variants regardless, so
-/// a silent lemmatizer degrades to today's behaviour, never worse.
-#[must_use]
-pub fn lemma_variants(term: &str) -> Vec<String> {
-    if term.len() > 32 || !term.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Vec::new();
-    }
-    static LEMMATIZER: std::sync::OnceLock<spacy_rs::lemmatizer::Lemmatizer> =
-        std::sync::OnceLock::new();
-    let lemmatizer =
-        LEMMATIZER.get_or_init(spacy_rs::lemmatizer::Lemmatizer::english_rule);
-    let lower = term.to_lowercase();
-    let mut out = Vec::new();
-    for pos in [
-        spacy_rs::labels::Upos::Verb,
-        spacy_rs::labels::Upos::Noun,
-        spacy_rs::labels::Upos::Adj,
-    ] {
-        for lemma in lemmatizer.lemmatize(&lower, pos, 0) {
-            let lemma = lemma.to_lowercase();
-            if lemma.len() >= 3 && lemma != lower && !out.contains(&lemma) {
-                out.push(lemma);
-            }
-        }
-    }
-    out
-}
-
 /// True for filler atoms, digits, and short fragments.
 #[must_use]
 pub fn is_filler(term: &str) -> bool {
-    // Byte length, deliberately: for CJK scripts the tokenizer emits
+    // Byte length, deliberately: the script-aware tokenizer emits CJK
     // single characters (3 bytes each), and those singles are load-bearing
     // query terms — counting characters would drop every one of them and
     // leave pure-CJK questions termless. For ASCII the two measures agree.
-    // Measured on the bench (batch9): char-counting changed nothing on the
-    // deterministic arm and cost a rank on a Russian paraphrase, so the
-    // byte rule stands until CJK gets real multi-char tokenization.
+    // The byte rule is preserved for every script so English/Ukrainian
+    // filler behavior stays byte-identical to the existing contract.
     term.len() < 3 || term.chars().all(|c| c.is_ascii_digit()) || FILLER.contains(&term)
 }
 
@@ -99,39 +65,176 @@ pub fn split_camel_token(token: &str) -> Vec<String> {
     parts.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
+/// Script detection: CJK ideographs and kana/Hangul syllables have no
+/// ASCII word boundaries, so the tokenizer emits them as single-character
+/// units instead of one clause-long token. Existing Latin/Cyrillic paths
+/// keep their exact legacy tokenization.
+#[must_use]
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+    )
+}
+
+/// True when text contains at least one CJK character.
+#[must_use]
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk_char)
+}
+
+/// Legacy word-token emission for a non-CJK raw piece (English/Ukrainian
+/// behavior is byte-identical).
+fn push_legacy_tokens(raw: &str, out: &mut Vec<String>) {
+    if raw.is_empty() {
+        return;
+    }
+    if raw.contains('_') {
+        let compound = raw.to_lowercase().replace('-', " ");
+        let compound = compound.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compound.is_empty() {
+            out.push(compound.replace(' ', "_"));
+        }
+    }
+    let word = raw.replace(['_', '-'], " ");
+    for piece in word.split_whitespace() {
+        let lower = piece.to_lowercase();
+        if !lower.is_empty() {
+            out.push(lower.clone());
+        }
+        for sub in split_camel_token(piece) {
+            let sub = sub.to_lowercase();
+            if sub != lower && !sub.is_empty() {
+                out.push(sub);
+            }
+        }
+    }
+}
+
 /// Lowercase word tokens plus camel subtoken parts, in first-seen order.
 ///
 /// Snake compounds survive whole (they name symbols); camelCase splits
-/// into words only, since the glued lowercase never occurs in code.
+/// into words only, since the glued lowercase never occurs in code. CJK
+/// characters are emitted individually, deterministically bounded by
+/// `TERM_CAP`, while mixed-script chunks keep their legacy Latin pieces.
 #[must_use]
 pub fn tokens_with_camel_subtokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut cjk_emitted = 0usize;
     for raw in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
         if raw.is_empty() {
             continue;
         }
-        if raw.contains('_') {
-            let compound = raw.to_lowercase().replace('-', " ");
-            let compound = compound.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !compound.is_empty() {
-                out.push(compound.replace(' ', "_"));
+        if !contains_cjk(raw) {
+            push_legacy_tokens(raw, &mut out);
+            continue;
+        }
+        let mut chunk = String::new();
+        let flush = |chunk: &mut String, out: &mut Vec<String>| {
+            if !chunk.is_empty() {
+                push_legacy_tokens(chunk, out);
+                chunk.clear();
+            }
+        };
+        for ch in raw.chars() {
+            if is_cjk_char(ch) {
+                flush(&mut chunk, &mut out);
+                if cjk_emitted < TERM_CAP {
+                    out.push(ch.to_lowercase().to_string());
+                    cjk_emitted += 1;
+                }
+            } else {
+                chunk.push(ch);
             }
         }
-        let word = raw.replace(['_', '-'], " ");
-        for piece in word.split_whitespace() {
-            let lower = piece.to_lowercase();
-            if !lower.is_empty() {
-                out.push(lower.clone());
-            }
-            for sub in split_camel_token(piece) {
-                let sub = sub.to_lowercase();
-                if sub != lower && !sub.is_empty() {
-                    out.push(sub);
-                }
+        flush(&mut chunk, &mut out);
+    }
+    out
+}
+
+
+/// Generic how-to frame nouns: they name the form of the ask (`ways`,
+/// `steps`) rather than the action or its object, so requiring them in an
+/// answer would reject a section that names what to do.
+const PROCEDURE_FRAME_TERMS: &[&str] = &[
+    "way", "ways", "method", "methods", "step", "steps", "approach", "approaches", "option",
+    "options", "procedure", "procedures",
+];
+
+/// True for a generic how-to frame word that carries no action or object.
+#[must_use]
+pub fn is_procedure_frame(term: &str) -> bool {
+    PROCEDURE_FRAME_TERMS.contains(&term)
+}
+
+/// True for an explicit how-to phrase without a `how` signal.
+const HOWTO_PHRASES: &[&str] = &[
+    " ways to ",
+    " way to ",
+    " steps to ",
+    " method to ",
+    " method for ",
+    " in order to ",
+    " what do i need to ",
+];
+
+/// True when the question carries a how-to frame phrase or a generic
+/// procedure-frame term. One shared shape rule for docs, evidence, and
+/// intent consumers; English phrasing only, no domain words.
+#[must_use]
+pub fn is_procedure_frame_query(query: &str) -> bool {
+    let lower = format!(" {} ", query.to_lowercase());
+    HOWTO_PHRASES.iter().any(|phrase| lower.contains(phrase))
+        || significant_terms(query)
+            .iter()
+            .any(|term| is_procedure_frame(term))
+}
+
+/// True for identifier-shaped raw tokens: snake_case, dotted paths, or
+/// camelCase interiors. Shared by routing task shape and conservative
+/// query-focus reference detection.
+#[must_use]
+pub fn is_identifier_shaped(token: &str) -> bool {
+    if token.len() < 2 {
+        return false;
+    }
+    if token.contains('_') && token.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    if token.contains('.') {
+        let chars: Vec<char> = token.chars().collect();
+        for (index, char) in chars.iter().enumerate() {
+            if *char == '.'
+                && index > 0
+                && index + 1 < chars.len()
+                && chars[index - 1].is_alphanumeric()
+                && chars[index + 1].is_alphanumeric()
+            {
+                return true;
             }
         }
     }
-    out
+    if token.contains('/') {
+        let chars: Vec<char> = token.chars().collect();
+        for (index, char) in chars.iter().enumerate() {
+            if *char == '/'
+                && index > 0
+                && index + 1 < chars.len()
+                && chars[index - 1].is_alphanumeric()
+                && chars[index + 1].is_alphanumeric()
+            {
+                return true;
+            }
+        }
+    }
+    let has_lower = token.chars().any(|c| c.is_lowercase());
+    let has_upper = token.chars().any(|c| c.is_uppercase());
+    let all_upper = token
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase());
+    has_lower && has_upper && !all_upper
 }
 
 /// True when the trimmed query is an exact id lookup.
@@ -195,32 +298,4 @@ pub fn stem_variants(term: &str) -> Vec<String> {
         }
     }
     out
-}
-
-
-#[cfg(test)]
-mod lemma_trial_tests {
-    use super::lemma_variants;
-
-    #[test]
-    fn lemmas_fire_on_english_verbs_and_nouns() {
-        let indexing = lemma_variants("indexing");
-        assert!(
-            indexing.contains(&"index".to_string()),
-            "indexing -> index, got {indexing:?}"
-        );
-        let decisions = lemma_variants("decisions");
-        assert!(
-            decisions.contains(&"decision".to_string()),
-            "decisions -> decision, got {decisions:?}"
-        );
-    }
-
-    #[test]
-    fn lemmas_stay_silent_off_english() {
-        assert!(lemma_variants("конфигурации").is_empty());
-        assert!(lemma_variants("設定").is_empty());
-        assert!(lemma_variants("resolve_symbol_or_id").is_empty());
-        assert!(lemma_variants("reinventing").iter().all(|l| l.len() >= 3));
-    }
 }

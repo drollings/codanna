@@ -12,16 +12,12 @@ use crate::parsing::{
 use crate::types::{FileId, SymbolCounter};
 use console::style;
 
-/// Run the decision relevance calibration report over frozen goldens.
-pub fn run_decision_report(
+/// Resolve and validate the configured decision backend kind for reports.
+fn report_decision_kind(
     config: &crate::config::Settings,
     backend_override: Option<&str>,
-    by_spec: bool,
-    promote: bool,
-) {
-    use crate::decision::{
-        backend_for_selection, decision_selection, load_goldens, probe_canary, run_report,
-    };
+) -> &'static str {
+    use crate::decision::decision_selection;
 
     let decision = &config.models.decision;
     if let Err(e) = decision.validate() {
@@ -40,10 +36,29 @@ pub fn run_decision_report(
         "remote" => Some("remote"),
         _ => decision_selection(config),
     };
-    let Some(kind) = selected else {
-        eprintln!("decision gate enabled but no backend configured");
-        std::process::exit(2);
+    match selected {
+        Some(kind) => kind,
+        None => {
+            eprintln!("decision gate enabled but no backend configured");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Run the decision relevance calibration report over frozen goldens.
+pub fn run_decision_report(
+    config: &crate::config::Settings,
+    backend_override: Option<&str>,
+    by_spec: bool,
+    promote: bool,
+) {
+    use crate::decision::{
+        DecisionPoint, backend_for_selection_with_spec, load_goldens, probe_canary,
+        run_report,
     };
+
+    let decision = &config.models.decision;
+    let kind = report_decision_kind(config, backend_override);
     let goldens = match load_goldens() {
         Ok(g) => g,
         Err(e) => {
@@ -51,7 +66,8 @@ pub fn run_decision_report(
             std::process::exit(2);
         }
     };
-    let backend = match backend_for_selection(kind, config) {
+    let spec = DecisionPoint::RecallRelevance.spec(config);
+    let backend = match backend_for_selection_with_spec(kind, config, &spec) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("decision client build failed: {e}");
@@ -62,14 +78,7 @@ pub fn run_decision_report(
     // Canary probes the native endpoint; the local leg has no HTTP
     // surface, so a local report records unavailability, never green.
     let canary = match backend.kind() {
-        "remote" => {
-            let decision = &config.models.decision;
-            probe_canary(
-                &decision.base_url,
-                &decision.model,
-                decision.timeout_ms,
-            )
-        }
+        "remote" => probe_canary(&decision.base_url, &decision.model, decision.timeout_ms),
         _ => crate::decision::CanaryOutcome {
             green: false,
             drifts: vec!["canary unavailable for local leg".to_string()],

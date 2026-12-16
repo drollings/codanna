@@ -13,10 +13,12 @@
 //! are cited `file :: heading`, the documentation analogue of
 //! `file :: symbol` — never line numbers.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use crate::indexing::walker::walk_files;
-use crate::query::{GroundedHit, significant_terms, subject_coverage, word_grounded_atoms};
+use crate::query::stem_variants;
+use crate::query::{GroundedHit, significant_terms, subject_coverage, tokens_with_camel_subtokens};
 
 /// Extensions the docs leg reads; markdown first, plain text as the
 /// common fallback for `docs/` trees.
@@ -57,6 +59,10 @@ pub struct DocSection {
     /// 1.0 for a heading that names the question, near zero for one that
     /// mentions it in passing.
     pub heading_focus: f32,
+    /// Admitted by the bounded read-only index lookup after live grep
+    /// missed: the section was verified against live bytes and directly
+    /// answers the requested action and object.
+    pub store_verified: bool,
 }
 
 impl DocSection {
@@ -168,27 +174,119 @@ fn build_section(
         coverage: 0,
         heading_hit: false,
         heading_focus: 0.0,
+        store_verified: false,
     }
 }
 
-/// Query terms one section grounds as whole words, plus how much of the
-/// heading is about the question. One term set drives both, so a term
-/// that grounds the body is judged by the same vocabulary on the
-/// heading: coverage counts whole-word grounding over heading plus body,
-/// and heading focus is the share of the heading's significant words
-/// that name the query, via the shared subject-coverage helper.
+/// Required query atoms for document coverage.
+///
+/// Coverage and qualification count these base terms once each. Stems and
+/// camel-derived aliases expand what text may match, but they are never
+/// additional requirements: a derived fragment cannot make a section that
+/// covers every real query atom fail the bar.
+#[must_use]
+pub fn required_terms(query: &str) -> Vec<String> {
+    significant_terms(query)
+}
+
+/// All matching forms of one required query term: the term itself plus its
+/// stem aliases, so `reranking` still matches prose written as `rerank`.
+fn term_forms(term: &str) -> Vec<String> {
+    let mut forms = vec![term.to_lowercase()];
+    for stem in stem_variants(term) {
+        if stem.len() >= 3 && !forms.contains(&stem) {
+            forms.push(stem);
+        }
+    }
+    forms
+}
+
+/// Query atoms one section grounds as whole words, plus how much of the
+/// heading is about the question. Coverage counts each required atom once,
+/// matching through whole-word tokens (camel/snake aware) and stem aliases;
+/// heading focus is the share of the heading's significant words that name
+/// the query. Unlowercased tokenization keeps camelCase identifiers split
+/// into their real words on both sides.
 fn score(section: &mut DocSection, terms: &[String]) {
-    let hit = GroundedHit {
-        id: section.citation(),
-        name: section.heading.clone(),
-        content: section.text.clone(),
-        doc: String::new(),
-        vector_score: None,
-        edge_names: Vec::new(),
-    };
-    section.coverage = word_grounded_atoms(terms, &hit);
-    section.heading_focus = heading_focus(&section.heading, terms);
+    let haystack = format!("{} {}", section.heading, section.text);
+    let tokens = stemmed_tokens(&haystack);
+    section.coverage = terms
+        .iter()
+        .filter(|term| term_forms(term).iter().any(|form| tokens.contains(form)))
+        .count();
+    let forms: Vec<String> = terms.iter().flat_map(|term| term_forms(term)).collect();
+    section.heading_focus = heading_focus(&section.heading, &forms);
     section.heading_hit = section.heading_focus > 0.0;
+}
+
+/// Whole-word tokens of one text with their stem aliases, matching
+/// `score`'s expansion. Camel/snake identifiers split into their real
+/// words so heading and body coverage share one matcher.
+fn stemmed_tokens(text: &str) -> HashSet<String> {
+    let base = tokens_with_camel_subtokens(text);
+    let mut tokens: HashSet<String> = base.iter().cloned().collect();
+    for token in &base {
+        tokens.extend(stem_variants(token));
+    }
+    tokens
+}
+
+fn grounded_in(tokens: &HashSet<String>, term: &str) -> bool {
+    term_forms(term).iter().any(|form| tokens.contains(form))
+}
+
+/// Shared how-to frame vocabulary lives in the query vocabulary owner;
+/// docs, evidence, and prompts consume this single rule.
+pub use crate::query::is_procedure_frame;
+
+/// Direct-answer admission for a section verified by the indexed lookup.
+///
+/// Content terms (required atoms minus generic how-to frame nouns) all
+/// have to be grounded as whole words in the section, and the heading
+/// must either name a content term (the requested action or object), or
+/// the body must ground every content term of a multi-term requirement
+/// under a category heading. A single ungrounded term, a non-procedure
+/// section that merely mentions a word, or an empty requirement declines.
+#[must_use]
+pub fn admits_store_direct(section: &DocSection, terms: &[String]) -> bool {
+    if section.file.is_empty() || section.heading.is_empty() {
+        return false;
+    }
+    let core: Vec<&String> = terms
+        .iter()
+        .filter(|term| !is_procedure_frame(term))
+        .collect();
+    if core.is_empty() {
+        return false;
+    }
+    let heading = stemmed_tokens(&section.heading);
+    let body = stemmed_tokens(&section.text);
+    let heading_hit = core.iter().any(|term| grounded_in(&heading, term));
+    let all_grounded = core
+        .iter()
+        .all(|term| grounded_in(&heading, term) || grounded_in(&body, term));
+    if !all_grounded {
+        return false;
+    }
+    if heading_hit {
+        return true;
+    }
+    // Category heading (names no requested term) with strong body support:
+    // every content term is grounded in the section and at least two
+    // terms were required, so a single coincidental word cannot qualify.
+    core.len() >= 2 && core.iter().all(|term| grounded_in(&body, term))
+}
+
+/// True when a section is a task-qualified answer: either the live
+/// heading bar holds (heading hit plus every required atom) or the
+/// indexed fallback admitted a directly answering verified section.
+#[must_use]
+pub fn qualifies(section: &DocSection, terms: &[String]) -> bool {
+    if section.file.is_empty() || section.heading.is_empty() {
+        return false;
+    }
+    let need = terms.len().max(1);
+    section.store_verified || (section.heading_hit && section.coverage >= need)
 }
 
 /// Share of a heading's significant words that name the query terms.
@@ -276,14 +374,302 @@ pub fn substantiates(docs: &[DocSection]) -> bool {
     !docs.is_empty()
 }
 
-/// Grep the workspace documentation for the sections that answer `query`.
-///
-/// Terms come from the one shared rule (`order_terms`), so coverage and
-/// heading focus never disagree about vocabulary. Returns at most `limit`
-/// sections, best first.
+/// Narrow doc-only answer selector for the rendering capability: the first
+/// served section that is both verified and task-qualified (a heading hit
+/// grounding every query term). Generic sections, duplicate headings without
+/// a hit, and empty pools never select. Nonempty docs alone are not proof.
 #[must_use]
-pub fn grep(root: &Path, query: &str, limit: usize) -> Vec<DocSection> {
-    let terms = super::evidence::order_terms(query);
+pub fn select_answer<'a>(docs: &'a [DocSection], terms: &[String]) -> Option<&'a DocSection> {
+    docs.iter().find(|doc| qualifies(doc, terms))
+}
+
+/// Direct citable excerpt for the digest: citation identity plus the served
+/// section text, whole and labelled when truncated. No model prose.
+#[must_use]
+pub fn digest_excerpt(doc: &DocSection) -> String {
+    let mut out = format!("{} :: {}\n{}", doc.file, doc.heading, doc.text);
+    if doc.truncated {
+        out.push_str("\n(section truncated to the served budget)");
+    }
+    out
+}
+
+/// Narrow adapter from an indexed document hit to a live-verified section.
+///
+/// Only in-scope results convert: the candidate path must resolve inside one
+/// of the allowed roots (canonical containment, so symlinks escaping scope
+/// decline), the live file must read, and the stored heading must resolve to
+/// an actual live section via `sections`. A highlighted preview, stored
+/// heading hierarchy, or unchecked byte range alone is never a citation.
+/// Out-of-range or non-UTF-8-boundary spans decline; exact file plus span
+/// duplicates are for the caller to dedupe. Returns `None` for any miss so
+/// the caller can record the cause before considering code precedence.
+#[must_use]
+pub fn from_store_hit(
+    hit: &crate::documents::store::SearchResult,
+    allowed_roots: &[std::path::PathBuf],
+    terms: &[String],
+) -> Option<DocSection> {
+    from_store_hit_with_workspace(hit, allowed_roots, None, terms)
+}
+
+/// Same live verification as [`from_store_hit`], with an optional workspace
+/// root used only to format a workspace-relative citation label when the
+/// configured collection root is a single file or a subdirectory.
+#[must_use]
+pub fn from_store_hit_with_workspace(
+    hit: &crate::documents::store::SearchResult,
+    allowed_roots: &[std::path::PathBuf],
+    workspace_root: Option<&Path>,
+    terms: &[String],
+) -> Option<DocSection> {
+    // Resolve the candidate without widening reads outside accepted roots.
+    let raw = &hit.source_path;
+    let candidate = if raw.is_absolute() {
+        raw.clone()
+    } else {
+        // Relative indexed paths resolve against the first allowed root that
+        // contains them; absolute paths below already carry their root.
+        let mut resolved: Option<std::path::PathBuf> = None;
+        for root in allowed_roots {
+            let joined = root.join(raw);
+            if joined.exists() {
+                resolved = Some(joined);
+                break;
+            }
+        }
+        match resolved {
+            Some(path) => path,
+            None => allowed_roots.first()?.join(raw),
+        }
+    };
+    let canonical = candidate.canonicalize().ok()?;
+    let containing = allowed_roots.iter().find_map(|root| {
+        let root_canon = root.canonicalize().ok()?;
+        canonical.starts_with(&root_canon).then_some(root_canon)
+    })?;
+    // Live bytes only; stale, moved, or unreadable files decline.
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.len() > EXPLAIN_DOC_FILE_BYTES {
+        return None;
+    }
+    let body = std::fs::read_to_string(&canonical).ok()?;
+    // File label preserves external membership: workspace-relative when
+    // inside the workspace root, otherwise relative to the containing
+    // configured root (or absolute) so external collections never
+    // masquerade as workspace files.
+    let workspace_relative = workspace_root.and_then(|root| {
+        let root_canon = root.canonicalize().ok()?;
+        canonical
+            .strip_prefix(&root_canon)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+    });
+    let file = workspace_relative.unwrap_or_else(|| {
+        if canonical == containing {
+            canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| canonical.to_string_lossy().replace('\\', "/"))
+        } else {
+            canonical
+                .strip_prefix(&containing)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| canonical.to_string_lossy().replace('\\', "/"))
+        }
+    });
+    if file.is_empty() {
+        return None;
+    }
+    let mut live: Vec<DocSection> = sections(&file, &body);
+    if live.is_empty() {
+        return None;
+    }
+    // A stored chunk can span headings that its heading_context does not
+    // name (the context records headings before the chunk). When the live
+    // file still matches the stored chunk bytes, locate the live heading
+    // lines inside that range and pick the section that grounds the
+    // request best; equal-best headings are ambiguous and decline.
+    let (start, end) = hit.byte_range;
+    if start < end
+        && end <= body.len()
+        && let Some(slice) = body.get(start..end)
+    {
+        let preview = strip_preview_markup(&hit.content_preview);
+        let trimmed = preview.trim();
+        let trimmed = trimmed.strip_prefix("...").unwrap_or(trimmed);
+        let trimmed = trimmed.strip_suffix("...").unwrap_or(trimmed);
+        let preview = trimmed.trim();
+        let fresh = !preview.is_empty()
+            && collapse_whitespace(&strip_preview_markup(slice))
+                .contains(&collapse_whitespace(preview));
+        if fresh {
+            let line_starts = line_start_offsets(&body);
+            let mut contained: Vec<DocSection> = live
+                .iter()
+                .filter(|section| {
+                    line_starts
+                        .get(section.start_line.saturating_sub(1) as usize)
+                        .is_some_and(|offset| *offset >= start && *offset < end)
+                })
+                .cloned()
+                .collect();
+            if !contained.is_empty() {
+                for section in &mut contained {
+                    score(section, terms);
+                }
+                contained.sort_by(|a, b| {
+                    b.coverage
+                        .cmp(&a.coverage)
+                        .then_with(|| b.heading_focus.total_cmp(&a.heading_focus))
+                        .then_with(|| a.start_line.cmp(&b.start_line))
+                });
+                if contained.len() > 1 {
+                    let first = &contained[0];
+                    let second = &contained[1];
+                    if first.coverage == second.coverage
+                        && (first.heading_focus - second.heading_focus).abs() < f32::EPSILON
+                    {
+                        return None;
+                    }
+                }
+                let mut best = contained.remove(0);
+                best.store_verified = false;
+                return Some(best);
+            }
+        }
+    }
+    // Heading anchor: the stored hierarchy must name a live heading.
+    let wanted = hit.heading_context.last()?;
+    if wanted.is_empty() {
+        return None;
+    }
+    live.retain(|section| &section.heading == wanted);
+    if live.is_empty() {
+        return None;
+    }
+    // Overlapping arrivals from the same file collapse to the widest span
+    // to avoid crossed prose; a repeated heading with distinct live spans
+    // is ambiguous and declines rather than guessing which one matched.
+    live.sort_by_key(|section| (section.start_line, std::cmp::Reverse(section.end_line)));
+    let mut best = live.remove(0);
+    for other in live {
+        if other.start_line <= best.end_line {
+            if other.end_line > best.end_line {
+                best.end_line = other.end_line;
+                best.total_lines = best.total_lines.max(other.total_lines);
+            }
+        } else {
+            return None;
+        }
+    }
+    best.store_verified = false;
+    score(&mut best, terms);
+    Some(best)
+}
+
+/// Strip preview highlighting (CSI color codes and text markers) so a
+/// stored preview can be checked as a literal substring of live bytes.
+fn strip_preview_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (ch == '>' || ch == '<') && chars.peek() == Some(&ch) {
+            chars.next();
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Collapse whitespace runs so chunker paragraph joins compare with live
+/// file spacing without treating a blank line as stale content.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Byte offset of each 1-based line start in `body`.
+fn line_start_offsets(body: &str) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        offsets.push(offset);
+        offset += line.len();
+    }
+    if offsets.is_empty() || body.ends_with('\n') {
+        offsets.push(offset);
+    }
+    offsets
+}
+
+/// Doc files that can carry documentation sections. Configured
+/// collection paths scope the walk; when none are supplied the workspace
+/// root is walked through the shared ignore chain (legacy behavior).
+fn doc_files(root: &Path, allowed: Option<&[PathBuf]>, extensions: &[String]) -> Vec<PathBuf> {
+    let Some(paths) = allowed else {
+        return walk_files(root, extensions)
+            .into_iter()
+            .take(EXPLAIN_DOC_FILES)
+            .collect();
+    };
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let has_doc_ext = |path: &Path| -> bool {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| extensions.iter().any(|allowed| allowed == ext))
+    };
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.is_file() {
+            if has_doc_ext(path) {
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if seen.insert(canonical.clone()) {
+                    files.push(canonical);
+                }
+            }
+        } else if meta.is_dir() {
+            for file in walk_files(path, extensions) {
+                let canonical = file.canonicalize().unwrap_or(file);
+                if seen.insert(canonical.clone()) {
+                    files.push(canonical);
+                }
+            }
+        }
+    }
+    files.sort();
+    files.truncate(EXPLAIN_DOC_FILES);
+    files
+}
+
+/// Grep scoped documentation for the sections that answer `query`.
+///
+/// Required atoms come from the shared vocabulary; aliases expand matching
+/// only. `allowed` limits reads to configured collection paths (files or
+/// directories), while `None` keeps the workspace-root fallback for
+/// unconfigured checkouts. Returns at most `limit` sections, best first.
+#[must_use]
+pub fn grep_scoped(
+    root: &Path,
+    allowed: Option<&[PathBuf]>,
+    query: &str,
+    limit: usize,
+) -> Vec<DocSection> {
+    let terms = required_terms(query);
     if terms.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -291,11 +677,9 @@ pub fn grep(root: &Path, query: &str, limit: usize) -> Vec<DocSection> {
         .iter()
         .map(|ext| (*ext).to_string())
         .collect();
+    let canonical_root = root.canonicalize().ok();
     let mut pool: Vec<DocSection> = Vec::new();
-    for path in walk_files(root, &extensions)
-        .into_iter()
-        .take(EXPLAIN_DOC_FILES)
-    {
+    for path in doc_files(root, allowed, &extensions) {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -305,7 +689,15 @@ pub fn grep(root: &Path, query: &str, limit: usize) -> Vec<DocSection> {
         let Ok(body) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let relative: &Path = path
+            .strip_prefix(root)
+            .ok()
+            .or_else(|| {
+                canonical_root
+                    .as_deref()
+                    .and_then(|base| path.strip_prefix(base).ok())
+            })
+            .unwrap_or(path.as_path());
         let file = relative.to_string_lossy().replace('\\', "/");
         for mut section in sections(&file, &body) {
             score(&mut section, &terms);
@@ -332,6 +724,15 @@ pub fn grep(root: &Path, query: &str, limit: usize) -> Vec<DocSection> {
         }
     }
     out
+}
+
+/// Grep the workspace documentation for the sections that answer `query`.
+///
+/// Terms come from the one shared rule, so coverage and heading focus never
+/// disagree about vocabulary. Returns at most `limit` sections, best first.
+#[must_use]
+pub fn grep(root: &Path, query: &str, limit: usize) -> Vec<DocSection> {
+    grep_scoped(root, None, query, limit)
 }
 
 /// Share of a heading's significant words that must be query terms.

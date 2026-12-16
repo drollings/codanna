@@ -120,29 +120,67 @@ pub fn backend_for_selection(
     kind: &str,
     settings: &Settings,
 ) -> Result<JudgeBackend, String> {
+    let spec = DecisionPoint::RecallRelevance.spec(settings);
+    backend_for_selection_with_spec(kind, settings, &spec)
+}
+
+/// Build one decision judge for an explicit pinned spec, keeping prompt,
+/// point id, and spec version aligned.
+pub fn backend_for_selection_with_spec(
+    kind: &str,
+    settings: &Settings,
+    spec: &fluent_llm::decision::QuestionSpec,
+) -> Result<JudgeBackend, String> {
     let decision = &settings.models.decision;
     match kind {
-        "local" => Ok(JudgeBackend::Local(LocalDecideBackend::new(
-            &decision.local_model,
-            &decision.model,
-            decision.max_excerpt_chars,
-        ))),
-        _ => {
-            // Served wire renders the pinned spec; hermetic `new()` keeps
-            // the frozen legacy words for the frozen battery.
-            let template = DecisionPoint::RecallRelevance.spec(settings).prompt_template;
-            DecideClient::new(
-                &decision.base_url,
+        "local" => Ok(JudgeBackend::Local(
+            LocalDecideBackend::new(
+                &decision.local_model,
                 &decision.model,
-                decision.timeout_ms,
+                decision.max_excerpt_chars,
             )
-            .map(|client| JudgeBackend::Remote(client.with_template(template)))
-        }
+            .with_spec(spec),
+        )),
+        _ => DecideClient::new(
+            &decision.base_url,
+            &decision.model,
+            decision.timeout_ms,
+        )
+        .map(|client| JudgeBackend::Remote(client.with_spec(spec))),
     }
+}
+
+/// Build the decision backend for the serving relevance spec.
+#[must_use]
+pub fn backend_for_relevance_spec(
+    settings: &Settings,
+    spec: &fluent_llm::decision::QuestionSpec,
+) -> Option<JudgeBackend> {
+    decision_selection(settings)
+        .and_then(|kind| backend_for_selection_with_spec(kind, settings, spec).ok())
 }
 
 /// Per-candidate char cap on the choice wire; heads decide best-of-N.
 pub const CHOICE_EXCERPT_CHARS: usize = 384;
+
+/// Deterministic candidate slot order for one spec/pool.
+fn choice_candidate_order(
+    spec: &fluent_llm::decision::QuestionSpec,
+    excerpts: &[String],
+) -> Vec<usize> {
+    let slots: Vec<String> = (0..excerpts.len()).map(|i| i.to_string()).collect();
+    let salt = excerpts
+        .iter()
+        .fold(0u64, |acc, excerpt| acc.wrapping_add(excerpt.len() as u64));
+    let mut order = Vec::with_capacity(slots.len());
+    for slot in fluent_llm::decision::rotated_options(&slots, &spec.rotation, spec.seed, salt) {
+        let Ok(index) = slot.parse::<usize>() else {
+            return Vec::new();
+        };
+        order.push(index);
+    }
+    order
+}
 
 /// Best-of-N choice over served candidates through the recall-rerank
 /// point. Returns the winner's served index, or `None` when the backend
@@ -193,28 +231,30 @@ fn choice_best_for_point(
     excerpts: &[String],
     point: DecisionPoint,
 ) -> Option<usize> {
+    let spec = point.spec(settings);
+    choice_best_for_spec(backend, state, excerpts, &spec)
+}
+
+fn choice_best_for_spec(
+    backend: &JudgeBackend,
+    state: &str,
+    excerpts: &[String],
+    spec: &fluent_llm::decision::QuestionSpec,
+) -> Option<usize> {
     if excerpts.len() < 2 {
         return None;
     }
     let JudgeBackend::Remote(client) = backend else {
         return None;
     };
-    let spec = point.spec(settings);
     let mut keys = spec.options();
     keys.truncate(excerpts.len());
     if keys.len() < 2 {
         return None;
     }
-    let slots: Vec<String> = (0..excerpts.len()).map(|i| i.to_string()).collect();
-    let salt = excerpts
-        .iter()
-        .fold(0u64, |acc, excerpt| acc.wrapping_add(excerpt.len() as u64));
-    let mut order = Vec::with_capacity(slots.len());
-    for slot in fluent_llm::decision::rotated_options(&slots, &spec.rotation, spec.seed, salt) {
-        let Ok(index) = slot.parse::<usize>() else {
-            return None;
-        };
-        order.push(index);
+    let order = choice_candidate_order(spec, excerpts);
+    if order.is_empty() {
+        return None;
     }
     // Choice compares heads: signature + doc lead decide best-of-N, and
     // six full 2000-char excerpts blow the server's physical token batch

@@ -41,12 +41,13 @@ pub use gate::{
     GateDecision, GatePolicy, GroundedHit, apply_gate, grounded_atoms, row_names_subject,
     subject_coverage, term_floor, word_grounded_atoms,
 };
-pub use intent::{Intent, IntentVerdict, STEER_THRESHOLD, classify, is_path_query, steer_is_subject, steering_target, task_shape, task_shape_with};
+pub use intent::{Intent, IntentVerdict, Operation, StructuredInterpretation, Subject, STEER_THRESHOLD, classify, interpret_structure, is_path_query, mechanism_action_target, steer_is_subject, steering_target, task_shape, task_shape_with};
 pub use recall::{
     DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, apply_rank_floor,
-    recall_with, rrf_fuse,
+    recall_with, rrf_fuse, rrf_fuse_with_tie_key,
 };
 pub use vocabulary::{
-    TERM_CAP, is_exact_id_query, is_filler, lemma_variants, significant_terms, split_camel_token,
-    stem_variants, tokens_with_camel_subtokens,
+    TERM_CAP, contains_cjk, is_cjk_char, is_exact_id_query, is_filler, is_procedure_frame,
+    is_procedure_frame_query, significant_terms, split_camel_token, stem_variants,
+    tokens_with_camel_subtokens,
 };

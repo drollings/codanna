@@ -2,7 +2,7 @@
 //!
 //! Unprobed phrasings fall to Unknown and run the ladder, never a model.
 
-use super::vocabulary::{is_exact_id_query, significant_terms};
+use super::vocabulary::{is_exact_id_query, is_identifier_shaped, significant_terms};
 
 /// Closed routing targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,21 @@ pub enum Intent {
     Unknown,
 }
 
+impl Intent {
+    /// Stable closed-table label (also used in plans and v3 state).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Definition => "definition",
+            Self::CallerSeeking => "caller_seeking",
+            Self::Conceptual => "conceptual",
+            Self::Orientation => "orientation",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Classified intent with steering confidence and subject atoms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IntentVerdict {
@@ -32,123 +47,435 @@ pub struct IntentVerdict {
     pub subject: Vec<String>,
 }
 
-/// Pre-registered steering bar; validated, never trusted, until measured.
-pub const STEER_THRESHOLD: f32 = 0.7;
+/// Requested operation, parsed separately from the subject it acts on.
+/// Keeping the verb apart from the noun stops a descriptive subject such as
+/// `file watcher` collapsing to its first token (`file`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Fetch an exact address: `symbol_id:`, path, or lone identifier.
+    Lookup,
+    /// Where something lives or who owns it.
+    Locate,
+    /// What something is.
+    Define,
+    /// Who calls a target.
+    ListCallers,
+    /// How or why something works.
+    Explain,
+    /// Tour or overview of the project.
+    Tour,
+    /// No operation signal detected.
+    Unknown,
+}
 
-/// Ask phrases: the question wants callers. Only these route.
-const CALLER_ASK_SIGNALS: &[&str] = &[
-    "who calls",
-    "what calls",
-    "callers of",
-    "called by",
-    "used by",
-    "usages",
+impl Operation {
+    /// Stable operation label for composed state.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lookup => "lookup",
+            Self::Locate => "locate",
+            Self::Define => "define",
+            Self::ListCallers => "list_callers",
+            Self::Explain => "explain",
+            Self::Tour => "tour",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What the operation acts on: a literal address, a descriptive multi-term
+/// subject needing resolution, or nothing usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// Literal address: symbol id, path, lone identifier, qualified name.
+    Exact(String),
+    /// Descriptive terms that must resolve before any edge walk.
+    Descriptive(Vec<String>),
+    /// No usable subject.
+    Unresolved,
+}
+
+/// Internal structured reading of one question: operation plus subject.
+/// Pure over the query text; the public `IntentVerdict` stays the
+/// compatibility projection until a calibrated route earns a switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredInterpretation {
+    /// Requested operation.
+    pub operation: Operation,
+    /// Subject the operation acts on.
+    pub subject: Subject,
+}
+
+/// How one shared signal rule matches its pattern.
+#[derive(Debug, Clone, Copy)]
+enum MatchMode {
+    /// Case-insensitive substring containment.
+    Phrase(&'static str),
+    /// Standalone identifier token, case-insensitive.
+    Standalone(&'static str),
+    /// Every listed phrase must appear.
+    PhraseAll(&'static [&'static str]),
+}
+
+/// One routing rule: pattern, operation, intent-class contribution, and
+/// confidence. One ordered table drives classify, interpret_structure, and
+/// steering target extraction; specific rules precede generic ones.
+#[derive(Debug, Clone, Copy)]
+struct SignalRule {
+    mode: MatchMode,
+    operation: Operation,
+    intent: Intent,
+    confidence: f32,
+    strip_subject: bool,
+    strip_steer: bool,
+    /// Generic orientation topic words fire only when every significant
+    /// term is orientation vocabulary, never on a concrete task question.
+    generic_orientation: bool,
+}
+
+const fn rule(
+    mode: MatchMode,
+    operation: Operation,
+    intent: Intent,
+    confidence: f32,
+    strip_subject: bool,
+    strip_steer: bool,
+    generic_orientation: bool,
+) -> SignalRule {
+    SignalRule {
+        mode,
+        operation,
+        intent,
+        confidence,
+        strip_subject,
+        strip_steer,
+        generic_orientation,
+    }
+}
+
+/// One ordered rule table. Order is priority: caller asks, strong code-task
+/// conceptual frames, explicit orientation/location, generic orientation
+/// topics, ordinary conceptual frames, then definition/lookup wording.
+const SIGNAL_RULES: &[SignalRule] = &[
+    // Caller asks: only these route.
+    rule(MatchMode::Phrase("who calls"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("what calls"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("callers of"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("called by"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("used by"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("usages"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("which call sites"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("what call sites"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("call sites use"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("call sites that use"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(MatchMode::Phrase("call sites of"), Operation::ListCallers, Intent::CallerSeeking, 0.9, true, true, false),
+    rule(
+        MatchMode::PhraseAll(&["what does", "call"]),
+        Operation::ListCallers,
+        Intent::CallerSeeking,
+        0.9,
+        false,
+        false,
+        false,
+    ),
+    // Strong task cues: a convention/mechanism ask about the codebase is
+    // not a project-card question merely because it names the codebase.
+    rule(MatchMode::Phrase("conventions"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("convention"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("walk me through"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("what happens when"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("what happens if"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("what happens between"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    // Explicit location/ownership/tour phrases.
+    rule(MatchMode::Phrase("where does"), Operation::Locate, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("live in"), Operation::Locate, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("lives"), Operation::Locate, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("who owns"), Operation::Locate, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("owner"), Operation::Locate, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("ownership"), Operation::Locate, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("project structure"), Operation::Tour, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("this project"), Operation::Tour, Intent::Orientation, 0.85, true, false, false),
+    rule(MatchMode::Phrase("this codebase"), Operation::Tour, Intent::Orientation, 0.85, true, false, false),
+    rule(MatchMode::Phrase("this repository"), Operation::Tour, Intent::Orientation, 0.85, true, false, false),
+    rule(MatchMode::Phrase("this repo"), Operation::Tour, Intent::Orientation, 0.85, true, false, false),
+    rule(MatchMode::Phrase("tour"), Operation::Tour, Intent::Orientation, 0.85, true, false, false),
+    rule(MatchMode::Phrase("i am new here"), Operation::Tour, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("new here"), Operation::Tour, Intent::Orientation, 0.85, true, true, false),
+    rule(MatchMode::Phrase("main pieces"), Operation::Tour, Intent::Orientation, 0.85, true, true, false),
+    rule(
+        MatchMode::Phrase("where should i start reading"),
+        Operation::Tour,
+        Intent::Orientation,
+        0.85,
+        true,
+        true,
+        false,
+    ),
+    rule(MatchMode::Phrase("start reading"), Operation::Tour, Intent::Orientation, 0.85, true, true, false),
+    // Generic orientation topic words: only when the whole question is
+    // about the project's shape, never on a concrete task question.
+    rule(MatchMode::Phrase("layout"), Operation::Tour, Intent::Orientation, 0.85, true, true, true),
+    rule(MatchMode::Phrase("overview"), Operation::Tour, Intent::Orientation, 0.85, true, true, true),
+    rule(MatchMode::Phrase("architecture"), Operation::Tour, Intent::Orientation, 0.85, true, true, true),
+    rule(MatchMode::Phrase("codebase"), Operation::Tour, Intent::Orientation, 0.85, true, true, true),
+    rule(MatchMode::Phrase("directory"), Operation::Tour, Intent::Orientation, 0.85, true, true, true),
+    rule(MatchMode::Phrase("folder"), Operation::Tour, Intent::Orientation, 0.85, true, true, true),
+    // Ordinary mechanism frames.
+    rule(MatchMode::Phrase("how does"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("how do"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("how to"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("how are"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("how is"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("how long"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("what breaks"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("what makes"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("why"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Phrase("mechanism"), Operation::Explain, Intent::Conceptual, 0.8, true, true, false),
+    rule(MatchMode::Standalone("explain"), Operation::Explain, Intent::Conceptual, 0.8, false, false, false),
+    // Definition and lookup wording; operation can still be a location
+    // while the routing class stays definition (e.g. "where is X defined").
+    rule(MatchMode::Phrase("what is"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("where is"), Operation::Locate, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("define "), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("definition of"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("defined"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("show me"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("find symbol"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("lookup"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("describe"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("which function"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    rule(MatchMode::Phrase("which method"), Operation::Define, Intent::Definition, 0.85, true, true, false),
+    // Location-shaped probes that stay routing-unknown (recall), while
+    // still exposing the Locate operation for structured consumers.
+    rule(MatchMode::Phrase("where are"), Operation::Locate, Intent::Unknown, 0.0, true, true, false),
+    rule(MatchMode::Phrase("which module"), Operation::Locate, Intent::Unknown, 0.0, true, true, false),
+    rule(MatchMode::Phrase("which code"), Operation::Locate, Intent::Unknown, 0.0, true, true, false),
+];
+
+/// Topic vocabulary that may form an orientation-only question.
+const ORIENTATION_TOPIC_TERMS: &[&str] = &[
+    "project",
+    "projects",
+    "repository",
+    "repo",
+    "codebase",
+    "layout",
+    "overview",
+    "architecture",
+    "directory",
+    "directories",
+    "folder",
+    "folders",
+    "structure",
+    "code",
+    "source",
 ];
 
 /// Topic nouns: the question mentions calls without asking for them.
-/// Never route on these alone.
+/// Never route on these alone; they are stripped from subjects.
+const SUBJECT_NOISE: &[&str] = &[
+    "call graph",
+    "call-graph",
+    "callee",
+    "callees",
+    "what happens when i run",
+];
+
+/// Ask-frame noise removed from a caller subject, not the target itself:
+/// `use` and `helper` describe the question, while real names keep `user`
+/// whole.
+const CALLER_SUBJECT_NOISE: &[&str] = &[
+    "call sites",
+    "call site",
+    "use",
+    "uses",
+    "using",
+    "helper",
+    "helpers",
+];
+
+/// Topic nouns: the question mentions calls without asking for them.
 const CALLER_TOPIC_NOUNS: &[&str] = &["call graph", "call-graph", "callee", "callees"];
 const CALLER_SIGNAL_WORDS: &[&str] = &[
     "call", "calls", "caller", "callers", "calling", "called", "callee", "callees", "graph",
     "used", "usages", "by",
 ];
-const DEFINITION_PATTERNS: &[&str] = &[
-    "what is",
-    "define ",
-    "definition of",
-    "defined",
-    "where is",
-    "show me",
-    "find symbol",
-    "lookup",
-    "describe",
-    "which function",
-    "which method",
-];
-/// Full orientation list (kept intact for the topic-level check below).
-/// `ORIENTATION_PHRASES` names the high-precision subset that runs early.
-const ORIENTATION_SIGNALS: &[&str] = &[
-    "where does",
-    "lives",
-    "live in",
-    "who owns",
-    "owner",
-    "ownership",
-    "project structure",
-    "layout",
-    "overview",
-    "architecture",
-    "codebase",
-    "directory",
-    "folder",
-];
 
-/// Multi-word orientation phrases: high-precision location/ownership
-/// asks. Checked before mechanism phrasing so `where does explain live`
-/// orients instead of recalling.
-const ORIENTATION_PHRASES: &[&str] = &[
-    "where does",
-    "live in",
-    "who owns",
-    "project structure",
-    "this project",
-    "this codebase",
-    "this repository",
-    "this repo",
-];
-const CONCEPTUAL_SIGNALS: &[&str] = &[
-    "how does",
-    "how do",
-    "how to",
-    "how are",
-    "how is",
-    "how long",
-    "what breaks",
-    "why",
-    "mechanism",
-];
+/// Ownership ask owned by the card plane.
+const OWNERSHIP_ASKS: &[&str] = &["who owns"];
 
-/// True for the standalone word `explain` (mechanism verb). It lives
-/// outside `CONCEPTUAL_SIGNALS` on purpose: substring matching would
-/// also fire inside `ExplainArgs` or `explain_live`, misrouting
-/// definition/orientation questions about the explain feature itself
-/// into mechanism recall. Standalone-only keeps `explain the ladder`
-/// conceptual while `what is ExplainArgs` falls through to definition.
-fn mentions_explain_verb(haystack: &str) -> bool {
-    haystack
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        .any(|token| token.eq_ignore_ascii_case("explain"))
+/// Pre-registered steering bar; validated, never trusted, until measured.
+pub const STEER_THRESHOLD: f32 = 0.7;
+
+/// True when the query matches one shared rule.
+fn rule_matches(rule: &SignalRule, lower: &str, trimmed: &str) -> bool {
+    match rule.mode {
+        MatchMode::Phrase(phrase) => lower.contains(phrase),
+        MatchMode::Standalone(word) => trimmed
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .any(|token| token.eq_ignore_ascii_case(word)),
+        MatchMode::PhraseAll(parts) => parts.iter().all(|part| lower.contains(part)),
+    }
 }
 
-fn contains_signal(haystack: &str, signals: &[&str]) -> bool {
-    let lower = haystack.to_lowercase();
-    signals.iter().any(|s| lower.contains(s))
+/// True when every significant query term is orientation topic vocabulary:
+/// the question asks about the project's shape rather than a concrete task.
+fn orientation_topic_only(query: &str) -> bool {
+    let terms = significant_terms(query);
+    !terms.is_empty()
+        && terms
+            .iter()
+            .all(|term| ORIENTATION_TOPIC_TERMS.contains(&term.as_str()))
 }
 
-fn strip_signal_words(terms: Vec<String>) -> Vec<String> {
-    terms
-        .into_iter()
-        .filter(|t| !CALLER_SIGNAL_WORDS.contains(&t.as_str()))
-        .collect()
+/// Pick the highest-priority matching rule from the shared table.
+fn select_rule(query: &str) -> Option<&'static SignalRule> {
+    let trimmed = query.trim();
+    let lower = format!(" {} ", trimmed.to_lowercase());
+    SIGNAL_RULES.iter().find(|rule| {
+        if rule.generic_orientation && !orientation_topic_only(trimmed) {
+            return false;
+        }
+        rule_matches(rule, &lower, trimmed)
+    })
+}
+
+/// All phrase patterns stripped from subjects/steering targets.
+fn strip_signals(text: &str, for_steer: bool) -> String {
+    let mut signals: Vec<&str> = SIGNAL_RULES
+        .iter()
+        .filter(|rule| if for_steer { rule.strip_steer } else { rule.strip_subject })
+        .filter_map(|rule| match rule.mode {
+            MatchMode::Phrase(phrase) | MatchMode::Standalone(phrase) => Some(phrase),
+            MatchMode::PhraseAll(_) => None,
+        })
+        .collect();
+    signals.extend_from_slice(SUBJECT_NOISE);
+    signals.extend_from_slice(CALLER_TOPIC_NOUNS);
+    signals.sort_by_key(|signal| std::cmp::Reverse(signal.len()));
+    let mut out = text.to_string();
+    for signal in signals {
+        out = out.replace(signal, " ");
+    }
+    out
+}
+
+/// Parse operation and subject separately, preserving literal precedence.
+/// Exact addresses win regardless of surrounding verbs; descriptive subjects
+/// keep every term so `file watcher` never becomes `file`. Topic nouns
+/// (`call graph`, `callee`) never confer a caller operation on their own.
+#[must_use]
+pub fn interpret_structure(query: &str) -> StructuredInterpretation {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return StructuredInterpretation {
+            operation: Operation::Unknown,
+            subject: Subject::Unresolved,
+        };
+    }
+    // Literal precedence: an exact address is its own subject.
+    if is_exact_id_query(trimmed) || looks_like_path(trimmed) {
+        return StructuredInterpretation {
+            operation: Operation::Lookup,
+            subject: Subject::Exact(trimmed.to_string()),
+        };
+    }
+    if is_single_identifier(trimmed) {
+        return StructuredInterpretation {
+            operation: Operation::Lookup,
+            subject: Subject::Exact(trimmed.to_string()),
+        };
+    }
+    let operation = select_rule(trimmed).map_or(Operation::Unknown, |rule| rule.operation);
+    // Subject: strip the shared signal phrases, then keep every surviving
+    // term. Token boundaries only; a mention inside a longer phrase never
+    // becomes an exact address.
+    let text = strip_signals(&trimmed.to_lowercase(), false);
+    let mut terms: Vec<String> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '/' || c == '.'))
+        .filter_map(|piece| {
+            let piece = piece.trim();
+            if piece.is_empty() || super::vocabulary::FILLER.contains(&piece) {
+                return None;
+            }
+            // A surviving `symbol_id:` fragment or slash path inside a longer
+            // phrase is still a mention, not an address; exactness needs the
+            // whole query to be the address (handled above).
+            if piece.contains("symbol_id:") || piece.contains('/') {
+                return None;
+            }
+            Some(piece.to_string())
+        })
+        .collect();
+    let subject = if terms.is_empty() {
+        Subject::Unresolved
+    } else if terms.len() == 1 && significant_terms(query).len() == 1 {
+        Subject::Exact(terms.remove(0))
+    } else {
+        // Reorder to significant-term order so `file watcher` keeps both
+        // terms in vocabulary order rather than raw-query order.
+        let ordered: Vec<String> = significant_terms(query)
+            .into_iter()
+            .filter(|term| terms.contains(term))
+            .collect();
+        let mut ordered = if ordered.is_empty() { terms } else { ordered };
+        if operation == Operation::ListCallers {
+            // Strip the asking frame, not the target: `use` and `helper`
+            // describe the question, while real names keep `user` whole.
+            ordered.retain(|term| !CALLER_SUBJECT_NOISE.contains(&term.as_str()));
+        }
+        if ordered.is_empty() {
+            Subject::Unresolved
+        } else {
+            Subject::Descriptive(ordered)
+        }
+    };
+    StructuredInterpretation { operation, subject }
+}
+
+/// Mechanism asks that carry an explicit action frame (`what happens when I
+/// run X`, `walk me through ...`) expose the action target so explain can
+/// reuse the existing resolver/probe/file-scope routing. Other Explain
+/// questions keep recall unchanged.
+#[must_use]
+pub fn mechanism_action_target(query: &str) -> Option<Subject> {
+    let trimmed = query.trim();
+    let lower = format!(" {} ", trimmed.to_lowercase());
+    let action_frame = [
+        " walk me through ",
+        " what happens when ",
+        " what happens if ",
+        " what happens between ",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    if !action_frame {
+        return None;
+    }
+    if let Some(path) = trimmed.split_whitespace().find_map(|token| {
+        let token = token.trim_matches(|c: char| "?!.,;:'\"()[]".contains(c));
+        (is_path_query(token) || token.contains('/')).then(|| token.to_string())
+    }) {
+        if !path.is_empty() {
+            return Some(Subject::Exact(path));
+        }
+    }
+    let parsed = interpret_structure(trimmed);
+    if parsed.operation != Operation::Explain {
+        return None;
+    }
+    match parsed.subject {
+        Subject::Unresolved => None,
+        subject => Some(subject),
+    }
 }
 
 /// Best-effort routing target: strip known signal phrases, keep one
 /// identifier-shaped token. Returns None when nothing routable remains.
 #[must_use]
 pub fn steering_target(query: &str) -> Option<String> {
-    let mut text = format!(" {} ", query.trim().to_lowercase());
-    let mut signals: Vec<&str> = CALLER_ASK_SIGNALS
-        .iter()
-        .chain(CALLER_TOPIC_NOUNS.iter())
-        .chain(DEFINITION_PATTERNS.iter())
-        .chain(ORIENTATION_SIGNALS.iter())
-        .chain(CONCEPTUAL_SIGNALS.iter())
-        .copied()
-        .collect();
-    signals.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for signal in signals {
-        text = text.replace(signal, " ");
-    }
+    let text = strip_signals(&query.trim().to_lowercase(), true);
     let token = text
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '/' || c == '.'))
         .map(str::trim)
@@ -203,63 +530,23 @@ pub fn steer_is_subject(query: &str) -> bool {
 /// Code-noun terms: language-level artefacts a question can name.
 /// Plurals included: questions ask about "modules" as often as "module".
 const CODE_NOUNS: &[&str] = &[
-    "module", "modules", "function", "functions", "struct", "structs", "file", "files",
-    "class", "classes", "method", "methods",
+    "module",
+    "modules",
+    "function",
+    "functions",
+    "struct",
+    "structs",
+    "file",
+    "files",
+    "class",
+    "classes",
+    "method",
+    "methods",
 ];
-
-/// True for identifier-shaped raw tokens: snake_case, dotted paths, or
-/// camelCase interiors. Checked against the raw query text: the shared
-/// vocabulary lowercases and splits camel humps, so the shape only
-/// survives here. Trailing sentence periods never count as dots, and
-/// all-caps acronyms (`CLI`) never count as camel.
-fn is_identifier_shaped(token: &str) -> bool {
-    if token.len() < 2 {
-        return false;
-    }
-    if token.contains('_') && token.chars().any(|c| c.is_alphanumeric()) {
-        return true;
-    }
-    if token.contains('.') {
-        let chars: Vec<char> = token.chars().collect();
-        for (index, char) in chars.iter().enumerate() {
-            if *char == '.'
-                && index > 0
-                && index + 1 < chars.len()
-                && chars[index - 1].is_alphanumeric()
-                && chars[index + 1].is_alphanumeric()
-            {
-                return true;
-            }
-        }
-    }
-    if token.contains('/') {
-        let chars: Vec<char> = token.chars().collect();
-        for (index, char) in chars.iter().enumerate() {
-            if *char == '/'
-                && index > 0
-                && index + 1 < chars.len()
-                && chars[index - 1].is_alphanumeric()
-                && chars[index + 1].is_alphanumeric()
-            {
-                return true;
-            }
-        }
-    }
-    let has_lower = token.chars().any(|c| c.is_lowercase());
-    let has_upper = token.chars().any(|c| c.is_uppercase());
-    let all_upper = token
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .all(|c| c.is_uppercase());
-    has_lower && has_upper && !all_upper
-}
 
 /// Ownership asks stay on the card: "who owns X" asks about stewardship,
 /// which the project card addresses, not about a mechanism in code.
-/// Closed list on purpose: the classifier already treats `who owns` as
-/// a high-precision orientation phrase, so the card route owns these.
-const OWNERSHIP_ASKS: &[&str] = &["who owns"];
-
+/// Closed list on purpose; the shared rule table owns the same phrase.
 /// Does this question name a code artefact? Three signals in order of
 /// preference: an identifier-shaped token in the raw text, a code-noun
 /// term among the significant terms, or a steered token the question does
@@ -339,6 +626,13 @@ pub fn is_path_query(query: &str) -> bool {
     }
 }
 
+fn strip_signal_words(terms: Vec<String>) -> Vec<String> {
+    terms
+        .into_iter()
+        .filter(|t| !CALLER_SIGNAL_WORDS.contains(&t.as_str()))
+        .collect()
+}
+
 /// Classify a query with the closed rule table.
 /// Order is structural signals first, then high-precision phrases
 /// (location/ownership and mechanism phrasing), then topic words, with
@@ -364,16 +658,18 @@ pub fn classify(query: &str) -> IntentVerdict {
             subject: significant_terms(trimmed),
         };
     }
-    if contains_signal(trimmed, CALLER_ASK_SIGNALS)
-        || (trimmed.to_lowercase().contains("what does") && trimmed.to_lowercase().contains("call"))
+    let selected = select_rule(trimmed);
+    // A lone token is a symbol lookup even when it matches a topic word,
+    // except caller asks that matched before token shape historically.
+    if let Some(rule) = selected
+        && rule.intent == Intent::CallerSeeking
     {
         return IntentVerdict {
             intent: Intent::CallerSeeking,
-            confidence: 0.9,
+            confidence: rule.confidence,
             subject: strip_signal_words(significant_terms(trimmed)),
         };
     }
-    // A lone token is a symbol lookup even when it matches a topic word.
     if is_single_identifier(trimmed) {
         return IntentVerdict {
             intent: Intent::Definition,
@@ -381,33 +677,10 @@ pub fn classify(query: &str) -> IntentVerdict {
             subject: significant_terms(trimmed),
         };
     }
-    // High-precision location/ownership phrases outrank mechanism
-    // phrasing; single-word topics wait below.
-    if contains_signal(trimmed, ORIENTATION_PHRASES) {
+    if let Some(rule) = selected {
         return IntentVerdict {
-            intent: Intent::Orientation,
-            confidence: 0.85,
-            subject: significant_terms(trimmed),
-        };
-    }
-    if contains_signal(trimmed, CONCEPTUAL_SIGNALS) || mentions_explain_verb(trimmed) {
-        return IntentVerdict {
-            intent: Intent::Conceptual,
-            confidence: 0.8,
-            subject: significant_terms(trimmed),
-        };
-    }
-    if contains_signal(trimmed, ORIENTATION_SIGNALS) {
-        return IntentVerdict {
-            intent: Intent::Orientation,
-            confidence: 0.85,
-            subject: significant_terms(trimmed),
-        };
-    }
-    if contains_signal(trimmed, DEFINITION_PATTERNS) {
-        return IntentVerdict {
-            intent: Intent::Definition,
-            confidence: 0.85,
+            intent: rule.intent,
+            confidence: rule.confidence,
             subject: significant_terms(trimmed),
         };
     }

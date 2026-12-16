@@ -27,7 +27,7 @@ impl FileWalker {
     /// Walker configuration shared by the file and directory walks:
     /// .gitignore chains (+ global, + exclude), .codannaignore, no
     /// symlink following, gitignore active outside git repos.
-    fn configured_builder(root: &Path) -> WalkBuilder {
+    pub(crate) fn configured_builder(root: &Path) -> WalkBuilder {
         let mut builder = WalkBuilder::new(root);
         builder
             .hidden(false)

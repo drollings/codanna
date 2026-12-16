@@ -384,3 +384,127 @@ fn explain_answer_notes_fire_on_cli_shape_for_unusable_chat() {
         out.notes
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_cli_and_mcp_share_identical_json_twin() {
+    use codanna::mcp::requests::{ExplainFormat, ExplainRequest};
+    use rmcp::handler::server::wrapper::Parameters;
+    let (_dir, facade) = vectors_setup();
+    let question = "what does orchestrator do";
+    let cli = codanna::cli::commands::explain::answer(
+        &codanna::cli::commands::explain::ExplainArgs {
+            query: vec![question.to_string()],
+            json: true,
+            plan_only: false,
+            limit: None,
+            no_chat: true,
+            trace: false,
+        },
+        &facade,
+    )
+    .expect("cli answers");
+    let body = match cli.body {
+        codanna::cli::commands::explain::ExplainBody::Json(text) => text,
+        _ => panic!("json twin"),
+    };
+    let server = CodeIntelligenceServer::new(facade);
+    let out = server
+        .explain(Parameters(ExplainRequest {
+            question: question.to_string(),
+            limit: None,
+            plan: false,
+            no_chat: true,
+            trace: false,
+            format: ExplainFormat::Json,
+        }))
+        .await
+        .expect("mcp answers");
+    assert!(!is_tool_error(&out));
+    let first = out
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            rmcp::model::ContentBlock::Text(b) => Some(b.text.as_str()),
+            _ => None,
+        })
+        .next()
+        .expect("first block");
+    let cli_json: serde_json::Value = serde_json::from_str(&body).expect("cli parses");
+    let mcp_json: serde_json::Value = serde_json::from_str(first).expect("mcp parses");
+    assert_eq!(cli_json["evidence"], mcp_json["evidence"], "rows identical");
+    assert_eq!(cli_json["answer"], mcp_json["answer"], "body identical");
+    assert_eq!(cli_json["gaps"], mcp_json["gaps"], "gaps identical");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
+    use codanna::mcp::requests::{ExplainFormat, ExplainRequest};
+    use rmcp::handler::server::wrapper::Parameters;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("order.rs"),
+        "/// Computes a value.\npub fn compute_alpha() -> u32 { 1 }\n\n/// Computes a value.\npub fn compute_beta() -> u32 { 2 }\n",
+    )
+    .expect("write fixture");
+    let url = stub_embedder(8);
+    let mut settings = codanna::config::Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    settings.semantic_search.enabled = true;
+    settings.semantic_search.remote_url = Some(url);
+    settings.semantic_search.remote_model = Some("stub-model".to_string());
+    settings.semantic_search.remote_dim = Some(8);
+    let mut facade =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+            .expect("facade builds");
+    facade.enable_semantic_search().expect("stub backend builds");
+    facade
+        .index_directory(dir.path(), true)
+        .expect("index fixture with stub vectors");
+    let question = "compute value";
+    let cli = codanna::cli::commands::explain::answer(
+        &codanna::cli::commands::explain::ExplainArgs {
+            query: vec![question.to_string()],
+            json: true,
+            plan_only: false,
+            limit: None,
+            no_chat: true,
+            trace: false,
+        },
+        &facade,
+    )
+    .expect("cli answers");
+    let body = match cli.body {
+        codanna::cli::commands::explain::ExplainBody::Json(text) => text,
+        _ => panic!("json twin"),
+    };
+    let server = CodeIntelligenceServer::new(facade);
+    let out = server
+        .explain(Parameters(ExplainRequest {
+            question: question.to_string(),
+            limit: None,
+            plan: false,
+            no_chat: true,
+            trace: false,
+            format: ExplainFormat::Json,
+        }))
+        .await
+        .expect("mcp answers");
+    assert!(!is_tool_error(&out));
+    let first = out
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            rmcp::model::ContentBlock::Text(b) => Some(b.text.as_str()),
+            _ => None,
+        })
+        .next()
+        .expect("first block");
+    let cli_json: serde_json::Value = serde_json::from_str(&body).expect("cli parses");
+    let mcp_json: serde_json::Value = serde_json::from_str(first).expect("mcp parses");
+    assert_eq!(cli_json["evidence"], mcp_json["evidence"], "ordering fixture rows identical");
+    assert_eq!(cli_json["answer"], mcp_json["answer"]);
+    assert_eq!(cli_json["gaps"], mcp_json["gaps"]);
+}

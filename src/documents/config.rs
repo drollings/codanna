@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Top-level configuration for the documents feature.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentsConfig {
     /// Whether document indexing is enabled.
     #[serde(default)]
@@ -18,6 +18,15 @@ pub struct DocumentsConfig {
     /// `codanna documents index` remain the default sync homes.
     #[serde(default)]
     pub sync_on_read: bool,
+
+    /// Bounded read-only indexed-document fallback for explain: when live
+    /// collection grep yields no task-qualified section for a how-to
+    /// question, one lexical lookup over an existing store can serve a
+    /// live-verified section that directly answers. Never creates or
+    /// syncs a store and never dials a model.
+    #[serde(default = "default_store_fallback")]
+    pub store_fallback: bool,
+
 
     /// Default chunking configuration (applies to all collections unless overridden).
     #[serde(default)]
@@ -50,6 +59,23 @@ pub struct SearchConfig {
 
 fn default_preview_chars() -> usize {
     600
+}
+
+fn default_store_fallback() -> bool {
+    true
+}
+
+impl Default for DocumentsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sync_on_read: true,
+            store_fallback: true,
+            defaults: ChunkingConfig::default(),
+            search: SearchConfig::default(),
+            collections: HashMap::new(),
+        }
+    }
 }
 
 fn default_highlight() -> bool {
@@ -132,6 +158,13 @@ impl Default for CollectionConfig {
             max_chunk_chars: None,
             overlap_chars: None,
         }
+    }
+}
+
+impl DocumentsConfig {
+    /// Validate document configuration values.
+    pub fn validate(&self) -> Result<(), String> {
+        self.defaults.validate()
     }
 }
 

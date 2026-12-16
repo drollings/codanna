@@ -1,0 +1,221 @@
+{
+  "version": 1,
+  "notes": "Held-out route controls: target corrections and must-not-fire controls for the single shared routing table.",
+  "cases": [
+    {
+      "id": "target-topic-convention",
+      "cohort": "target",
+      "query": "what error-handling convention does this codebase use?",
+      "expected_intent": "conceptual",
+      "expected_operation": "Explain"
+    },
+    {
+      "id": "target-topic-mechanism",
+      "cohort": "target",
+      "query": "how does the layout affect retrieval?",
+      "expected_intent": "conceptual",
+      "expected_operation": "Explain"
+    },
+    {
+      "id": "target-topic-concrete",
+      "cohort": "target",
+      "query": "what architecture does ParseStage use?",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    },
+    {
+      "id": "target-topic-directory",
+      "cohort": "target",
+      "query": "which module builds the directory overview?",
+      "expected_intent": "unknown",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "target-tour-onboarding",
+      "cohort": "target",
+      "query": "I am new here - what are the main pieces and where should I start reading?",
+      "expected_intent": "orientation",
+      "expected_operation": "Tour",
+      "expected_subject": []
+    },
+    {
+      "id": "target-tour-wording",
+      "cohort": "target",
+      "query": "give me a tour of this repository",
+      "expected_intent": "orientation",
+      "expected_operation": "Tour",
+      "expected_subject": []
+    },
+    {
+      "id": "target-mechanism-walkthrough",
+      "cohort": "target",
+      "query": "walk me through what happens when I run index",
+      "expected_intent": "conceptual",
+      "expected_operation": "Explain",
+      "expected_subject": ["index"]
+    },
+    {
+      "id": "target-mechanism-action",
+      "cohort": "target",
+      "query": "what happens when I run build",
+      "expected_intent": "conceptual",
+      "expected_operation": "Explain",
+      "expected_subject": ["build"]
+    },
+    {
+      "id": "control-exact-id",
+      "cohort": "control",
+      "query": "symbol_id:42",
+      "expected_intent": "exact",
+      "expected_operation": "Lookup"
+    },
+    {
+      "id": "control-exact-path",
+      "cohort": "control",
+      "query": "src/cli/commands/explain/mod.rs",
+      "expected_intent": "exact",
+      "expected_operation": "Lookup"
+    },
+    {
+      "id": "control-single-identifier",
+      "cohort": "control",
+      "query": "IndexFacade",
+      "expected_intent": "definition",
+      "expected_operation": "Lookup"
+    },
+    {
+      "id": "control-caller-ask",
+      "cohort": "control",
+      "query": "who calls process_file",
+      "expected_intent": "caller_seeking",
+      "expected_operation": "ListCallers"
+    },
+    {
+      "id": "control-caller-sites",
+      "cohort": "control",
+      "query": "which call sites use the output budget helper?",
+      "expected_intent": "caller_seeking",
+      "expected_operation": "ListCallers",
+      "expected_subject": ["output", "budget"]
+    },
+    {
+      "id": "control-ownership",
+      "cohort": "control",
+      "query": "who owns this project",
+      "expected_intent": "orientation",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "control-ownership-layout",
+      "cohort": "control",
+      "query": "who owns this project and what is the layout",
+      "expected_intent": "orientation",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "control-project-phrase",
+      "cohort": "control",
+      "query": "what is this project about",
+      "expected_intent": "orientation",
+      "expected_operation": "Tour"
+    },
+    {
+      "id": "control-codebase-phrase",
+      "cohort": "control",
+      "query": "describe this codebase",
+      "expected_intent": "orientation",
+      "expected_operation": "Tour"
+    },
+    {
+      "id": "control-where-does",
+      "cohort": "control",
+      "query": "where does auth live",
+      "expected_intent": "orientation",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "control-where-does-decide",
+      "cohort": "control",
+      "query": "where does it decide between local and remote embeddings?",
+      "expected_intent": "orientation",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "control-topic-noun-call-graph",
+      "cohort": "control",
+      "query": "explain the call graph",
+      "expected_intent": "conceptual",
+      "expected_operation": "Explain"
+    },
+    {
+      "id": "control-topic-noun-database",
+      "cohort": "control",
+      "query": "which graph database does it use for relationships?",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    },
+    {
+      "id": "control-topic-noun-callee",
+      "cohort": "control",
+      "query": "what is a callee",
+      "expected_intent": "definition",
+      "expected_operation": "Define"
+    },
+    {
+      "id": "control-definition-where-is",
+      "cohort": "control",
+      "query": "where is authenticate_user defined",
+      "expected_intent": "definition",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "control-definition-question",
+      "cohort": "control",
+      "query": "what is IndexFacade",
+      "expected_intent": "definition",
+      "expected_operation": "Define"
+    },
+    {
+      "id": "control-layout-only",
+      "cohort": "control",
+      "query": "what is the layout",
+      "expected_intent": "orientation",
+      "expected_operation": "Tour"
+    },
+    {
+      "id": "control-project-layout-overview",
+      "cohort": "control",
+      "query": "project layout overview",
+      "expected_intent": "orientation",
+      "expected_operation": "Tour"
+    },
+    {
+      "id": "control-ambiguous-name",
+      "cohort": "control",
+      "query": "what does walk do?",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    },
+    {
+      "id": "control-non-english",
+      "cohort": "control",
+      "query": "Де розбирається файл конфігурації?",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    },
+    {
+      "id": "control-gibberish",
+      "cohort": "control",
+      "query": "flibbertigibbet wobble quark",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    },
+    {
+      "id": "control-empty",
+      "cohort": "control",
+      "query": "   ",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    }
+  ]
+}

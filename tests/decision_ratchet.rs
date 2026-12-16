@@ -289,6 +289,7 @@ fn decision_ratchet_ladder_honesty_and_breaker_silence() {
         model: "decision",
         endpoint: "stub",
         bypass: false,
+        spec_version: 1,
     };
     let mut first_labels = Vec::new();
     let mut groups = 0;

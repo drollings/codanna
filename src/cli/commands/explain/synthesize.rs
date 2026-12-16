@@ -1094,8 +1094,7 @@ pub fn one_line(item: &EvidenceItem) -> String {
 /// Presentation-side only: the JSON twin keeps every served row.
 #[must_use]
 pub fn dedup_evidence(items: &[EvidenceItem]) -> Vec<(EvidenceItem, usize)> {
-    type Key<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
-    let mut keys: Vec<Key<'_>> = Vec::new();
+    let mut keys: Vec<super::evidence::RowIdentity> = Vec::new();
     let mut out: Vec<(EvidenceItem, usize)> = Vec::new();
     for item in items {
         let key = super::evidence::row_identity_key(item);

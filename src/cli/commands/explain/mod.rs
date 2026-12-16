@@ -8,6 +8,8 @@ pub mod docs;
 pub mod evidence;
 pub mod interpret;
 pub mod plan;
+mod project;
+pub mod rank;
 pub mod render;
 pub mod snippet;
 pub mod synthesize;
@@ -317,6 +319,31 @@ fn answer_with_vector_check(
             }
         };
     }
+    let prepared = prepare_collected(args, indexer, enforce_vectors)?;
+    finish_prepared(args, prepared)
+}
+
+/// Owned code evidence plus the settings snapshot behind it, ready for any
+/// additional document lookup before the final composition. The snapshot
+/// freezes budgets and model authorization at collection time; later stages
+/// never re-read live settings or re-collect code rows.
+struct PreparedAnswer {
+    query: String,
+    intent: Intent,
+    confidence: f32,
+    subject: Vec<String>,
+    limit: usize,
+    no_chat: bool,
+    plan_only: bool,
+    evidence: Evidence,
+    settings: Settings,
+}
+
+fn prepare_collected(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+    enforce_vectors: bool,
+) -> Result<PreparedAnswer, String> {
     let query = args.query.join(" ");
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
@@ -343,7 +370,7 @@ fn answer_with_vector_check(
         .limit
         .unwrap_or(EXPLAIN_DEFAULT_LIMIT)
         .clamp(1, EXPLAIN_MAX_ITEMS);
-    let mut evidence = collect(
+    let evidence = collect(
         indexer,
         config,
         verdict.intent,
@@ -351,7 +378,34 @@ fn answer_with_vector_check(
         limit,
         !args.no_chat,
     );
-    let route = route_of(verdict.intent, &evidence);
+    Ok(PreparedAnswer {
+        query,
+        intent: verdict.intent,
+        confidence: verdict.confidence,
+        subject: verdict.subject,
+        limit,
+        no_chat: args.no_chat,
+        plan_only: args.plan_only,
+        evidence,
+        settings: config.clone(),
+    })
+}
+
+fn finish_prepared(args: &ExplainArgs, prepared: PreparedAnswer) -> Result<ExplainOutput, String> {
+    let PreparedAnswer {
+        query,
+        intent,
+        confidence,
+        subject,
+        limit,
+        no_chat,
+        plan_only,
+        mut evidence,
+        settings,
+    } = prepared;
+    let _ = limit;
+    let config: &Settings = &settings;
+    let route = route_of(intent, &evidence);
     // Advisory rerank over the served set: positions only, keep-all by
     // construction. A verified permutation reorders serving rows; an
     // invalid or missing one keeps deterministic order. Nothing is ever
@@ -362,26 +416,22 @@ fn answer_with_vector_check(
     // never the answer. (`--no-chat` skips the chat legs outright;
     // plan-only returns before any dial, and empty evidence abstains
     // without dialing.)
-    let model_expected = !args.no_chat && !args.plan_only;
+    let model_expected = !no_chat && !plan_only;
     let mut model_faults: Vec<String> = Vec::new();
     // Chat rerank over the served set: positions only, keep-all by
     // construction. A verified permutation is applied to items/citations
     // in lockstep and reported; an invalid or missing one keeps
     // deterministic order. Intent scopes relevance; judge labels steer,
     // never bind.
-    if !args.no_chat
+    if !no_chat
         && (evidence.recall_rung.is_some() || evidence.list_only)
         && evidence.items.len() > 1
     {
         // Advisory rerank over the served set: positions only, keep-all
         // by construction, deterministic fallback on any invalid reply.
         // Intent scopes relevance; judge labels steer, never bind.
-        let (order, gap) = synthesize::rerank(
-            config,
-            &query,
-            intent_label(verdict.intent),
-            &evidence.items,
-        );
+        let (order, gap) =
+            synthesize::rerank(config, &query, intent_label(intent), &evidence.items);
         if let Some(gap) = gap {
             if model_expected {
                 model_faults.push(format!("chat rerank failed to respond ({})", gap.detail));
@@ -416,14 +466,28 @@ fn answer_with_vector_check(
                 );
             }
         }
+        debug_emit(
+            config.recall.debug_flow,
+            "evidence.final_order",
+            &query,
+            &[
+                (
+                    "served",
+                    evidence
+                        .items
+                        .iter()
+                        .take(8)
+                        .map(|item| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                ("count", evidence.items.len().to_string()),
+                ("reranked", reranked.to_string()),
+            ],
+        );
     }
-    let (body, model, extra_gap) = compose(
-        config,
-        &query,
-        intent_label(verdict.intent),
-        &mut evidence,
-        args.no_chat,
-    );
+    let (body, model, extra_gap) =
+        compose(config, &query, intent_label(intent), &mut evidence, no_chat);
     if let Some(gap) = extra_gap {
         // An unconfigured chat leg is already named before collection;
         // repeating it here would print the same sentence twice.
@@ -494,11 +558,11 @@ fn answer_with_vector_check(
             chat.base_url, chat.model, decision.base_url, decision.model
         ));
     }
-    let (body, budget_gap) = apply_budget(&body, verdict.intent);
+    let (body, budget_gap) = apply_budget(&body, intent);
     if let Some(gap) = budget_gap {
         evidence.gaps.push(gap);
     }
-    let planned = planned_searches(verdict.intent)
+    let planned = planned_searches(intent)
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -516,10 +580,10 @@ fn answer_with_vector_check(
     .to_string();
     let answer = Answer {
         query: query.clone(),
-        intent: intent_label(verdict.intent).to_string(),
-        confidence: verdict.confidence,
-        subject: verdict.subject,
-        terms: evidence::order_terms(&query),
+        intent: intent_label(intent).to_string(),
+        confidence,
+        subject,
+        terms: evidence::order_terms_original(&query),
         domain: evidence.domain.clone(),
         scope: evidence.scope.clone(),
         planned_searches: planned,
@@ -633,7 +697,7 @@ fn route_of(intent: Intent, evidence: &Evidence) -> String {
     if evidence.scope == "file" {
         return "file scope".to_string();
     }
-    if intent == Intent::Orientation {
+    if intent == Intent::Orientation || evidence.card_text.is_some() {
         return "card".to_string();
     }
     if evidence.items.is_empty() {
@@ -661,9 +725,53 @@ pub fn compose(
     evidence: &mut Evidence,
     no_chat: bool,
 ) -> (String, Option<ModelAudit>, Option<Gap>) {
+    // Earned doc-only answer: zero code rows but a verified, task-qualified
+    // section serves a citable excerpt. Generic, unqualified, or empty doc
+    // pools still abstain below. Single selection point; unverified docs
+    // never activate prose.
+    let terms = evidence::order_terms(query);
+    let doc_terms = docs::required_terms(query);
+    let qualified_doc: Option<docs::DocSection> = if evidence.card_text.is_none() {
+        docs::select_answer(&evidence.docs, &doc_terms).cloned()
+    } else {
+        None
+    };
     if evidence.items.is_empty() && evidence.card_text.is_none() {
-        return ("No evidence met this question.".to_string(), None, None);
+        match qualified_doc.as_ref() {
+            Some(doc) => {
+                let excerpt = docs::digest_excerpt(doc);
+                if no_chat {
+                    return (excerpt, None, None);
+                }
+                // Chat-allowed path keeps only task-qualified sections for
+                // synthesis; unqualified sections never reach prose.
+                let qualified: Vec<_> = evidence
+                    .docs
+                    .iter()
+                    .filter(|section| docs::qualifies(section, &doc_terms))
+                    .cloned()
+                    .collect();
+                if qualified.is_empty() {
+                    return ("No evidence met this question.".to_string(), None, None);
+                }
+                evidence.docs = qualified;
+                // Fall through to the shared doc-carrying composition below.
+            }
+            None => {
+                return ("No evidence met this question.".to_string(), None, None);
+            }
+        }
     }
+    // A task-qualified doc section (heading names the question and the
+    // section grounds every required query atom) decides the answer over a
+    // code pool that merely shares a word. Exact lookups, listings, file
+    // scopes, caller lists, and cards keep their own paths.
+    let doc_leads = qualified_doc.is_some()
+        && !evidence.list_only
+        && evidence.scope != "file"
+        && evidence.scope != "single-symbol"
+        && intent != intent_label(Intent::CallerSeeking)
+        && intent != intent_label(Intent::Exact);
     // Two views of the same rows. The model sees only rows that earn it:
     // a row the judge read and dismissed anchors nothing, and prose over it
     // attaches claims to evidence that answers none of them. The digest
@@ -675,9 +783,8 @@ pub fn compose(
     // the answer, and a caller list answers "who calls" by being the
     // callers. Filtering those by term overlap drops exactly the rows the
     // question asked for.
-    let terms = evidence::order_terms(query);
     let structural = evidence.list_only || intent == intent_label(Intent::CallerSeeking);
-    let prompt_rows: Vec<evidence::EvidenceItem> = evidence
+    let mut prompt_rows: Vec<evidence::EvidenceItem> = evidence
         .items
         .iter()
         .filter(|item| {
@@ -722,7 +829,17 @@ pub fn compose(
     } else {
         digest_rows
     };
-    let hidden = evidence.items.len().saturating_sub(prompt_rows.len());
+    if doc_leads {
+        evidence
+            .docs
+            .retain(|section| docs::qualifies(section, &doc_terms));
+        prompt_rows.clear();
+    }
+    let hidden = if doc_leads {
+        0
+    } else {
+        evidence.items.len().saturating_sub(prompt_rows.len())
+    };
     if hidden > 0 {
         evidence.gaps.push(Gap {
             kind: GAP_TRUNCATED.to_string(),
@@ -736,13 +853,15 @@ pub fn compose(
     // term), or documentation standing alone beside a code pool that
     // shares no term at all. Beside such sections the code pool is
     // commentary; without one, served docs are context, not an answer.
-    let docs_carry = evidence.docs.first().is_some_and(|doc| {
-        doc.heading_hit && doc.coverage >= terms.len().max(1)
-    }) || (!evidence.docs.is_empty()
-        && !evidence
-            .items
-            .iter()
-            .any(|item| evidence::coverage_of(item, &terms) > 0));
+    let docs_carry = evidence
+        .docs
+        .first()
+        .is_some_and(|doc| docs::qualifies(doc, &doc_terms))
+        || (!evidence.docs.is_empty()
+            && !evidence
+                .items
+                .iter()
+                .any(|item| evidence::coverage_of(item, &terms) > 0));
     // Nothing confirmed anywhere: the gate abstained or the judge
     // dismissed every served row.
     let unanswered = evidence.doctrine_abstained
@@ -753,6 +872,13 @@ pub fn compose(
     let fallback = match &evidence.card_text {
         Some(card) => card.clone(),
         None if evidence.scope == "file" => file_digest(&evidence.items),
+        // A task-qualified documentation section decides the question;
+        // deterministic path serves its citable excerpt, and chat failures
+        // fall back to the same excerpt. Candidate code rows stay in JSON.
+        None if doc_leads => qualified_doc
+            .as_ref()
+            .map(docs::digest_excerpt)
+            .unwrap_or_default(),
         // Documentation answers and an ungrounded code pool: leading the
         // body with a code row that shares no term would read as the
         // answer. The `Docs` section carries it; the rows stay in JSON.
@@ -1010,5 +1136,41 @@ mod tests {
             other => panic!("directory marker must probe Io, got {other:?}"),
         }
         assert!(!activity_present(&settings));
+    }
+
+    #[test]
+    fn prepared_seam_preserves_serving_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = crate::Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        let indexer = crate::indexing::IndexFacade::new(std::sync::Arc::new(settings))
+            .expect("facade builds");
+        let args = ExplainArgs {
+            query: vec!["flibbertigibbet wobble quark".to_string()],
+            json: true,
+            plan_only: false,
+            limit: None,
+            no_chat: true,
+            trace: false,
+        };
+        let direct = answer_without_vector_precondition(&args, &indexer).expect("direct serves");
+        let prepared =
+            prepare_collected(&args, &indexer, false).expect("prepare collects owned evidence");
+        // The facade is no longer needed: finishing uses only the snapshot.
+        drop(indexer);
+        let finished = finish_prepared(&args, prepared).expect("finish composes");
+        let direct_body = match direct.body {
+            ExplainBody::Json(text) => text,
+            ExplainBody::Markdown(text) => text,
+        };
+        let finished_body = match finished.body {
+            ExplainBody::Json(text) => text,
+            ExplainBody::Markdown(text) => text,
+        };
+        assert_eq!(direct_body, finished_body, "seam is byte-identical");
+        assert_eq!(direct.notes, finished.notes);
     }
 }
