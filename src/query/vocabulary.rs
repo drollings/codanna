@@ -153,13 +153,22 @@ pub fn tokens_with_camel_subtokens(text: &str) -> Vec<String> {
     out
 }
 
-
 /// Generic how-to frame nouns: they name the form of the ask (`ways`,
 /// `steps`) rather than the action or its object, so requiring them in an
 /// answer would reject a section that names what to do.
 const PROCEDURE_FRAME_TERMS: &[&str] = &[
-    "way", "ways", "method", "methods", "step", "steps", "approach", "approaches", "option",
-    "options", "procedure", "procedures",
+    "way",
+    "ways",
+    "method",
+    "methods",
+    "step",
+    "steps",
+    "approach",
+    "approaches",
+    "option",
+    "options",
+    "procedure",
+    "procedures",
 ];
 
 /// True for a generic how-to frame word that carries no action or object.

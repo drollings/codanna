@@ -88,13 +88,17 @@ fn direct_test_attribute(node: tree_sitter::Node, code: &str) -> bool {
 /// Rows (0-based) of items carrying a direct test attribute, plus ranges of
 /// test-scoped containers (`mod` / `impl`) whose own attribute covers their
 /// members (nested helpers inherit membership with no attribute of their own).
-fn test_attribution(tree: &tree_sitter::Tree, code: &str) -> (std::collections::HashSet<usize>, Vec<(usize, usize)>) {
+fn test_attribution(
+    tree: &tree_sitter::Tree,
+    code: &str,
+) -> (std::collections::HashSet<usize>, Vec<(usize, usize)>) {
     let mut rows = std::collections::HashSet::new();
     let mut scopes = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
         let kind = node.kind();
-        if kind.ends_with("_item") && kind != "attribute_item" && direct_test_attribute(node, code) {
+        if kind.ends_with("_item") && kind != "attribute_item" && direct_test_attribute(node, code)
+        {
             rows.insert(node.start_position().row);
             if kind == "mod_item" || kind == "impl_item" {
                 scopes.push((node.start_position().row, node.end_position().row));
@@ -365,9 +369,7 @@ impl RustParser {
                 symbol.is_test = Some(true);
                 continue;
             }
-            let in_test_scope = test_scopes
-                .iter()
-                .any(|(s, e)| start >= *s && start <= *e);
+            let in_test_scope = test_scopes.iter().any(|(s, e)| start >= *s && start <= *e);
             symbol.is_test = Some(in_test_scope);
         }
 

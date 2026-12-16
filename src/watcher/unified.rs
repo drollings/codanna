@@ -598,18 +598,19 @@ impl UnifiedWatcher {
         // its own guard, and flock locks conflict even within one process.
         let mut pending = crate::indexing::pipeline::PendingResolution::default();
         {
-            let _activity =
-                match crate::io::file_lock::IndexActivity::acquire_async(self.index_path.clone())
-                    .await
-                {
-                    Ok(guard) => Some(guard),
-                    Err(e) => {
-                        tracing::warn!(
-                            "[watcher] activity lock unavailable, batch proceeds degraded without pause-gate signal: {e}"
-                        );
-                        None
-                    }
-                };
+            let _activity = match crate::io::file_lock::IndexActivity::acquire_async(
+                self.index_path.clone(),
+            )
+            .await
+            {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    tracing::warn!(
+                        "[watcher] activity lock unavailable, batch proceeds degraded without pause-gate signal: {e}"
+                    );
+                    None
+                }
+            };
             for root in &roots {
                 crate::log_event!(
                     "watcher",
@@ -725,7 +726,8 @@ impl UnifiedWatcher {
         action: WatchAction,
         handler: &dyn WatchHandler,
     ) -> Result<(), WatchError> {
-        let handler_name = handler.name();        match action {
+        let handler_name = handler.name();
+        match action {
             WatchAction::ReindexCode { path, created } => {
                 let mut indexer = self.facade.write().await;
                 match indexer.index_file(&path) {
@@ -826,18 +828,19 @@ impl UnifiedWatcher {
                 // for the facade. Spawn-blocked acquire keeps queue order
                 // deterministic (see the batch lane above) without parking
                 // a tokio worker.
-                let _reload_activity =
-                    match crate::io::file_lock::IndexActivity::acquire_async(self.index_path.clone())
-                        .await
-                    {
-                        Ok(guard) => Some(guard),
-                        Err(e) => {
-                            tracing::warn!(
-                                "[watcher] activity lock unavailable, reload proceeds degraded without pause-gate signal: {e}"
-                            );
-                            None
-                        }
-                    };
+                let _reload_activity = match crate::io::file_lock::IndexActivity::acquire_async(
+                    self.index_path.clone(),
+                )
+                .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(e) => {
+                        tracing::warn!(
+                            "[watcher] activity lock unavailable, reload proceeds degraded without pause-gate signal: {e}"
+                        );
+                        None
+                    }
+                };
                 let mut indexer = self.facade.write().await;
                 let persistence = crate::IndexPersistence::new(self.index_path.clone());
                 // Writer contention aborts the lane before anything is
@@ -874,8 +877,7 @@ impl UnifiedWatcher {
                                 );
                             }
                             Err(e)
-                                if e.is_writer_unavailable()
-                                    || is_writer_lock_contention(&e) =>
+                                if e.is_writer_unavailable() || is_writer_lock_contention(&e) =>
                             {
                                 tracing::error!(
                                     "  index writer unavailable for {}: {e}; retrying on next drain tick",
@@ -893,8 +895,7 @@ impl UnifiedWatcher {
                         match indexer.resolve_deferred(&pending) {
                             Ok(()) => {}
                             Err(e)
-                                if e.is_writer_unavailable()
-                                    || is_writer_lock_contention(&e) =>
+                                if e.is_writer_unavailable() || is_writer_lock_contention(&e) =>
                             {
                                 tracing::error!(
                                     "  resolution failed: index writer unavailable: {e}; retrying on next drain tick"
@@ -926,33 +927,36 @@ impl UnifiedWatcher {
                     // workspace-relative; absolutize for the prefix check
                     // and hand the absolute form to `remove_file`, which
                     // maps back to the stored form.
-                    let workspace_root = indexer
-                        .settings()
-                        .workspace_root
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-                    let mut doomed = Vec::new();
-                    if let Err(e) =
-                        indexer.document_index().for_each_file_path(|stored| {
-                            let stored_path = std::path::Path::new(&stored);
-                            let absolute = if stored_path.is_absolute() {
-                                stored_path.to_path_buf()
-                            } else {
-                                workspace_root.join(stored_path)
-                            };
-                            let under_removed = removed.iter().any(|root| {
-                                absolute.starts_with(root)
-                                    || absolute.starts_with(
-                                        root.canonicalize().unwrap_or_else(|_| root.clone()),
-                                    )
+                    let workspace_root =
+                        indexer
+                            .settings()
+                            .workspace_root
+                            .clone()
+                            .unwrap_or_else(|| {
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                             });
-                            if under_removed {
-                                doomed.push(absolute);
-                            }
-                            Ok::<(), crate::IndexError>(())
-                        })
-                    {
-                        tracing::error!("  failed to enumerate files under removed roots: {e}; retrying on next drain tick");
+                    let mut doomed = Vec::new();
+                    if let Err(e) = indexer.document_index().for_each_file_path(|stored| {
+                        let stored_path = std::path::Path::new(&stored);
+                        let absolute = if stored_path.is_absolute() {
+                            stored_path.to_path_buf()
+                        } else {
+                            workspace_root.join(stored_path)
+                        };
+                        let under_removed = removed.iter().any(|root| {
+                            absolute.starts_with(root)
+                                || absolute.starts_with(
+                                    root.canonicalize().unwrap_or_else(|_| root.clone()),
+                                )
+                        });
+                        if under_removed {
+                            doomed.push(absolute);
+                        }
+                        Ok::<(), crate::IndexError>(())
+                    }) {
+                        tracing::error!(
+                            "  failed to enumerate files under removed roots: {e}; retrying on next drain tick"
+                        );
                         return Ok(());
                     }
                     for file in &doomed {
@@ -1345,10 +1349,8 @@ pub async fn spawn_unified(
             let registered = tokio::time::timeout(WATCHER_READY_TIMEOUT, ready_rx)
                 .await
                 .is_ok_and(|received| received.unwrap_or(false));
-            let watched = crate::watcher::stack_watch_paths(
-                source.explicit.as_deref(),
-                source.include_user,
-            );
+            let watched =
+                crate::watcher::stack_watch_paths(source.explicit.as_deref(), source.include_user);
             let watched = if watched.is_empty() {
                 "(no config layer files)".to_string()
             } else {

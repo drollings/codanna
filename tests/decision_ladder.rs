@@ -2,9 +2,9 @@
 
 use codanna::config::{DecisionModelConfig, Settings};
 use codanna::decision::{
-    AuditRecord, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, Ladder,
-    LadderBackend, LadderCtx, RowKind, Rung, ScoreVerdict, cache_key, decision_filter,
-    model_fingerprint, recall_ctx, recall_pair, rung_line,
+    AuditRecord, DecideBackend, DecisionFault, DecisionPoint, JudgeOutput, Ladder, LadderBackend,
+    LadderCtx, RowKind, Rung, ScoreVerdict, cache_key, decision_filter, model_fingerprint,
+    recall_ctx, recall_pair, rung_line,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,7 +48,10 @@ impl Scripted {
     }
     fn with_fault(labels: Vec<(&str, f32)>, fault: fn(usize) -> Option<DecisionFault>) -> Self {
         Self {
-            labels: labels.into_iter().map(|(l, c)| (l.to_string(), c)).collect(),
+            labels: labels
+                .into_iter()
+                .map(|(l, c)| (l.to_string(), c))
+                .collect(),
             hits: AtomicUsize::new(0),
             fault: Mutex::new(fault),
         }
@@ -145,17 +148,19 @@ fn identity_axes_miss_by_construction() {
     let v1 = cache_key("recall.relevance", 1, "m", "e", "fp", "s", "x");
     let v2 = cache_key("recall.relevance", 2, "m", "e", "fp", "s", "x");
     assert_ne!(v1, v2);
-    assert_eq!(v1, cache_key("recall.relevance", 1, "m", "e", "fp", "s", "x"));
+    assert_eq!(
+        v1,
+        cache_key("recall.relevance", 1, "m", "e", "fp", "s", "x")
+    );
 }
 
 #[test]
 fn breaker_trips_on_consecutive_unavailable() {
     let _g = lock();
     let ladder = Ladder::with_bounds(16, 2, 60_000).unwrap();
-    let backend =
-        Scripted::with_fault(vec![("relevant", 0.9)], |_| {
-            Some(DecisionFault::Unavailable("down".to_string()))
-        });
+    let backend = Scripted::with_fault(vec![("relevant", 0.9)], |_| {
+        Some(DecisionFault::Unavailable("down".to_string()))
+    });
     let excerpts = vec!["fn f() {}".to_string()];
     let c = ctx("m", "e");
     let _ = ladder.judge_rows(&backend, &c, "s", &excerpts);
@@ -202,7 +207,11 @@ fn flaky_transient_never_trips() {
         let outcome = ladder.judge_rows(&backend, &c, "s", &excerpts);
         assert_eq!(
             outcome.rungs,
-            vec![if i % 2 == 0 { Rung::Fallback } else { Rung::Judged }]
+            vec![if i % 2 == 0 {
+                Rung::Fallback
+            } else {
+                Rung::Judged
+            }]
         );
     }
     assert!(!ladder.breaker_open(), "flaky never trips");
@@ -246,7 +255,11 @@ fn bulk_preserves_input_order_with_unjudged_tail() {
     ]);
     let excerpts = vec!["a".to_string(), "b".to_string(), "c".to_string()];
     let outcome = ladder.judge_rows(&backend, &ctx("m", "e"), "s", &excerpts);
-    let labels: Vec<&str> = outcome.verdicts.iter().map(|v| v.as_ref().unwrap().label.as_str()).collect();
+    let labels: Vec<&str> = outcome
+        .verdicts
+        .iter()
+        .map(|v| v.as_ref().unwrap().label.as_str())
+        .collect();
     assert_eq!(labels, vec!["relevant", "irrelevant", "relevant"]);
     assert_eq!(outcome.rungs, vec![Rung::Judged; 3]);
     // Through the filter: capped head judged, overflow passes unjudged.
@@ -275,8 +288,16 @@ fn bulk_preserves_input_order_with_unjudged_tail() {
     let composed = LadderBackend::new(&ladder, &backend, ctx("m", "e"));
     let filtered = decision_filter(&composed, &config, "s", &wide);
     assert_eq!(filtered.actions.len(), 4);
-    assert!(filtered.actions[..2].iter().all(|a| a.action == RowKind::Keep));
-    assert!(filtered.actions[2..].iter().all(|a| a.action == RowKind::Unjudged));
+    assert!(
+        filtered.actions[..2]
+            .iter()
+            .all(|a| a.action == RowKind::Keep)
+    );
+    assert!(
+        filtered.actions[2..]
+            .iter()
+            .all(|a| a.action == RowKind::Unjudged)
+    );
     assert_eq!(composed.last_rungs().len(), 2, "rungs cover the head only");
 }
 
@@ -352,18 +373,11 @@ fn concurrent_same_key_coalesces_to_one_backend_call() {
         hits: AtomicUsize,
     }
     impl DecideBackend for Slow {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             self.hits.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(200));
             Ok(JudgeOutput {
-                verdicts: excerpts
-                    .iter()
-                    .map(|_| verdict("relevant", 0.9))
-                    .collect(),
+                verdicts: excerpts.iter().map(|_| verdict("relevant", 0.9)).collect(),
                 audit: audit(),
             })
         }
@@ -412,19 +426,16 @@ fn concurrent_identical_two_miss_batches_produce_one_bulk_call() {
         hits: AtomicUsize,
     }
     impl DecideBackend for Slow {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             self.hits.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert_eq!(excerpts.len(), 2, "one bulk call carries the whole miss batch");
+            assert_eq!(
+                excerpts.len(),
+                2,
+                "one bulk call carries the whole miss batch"
+            );
             Ok(JudgeOutput {
-                verdicts: excerpts
-                    .iter()
-                    .map(|_| verdict("relevant", 0.9))
-                    .collect(),
+                verdicts: excerpts.iter().map(|_| verdict("relevant", 0.9)).collect(),
                 audit: audit(),
             })
         }
@@ -454,12 +465,24 @@ fn concurrent_identical_two_miss_batches_produce_one_bulk_call() {
     );
     for out in [&a_out, &b_out] {
         assert!(!out.degraded);
-        assert!(out.verdicts.iter().all(|v| v.as_ref().unwrap().label == "relevant"));
+        assert!(
+            out.verdicts
+                .iter()
+                .all(|v| v.as_ref().unwrap().label == "relevant")
+        );
     }
     // One caller judges, the waiter shares without dialing.
-    let mut rungs = vec![a_out.rungs[0], b_out.rungs[0], a_out.rungs[1], b_out.rungs[1]];
+    let mut rungs = vec![
+        a_out.rungs[0],
+        b_out.rungs[0],
+        a_out.rungs[1],
+        b_out.rungs[1],
+    ];
     rungs.sort_by_key(|r| *r as u8);
-    assert_eq!(rungs, vec![Rung::Cache, Rung::Cache, Rung::Judged, Rung::Judged]);
+    assert_eq!(
+        rungs,
+        vec![Rung::Cache, Rung::Cache, Rung::Judged, Rung::Judged]
+    );
 }
 
 #[test]
@@ -493,11 +516,7 @@ fn malformed_slots_do_not_count_as_judged() {
     // Short reply: the tail keeps the fallback rung and degrades.
     struct Short;
     impl DecideBackend for Short {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             assert_eq!(excerpts.len(), 2);
             Ok(JudgeOutput {
                 verdicts: vec![verdict("relevant", 0.9)],
@@ -521,11 +540,7 @@ fn malformed_slots_do_not_count_as_judged() {
     // Extra reply rows are dropped, never served.
     struct Extra;
     impl DecideBackend for Extra {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             assert_eq!(excerpts.len(), 2);
             Ok(JudgeOutput {
                 verdicts: vec![
@@ -552,11 +567,7 @@ fn malformed_slots_do_not_count_as_judged() {
     // Non-finite mass is not a measured verdict: the slot falls back.
     struct NonFinite;
     impl DecideBackend for NonFinite {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             assert_eq!(excerpts.len(), 1);
             Ok(JudgeOutput {
                 verdicts: vec![ScoreVerdict {
@@ -602,11 +613,7 @@ fn concurrent_identical_faults_share_one_trial_without_storing() {
         hits: AtomicUsize,
     }
     impl DecideBackend for Down {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             self.hits.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert_eq!(excerpts.len(), 2);

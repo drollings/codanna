@@ -28,12 +28,17 @@ fn factory_selection_matrix_matches_legacy_rule() {
     // Auto prefers local when a model path exists, else remote.
     let both = settings_with(true, "auto", "http://127.0.0.1:8100", "/models/d", "m");
     assert_eq!(decision_selection(&both), Some("local"));
-    assert_eq!(backend_for(ModelRole::Decision, &both).unwrap().kind(), "local");
+    assert_eq!(
+        backend_for(ModelRole::Decision, &both).unwrap().kind(),
+        "local"
+    );
 
     let remote_only = settings_with(true, "auto", "http://127.0.0.1:8100", "", "m");
     assert_eq!(decision_selection(&remote_only), Some("remote"));
     assert_eq!(
-        backend_for(ModelRole::Decision, &remote_only).unwrap().kind(),
+        backend_for(ModelRole::Decision, &remote_only)
+            .unwrap()
+            .kind(),
         "remote"
     );
 
@@ -83,9 +88,7 @@ fn factory_selection_uses_resolved_models_record() {
     settings.models.decision.base_url = "http://127.0.0.1:8100".to_string();
     assert_eq!(decision_selection(&settings), Some("remote"));
     assert_eq!(
-        backend_for(ModelRole::Decision, &settings)
-            .unwrap()
-            .kind(),
+        backend_for(ModelRole::Decision, &settings).unwrap().kind(),
         "remote"
     );
     // Nothing configured anywhere stays unconfigured.
@@ -193,8 +196,14 @@ fn golden_labels() -> Vec<String> {
 fn twin_agreement_green_on_frozen_goldens() {
     let (state, excerpts, controls) = golden_rows();
     let labels = golden_labels();
-    let serving = Replay { labels: labels.clone(), fail: false };
-    let candidate = Replay { labels, fail: false };
+    let serving = Replay {
+        labels: labels.clone(),
+        fail: false,
+    };
+    let candidate = Replay {
+        labels,
+        fail: false,
+    };
     let outcome = twin_agreement(&serving, &candidate, &state, &excerpts, &controls);
     assert!(!outcome.degraded);
     assert_eq!(outcome.agreed, outcome.rows);
@@ -215,8 +224,14 @@ fn twin_agreement_names_moves_and_detects_control_fires() {
         "relevant".to_string()
     };
     let outcome = twin_agreement(
-        &Replay { labels, fail: false },
-        &Replay { labels: moved, fail: false },
+        &Replay {
+            labels,
+            fail: false,
+        },
+        &Replay {
+            labels: moved,
+            fail: false,
+        },
         &state,
         &excerpts,
         &controls,
@@ -235,8 +250,14 @@ fn twin_agreement_names_moves_and_detects_control_fires() {
         "relevant".to_string()
     };
     let outcome = twin_agreement(
-        &Replay { labels, fail: false },
-        &Replay { labels: moved, fail: false },
+        &Replay {
+            labels,
+            fail: false,
+        },
+        &Replay {
+            labels: moved,
+            fail: false,
+        },
         &state,
         &excerpts,
         &controls,
@@ -249,7 +270,10 @@ fn twin_agreement_degrades_open_on_fault() {
     let (state, excerpts, controls) = golden_rows();
     let labels = golden_labels();
     let outcome = twin_agreement(
-        &Replay { labels: labels.clone(), fail: false },
+        &Replay {
+            labels: labels.clone(),
+            fail: false,
+        },
         &Replay { labels, fail: true },
         &state,
         &excerpts,

@@ -104,7 +104,10 @@ fn decision_fresh_content_change_is_modified_new_and_deleted() {
         .expect("open")
         .set_modified(old)
         .expect("pin mtime");
-    assert_eq!(store.classify(root, "a.rs").expect("classify"), Bucket::Modified);
+    assert_eq!(
+        store.classify(root, "a.rs").expect("classify"),
+        Bucket::Modified
+    );
     // Untracked present files are Added; tracked missing files are Deleted.
     write(root, "new.rs", "fn new() {}\n");
     assert_eq!(
@@ -144,12 +147,18 @@ fn decision_fresh_body_only_edit_keeps_interface_hash() {
     let old_receipts = symbol_receipts(&before, "hash-body-v1");
     let new_receipts = symbol_receipts(&after, "hash-body-v2");
     assert_eq!(old_receipts.len(), 1);
-    assert_eq!(old_receipts[0].interface_hash, new_receipts[0].interface_hash);
+    assert_eq!(
+        old_receipts[0].interface_hash,
+        new_receipts[0].interface_hash
+    );
     assert_eq!(old_receipts[0].doc_hash, new_receipts[0].doc_hash);
     assert_ne!(old_receipts[0].content_hash, new_receipts[0].content_hash);
     assert!(interfaces_equal(&old_receipts, &new_receipts));
     let renamed = vec![sym("beta", 2, Some("fn beta() -> i32"), Some("Beta."))];
-    assert!(!interfaces_equal(&old_receipts, &symbol_receipts(&renamed, "hash-body-v1")));
+    assert!(!interfaces_equal(
+        &old_receipts,
+        &symbol_receipts(&renamed, "hash-body-v1")
+    ));
 }
 
 #[test]
@@ -193,9 +202,8 @@ fn decision_fresh_facade_refuses_mixed_receipt_pair() {
         ..Default::default()
     });
     std::fs::create_dir_all(settings.index_path.clone()).expect("index dir");
-    let facade =
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::clone(&settings))
-            .expect("facade builds");
+    let facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::clone(&settings))
+        .expect("facade builds");
     // No receipts on an empty index is clean, never a refusal.
     assert!(!facade.freshness_dirty());
     // A torn receipt write beside index state refuses the incremental.
@@ -213,10 +221,9 @@ fn decision_fresh_doc_unchanged_symbols_skip_regeneration() {
         "body-v1",
     );
     let known = &known[0];
-    let known_docs: HashMap<&str, &str> =
-        [(known.name.as_str(), known.doc_hash.as_str())]
-            .into_iter()
-            .collect();
+    let known_docs: HashMap<&str, &str> = [(known.name.as_str(), known.doc_hash.as_str())]
+        .into_iter()
+        .collect();
     let id = |n: u32| codanna::SymbolId::new(n).unwrap();
     let live_names: HashMap<codanna::SymbolId, &str> =
         [(id(1), "alpha"), (id(2), "beta")].into_iter().collect();
@@ -263,9 +270,8 @@ fn decision_fresh_pipeline_converged_pass_reprocesses_zero() {
         codanna::storage::DocumentIndex::new(settings.index_path.join("tantivy"), &settings)
             .expect("index builds"),
     );
-    let pipeline = codanna::indexing::pipeline::Pipeline::with_settings(std::sync::Arc::clone(
-        &settings,
-    ));
+    let pipeline =
+        codanna::indexing::pipeline::Pipeline::with_settings(std::sync::Arc::clone(&settings));
     pipeline
         .index_incremental(&root, std::sync::Arc::clone(&index), None, None, true)
         .expect("force pass");

@@ -1,6 +1,4 @@
-use codanna::query::{
-    DEMOTED_MARKER, GroundedHit, Rung, enforce_ranking,
-};
+use codanna::query::{DEMOTED_MARKER, GroundedHit, Rung, enforce_ranking};
 
 fn terms() -> Vec<String> {
     vec!["parse".to_string(), "json".to_string()]
@@ -147,14 +145,8 @@ fn decision_enforce_recall_capability_floats_domain_rows() {
 fn decision_enforce_recall_naming_helper_mirrors_filter() {
     let named = hit("parse_json", "fn parse_json", None);
     let unnamed = hit("zzz", "unrelated blob", None);
-    assert!(codanna::query::row_names_subject(
-        &terms(),
-        &named
-    ));
-    assert!(!codanna::query::row_names_subject(
-        &terms(),
-        &unnamed
-    ));
+    assert!(codanna::query::row_names_subject(&terms(), &named));
+    assert!(!codanna::query::row_names_subject(&terms(), &unnamed));
     assert!(codanna::query::row_names_subject(&[], &unnamed));
 }
 
@@ -178,8 +170,7 @@ fn decision_enforce_recall_parity_text_json_row_sets() {
         .chain(out.unjudged.iter())
         .copied()
         .collect();
-    let json_value =
-        serde_json::to_value(&text_order).expect("json projection round-trips order");
+    let json_value = serde_json::to_value(&text_order).expect("json projection round-trips order");
     let json_order: Vec<usize> = serde_json::from_value(json_value).expect("array of indices");
     assert_eq!(text_order, json_order);
     assert_eq!(text_order, vec![0, 3, 1]);

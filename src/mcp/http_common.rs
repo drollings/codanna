@@ -14,9 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService,
-};
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -132,11 +130,8 @@ fn assemble_router(
                 let allowed_origins = allowed_origins.clone();
                 async move {
                     crate::mcp::auth::check_host(allowed_hosts.as_deref(), req.headers()).await?;
-                    match crate::mcp::auth::check_origin(
-                        allowed_origins.as_deref(),
-                        req.headers(),
-                    )
-                    .await
+                    match crate::mcp::auth::check_origin(allowed_origins.as_deref(), req.headers())
+                        .await
                     {
                         Ok(()) => Ok(next.run(req).await),
                         Err(response) => Err(response),
@@ -430,9 +425,8 @@ mod tests {
 
     fn build_test_router(scheme: &str) -> Router {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut settings = test_settings(
-            "test-bearer-token-value-00000000000000000000000000000001",
-        );
+        let mut settings =
+            test_settings("test-bearer-token-value-00000000000000000000000000000001");
         settings.index_path = dir.path().to_path_buf();
         let facade = IndexFacade::new(Arc::new(settings.clone())).expect("facade builds");
         let service = crate::mcp::CodeIntelligenceServer::new_with_facade(
@@ -450,9 +444,8 @@ mod tests {
                 .disable_allowed_hosts()
                 .disable_allowed_origins(),
         );
-        let auth = Arc::new(
-            crate::mcp::auth::AuthState::resolve(&settings).expect("auth resolves"),
-        );
+        let auth =
+            Arc::new(crate::mcp::auth::AuthState::resolve(&settings).expect("auth resolves"));
         assemble_router(
             mcp_service,
             auth,
@@ -472,7 +465,9 @@ mod tests {
         for (k, v) in headers {
             builder = builder.header(*k, *v);
         }
-        builder.body(axum::body::Body::from(body.to_string())).expect("request builds")
+        builder
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request builds")
     }
 
     /// Both transports mount the identical bearer/origin/hardening layers:
@@ -499,7 +494,10 @@ mod tests {
                 post_mcp(
                     r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
                     &[
-                        ("authorization", "Bearer test-bearer-token-value-00000000000000000000000000000001"),
+                        (
+                            "authorization",
+                            "Bearer test-bearer-token-value-00000000000000000000000000000001",
+                        ),
                         ("origin", "https://evil.example"),
                         ("host", "127.0.0.1:1"),
                     ],

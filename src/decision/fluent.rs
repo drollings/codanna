@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use fluent_llm::decision::{
+use fluent_decision::decision::{
     DecideRequest, Decision, DecisionAudit, DecisionError, DecisionKind, DecisionTransport,
     SyncJudge, SystemOneBackend, anonymize_hook,
 };
@@ -56,7 +56,7 @@ impl FluentBackend {
                 sink_audits.lock().expect("audit lock").push(record);
             }));
         let backend = SystemOneBackend::new(base_url.to_string(), transport);
-        let client = fluent_llm::client::LlmClient::deciding(
+        let client = fluent_decision::client::LlmClient::deciding(
             base_url,
             model,
             std::sync::Arc::new(backend),
@@ -66,7 +66,9 @@ impl FluentBackend {
             base_url: base_url.to_string(),
             model: model.to_string(),
             timeout: Duration::from_millis(timeout_ms.max(1)),
-            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            point: super::points::DecisionPoint::RecallRelevance
+                .id()
+                .to_string(),
             spec_version: super::points::DecisionPoint::RecallRelevance.version(),
             audits,
         }
@@ -205,10 +207,7 @@ impl DecideBackend for FluentBackend {
             }
         }
         let audit = self.audit_skeleton(request_bytes, verdicts.len() * 8);
-        Ok(JudgeOutput {
-            verdicts,
-            audit,
-        })
+        Ok(JudgeOutput { verdicts, audit })
     }
 
     fn backend_name(&self) -> &'static str {

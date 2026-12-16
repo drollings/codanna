@@ -13,7 +13,11 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn clear_env() {
-    for key in ["CODANNA_EMBED_URL", "CODANNA_EMBED_MODEL", "CODANNA_EMBED_DIM"] {
+    for key in [
+        "CODANNA_EMBED_URL",
+        "CODANNA_EMBED_MODEL",
+        "CODANNA_EMBED_DIM",
+    ] {
         unsafe { std::env::remove_var(key) };
     }
 }
@@ -34,7 +38,9 @@ fn resolution_precedence_explicit_stamp_env_default() {
     let settings = Settings::default();
     assert_eq!(
         resolve_embedding_source(&settings, None).unwrap(),
-        EmbeddingSource::Local { model: "AllMiniLML6V2".to_string() }
+        EmbeddingSource::Local {
+            model: "AllMiniLML6V2".to_string()
+        }
     );
     // Env and file keys resolve remote when nothing pins geometry.
     unsafe { std::env::set_var("CODANNA_EMBED_URL", "http://127.0.0.1:8100") };
@@ -145,7 +151,9 @@ fn compatibility_gate_matches_geometry_not_names() {
     let err = check_compatible(&redim, &stamp, 256).expect_err("dim drift refuses");
     assert!(err.to_string().contains("--force"));
     // Kind drift refuses instead of warning into mixed geometry.
-    let local = EmbeddingSource::Local { model: "embed-x".to_string() };
+    let local = EmbeddingSource::Local {
+        model: "embed-x".to_string(),
+    };
     let err = check_compatible(&local, &stamp, 512).expect_err("kind drift refuses");
     assert!(err.to_string().contains("--force"));
     clear_env();
@@ -172,7 +180,9 @@ fn local_default_serves_current_behavior() {
     let source = resolve_embedding_source(&settings, Some(&stamp_local())).unwrap();
     assert_eq!(
         source,
-        EmbeddingSource::Local { model: "AllMiniLML6V2".to_string() }
+        EmbeddingSource::Local {
+            model: "AllMiniLML6V2".to_string()
+        }
     );
     let status = codanna::indexing::facade::format_semantic_status(&settings, Some(&stamp_local()));
     assert!(status.contains("AllMiniLML6V2"), "{status}");
@@ -220,7 +230,12 @@ fn legacy_remote_without_generation_is_unverifiable() {
     };
     let err = check_compatible(&source, &stamp, 512).expect_err("unverifiable refuses");
     assert!(err.to_string().contains("--force"), "{err}");
-    assert!(err.to_string().contains("unverifiable") || err.to_string().contains("generation") || err.to_string().contains("predates"), "{err}");
+    assert!(
+        err.to_string().contains("unverifiable")
+            || err.to_string().contains("generation")
+            || err.to_string().contains("predates"),
+        "{err}"
+    );
     clear_env();
 }
 
@@ -229,9 +244,15 @@ fn corrupt_or_missing_stamp_refuses_loudly() {
     let _g = lock();
     clear_env();
     let dir = tempfile::tempdir().unwrap();
-    assert!(codanna::semantic::load_stamp(dir.path()).is_none(), "missing stamp is None");
+    assert!(
+        codanna::semantic::load_stamp(dir.path()).is_none(),
+        "missing stamp is None"
+    );
     std::fs::write(dir.path().join("metadata.json"), "{not json").unwrap();
-    assert!(codanna::semantic::SemanticMetadata::load(dir.path()).is_err(), "corrupt stamp errors");
+    assert!(
+        codanna::semantic::SemanticMetadata::load(dir.path()).is_err(),
+        "corrupt stamp errors"
+    );
     clear_env();
 }
 
@@ -241,7 +262,9 @@ fn local_generations_stay_readable_without_generation() {
     clear_env();
     let stamp = stamp_local();
     assert!(stamp.generation.is_none());
-    let source = EmbeddingSource::Local { model: "AllMiniLML6V2".to_string() };
+    let source = EmbeddingSource::Local {
+        model: "AllMiniLML6V2".to_string(),
+    };
     assert!(check_compatible(&source, &stamp, 384).is_ok());
     clear_env();
 }
@@ -269,7 +292,10 @@ fn off_loopback_without_grant_refuses_before_any_send() {
     };
     let msg = err.to_string();
     assert!(msg.contains("grant"), "{msg}");
-    assert!(!msg.contains("embed.example.com/v1"), "sanitized identity, no raw path: {msg}");
+    assert!(
+        !msg.contains("embed.example.com/v1"),
+        "sanitized identity, no raw path: {msg}"
+    );
     unsafe { std::env::remove_var("CODANNA_GRANT_SIGNING_KEY") };
     clear_env();
 }
@@ -302,14 +328,19 @@ fn operator_grant_authorizes_the_same_target_identity() {
 fn sanitized_identity_never_carries_paths_or_queries() {
     let _g = lock();
     assert_eq!(
-        codanna::semantic::sanitized_endpoint_identity("https://embed.example.com/v1/embeddings?key=secret"),
+        codanna::semantic::sanitized_endpoint_identity(
+            "https://embed.example.com/v1/embeddings?key=secret"
+        ),
         "embed.example.com"
     );
     assert_eq!(
         codanna::semantic::sanitized_endpoint_identity("http://127.0.0.1:8100"),
         "127.0.0.1:8100"
     );
-    assert_eq!(codanna::semantic::sanitized_endpoint_identity("not a url"), "unknown");
+    assert_eq!(
+        codanna::semantic::sanitized_endpoint_identity("not a url"),
+        "unknown"
+    );
 }
 
 #[test]
@@ -321,5 +352,8 @@ fn preprocessing_identity_is_versioned_in_the_generation() {
         Some(codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION),
         "checked wire/preprocessing version rides the generation"
     );
-    assert_eq!(codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION, 1);
+    assert_eq!(
+        codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION,
+        1
+    );
 }

@@ -220,10 +220,9 @@ fn spawn_serve(workspace: &Path, extra_args: &[String]) -> Serve {
                     let cert = std::fs::read(cert_path_for(&serve)).unwrap_or_default();
                     if !cert.is_empty() {
                         let client = insecure_tls_client();
-                        if let Ok(resp) = client.get(format!(
-                            "https://127.0.0.1:{}/health",
-                            serve.port
-                        )).send()
+                        if let Ok(resp) = client
+                            .get(format!("https://127.0.0.1:{}/health", serve.port))
+                            .send()
                         {
                             if resp.status().as_u16() == 200 {
                                 ready = true;
@@ -234,10 +233,9 @@ fn spawn_serve(workspace: &Path, extra_args: &[String]) -> Serve {
                 }
             } else {
                 let client = plaintext_client();
-                if let Ok(resp) = client.get(format!(
-                    "http://127.0.0.1:{}/health",
-                    serve.port
-                )).send()
+                if let Ok(resp) = client
+                    .get(format!("http://127.0.0.1:{}/health", serve.port))
+                    .send()
                 {
                     if resp.status().as_u16() == 200 {
                         ready = true;
@@ -281,7 +279,11 @@ fn mcp_initialize(base: &str, token: &str, client: &reqwest::blocking::Client) -
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .header("authorization", format!("Bearer {token}"))
-        .header("host", base.trim_start_matches("http://").trim_start_matches("https://"))
+        .header(
+            "host",
+            base.trim_start_matches("http://")
+                .trim_start_matches("https://"),
+        )
         .body(body)
         .send()
         .expect("initialize posts");
@@ -314,11 +316,12 @@ fn test_serve_https_explicit_flag_serves_tls() {
     );
     // Plaintext to a TLS listener must not answer HTTP.
     let plain = plaintext_client();
-    let plain_hit = plain
-        .get(format!("http://127.0.0.1:{port}/health"))
-        .send();
+    let plain_hit = plain.get(format!("http://127.0.0.1:{port}/health")).send();
     assert!(
-        plain_hit.is_err() || plain_hit.map(|r| r.status().as_u16() != 200).unwrap_or(true),
+        plain_hit.is_err()
+            || plain_hit
+                .map(|r| r.status().as_u16() != 200)
+                .unwrap_or(true),
         "plaintext must not succeed against the TLS listener"
     );
 }
@@ -449,12 +452,7 @@ fn https_mode_refuses_without_feature() {
     let config_home = workspace.path().join(".config");
     std::fs::create_dir_all(&config_home).expect("create config home");
     let output = Command::new(codanna_binary())
-        .args([
-            "serve",
-            "--https",
-            "--bind",
-            &format!("127.0.0.1:{port}"),
-        ])
+        .args(["serve", "--https", "--bind", &format!("127.0.0.1:{port}")])
         .current_dir(workspace.path())
         .env("HOME", &test_home)
         .env("XDG_CONFIG_HOME", &config_home)
@@ -466,8 +464,7 @@ fn https_mode_refuses_without_feature() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("HTTPS server support is not compiled in")
-            || stderr.contains("https"),
+        stderr.contains("HTTPS server support is not compiled in") || stderr.contains("https"),
         "refusal names the missing feature: {stderr}"
     );
 }

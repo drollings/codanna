@@ -4,7 +4,7 @@
 //! builds the legacy wire body from the pinned spec so the bytes stay
 //! identical while the spec owns the words.
 
-use fluent_llm::decision::{Question, QuestionSpec};
+use fluent_decision::decision::{Question, QuestionSpec};
 use serde_json::Value;
 
 use super::points::DecisionPoint;
@@ -27,20 +27,14 @@ pub fn render_question(spec: &QuestionSpec, state: &str, question: &str) -> Stri
 /// letter forms would break on (`first` not `1`); the served order is
 /// the input order, so the bytes stay deterministic.
 #[must_use]
-pub fn choice_batch_body(
-    settings: &Settings,
-    state: &str,
-    excerpts: &[String],
-) -> Value {
+pub fn choice_batch_body(settings: &Settings, state: &str, excerpts: &[String]) -> Value {
     let spec = DecisionPoint::RecallRerank.spec(settings);
     debug_assert_eq!(spec.id, "recall.rerank");
     let keys: Vec<String> = spec.options();
     // Zip stops at the shorter side: at most one entry per spec label,
     // and empty excerpts yield no criteria (the server rejects those).
-    let candidates: Vec<(String, String)> = keys
-        .into_iter()
-        .zip(excerpts.iter().cloned())
-        .collect();
+    let candidates: Vec<(String, String)> =
+        keys.into_iter().zip(excerpts.iter().cloned()).collect();
     let model = settings.models.decision.model.clone();
     super::client::choice_wire_body(&model, state, &candidates, &spec.prompt_template)
 }

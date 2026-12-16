@@ -38,7 +38,10 @@ pub use unified::{UnifiedWatcher, UnifiedWatcherBuilder, spawn_unified};
 /// their parent directories are watched unconditionally (see the config
 /// handler's `watch_roots`), so a layer created after startup is observed
 /// and the watched set is re-derived from the stack on every drain tick.
-pub fn stack_watch_paths(explicit: Option<&std::path::Path>, include_user: bool) -> Vec<std::path::PathBuf> {
+pub fn stack_watch_paths(
+    explicit: Option<&std::path::Path>,
+    include_user: bool,
+) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if include_user {
         let user = crate::config::layered::user_config_path();

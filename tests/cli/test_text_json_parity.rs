@@ -65,14 +65,18 @@ enabled = false
     );
     std::fs::write(codanna_dir.join("settings.toml"), settings).expect("write settings");
     let (code, stdout, stderr) = run_cli(workspace, &["index", "src", "--force", "--no-progress"]);
-    assert_eq!(code, 0, "index should succeed\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        code, 0,
+        "index should succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }
 
 fn text_rows(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .filter_map(|line| {
-            let line = line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+            let line =
+                line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
             if line.starts_with("parity_") {
                 line.split_whitespace().next().map(str::to_string)
             } else {
@@ -104,7 +108,10 @@ fn search_symbols_text_json_row_sets_identical() {
     let workspace = TempDir::new().expect("temp dir");
     setup(workspace.path());
 
-    let (code, stdout, _) = run_cli(workspace.path(), &["mcp", "search_symbols", "query:parity_target"]);
+    let (code, stdout, _) = run_cli(
+        workspace.path(),
+        &["mcp", "search_symbols", "query:parity_target"],
+    );
     assert_eq!(code, 0, "text search");
     let text = text_rows(&stdout);
     assert!(!text.is_empty(), "text rows present\nstdout:\n{stdout}");
@@ -121,7 +128,10 @@ fn search_symbols_text_json_row_sets_identical() {
     assert!(stdout.contains("\"citation\""), "JSON rows carry citations");
     for (_, citation, _) in &json {
         let citation = citation.as_ref().expect("citation present");
-        assert!(citation.get("line").is_none(), "citations carry no line numbers");
+        assert!(
+            citation.get("line").is_none(),
+            "citations carry no line numbers"
+        );
     }
 }
 
@@ -132,11 +142,21 @@ fn orientation_card_answers_on_both_surfaces() {
 
     let (code, stdout, _) = run_cli(
         workspace.path(),
-        &["mcp", "semantic_search_with_context", "query:project layout overview"],
+        &[
+            "mcp",
+            "semantic_search_with_context",
+            "query:project layout overview",
+        ],
     );
     assert_eq!(code, 0, "text card");
-    assert!(stdout.contains("Project:"), "text serves the card\nstdout:\n{stdout}");
-    assert!(!stdout.contains("Semantic search failed"), "card needs no vectors");
+    assert!(
+        stdout.contains("Project:"),
+        "text serves the card\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Semantic search failed"),
+        "card needs no vectors"
+    );
 
     let (code, stdout, _) = run_cli(
         workspace.path(),
@@ -164,7 +184,12 @@ fn off_switch_restores_legacy_bytes_on_both_surfaces() {
     // disabled in this fixture, so legacy bytes are the degraded error.
     let (code, stdout, _) = run_cli(
         workspace.path(),
-        &["mcp", "semantic_search_with_context", "query:project layout overview", "--no-intent"],
+        &[
+            "mcp",
+            "semantic_search_with_context",
+            "query:project layout overview",
+            "--no-intent",
+        ],
     );
     assert!(!stdout.contains("Project:"), "flag off serves legacy bytes");
     assert!(
@@ -184,6 +209,9 @@ fn off_switch_restores_legacy_bytes_on_both_surfaces() {
         ],
     );
     let payload: Value = serde_json::from_str(&stdout).expect("json envelope");
-    assert!(payload["data"].get("layout").is_none(), "no card when intent is off");
+    assert!(
+        payload["data"].get("layout").is_none(),
+        "no card when intent is off"
+    );
     assert_ne!(code, 0, "legacy error exit preserved");
 }

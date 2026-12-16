@@ -1,0 +1,372 @@
+//! Retrieval-only candidate assembly: shared owner for native and generic paths.
+//!
+//! Returns un-ordered, un-trimmed candidate rows/docs plus route facts and
+//! raw retrieval gaps. Never judges, never interprets, never rescues, never
+//! collapses/ranks/trims/chooses, never digests/synthesizes/renders, never
+//! dials decisions/chat, never reads/writes caches. The generic engine owns
+//! ordering, reconciliation, and policy; native `collect` composes this head
+//! with its existing policy stages byte-identically.
+
+use crate::config::Settings;
+use crate::indexing::IndexFacade;
+use crate::query::Intent;
+
+use super::docs::DocSection;
+use super::evidence::{
+    Evidence, EvidenceItem, EXPLAIN_GRAPH_ROWS, EXPLAIN_GRAPH_SEEDS, EXPLAIN_NAME_ROWS,
+    collect_card, collect_docs, collect_file, collect_recall, collect_resolved, collect_single,
+    enrich_sources, expand_graph, new_evidence, order_terms, probe_subject_target,
+    retain_grounded_appends, scope_of, supplement_names, wants_docs,
+};
+use crate::query::{Citation, Gap};
+
+/// Route facts the engine and renderer need without re-collecting.
+#[derive(Debug, Clone)]
+pub struct RouteFacts {
+    /// Serving scope label at retrieval time.
+    pub scope: String,
+    /// Top query domain, or general.
+    pub domain: String,
+    /// Which recall rung served rows, when recall ran.
+    pub recall_rung: Option<String>,
+    /// Recall leg audit, when recall ran.
+    pub recall_audit: Option<crate::query::RecallAudit>,
+    /// Evidence keys fixed by recall legs.
+    pub answer_keys: Vec<String>,
+    /// Ambiguity lists candidates instead of composing prose.
+    pub list_only: bool,
+    /// Rendered project card for orientation answers.
+    pub card_text: Option<String>,
+    /// Files the project card was built from.
+    pub card_files: Vec<String>,
+    /// Single-symbol resolution metadata.
+    pub single_resolved: bool,
+    /// Leg-measured grounding doctrine (recall legs only; serving never
+    /// withholds rows on it, but substantiation vetoes narration on it
+    /// exactly like the native tail).
+    pub doctrine_abstained: bool,
+    /// Doctrine refusal reasons, possibly empty.
+    pub doctrine_reasons: Vec<String>,
+}
+
+/// Candidate bundle: rows, docs, card material, route facts, raw gaps.
+///
+/// Raw order is deterministic but not final; the engine owns reconciliation
+/// and ranking. No policy has run on this bundle. Doc candidates ride
+/// separately from other gaps so the native tail (which re-runs its own
+/// gathering + clearing) and the adapter source (which serves them once)
+/// each handle docs exactly once.
+pub struct RetrievalBundle {
+    /// Candidate code rows with citations in lockstep.
+    pub rows: Vec<(EvidenceItem, Citation)>,
+    /// Candidate doc sections (pre-clearing, except head-complete paths).
+    pub docs: Vec<DocSection>,
+    /// Doc-candidate gaps (e.g. grep caps).
+    pub doc_gaps: Vec<Gap>,
+    /// Card material for orientation answers.
+    pub card_text: Option<String>,
+    /// Card source files.
+    pub card_files: Vec<String>,
+    /// Route facts.
+    pub facts: RouteFacts,
+    /// Raw retrieval gaps (caps, misses, faults; not doc-candidate gaps).
+    pub gaps: Vec<Gap>,
+    /// Graph expansion arrivals (symbol ids).
+    pub graph_ids: Vec<u32>,
+    /// Name-supplement arrivals (symbol ids).
+    pub name_ids: Vec<u32>,
+    /// True when the head is the whole answer (project card or orientation
+    /// docs path): no policy tail follows.
+    pub head_complete: bool,
+    /// Shared candidates are served once per bundle, not once per lookup:
+    /// every planned lookup shares the same retrieval, so only the first
+    /// lookup call carries records, docs, and gaps. Content is identical
+    /// either way, so the claim winner cannot change the answer.
+    pub(crate) served_claimed: std::sync::atomic::AtomicBool,
+}
+
+/// Assemble retrieval-only candidates for one query.
+///
+/// Shared by native `collect` (legacy composition) and the generic adapter
+/// source. Read-only: index reads plus live-byte checks only.
+pub fn retrieve_candidates(
+    facade: &IndexFacade,
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    limit: usize,
+) -> RetrievalBundle {
+    let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
+    let mut evidence = new_evidence(query);
+
+    if wants_docs(intent) {
+        let root = crate::query::workspace_dir(config.workspace_root.as_deref());
+        if let Some(facts) = super::project::cargo_features(
+            &root,
+            facade,
+            query,
+            config.recall.max_candidates.max(1),
+        ) {
+            evidence
+                .card_files
+                .push(super::project::CARGO_MANIFEST.to_string());
+            evidence.card_text = Some(facts.summary);
+            if let Some(source) = facts.source {
+                collect_single(
+                    facade,
+                    config,
+                    intent,
+                    limit,
+                    excerpt_cap,
+                    &mut evidence,
+                    &source,
+                );
+                enrich_sources(
+                    facade,
+                    config,
+                    &mut evidence.items,
+                    &order_terms(query),
+                );
+            }
+            evidence.scope = "project".to_string();
+            return bundle_from_head_complete(&mut evidence);
+        }
+        if let Some(summary) = super::project::build_or_test_layout(&root, query) {
+            evidence.card_text = Some(summary);
+            evidence.scope = "project".to_string();
+            evidence.list_only = true;
+            return bundle_from_head_complete(&mut evidence);
+        }
+    }
+
+    match intent {
+        Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
+            collect_resolved(
+                facade,
+                config,
+                query,
+                intent,
+                limit,
+                excerpt_cap,
+                &mut evidence,
+            );
+            for item in evidence.items.iter_mut() {
+                item.fused_standing = u16::MAX;
+            }
+        }
+        Intent::Orientation => {
+            collect_card(config, &mut evidence);
+            let names_code = crate::query::task_shape_with(query, |term| {
+                match crate::mcp::service::resolve_symbol_or_id(
+                    facade,
+                    &crate::mcp::service::SymbolTarget {
+                        name: Some(term.to_string()),
+                        symbol_id: None,
+                    },
+                    None,
+                ) {
+                    crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
+                    crate::mcp::service::SymbolResolution::Ambiguous { candidates, .. } => {
+                        Some(candidates.len())
+                    }
+                    _ => None,
+                }
+            });
+            if names_code && evidence.items.is_empty() {
+                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+                retain_grounded_appends(&mut evidence, &order_terms(query));
+                if evidence.items.len() > limit {
+                    evidence.items.truncate(limit);
+                    evidence.citations.truncate(limit);
+                }
+            }
+        }
+        Intent::Conceptual | Intent::Unknown => {
+            let mut routed = false;
+            if intent == Intent::Conceptual
+                && let Some(subject) =
+                    crate::query::mechanism_action_target(query)
+            {
+                use crate::query::Subject;
+                match subject {
+                    Subject::Exact(target)
+                        if crate::query::is_path_query(&target) =>
+                    {
+                        collect_file(
+                            facade,
+                            config,
+                            &target,
+                            limit,
+                            excerpt_cap,
+                            &mut evidence,
+                        );
+                        routed = true;
+                    }
+                    Subject::Exact(name) => {
+                        if let Some(id) =
+                            probe_subject_target(facade, std::slice::from_ref(&name), limit)
+                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                        {
+                            collect_single(
+                                facade,
+                                config,
+                                intent,
+                                limit,
+                                excerpt_cap,
+                                &mut evidence,
+                                &symbol,
+                            );
+                            for item in evidence.items.iter_mut() {
+                                item.fused_standing = u16::MAX;
+                            }
+                            routed = true;
+                        }
+                    }
+                    Subject::Descriptive(terms) => {
+                        if let Some(id) = probe_subject_target(facade, &terms, limit)
+                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                        {
+                            collect_single(
+                                facade,
+                                config,
+                                intent,
+                                limit,
+                                excerpt_cap,
+                                &mut evidence,
+                                &symbol,
+                            );
+                            for item in evidence.items.iter_mut() {
+                                item.fused_standing = u16::MAX;
+                            }
+                            routed = true;
+                        }
+                    }
+                    Subject::Unresolved => {}
+                }
+            }
+            if !routed {
+                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+            }
+        }
+    }
+
+    if intent == Intent::Orientation {
+        collect_docs(config, intent, query, &mut evidence);
+        evidence.scope = scope_of(intent, evidence.items.len(), false).to_string();
+        return bundle_from_head_complete(&mut evidence);
+    }
+
+    // Recall rows gain one-hop neighbors plus name-component supplements.
+    // Retrieval only: capped, deduped, keep-all. No judging, no rescue,
+    // no collapse/rank/trim here; the engine owns those stages.
+    let mut graph_ids = Vec::new();
+    let mut name_ids = Vec::new();
+    if evidence.recall_rung.is_some() {
+        let mut seen: std::collections::HashSet<u32> =
+            evidence.items.iter().map(|item| item.symbol_id).collect();
+        let seeds: Vec<EvidenceItem> = evidence
+            .items
+            .iter()
+            .filter(|item| !item.signature.is_empty() || !item.doc.is_empty())
+            .take(EXPLAIN_GRAPH_SEEDS)
+            .cloned()
+            .collect();
+        let mut extra = Vec::new();
+        graph_ids = expand_graph(facade, config, &seeds, &mut seen, excerpt_cap, &mut extra);
+        if graph_ids.len() >= EXPLAIN_GRAPH_ROWS {
+            evidence.gaps.push(Gap {
+                kind: "recall-capped".to_string(),
+                detail: format!(
+                    "graph expansion reached {EXPLAIN_GRAPH_ROWS} rows; served lower bound, remainder unknown"
+                ),
+            });
+        }
+        let seed_best = seeds
+            .iter()
+            .map(|seed| seed.fused_standing)
+            .max()
+            .unwrap_or(0);
+        for (mut item, citation) in extra {
+            item.fused_standing = seed_best;
+            evidence.items.push(item);
+            evidence.citations.push(citation);
+        }
+        let mut named = Vec::new();
+        name_ids = supplement_names(
+            facade,
+            config,
+            query,
+            &evidence.followup_terms,
+            &mut seen,
+            excerpt_cap,
+            &mut named,
+        );
+        if name_ids.len() >= EXPLAIN_NAME_ROWS {
+            evidence.gaps.push(Gap {
+                kind: "recall-capped".to_string(),
+                detail: format!(
+                    "name supplement reached {EXPLAIN_NAME_ROWS} rows; served lower bound, remainder unknown"
+                ),
+            });
+        }
+        for (mut item, citation) in named {
+            item.fused_standing = u16::MAX;
+            evidence.items.push(item);
+            evidence.citations.push(citation);
+        }
+    }
+
+    // Doc candidates ride with the bundle for the adapter source; the
+    // native tail re-runs its own gathering plus post-judgment clearing,
+    // and the generic arbitration policy clears post-judgment. No clearing
+    // runs here.
+    let (doc_candidates, doc_candidate_gaps) =
+        super::evidence::collect_doc_candidates(config, intent, query, &evidence);
+    let mut bundle = bundle_from(&mut evidence, graph_ids, name_ids);
+    bundle.docs = doc_candidates;
+    bundle.doc_gaps = doc_candidate_gaps;
+    bundle
+}
+
+fn bundle_from_head_complete(evidence: &mut Evidence) -> RetrievalBundle {
+    let mut bundle = bundle_from(evidence, Vec::new(), Vec::new());
+    bundle.head_complete = true;
+    bundle
+}
+
+fn bundle_from(
+    evidence: &mut Evidence,
+    graph_ids: Vec<u32>,
+    name_ids: Vec<u32>,
+) -> RetrievalBundle {
+    let rows = std::mem::take(&mut evidence.items)
+        .into_iter()
+        .zip(std::mem::take(&mut evidence.citations))
+        .collect();
+    let single_resolved = evidence.scope == "single-symbol";
+    RetrievalBundle {
+        rows,
+        docs: std::mem::take(&mut evidence.docs),
+        doc_gaps: Vec::new(),
+        card_text: evidence.card_text.clone(),
+        card_files: std::mem::take(&mut evidence.card_files),
+        facts: RouteFacts {
+            scope: std::mem::take(&mut evidence.scope),
+            domain: std::mem::take(&mut evidence.domain),
+            recall_rung: evidence.recall_rung.clone(),
+            recall_audit: evidence.recall_audit.clone(),
+            answer_keys: std::mem::take(&mut evidence.answer_keys),
+            list_only: evidence.list_only,
+            card_text: evidence.card_text.clone(),
+            card_files: evidence.card_files.clone(),
+            single_resolved,
+            doctrine_abstained: evidence.doctrine_abstained,
+            doctrine_reasons: evidence.doctrine_reasons.clone(),
+        },
+        gaps: std::mem::take(&mut evidence.gaps),
+        graph_ids,
+        name_ids,
+        head_complete: false,
+        served_claimed: std::sync::atomic::AtomicBool::new(false),
+    }
+}

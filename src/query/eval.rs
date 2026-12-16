@@ -538,10 +538,7 @@ pub fn run_recall_sweep(goldens: &GoldenSet) -> RecallReport {
                 None
             },
             fpr: if judged_irrelevant > 0 {
-                Some(
-                    (judged_irrelevant - dropped_irrelevant) as f32
-                        / judged_irrelevant as f32,
-                )
+                Some((judged_irrelevant - dropped_irrelevant) as f32 / judged_irrelevant as f32)
             } else {
                 None
             },
@@ -549,7 +546,11 @@ pub fn run_recall_sweep(goldens: &GoldenSet) -> RecallReport {
     }
     let latency_ms = started.elapsed().as_millis();
 
-    let control_drops = candidates.iter().map(|c| c.control_drops).max().unwrap_or(0);
+    let control_drops = candidates
+        .iter()
+        .map(|c| c.control_drops)
+        .max()
+        .unwrap_or(0);
     let selected = candidates
         .iter()
         .find(|row| {

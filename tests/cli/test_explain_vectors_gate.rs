@@ -68,11 +68,14 @@ fn zero_vector_index_refuses_naming_the_count() {
 #[tokio::test(flavor = "current_thread")]
 async fn mcp_explain_refuses_with_the_same_body() {
     let facade = empty_facade();
-    let expected =
-        codanna::cli::commands::explain::vectors_gate(&facade).expect_err("must refuse");
+    let expected = codanna::cli::commands::explain::vectors_gate(&facade).expect_err("must refuse");
     let server = CodeIntelligenceServer::new(facade);
     let out = server
-        .explain(Parameters(explain_request("what calls main", false, "markdown")))
+        .explain(Parameters(explain_request(
+            "what calls main",
+            false,
+            "markdown",
+        )))
         .await
         .expect("handler responds");
     assert!(
@@ -91,7 +94,11 @@ async fn plan_still_serves_without_vectors() {
     let facade = empty_facade();
     let server = CodeIntelligenceServer::new(facade);
     let out = server
-        .explain(Parameters(explain_request("who calls main", true, "markdown")))
+        .explain(Parameters(explain_request(
+            "who calls main",
+            true,
+            "markdown",
+        )))
         .await
         .expect("handler responds");
     assert!(
@@ -111,8 +118,7 @@ fn incompatible_stamp_keeps_its_own_message() {
         !facade.is_semantic_incompatible(),
         "hermetic facade carries no stamp"
     );
-    let err = codanna::cli::commands::explain::vectors_gate(&facade)
-        .expect_err("must refuse");
+    let err = codanna::cli::commands::explain::vectors_gate(&facade).expect_err("must refuse");
     assert!(
         !err.to_lowercase().contains("incompatible"),
         "empty-index refusal is a different fault from an incompatible stamp, got: {err}"
@@ -146,24 +152,23 @@ fn lexical_answer_without_semantics_carries_no_vector_leg_gap() {
     indexer
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
-    let evidence = codanna::cli::commands::explain::evidence::collect(
+    let bundle = codanna::cli::commands::explain::retrieval::retrieve_candidates(
         &indexer,
         &settings,
         codanna::query::Intent::Conceptual,
         "orchestrator",
         8,
-        false,
     );
     assert!(
-        !evidence.items.is_empty(),
+        !bundle.rows.is_empty(),
         "lexical pool serves without vectors"
     );
     assert!(
-        !evidence
+        !bundle
             .gaps
             .iter()
             .any(|gap| gap.kind == "vector-leg-empty"),
         "no vector-leg gap when no semantic index is loaded: {:?}",
-        evidence.gaps.iter().map(|g| &g.kind).collect::<Vec<_>>()
+        bundle.gaps.iter().map(|g| &g.kind).collect::<Vec<_>>()
     );
 }

@@ -6,7 +6,7 @@ use codanna::decision::{
     ScoreVerdict, fingerprint_for, goldens_hash, load_goldens, load_registry, model_fingerprint,
     probe_canary, promote_entry, registry_path, run_report,
 };
-use fluent_llm::decision::{
+use fluent_decision::decision::{
     CalibrationRegistry, CalibrationStatus, CorpusProvenance, GateReport, RegistryEntry,
     ThresholdSet, authorize, authorize_advisory, authorize_pinned,
 };
@@ -64,9 +64,11 @@ impl DecideBackend for Golden {
             verdicts: excerpts
                 .iter()
                 .map(|e| {
-                    let (label, confidence) = self.map.get(e).cloned().unwrap_or_else(|| {
-                        panic!("golden excerpt without script: {e:?}")
-                    });
+                    let (label, confidence) = self
+                        .map
+                        .get(e)
+                        .cloned()
+                        .unwrap_or_else(|| panic!("golden excerpt without script: {e:?}"));
                     verdict(&label, confidence)
                 })
                 .collect(),
@@ -94,7 +96,10 @@ fn passing_entry() -> RegistryEntry {
         point: "recall.relevance".to_string(),
         model_fingerprint: fingerprint_for("decision"),
         question_version: 1,
-        thresholds: ThresholdSet { act: 0.75, review: 0.45 },
+        thresholds: ThresholdSet {
+            act: 0.75,
+            review: 0.45,
+        },
         gate: GateReport {
             threshold: 0.75,
             precision: 0.95,
@@ -134,11 +139,22 @@ fn authorize_triple_fails_closed() {
     );
     // Version bump: a new prompt re-earns, never inherits.
     assert!(
-        authorize(&registry, "recall.relevance", &fingerprint_for("decision"), 2).is_shadow_only(),
+        authorize(
+            &registry,
+            "recall.relevance",
+            &fingerprint_for("decision"),
+            2
+        )
+        .is_shadow_only(),
         "prompt bump must re-earn"
     );
     // Exact triple authorizes with the earned thresholds.
-    match authorize(&registry, "recall.relevance", &fingerprint_for("decision"), 1) {
+    match authorize(
+        &registry,
+        "recall.relevance",
+        &fingerprint_for("decision"),
+        1,
+    ) {
         CalibrationStatus::Calibrated(thresholds) => {
             assert!((thresholds.act - 0.75).abs() < 1e-9);
         }
@@ -146,8 +162,13 @@ fn authorize_triple_fails_closed() {
     }
     // Advisory narrows the grant on the same evidence bar.
     assert!(
-        authorize_advisory(&registry, "recall.relevance", &fingerprint_for("decision"), 1)
-            .is_advisory()
+        authorize_advisory(
+            &registry,
+            "recall.relevance",
+            &fingerprint_for("decision"),
+            1
+        )
+        .is_advisory()
     );
     // Dataset rotation reverts to measuring until recalibrated.
     assert!(
@@ -161,8 +182,14 @@ fn authorize_triple_fails_closed() {
         .is_calibrated()
     );
     assert!(
-        authorize_pinned(&registry, "recall.relevance", &fingerprint_for("decision"), 1, "rotated")
-            .is_shadow_only()
+        authorize_pinned(
+            &registry,
+            "recall.relevance",
+            &fingerprint_for("decision"),
+            1,
+            "rotated"
+        )
+        .is_shadow_only()
     );
 }
 
@@ -241,7 +268,11 @@ fn canary_green_and_drift_and_unreachable() {
     let _g = lock();
     let good = canary_stub(true, 1);
     let outcome = probe_canary(&good, "decision", 2000);
-    assert!(outcome.green, "golden canary verifies: {:?}", outcome.drifts);
+    assert!(
+        outcome.green,
+        "golden canary verifies: {:?}",
+        outcome.drifts
+    );
     assert!(outcome.drifts.is_empty());
 
     let drifted = canary_stub(false, 1);
@@ -255,18 +286,30 @@ fn canary_green_and_drift_and_unreachable() {
 }
 
 fn golden_report() -> CalibrationReport {
-    run_report(&load_goldens().unwrap(), &Golden::scripted(), "script", "decision")
+    run_report(
+        &load_goldens().unwrap(),
+        &Golden::scripted(),
+        "script",
+        "decision",
+    )
 }
 
 fn green_canary() -> CanaryOutcome {
-    CanaryOutcome { green: true, drifts: Vec::new() }
+    CanaryOutcome {
+        green: true,
+        drifts: Vec::new(),
+    }
 }
 
 #[test]
 fn sweep_battery_holds_bars_with_control_silence() {
     let _g = lock();
     let report = golden_report();
-    assert!(report.bars_met, "scripted-correct must earn: {}", report.postmortem);
+    assert!(
+        report.bars_met,
+        "scripted-correct must earn: {}",
+        report.postmortem
+    );
     assert!(report.selected.is_some(), "a pair selected");
     assert!(report.control_drops == 0);
     // Determinism: rerun byte-identical sans timings (excluded by shape).
@@ -295,7 +338,13 @@ fn promotion_assembles_an_authorized_entry() {
     // The assembled entry authorizes its own triple, pinned and unpinned.
     let registry = registry_with(entry);
     assert!(
-        authorize(&registry, "recall.relevance", &fingerprint_for("decision"), 1).is_calibrated()
+        authorize(
+            &registry,
+            "recall.relevance",
+            &fingerprint_for("decision"),
+            1
+        )
+        .is_calibrated()
     );
     assert!(
         authorize_pinned(
@@ -318,16 +367,20 @@ fn promotion_fails_closed_without_bars_or_canary() {
     assert!(err.contains("bars unmet"), "{err}");
     // Red canary blocks an earned report all the same.
     let report = golden_report();
-    let red = CanaryOutcome { green: false, drifts: vec!["forced-a: drift".to_string()] };
-    let err = promote_entry(&report, &fingerprint_for("decision"), &red, 1).expect_err("red canary");
+    let red = CanaryOutcome {
+        green: false,
+        drifts: vec!["forced-a: drift".to_string()],
+    };
+    let err =
+        promote_entry(&report, &fingerprint_for("decision"), &red, 1).expect_err("red canary");
     assert!(err.contains("canary"), "{err}");
 }
 
 #[test]
 fn promote_flag_parses_on_the_benchmark_command() {
     let _g = lock();
-    use codanna::cli::args::Commands;
     use clap::Parser;
+    use codanna::cli::args::Commands;
     #[derive(clap::Parser)]
     struct Probe {
         #[command(subcommand)]
@@ -336,7 +389,11 @@ fn promote_flag_parses_on_the_benchmark_command() {
     let probe = Probe::try_parse_from(["codanna", "benchmark", "--decision-report", "--promote"])
         .expect("flag parses");
     match probe.command {
-        Commands::Benchmark { decision_report, promote, .. } => {
+        Commands::Benchmark {
+            decision_report,
+            promote,
+            ..
+        } => {
             assert!(decision_report);
             assert!(promote);
         }

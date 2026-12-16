@@ -452,7 +452,10 @@ fn force_reindex_partial_failure_names_failed_root() {
     let src = workspace.path().join("src");
     let src_abs = src.canonicalize().expect("canonical src");
     std::fs::write(src.join("bad.rs"), b"pub fn \xff\xfe broken() {}\n").expect("write bad file");
-    let bad_abs = src.join("bad.rs").canonicalize().expect("canonical bad file");
+    let bad_abs = src
+        .join("bad.rs")
+        .canonicalize()
+        .expect("canonical bad file");
     let resp = custom_call(
         &mut session,
         2,

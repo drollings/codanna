@@ -1,7 +1,7 @@
+use crate::Symbol;
 use crate::indexing::calculate_hash;
 use crate::storage::DocumentIndex;
 use crate::types::SymbolId;
-use crate::Symbol;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -119,13 +119,14 @@ pub fn symbol_receipts(symbols: &[Symbol], content_hash: &str) -> Vec<SymbolRece
 }
 
 #[must_use]
-pub fn interfaces_equal(old: &[SymbolReceipt], new: &[SymbolReceipt]) -> bool {    // Bodies and docs may drift; the interface contract is name plus shape.
+pub fn interfaces_equal(old: &[SymbolReceipt], new: &[SymbolReceipt]) -> bool {
+    // Bodies and docs may drift; the interface contract is name plus shape.
     if old.len() != new.len() {
         return false;
     }
-    old.iter().zip(new.iter()).all(|(a, b)| {
-        a.name == b.name && a.interface_hash == b.interface_hash
-    })
+    old.iter()
+        .zip(new.iter())
+        .all(|(a, b)| a.name == b.name && a.interface_hash == b.interface_hash)
 }
 
 pub fn retain_changed_docs<D: AsRef<str>, L>(
@@ -221,7 +222,9 @@ impl FreshnessStore {
     #[must_use]
     pub fn last_committed(index_dir: &Path) -> Option<u64> {
         let body = std::fs::read_to_string(receipts_path(index_dir)).ok()?;
-        serde_json::from_str::<ReceiptsFile>(&body).ok().map(|r| r.generation)
+        serde_json::from_str::<ReceiptsFile>(&body)
+            .ok()
+            .map(|r| r.generation)
     }
 
     #[must_use]
@@ -311,7 +314,9 @@ impl FreshnessStore {
 
     #[must_use]
     pub fn file_symbols(&self, key: &str) -> Option<&[SymbolReceipt]> {
-        self.files.get(key).map(|receipt| receipt.symbols.as_slice())
+        self.files
+            .get(key)
+            .map(|receipt| receipt.symbols.as_slice())
     }
 
     pub fn forget(&mut self, keys: &[String]) {
@@ -334,8 +339,7 @@ impl FreshnessStore {
         // Temp plus rename: a kill leaves the previous generation intact,
         // never a half-written receipt set beside complete index rows.
         let tmp = receipts_path(&self.dir).with_extension("json.tmp");
-        std::fs::write(&tmp, body)
-            .map_err(|e| FreshnessError(format!("receipts write: {e}")))?;
+        std::fs::write(&tmp, body).map_err(|e| FreshnessError(format!("receipts write: {e}")))?;
         std::fs::rename(&tmp, receipts_path(&self.dir))
             .map_err(|e| FreshnessError(format!("receipts commit: {e}")))?;
         Ok(self.generation)

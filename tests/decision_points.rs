@@ -41,7 +41,9 @@ fn audit_triple_rides_every_judged_call() {
         "stub-model",
         "decision",
         2000,
-        std::sync::Arc::new(ReplayRunner { label: "relevant".to_string() }),
+        std::sync::Arc::new(ReplayRunner {
+            label: "relevant".to_string(),
+        }),
     );
     let out = backend.judge("state", &["excerpt".to_string()]).unwrap();
     assert_eq!(out.audit.point, "recall.relevance");
@@ -59,7 +61,9 @@ fn audit_triple_rides_every_judged_call() {
         "stub-model",
         "decision",
         2000,
-        std::sync::Arc::new(ReplayRunner { label: "relevant".to_string() }),
+        std::sync::Arc::new(ReplayRunner {
+            label: "relevant".to_string(),
+        }),
     )
     .with_point(DecisionPoint::TriageClass);
     let out = triage.judge("codes: E0", &["class".to_string()]).unwrap();
@@ -78,13 +82,17 @@ fn fingerprint_names_only_the_model_string() {
         "m",
         "decision",
         1000,
-        std::sync::Arc::new(ReplayRunner { label: "relevant".to_string() }),
+        std::sync::Arc::new(ReplayRunner {
+            label: "relevant".to_string(),
+        }),
     );
     let b = LocalDecideBackend::with_runner(
         "m",
         "decision",
         4000,
-        std::sync::Arc::new(ReplayRunner { label: "relevant".to_string() }),
+        std::sync::Arc::new(ReplayRunner {
+            label: "relevant".to_string(),
+        }),
     );
     let oa = a.judge("s", &["e".to_string()]).unwrap();
     let ob = b.judge("s", &["e".to_string()]).unwrap();
@@ -127,9 +135,21 @@ fn shadow_config() -> DecisionModelConfig {
 fn tallies_partition_by_point_and_version_with_identical_bytes() {
     let _g = lock();
     let excerpts = vec!["fn f() {}".to_string(), "fn g() {}".to_string()];
-    let v1 = Stamped { label: "relevant".into(), point: "recall.relevance".into(), version: 1 };
-    let v2 = Stamped { label: "relevant".into(), point: "recall.relevance".into(), version: 2 };
-    let triage = Stamped { label: "relevant".into(), point: "triage.class".into(), version: 1 };
+    let v1 = Stamped {
+        label: "relevant".into(),
+        point: "recall.relevance".into(),
+        version: 1,
+    };
+    let v2 = Stamped {
+        label: "relevant".into(),
+        point: "recall.relevance".into(),
+        version: 2,
+    };
+    let triage = Stamped {
+        label: "relevant".into(),
+        point: "triage.class".into(),
+        version: 1,
+    };
     let d1 = decision_filter(&v1, &shadow_config(), "s", &excerpts);
     let d2 = decision_filter(&v2, &shadow_config(), "s", &excerpts);
     let d3 = decision_filter(&triage, &shadow_config(), "s", &excerpts);
@@ -139,7 +159,10 @@ fn tallies_partition_by_point_and_version_with_identical_bytes() {
     // Provenance never moves served bytes: identical verdicts, identical rows.
     assert_eq!(d1.actions, d2.actions);
     assert_eq!(d1.actions, d3.actions);
-    assert_eq!((d1.kept, d1.demoted, d1.dropped), (d2.kept, d2.demoted, d2.dropped));
+    assert_eq!(
+        (d1.kept, d1.demoted, d1.dropped),
+        (d2.kept, d2.demoted, d2.dropped)
+    );
 }
 
 #[test]
@@ -179,13 +202,27 @@ fn debug_stages_carry_the_audit_triple_per_version() {
 
     let _guard = tracing_subscriber::registry().with(Capture).set_default();
     let excerpts = vec!["fn f() {}".to_string()];
-    let v1 = Stamped { label: "relevant".into(), point: "recall.relevance".into(), version: 1 };
-    let v2 = Stamped { label: "relevant".into(), point: "recall.relevance".into(), version: 2 };
+    let v1 = Stamped {
+        label: "relevant".into(),
+        point: "recall.relevance".into(),
+        version: 1,
+    };
+    let v2 = Stamped {
+        label: "relevant".into(),
+        point: "recall.relevance".into(),
+        version: 2,
+    };
     decision_filter(&v1, &shadow_config(), "s", &excerpts);
     decision_filter(&v2, &shadow_config(), "s", &excerpts);
     let lines: MutexGuard<'_, Vec<String>> = LINES.lock().unwrap();
-    let ours: Vec<&String> = lines.iter().filter(|l| l.contains("spec_version=")).collect();
-    assert!(ours.len() >= 2, "expected two decision tallies, got {lines:?}");
+    let ours: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("spec_version="))
+        .collect();
+    assert!(
+        ours.len() >= 2,
+        "expected two decision tallies, got {lines:?}"
+    );
     let (first, second) = (ours[ours.len() - 2], ours[ours.len() - 1]);
     assert!(first.contains("spec_version=1"), "v1 tallied: {first}");
     assert!(second.contains("spec_version=2"), "v2 tallied: {second}");
@@ -240,8 +277,8 @@ fn by_spec_split_partitions_the_report() {
 #[test]
 fn by_spec_flag_parses_on_the_benchmark_command() {
     let _g = lock();
-    use codanna::cli::args::Commands;
     use clap::Parser;
+    use codanna::cli::args::Commands;
     #[derive(clap::Parser)]
     struct Probe {
         #[command(subcommand)]
@@ -250,7 +287,11 @@ fn by_spec_flag_parses_on_the_benchmark_command() {
     let probe = Probe::try_parse_from(["codanna", "benchmark", "--decision-report", "--by-spec"])
         .expect("flag parses");
     match probe.command {
-        Commands::Benchmark { decision_report, by_spec, .. } => {
+        Commands::Benchmark {
+            decision_report,
+            by_spec,
+            ..
+        } => {
             assert!(decision_report);
             assert!(by_spec);
         }

@@ -190,7 +190,11 @@ async fn overlapping_ids_keep_node_provenance_without_masquerade() {
     // Rank position decides, never raw magnitude: the docs row's 1e9
     // must not swallow the code row's ordinary score.
     assert!(rich.hits.len() >= 2);
-    let nodes: Vec<&str> = rich.hits.iter().map(|h| h.provenance.node.0.as_str()).collect();
+    let nodes: Vec<&str> = rich
+        .hits
+        .iter()
+        .map(|h| h.provenance.node.0.as_str())
+        .collect();
     assert!(nodes.contains(&"code") && nodes.contains(&"docs"));
 }
 
@@ -226,10 +230,18 @@ async fn payload_resolves_from_snapshot_without_research() {
     let outcomes = fan_out(&registry, &Scope::all(), "orchestrator", &budgets())
         .await
         .expect("fan-out");
-    assert_eq!(adapter.searches.load(Ordering::SeqCst), 1, "one read per wave");
+    assert_eq!(
+        adapter.searches.load(Ordering::SeqCst),
+        1,
+        "one read per wave"
+    );
     for hit in outcomes[0].hits.iter() {
         let symbol = adapter.resolve(hit).expect("identity resolves");
-        assert_eq!(symbol.file_path.as_ref(), hit.path, "payload matches the served hit");
+        assert_eq!(
+            symbol.file_path.as_ref(),
+            hit.path,
+            "payload matches the served hit"
+        );
     }
     assert_eq!(
         adapter.searches.load(Ordering::SeqCst),
@@ -313,5 +325,9 @@ async fn ordered_fallback_prefers_primary_without_a_second_orchestrator() {
     .await
     .expect("walk runs");
     assert!(first.is_some());
-    assert_eq!(ran.load(Ordering::SeqCst), 0, "accepting rung stops the walk");
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "accepting rung stops the walk"
+    );
 }

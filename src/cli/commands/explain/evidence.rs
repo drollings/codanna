@@ -7,27 +7,23 @@
 //! command does not claim.
 
 use crate::config::Settings;
-use crate::decision::{
-    AuthOutcome, Ladder, ModelRole, authorize_versioned_point, backend_for,
-    backend_for_relevance_spec, build_excerpt, disambiguate_best, fingerprint_for,
-    judge_choice_best, load_registry, recall_ctx_spec, recall_pair, truncate_excerpt,
-};
+use crate::decision::{build_excerpt, truncate_excerpt};
 use crate::indexing::IndexFacade;
 use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 use crate::query::{
-    Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung,
-    ambiguity_gap, apply_rank_floor, build_card, capability_of_query, capability_table,
-    cite_row_anchored, classify_symbol, debug_emit, interpret_structure, is_path_query,
-    live_bytes_for, mechanism_action_target, render_card, rrf_fuse_with_tie_key,
-    significant_terms, steer_is_subject, steering_target, workspace_dir,
+    Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung, ambiguity_gap,
+    apply_rank_floor, build_card, capability_of_query, capability_table, cite_row_anchored,
+    classify_symbol, debug_emit, interpret_structure, is_path_query, live_bytes_for,
+    render_card, rrf_fuse_with_tie_key, significant_terms,
+    steer_is_subject, steering_target, workspace_dir,
 };
 
-use crate::query::{is_procedure_frame, is_procedure_frame_query};
 use super::docs::{
-    DocSection, EXPLAIN_DOC_ROWS, admits_store_direct, grep_scoped as grep_docs_scoped,
-    qualifies, required_terms as doc_required_terms,
+    DocSection, EXPLAIN_DOC_ROWS, admits_store_direct, grep_scoped as grep_docs_scoped, qualifies,
+    required_terms as doc_required_terms,
 };
 use super::snippet::{CallSite, SourceSnippet, call_sites, source_snippet};
+use crate::query::{is_procedure_frame, is_procedure_frame_query};
 
 /// Default evidence items served per answer; `--limit` overrides.
 pub const EXPLAIN_DEFAULT_LIMIT: usize = 8;
@@ -65,7 +61,10 @@ pub const EXPLAIN_USAGE_SITES: usize = 3;
 /// Char cap for one call-site line.
 pub const EXPLAIN_USAGE_CHARS: usize = 160;
 /// Judge authority line for file listings: members serve unjudged.
-const FILE_SCOPE_AUTH: &str = "file scope lists members; nothing judged";
+pub(crate) const FILE_SCOPE_AUTH: &str = "file scope lists members; nothing judged";
+/// Default judge authority before any judgment runs; card and project pools
+/// keep it because the judgment stage never sees them.
+pub(crate) const DEFAULT_AUTH: &str = "unconfigured: no decision backend";
 
 /// One judged row: what was shown plus why it ranks there.
 #[derive(Debug, Clone)]
@@ -189,7 +188,7 @@ pub struct Evidence {
 /// Path-only fixture signal shared by the supplement penalty and the
 /// rescue trigger: tests/examples/benches/fixtures rows are pool junk,
 /// never top-1 material. Name-based signals stay in `file_penalty`.
-fn is_fixture_path(file: &str) -> bool {
+pub(crate) fn is_fixture_path(file: &str) -> bool {
     file.starts_with("tests/")
         || file.starts_with("examples/")
         || file.starts_with("benches/")
@@ -235,98 +234,6 @@ pub fn is_thin(evidence: &Evidence) -> bool {
     }
 }
 
-/// Keep response terms that occur verbatim in the cited context.
-/// Significant terms minus routing noise, plus case-carrying short
-/// tokens the vocabulary drops; every survivor names something the
-/// retriever actually showed the model.
-/// Assemble the interpretation context: deterministic ledger for
-/// orientation plus project card, weak rows, and named absences as the
-/// term source. The LLM sees the full context: code identifiers come
-/// verbatim from the code corpus, phrases verbatim from the card/docs
-/// corpus; ledger words (intent, searches, rungs) orient the choice and
-/// must never become terms.
-/// Returns `(llm_context, code_corpus, docs_corpus)`.
-fn followup_context(
-    config: &Settings,
-    intent: Intent,
-    evidence: &Evidence,
-) -> (String, String, String) {
-    use super::plan::{intent_label, planned_searches};
-    let root = workspace_dir(config.workspace_root.as_deref());
-    let card = render_card(&build_card(&root)).0;
-    let docs = crate::decision::truncate_excerpt(&card, 1_200);
-    let mut code = String::new();
-    code.push_str("Project:\n");
-    code.push_str(&docs);
-    code.push_str("\nWeak results:\n");
-    for item in evidence.items.iter().take(8) {
-        let head = item
-            .signature
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                item.doc
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "(no summary indexed)".to_string());
-        let (label, rung) = match &item.judge {
-            Some(mark) => (mark.label.as_str(), mark.rung.as_str()),
-            None => ("unjudged", "deterministic"),
-        };
-        code.push_str(&format!(
-            "{} :: {} — {} [judge: {}, rung: {}]\n",
-            item.file, item.symbol, head, label, rung
-        ));
-    }
-    code.push_str("Known gaps:\n");
-    for gap in evidence.gaps.iter().take(5) {
-        code.push_str(&crate::query::gap_line(gap));
-        code.push('\n');
-    }
-    let code =
-        crate::decision::truncate_excerpt(&code, super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS);
-    // Deterministic ledger: what was asked, tried, and measured. Cheap,
-    // local, never a model verdict; orients term choice without routing.
-    let mut judged_dist = std::collections::BTreeMap::new();
-    for item in &evidence.items {
-        let label = item
-            .judge
-            .as_ref()
-            .map(|mark| mark.label.as_str())
-            .unwrap_or("unjudged");
-        *judged_dist.entry(label).or_insert(0usize) += 1;
-    }
-    let dist = judged_dist
-        .iter()
-        .map(|(label, count)| format!("{label}:{count}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let ledger = format!(
-        "Ledger (orientation only, never emit as terms):\nintent: {}\nplanned: {}\nrecall: {}\njudged: {} of {} [{}]\nscope: {} domain: {}\n",
-        intent_label(intent),
-        planned_searches(intent).join(","),
-        evidence.recall_rung.as_deref().unwrap_or("none"),
-        evidence.judged,
-        evidence.items.len(),
-        dist,
-        evidence.scope,
-        evidence.domain,
-    );
-    let full = format!("{ledger}\nCode context (emit terms verbatim from here only):\n{code}");
-    let full =
-        crate::decision::truncate_excerpt(&full, super::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS);
-    (full, code, docs)
-}
-
-/// Routing scope from resolution shape, never a model verdict.
-#[must_use]
 pub fn scope_of(intent: Intent, items: usize, single: bool) -> &'static str {
     if intent == Intent::Orientation {
         return "project";
@@ -373,7 +280,7 @@ pub fn is_dismissed(item: &EvidenceItem) -> bool {
 /// Fill missing caller/callee names on the best-ranked rows from the
 /// relationship graph. Already-populated edges (resolved rows) stand;
 /// genuinely empty results stay empty — the lookup is the truth.
-fn enrich_top_edges(facade: &IndexFacade, items: &mut [EvidenceItem]) {
+pub(crate) fn enrich_top_edges(facade: &IndexFacade, items: &mut [EvidenceItem]) {
     for item in items.iter_mut().take(EXPLAIN_ENRICH_ROWS) {
         if !item.callers.is_empty() && !item.callees.is_empty() {
             continue;
@@ -391,7 +298,7 @@ fn enrich_top_edges(facade: &IndexFacade, items: &mut [EvidenceItem]) {
 }
 
 /// Names of related symbols, capped for the prompt.
-fn edge_names(symbols: Vec<crate::Symbol>) -> Vec<String> {
+pub(crate) fn edge_names(symbols: Vec<crate::Symbol>) -> Vec<String> {
     let mut names: Vec<String> = symbols.into_iter().map(|s| s.name.to_string()).collect();
     names.sort();
     names.dedup();
@@ -405,7 +312,7 @@ fn edge_names(symbols: Vec<crate::Symbol>) -> Vec<String> {
 /// whose name is missing from its file simply gets no snippet. `terms`
 /// focus the snippet: a long body serves the window that answers, not the
 /// window that happens to be first.
-fn enrich_sources(
+pub(crate) fn enrich_sources(
     facade: &IndexFacade,
     config: &Settings,
     items: &mut [EvidenceItem],
@@ -444,7 +351,7 @@ fn enrich_sources(
 }
 
 /// Build one item from a live symbol, verifying against disk.
-fn item_from_symbol(
+pub(crate) fn item_from_symbol(
     config: &Settings,
     symbol: &crate::Symbol,
     callers: Vec<String>,
@@ -508,270 +415,6 @@ fn item_from_symbol(
         usage: Vec::new(),
     };
     (item, citation)
-}
-
-/// Advisory judge over collected excerpts: reorders, never withholds.
-/// File listings skip judging entirely (member relevance to a path
-/// query is meaningless, and `irrelevant` marks on a listing are noise):
-/// rows keep `judge: None` and the file-scope auth line.
-fn judge_advisory(
-    config: &Settings,
-    _query: &str,
-    state: &str,
-    items: &mut [EvidenceItem],
-    file_scope: bool,
-) -> (usize, Vec<String>, String, bool) {
-    if file_scope {
-        return (0, Vec::new(), FILE_SCOPE_AUTH.to_string(), false);
-    }
-    // Master kill switch plus validity: a disabled or invalid gate
-    // measures nothing and dials nothing. Marks stay per-row so the
-    // deterministic path keeps honest rung attribution.
-    let decision = &config.models.decision;
-    if !decision.enabled || decision.validate().is_err() {
-        for item in items.iter_mut() {
-            item.judge = Some(JudgeMark {
-                label: "unjudged".to_string(),
-                confidence: 0.0,
-                rung: "deterministic".to_string(),
-            });
-        }
-        return (
-            0,
-            vec!["deterministic".to_string(); items.len()],
-            "disabled: decision gate off".to_string(),
-            false,
-        );
-    }
-    let registry = load_registry(config);
-    let (model, endpoint) = recall_pair(config);
-    let fingerprint = fingerprint_for(&model);
-    let spec = crate::decision::DecisionPoint::RecallRelevance.spec(config);
-    let spec_version = spec.version;
-    let Some(judge) = backend_for_relevance_spec(config, &spec) else {
-        // No backend still marks every row: provenance stays per-row.
-        for item in items.iter_mut() {
-            item.judge = Some(JudgeMark {
-                label: "unjudged".to_string(),
-                confidence: 0.0,
-                rung: "deterministic".to_string(),
-            });
-        }
-        return (
-            0,
-            vec!["deterministic".to_string(); items.len()],
-            "unconfigured: no decision backend".to_string(),
-            false,
-        );
-    };
-    let ladder = match Ladder::new() {
-        Ok(ladder) => ladder,
-        Err(detail) => {
-            for item in items.iter_mut() {
-                item.judge = Some(JudgeMark {
-                    label: "unjudged".to_string(),
-                    confidence: 0.0,
-                    rung: "deterministic".to_string(),
-                });
-            }
-            return (
-                0,
-                vec!["deterministic".to_string(); items.len()],
-                format!("ladder unavailable: {detail}"),
-                true,
-            );
-        }
-    };
-    let auth = authorize_versioned_point(
-        registry.as_ref(),
-        crate::decision::DecisionPoint::RecallRelevance,
-        spec_version,
-        &fingerprint,
-    );
-    let auth_line = match &auth {
-        AuthOutcome::Authorized { .. } => "authorized (advisory: keep-all)".to_string(),
-        AuthOutcome::Shadow { reason } => format!("shadow: {reason}"),
-    };
-    // The judge budget is the configured cap, spent on the best-ranked
-    // rows: rows past it carry no mark and say so. One batch of a bounded
-    // size answers in the time the endpoint allows; an unbounded pool
-    // chunks into enough POSTs that a slow backend faults the whole call.
-    let cap = decision.max_candidates.max(1);
-    let judged_len = items.len().min(cap);
-    let judge_state = state.to_string();
-    let excerpts: Vec<String> = items
-        .iter()
-        .take(judged_len)
-        .map(|item| item.excerpt.clone())
-        .collect();
-    // --debug prompt visibility: redacted + capped, stderr only, never
-    // persisted. Audit records stay metadata-only; this is the triage
-    // channel for mis-constructed prompts.
-    if config.recall.debug_flow {
-        let hook = fluent_llm::decision::anonymize_hook();
-        let redacted_state = crate::decision::truncate_excerpt(&hook(&judge_state), 500);
-        let mut heads = Vec::new();
-        for excerpt in excerpts.iter().take(3) {
-            heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
-        }
-        debug_emit(
-            true,
-            "decision.score.prompt",
-            &redacted_state,
-            &[
-                ("point", "recall.relevance".to_string()),
-                ("version", spec_version.to_string()),
-                ("state", redacted_state.clone()),
-                ("excerpts_n", excerpts.len().to_string()),
-                ("excerpts_head", heads.join(" || ")),
-            ],
-        );
-    }
-    let outcome = ladder.judge_rows(
-        judge.as_backend(),
-        &recall_ctx_spec(&model, &endpoint, false, spec_version),
-        &judge_state,
-        &excerpts,
-    );
-    let mut judged = 0usize;
-    for (item, (verdict, rung)) in items
-        .iter_mut()
-        .take(judged_len)
-        .zip(outcome.verdicts.iter().zip(outcome.rungs.iter()))
-    {
-        let rung_label = match rung {
-            crate::decision::Rung::Rule => "rule",
-            crate::decision::Rung::Cache => "cache",
-            crate::decision::Rung::Judged => "judged",
-            crate::decision::Rung::Fallback => "fallback",
-        };
-        if let Some(mark) = verdict {
-            judged += 1;
-            item.judge = Some(JudgeMark {
-                label: mark.label.clone(),
-                confidence: mark.confidence,
-                rung: rung_label.to_string(),
-            });
-        } else {
-            item.judge = Some(JudgeMark {
-                label: "unjudged".to_string(),
-                confidence: 0.0,
-                rung: rung_label.to_string(),
-            });
-        }
-    }
-    for item in items.iter_mut().skip(judged_len) {
-        item.judge = Some(JudgeMark {
-            label: "unjudged".to_string(),
-            confidence: 0.0,
-            rung: "deterministic".to_string(),
-        });
-    }
-    // Marks are advisory only: serving order is fixed deterministically
-    // in `sort_by_rank`/`order_and_trim`, which ignore judge labels and
-    // confidence. The rungs below report how each row was judged for
-    // audit; they never reorder rows here.
-    let rungs = items
-        .iter()
-        .filter_map(|item| item.judge.as_ref().map(|mark| mark.rung.clone()))
-        .collect();
-    debug_emit(
-        config.recall.debug_flow,
-        "evidence.judge",
-        state,
-        &[
-            ("judged", judged.to_string()),
-            ("cap", cap.to_string()),
-            ("auth", auth_line.clone()),
-            ("degraded", outcome.degraded.to_string()),
-            ("pool", trace_identities(items, 8)),
-        ],
-    );
-    (judged, rungs, auth_line, outcome.degraded)
-}
-
-/// Bounded identity list for stage traces: file plus symbol plus stable id.
-/// Capped so diagnostics stay small; counts carry the remainder. No
-/// verdicts, expectations, or prompt bytes travel here.
-fn trace_identities(items: &[EvidenceItem], cap: usize) -> String {
-    let mut parts: Vec<String> = items
-        .iter()
-        .take(cap)
-        .map(|item| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
-        .collect();
-    if items.len() > cap {
-        parts.push(format!("…+{}", items.len() - cap));
-    }
-    parts.join(",")
-}
-
-/// Order rows and citations by one shared permutation, then trim both to
-/// the serving limit. Row gaps travel inside their rows, so trimming
-/// never orphans a citation or a gap.
-pub fn order_and_trim(
-    items: &mut Vec<EvidenceItem>,
-    citations: &mut Vec<Citation>,
-    limit: usize,
-    terms: &[String],
-) {
-    sort_by_rank(items, citations, terms);
-    items.truncate(limit.max(1));
-    citations.truncate(limit.max(1));
-}
-
-/// Sort rows and citations by the deterministic rank, in lockstep.
-/// Sorting is stable with content-identity tie-break, so equal keys keep
-/// a deterministic order regardless of pool insertion order.
-pub fn sort_by_rank(
-    items: &mut Vec<EvidenceItem>,
-    citations: &mut Vec<Citation>,
-    terms: &[String],
-) {
-    let shape = super::rank::QueryShape::legacy(terms);
-    sort_by_rank_shape(items, citations, &shape);
-}
-
-/// Sort using an explicit query shape (recall task-value profile or the
-/// legacy compatibility profile). Rows/citations stay in lockstep.
-pub fn sort_by_rank_shape(
-    items: &mut Vec<EvidenceItem>,
-    citations: &mut Vec<Citation>,
-    shape: &super::rank::QueryShape,
-) {
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|&a, &b| {
-        super::rank::rank_key(&items[b], shape)
-            .cmp(&super::rank::rank_key(&items[a], shape))
-            // Equal ranking keys order by content identity (file, symbol,
-            // kind, declaration line, signature, doc), never by the mutable
-            // index id, so index rebuilds cannot flip ties.
-            .then_with(|| row_identity_key(&items[a]).cmp(&row_identity_key(&items[b])))
-    });
-    let mut next_items = Vec::with_capacity(items.len());
-    let mut next_cites = Vec::with_capacity(citations.len());
-    for index in order {
-        if let Some(item) = items.get(index) {
-            next_items.push(item.clone());
-        }
-        if let Some(citation) = citations.get(index) {
-            next_cites.push(citation.clone());
-        }
-    }
-    *items = next_items;
-    *citations = next_cites;
-}
-
-/// Order/trim with an explicit query shape; same lockstep guarantees as
-/// [`order_and_trim`].
-pub fn order_and_trim_shape(
-    items: &mut Vec<EvidenceItem>,
-    citations: &mut Vec<Citation>,
-    limit: usize,
-    shape: &super::rank::QueryShape,
-) {
-    sort_by_rank_shape(items, citations, shape);
-    items.truncate(limit.max(1));
-    citations.truncate(limit.max(1));
 }
 
 fn order_terms_from(query: &str) -> Vec<String> {
@@ -879,8 +522,6 @@ fn case_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
-
-
 /// Kinds that define behaviour or a type: what a question about how
 /// something works is answered by. Members, constants, and locals
 /// describe a definition rather than being one.
@@ -948,7 +589,7 @@ pub fn apply_permutation(
 }
 
 /// Collect evidence for one classified question; read-only throughout.
-fn new_evidence(query: &str) -> Evidence {
+pub(crate) fn new_evidence(query: &str) -> Evidence {
     Evidence {
         items: Vec::new(),
         citations: Vec::new(),
@@ -959,7 +600,7 @@ fn new_evidence(query: &str) -> Evidence {
         doctrine_reasons: Vec::new(),
         judged: 0,
         rungs: Vec::new(),
-        auth: "unconfigured: no decision backend".to_string(),
+        auth: DEFAULT_AUTH.to_string(),
         degraded: false,
         choice_fault: false,
         list_only: false,
@@ -974,614 +615,7 @@ fn new_evidence(query: &str) -> Evidence {
     }
 }
 
-pub fn collect(
-    facade: &IndexFacade,
-    config: &Settings,
-    intent: Intent,
-    query: &str,
-    limit: usize,
-    allow_model: bool,
-) -> Evidence {
-    let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
-    let mut evidence = new_evidence(query);
-    if wants_docs(intent) {
-        let root = workspace_dir(config.workspace_root.as_deref());
-        if let Some(facts) = super::project::cargo_features(
-            &root,
-            facade,
-            query,
-            config.recall.max_candidates.max(1),
-        ) {
-            evidence.card_files.push(super::project::CARGO_MANIFEST.to_string());
-            evidence.card_text = Some(facts.summary);
-            if let Some(source) = facts.source {
-                collect_single(facade, config, intent, limit, excerpt_cap, &mut evidence, &source);
-                enrich_sources(facade, config, &mut evidence.items, &order_terms(query));
-            }
-            evidence.scope = "project".to_string();
-            return evidence;
-        }
-        if let Some(summary) = super::project::build_or_test_layout(&root, query) {
-            evidence.card_text = Some(summary);
-            evidence.scope = "project".to_string();
-            evidence.list_only = true;
-            return evidence;
-        }
-    }
-    match intent {
-        Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
-            collect_resolved(
-                facade,
-                config,
-                query,
-                intent,
-                limit,
-                excerpt_cap,
-                &mut evidence,
-            );
-            // Resolved rows arrive by exact match (symbol id, path, or
-            // steered name), not by ranking: they share the top standing
-            // uniformly, so their internal order survives into the rank
-            // below while exactness outranks fused retrieval.
-            for item in evidence.items.iter_mut() {
-                item.fused_standing = u16::MAX;
-            }
-        }
-        Intent::Orientation => {
-            collect_card(config, &mut evidence);
-            // Fallback as a step after the card, never an edit inside it:
-            // a code-location question routed to orientation gains recall
-            // rows beside the card. The card, its files, domain, and project
-            // scope stand; only rows append, capped at the serving limit.
-            let names_code = crate::query::task_shape_with(query, |term| {
-                match crate::mcp::service::resolve_symbol_or_id(
-                    facade,
-                    &crate::mcp::service::SymbolTarget {
-                        name: Some(term.to_string()),
-                        symbol_id: None,
-                    },
-                    None,
-                ) {
-                    crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
-                    crate::mcp::service::SymbolResolution::Ambiguous { candidates, .. } => {
-                        Some(candidates.len())
-                    }
-                    _ => None,
-                }
-            });
-            if names_code && evidence.items.is_empty() {
-                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
-                // Keep only appends that ground the question: a fused pool
-                // can carry pure-vector rows sharing no term at all, and a
-                // row that explains nothing earns no place beside the card.
-                retain_grounded_appends(&mut evidence, &order_terms(query));
-                if evidence.items.len() > limit {
-                    evidence.items.truncate(limit);
-                    evidence.citations.truncate(limit);
-                }
-            }
-        }
-        Intent::Conceptual | Intent::Unknown => {
-            let mut routed = false;
-            if intent == Intent::Conceptual
-                && let Some(subject) = mechanism_action_target(query)
-            {
-                use crate::query::Subject;
-                match subject {
-                    Subject::Exact(target) if is_path_query(&target) => {
-                        collect_file(facade, config, &target, limit, excerpt_cap, &mut evidence);
-                        routed = true;
-                    }
-                    Subject::Exact(name) => {
-                        if let Some(id) =
-                            probe_subject_target(facade, std::slice::from_ref(&name), limit)
-                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
-                        {
-                            collect_single(
-                                facade,
-                                config,
-                                intent,
-                                limit,
-                                excerpt_cap,
-                                &mut evidence,
-                                &symbol,
-                            );
-                            for item in evidence.items.iter_mut() {
-                                item.fused_standing = u16::MAX;
-                            }
-                            routed = true;
-                        }
-                    }
-                    Subject::Descriptive(terms) => {
-                        if let Some(id) = probe_subject_target(facade, &terms, limit)
-                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
-                        {
-                            collect_single(
-                                facade,
-                                config,
-                                intent,
-                                limit,
-                                excerpt_cap,
-                                &mut evidence,
-                                &symbol,
-                            );
-                            for item in evidence.items.iter_mut() {
-                                item.fused_standing = u16::MAX;
-                            }
-                            routed = true;
-                        }
-                    }
-                    Subject::Unresolved => {}
-                }
-            }
-            if !routed {
-                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
-            }
-        }
-    }
-    if intent == Intent::Orientation {
-        collect_docs(config, intent, query, &mut evidence);
-        evidence.scope = scope_of(intent, evidence.items.len(), false).to_string();
-        return evidence;
-    }
-    // Early interpretation for recall intents: no cache on the serving
-    // path (read-only). The single rescue dial below owns expansion;
-    // reuse across requests waits for an earned policy.
-    let mut interpreted_fresh = false;
-    // Recall rows gain one-hop Defines/Calls neighbors before judging, so
-    // mechanism answers reach callees and type answers reach members that
-    // share no query term. Capped, deduped, keep-all. Caps report known
-    // counts with an explicit lower bound when the budget binds.
-    let mut graph_ids = Vec::new();
-    let mut name_ids = Vec::new();
-    if evidence.recall_rung.is_some() {
-        let mut seen: std::collections::HashSet<u32> =
-            evidence.items.iter().map(|item| item.symbol_id).collect();
-        // Bare names carry no edges; seed from contentful rows so the
-        // expansion budget is spent where relations actually live.
-        let seeds: Vec<EvidenceItem> = evidence
-            .items
-            .iter()
-            .filter(|item| !item.signature.is_empty() || !item.doc.is_empty())
-            .take(EXPLAIN_GRAPH_SEEDS)
-            .cloned()
-            .collect();
-        let mut extra = Vec::new();
-        graph_ids = expand_graph(facade, config, &seeds, &mut seen, excerpt_cap, &mut extra);
-        if graph_ids.len() >= EXPLAIN_GRAPH_ROWS {
-            evidence.gaps.push(Gap {
-                kind: "recall-capped".to_string(),
-                detail: format!(
-                    "graph expansion reached {EXPLAIN_GRAPH_ROWS} rows; served lower bound, remainder unknown"
-                ),
-            });
-        }
-        // Graph arrivals inherit their anchor's standing: relational
-        // evidence is as good as the row that led here, never pool-tail
-        // by default. The implements tier still separates arrivals from
-        // vocabulary rows below.
-        let seed_best = seeds
-            .iter()
-            .map(|seed| seed.fused_standing)
-            .max()
-            .unwrap_or(0);
-        for (mut item, citation) in extra {
-            item.fused_standing = seed_best;
-            evidence.items.push(item);
-            evidence.citations.push(citation);
-        }
-        // Name-component matches the BM25 order buries arrive the same way.
-        // Early interpreted terms join the query atoms (all grounded).
-        let mut named = Vec::new();
-        name_ids = supplement_names(
-            facade,
-            config,
-            query,
-            &evidence.followup_terms,
-            &mut seen,
-            excerpt_cap,
-            &mut named,
-        );
-        if name_ids.len() >= EXPLAIN_NAME_ROWS {
-            evidence.gaps.push(Gap {
-                kind: "recall-capped".to_string(),
-                detail: format!(
-                    "name supplement reached {EXPLAIN_NAME_ROWS} rows; served lower bound, remainder unknown"
-                ),
-            });
-        }
-        // Name-component matches arrive by exact name: top standing,
-        // uniformly, so the supplement's internal kind order survives
-        // while exactness outranks fused retrieval below.
-        for (mut item, citation) in named {
-            item.fused_standing = u16::MAX;
-            evidence.items.push(item);
-            evidence.citations.push(citation);
-        }
-    }
-    // Judge only when rows exist; empty evidence abstains without dialing.
-    // State stays the bare query: intent-prefixing was tried twice
-    // (pipe-joined, then labeled) and detracted both times on live
-    // recall pools (22/30, then 19/30 vs 23-24 baseline) while frozen
-    // calibration held flat. Intent conditions routing upstream, never
-    // the generic rubric here; intent-aware judging needs a v2 rubric
-    // with frozen goldens, not a state prefix. Template untouched.
-    let state = truncate_excerpt(query, excerpt_cap);
-    // Fold same-code rows before anything counts them: a stale index
-    // keeps both sides of an edit, and two ids for one definition would
-    // otherwise be judged twice and read as ambiguity downstream.
-    let merged = collapse_evidence(&mut evidence);
-    if merged > 0 {
-        evidence.gaps.push(Gap {
-            kind: "duplicate-rows".to_string(),
-            detail: format!("{merged} row(s) were the same definition under a second index id"),
-        });
-    }
-    // Deterministic order first, so the judge budget lands on the rows
-    // that would serve anyway.
-    let terms = order_terms(query);
-    sort_by_rank(&mut evidence.items, &mut evidence.citations, &terms);
-    let (judged, _, auth, degraded) = judge_advisory(
-        config,
-        query,
-        &state,
-        &mut evidence.items,
-        evidence.scope == "file",
-    );
-    evidence.judged = judged;
-    evidence.auth = auth;
-    evidence.degraded = degraded;
-    // Judge cap accounting: rows past the configured candidate budget
-    // carry deterministic marks without a verdict. Known counts, never
-    // silent.
-    {
-        let cap = config.models.decision.max_candidates.max(1);
-        if evidence.items.len() > cap && evidence.scope != "file" {
-            evidence.gaps.push(Gap {
-                kind: "judge-capped".to_string(),
-                detail: format!(
-                    "judge budget {cap}; {} row(s) served deterministically beyond it",
-                    evidence.items.len() - cap
-                ),
-            });
-        }
-        // Row excerpt cap accounting: excerpts that hit the configured
-        // budget are truncated and labelled. Count them, do not invent
-        // bytes for untouched rows.
-        let capped_excerpts = evidence
-            .items
-            .iter()
-            .filter(|item| item.excerpt.len() >= excerpt_cap)
-            .count();
-        if capped_excerpts > 0 {
-            evidence.gaps.push(Gap {
-                kind: "excerpt-capped".to_string(),
-                detail: format!(
-                    "{capped_excerpts} excerpt(s) capped at {excerpt_cap} chars; labelled, never silent"
-                ),
-            });
-        }
-    }
-    // Docs-grounded second chance, one round only: when the pool
-    // substantiates nothing, recall once more with interpreted terms.
-    // Early terms are reused without redialing; only an empty early
-    // result triggers one rescue dial with the richer post-recall context.
-    // Ungrounded terms never reach recall.
-    let first_pass: Vec<u32> = evidence.items.iter().map(|item| item.symbol_id).collect();
-    if allow_model
-        && matches!(intent, Intent::Conceptual | Intent::Unknown)
-        && is_thin(&evidence)
-    {
-        if !evidence.followup_terms.is_empty() {
-            let cached = evidence.followup_terms.clone();
-            rescue_recall(facade, config, &cached, limit, excerpt_cap, &mut evidence);
-            dedup_rows(&mut evidence);
-            let (judged, _, _, degraded) = judge_advisory(
-                config,
-                query,
-                &state,
-                &mut evidence.items,
-                evidence.scope == "file",
-            );
-            evidence.judged += judged;
-            evidence.degraded = evidence.degraded || degraded;
-        } else {
-            let (llm_context, grounding, docs) = followup_context(config, intent, &evidence);
-            let (terms, dialed, gap) =
-                super::interpret::interpret_live(config, query, &llm_context, &grounding, &docs);
-            if let Some(gap) = gap {
-                evidence.gaps.push(gap);
-            }
-            if dialed {
-                interpreted_fresh = true;
-            }
-            if terms.is_empty() {
-                if dialed {
-                    // The model answered but nothing survived grounding;
-                    // interpret_live already recorded why.
-                }
-            } else {
-                evidence.followup_terms = terms.clone();
-                rescue_recall(facade, config, &terms, limit, excerpt_cap, &mut evidence);
-                dedup_rows(&mut evidence);
-                // The new rows need marks before ordering; re-judging the pool
-                // is one bounded batch, never an open loop.
-                let (judged, _, _, degraded) = judge_advisory(
-                    config,
-                    query,
-                    &state,
-                    &mut evidence.items,
-                    evidence.scope == "file",
-                );
-                evidence.judged += judged;
-                evidence.degraded = evidence.degraded || degraded;
-            }
-        }
-        // A second round may only add: arrivals the judge finds unusable
-        // still serve keep-all; the verdict is shadow audit, never a
-        // serving filter, so a rescue that guesses wrong can never
-        // displace the first pass it was meant to improve. Follow-up
-        // terms stay as per-request provenance of the rescue attempt,
-        // even when the round adds no new rows.
-        let arrivals_before = evidence.items.len();
-        let _had_arrivals = drop_unusable_arrivals(&mut evidence, &first_pass);
-        debug_emit(
-            config.recall.debug_flow,
-            "recall.rescue",
-            query,
-            &[
-                ("first_pass", first_pass.len().to_string()),
-                ("pool_after_rescue", arrivals_before.to_string()),
-                ("served_after_drop", evidence.items.len().to_string()),
-                ("followup", evidence.followup_terms.join(",")),
-            ],
-        );
-        // Independent shadow recovery (no serving effect): one bounded
-        // no-model lexical probe on the structured subject, gated by
-        // first-pass doubt plus a missing independent witness. A single
-        // partial judge mark never decides alone. Emits opportunity only;
-        // the existing rescue slot above still owns any serving mutation.
-        shadow_recovery_probe(facade, config, query, &evidence, &first_pass);
-    }
-    evidence.interpreted_fresh = interpreted_fresh;
-    // Recall pools at depth; order and trim to the serving limit here.
-    // Resolved arms already cap, so the trim is a no-op for them. A trim
-    // that bites is named with known counts, never silent.
-    {
-        let before = evidence.items.len();
-        debug_emit(
-            config.recall.debug_flow,
-            "evidence.pre_trim",
-            query,
-            &[
-                ("pool", trace_identities(&evidence.items, 8)),
-                ("count", before.to_string()),
-                ("limit", limit.to_string()),
-            ],
-        );
-        let terms = order_terms(query);
-        order_and_trim(
-            &mut evidence.items,
-            &mut evidence.citations,
-            limit,
-            &terms,
-        );
-        debug_emit(
-            config.recall.debug_flow,
-            "evidence.served",
-            query,
-            &[
-                ("served", trace_identities(&evidence.items, 8)),
-                ("count", evidence.items.len().to_string()),
-                ("limit", limit.to_string()),
-            ],
-        );
-        let dropped = before.saturating_sub(evidence.items.len());
-        if dropped > 0 {
-            evidence.gaps.push(Gap {
-                kind: crate::query::GAP_TRUNCATED.to_string(),
-                detail: format!(
-                    "serving trim kept {} of {before} rows at limit {limit}; {dropped} beyond-cap row(s) withheld by budget",
-                    evidence.items.len(),
-                ),
-            });
-        }
-    }
-    // Choice proposal over the served set: one bulk relative judgment.
-    // The winner floats first (everyone else keeps order); nothing is
-    // dropped, so keep-all holds by construction. An unanswered choice
-    // changes nothing. Ambiguity lists choose through the disambiguation
-    // spec (rotate spreads the id-order bias same-named candidates
-    // carry); recall pools keep the rerank spec. Shadow posture on the
-    // registry only: no registry entry is created or consulted.
-    // (Chat rerank, if any, runs later in run() and verified-permutes.)
-    if (evidence.recall_rung.is_some() || evidence.list_only) && evidence.items.len() > 1 {
-        // Choice is a decision-model leg: a disabled gate is inert on every
-        // transport and dials nothing, matching relevance judging.
-        if config.models.decision.is_active()
-            && let Some(backend) = backend_for(ModelRole::Decision, config)
-        {
-            let choice_state = state.clone();
-            let pool: Vec<String> = evidence
-                .items
-                .iter()
-                .take(6)
-                .map(|item| item.excerpt.clone())
-                .collect();
-            let point = if evidence.list_only {
-                crate::decision::DecisionPoint::SteerDisambiguate
-            } else {
-                crate::decision::DecisionPoint::RecallRerank
-            };
-            if config.recall.debug_flow {
-                let hook = fluent_llm::decision::anonymize_hook();
-                let redacted_state =
-                    crate::decision::truncate_excerpt(&hook(&choice_state), 500);
-                let mut heads = Vec::new();
-                for excerpt in pool.iter().take(3) {
-                    heads.push(crate::decision::truncate_excerpt(&hook(excerpt), 200));
-                }
-                debug_emit(
-                    true,
-                    "decision.choice.prompt",
-                    &redacted_state,
-                    &[
-                        ("point", point.id().to_string()),
-                        ("version", point.version().to_string()),
-                        ("state", redacted_state.clone()),
-                        ("candidates_n", pool.len().to_string()),
-                        ("candidates_head", heads.join(" || ")),
-                    ],
-                );
-            }
-            let position = if evidence.list_only {
-                disambiguate_best(&backend, config, &state, &pool)
-            } else {
-                judge_choice_best(&backend, config, &state, &pool)
-            };
-            if let Some(position) = position {
-                if position > 0 && position < evidence.items.len() {
-                    // Order-only: the winner floats first, everyone else keeps
-                    // order. Keep-all holds: no row is dropped, the proposal
-                    // only reorders. The float is named in gaps/debug for audit.
-                    let mut order: Vec<usize> = (0..evidence.items.len()).collect();
-                    order.remove(position);
-                    order.insert(0, position);
-                    apply_permutation(&mut evidence.items, &mut evidence.citations, &order);
-                    if let Some(mark) = evidence.items[0].judge.as_mut() {
-                        mark.rung = "choice".to_string();
-                    }
-                    evidence.gaps.push(Gap {
-                        kind: "choice-floated".to_string(),
-                        detail: format!(
-                            "choice proposed position {position}; winner floats first, keep-all"
-                        ),
-                    });
-                    debug_emit(
-                        config.recall.debug_flow,
-                        "decision.choice.shadow",
-                        &choice_state,
-                        &[
-                            ("proposed", position.to_string()),
-                            ("served", "floated".to_string()),
-                        ],
-                    );
-                } else {
-                    evidence.gaps.push(Gap {
-                        kind: "choice-shadow".to_string(),
-                        detail: format!(
-                            "choice proposed position {position}; already first, order unchanged"
-                        ),
-                    });
-                    debug_emit(
-                        config.recall.debug_flow,
-                        "decision.choice.shadow",
-                        &choice_state,
-                        &[
-                            ("proposed", position.to_string()),
-                            ("served", "first-unchanged".to_string()),
-                        ],
-                    );
-                }
-            } else if backend.kind() == "remote" {
-                // A remote backend that declines to choose did not
-                // respond (transport fault, unknown label, degenerate
-                // spec); local judges and short pools abstain by design.
-                evidence.choice_fault = true;
-            }
-        }
-    }
-    // Graph and name rows keep their entry rung unless freshly judged:
-    // the mark says how it ranked, the rung says how it arrived.
-    if !graph_ids.is_empty() || !name_ids.is_empty() {
-        for item in &mut evidence.items {
-            let arrival = if graph_ids.contains(&item.symbol_id) {
-                Some("graph")
-            } else if name_ids.contains(&item.symbol_id) {
-                Some("name")
-            } else {
-                None
-            };
-            if let (Some(rung), Some(mark)) = (arrival, &mut item.judge) {
-                if matches!(
-                    mark.rung.as_str(),
-                    "fallback" | "unjudged" | "deterministic"
-                ) {
-                    mark.rung = rung.to_string();
-                }
-            }
-        }
-    }
-    // Usage edges for the best-ranked rows: recall rows arrive edgeless,
-    // so the answer shows their callers/callees from the graph. Resolved
-    // rows already carry edges; ambiguity lists carry their own (above)
-    // and never gain a winner's edges; file listings stay bare indexes.
-    if !evidence.list_only && evidence.scope != "file" {
-        enrich_top_edges(facade, &mut evidence.items);
-        enrich_sources(facade, config, &mut evidence.items, &order_terms(query));
-    }
-    // Honest thin-evidence signal for recall pools: judged marks exist,
-    // every one says irrelevant, and nothing relevant or partial served.
-    // The candidates still list (keep-all), but the gap names the miss
-    // instead of letting the digest read as an answer.
-    if evidence.recall_rung.is_some() && !evidence.items.is_empty() {
-        let any_usable = evidence
-            .items
-            .iter()
-            .any(|item| matches!(judge_label(item), Some("relevant" | "partial")));
-        let any_irrelevant = evidence
-            .items
-            .iter()
-            .any(|item| judge_label(item) == Some("irrelevant"));
-        if !any_usable && any_irrelevant {
-            evidence.gaps.push(Gap {
-                kind: "no-relevant-hit".to_string(),
-                detail:
-                    "no served row was judged relevant; candidates below are best recall matches only"
-                        .to_string(),
-            });
-        }
-    }
-    evidence.rungs = evidence
-        .items
-        .iter()
-        .map(|item| {
-            item.judge
-                .as_ref()
-                .map(|mark| mark.rung.clone())
-                .unwrap_or_else(|| "deterministic".to_string())
-        })
-        .collect();
-    if evidence.recall_rung.is_some() {
-        evidence.answer_keys = evidence
-            .items
-            .iter()
-            .map(|item| item.symbol.clone())
-            .collect();
-    }
-    // Degradation accumulates across passes: the first-pass flag plus any
-    // rescue-pass degradation. Never overwrite with the first pass alone,
-    // or a faulty rescue dial would vanish from audit.
-    evidence.degraded = evidence.degraded || degraded;
-    // Documentation leg, last so its citations join whatever answer keys
-    // the serving arm already fixed. Deterministic grep over live bytes;
-    // the shared term rule and coverage measure decide what serves.
-    collect_docs(config, intent, query, &mut evidence);
-    // Single-symbol scope is earned by resolution, never by row count:
-    // one recall row is still a multi-candidate answer.
-    // File scope names its own lane; every other arm resolves here, with
-    // single-symbol earned by resolution and never by row count.
-    let single = evidence.scope == "single-symbol";
-    if evidence.scope != "file" {
-        evidence.scope = scope_of(intent, evidence.items.len(), single).to_string();
-    }
-    evidence
-}
-
-/// Intents whose answers live in prose as much as in code. Exact lookups,
-/// caller lists, file listings, and the orientation card are structural:
-/// documentation can only add noise beside them.
-fn wants_docs(intent: Intent) -> bool {
+pub(crate) fn wants_docs(intent: Intent) -> bool {
     matches!(
         intent,
         Intent::Conceptual | Intent::Unknown | Intent::Definition | Intent::Orientation
@@ -1777,9 +811,10 @@ pub fn has_healthy_code_answer(evidence: &Evidence, terms: &[String]) -> bool {
         return false;
     }
     let need = terms.len();
-    evidence.items.iter().any(|item| {
-        item.freshness == Freshness::Fresh && coverage_of(item, terms) >= need
-    })
+    evidence
+        .items
+        .iter()
+        .any(|item| item.freshness == Freshness::Fresh && coverage_of(item, terms) >= need)
 }
 
 /// Eligibility for the bounded read-only document fallback: how-to
@@ -1896,23 +931,32 @@ fn store_fallback_sections(
     Vec::new()
 }
 
-fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut Evidence) {
+/// Shared doc-candidate gathering: live grep plus store fallback, no
+/// clearing and no answer-key mutation. The retrieval owner and the
+/// native tail share this; post-judgment clearing lives in the tail and
+/// in the adapter arbitration policy, never here.
+pub(crate) fn collect_doc_candidates(
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    evidence: &Evidence,
+) -> (Vec<DocSection>, Vec<Gap>) {
     if !wants_docs(intent) || evidence.list_only {
-        return;
+        return (Vec::new(), Vec::new());
     }
     // Query text is used as-is; no preamble focus transform.
     // Shadow indexed fallback (no serving effect): one bounded read-only
     // lookup whose trigger/selection is recorded for calibration while the
-    // served `evidence.docs` still come from the live grep below. Keeps the
+    // served docs still come from the live grep below. Keeps the
     // previous bytes identical by construction — no mutation here.
     shadow_store_probe(config, query);
     let root = workspace_dir(config.workspace_root.as_deref());
     let allowed = configured_doc_paths(config, &root);
-    let code_terms = order_terms(query);
     let doc_terms = doc_required_terms(query);
+    let mut gaps = Vec::new();
     let mut docs = grep_docs_scoped(&root, allowed.as_deref(), query, EXPLAIN_DOC_ROWS);
     if docs.len() >= EXPLAIN_DOC_ROWS {
-        evidence.gaps.push(Gap {
+        gaps.push(Gap {
             kind: "docs-capped".to_string(),
             detail: format!(
                 "documentation grep reached {EXPLAIN_DOC_ROWS} sections; served lower bound, remainder unknown"
@@ -1944,7 +988,41 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
             docs = merged;
         }
     }
+    (docs, gaps)
+}
+
+/// Post-judgment docs clearing rule, shared by serving and calibration:
+/// a healthy code answer (a row grounding a code term that the judge
+/// found relevant or partial) keeps precedence over documentation that is
+/// not maximally on-topic, so non-maximal docs withhold. Docs already
+/// maximally on-topic (first section store-verified or fully covering)
+/// stay, as do docs beside pools with no healthy code answer.
+#[must_use]
+pub fn docs_should_clear(
+    items: &[EvidenceItem],
+    docs: &[DocSection],
+    code_terms: &[String],
+    doc_terms: &[String],
+) -> bool {
+    let code_answers = items.iter().any(|item| {
+        coverage_of(item, code_terms) > 0
+            && matches!(judge_label(item), Some("relevant" | "partial"))
+    });
+    let maximally_on_topic = docs
+        .first()
+        .is_some_and(|doc| qualifies(doc, doc_terms));
+    code_answers && !maximally_on_topic
+}
+
+pub(crate) fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut Evidence) {
+    if !wants_docs(intent) || evidence.list_only {
+        return;
+    }
+    let code_terms = order_terms(query);
+    let doc_terms = doc_required_terms(query);
+    let (docs, gaps) = collect_doc_candidates(config, intent, query, evidence);
     evidence.docs = docs;
+    evidence.gaps.extend(gaps);
     // Deterministic admission: docs earn the answer when the code pool
     // lacks grounding — never on a judge verdict alone, but a code pool
     // that merely mentions a term must not evict documentation that
@@ -1952,83 +1030,13 @@ fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut E
     // the question is commentary at best, and concision is the point. A
     // code row clears docs only when it both grounds a term and was
     // judged relevant or partial: lexical coincidence is not an answer.
-    let code_answers = evidence.items.iter().any(|item| {
-        coverage_of(item, &code_terms) > 0
-            && matches!(judge_label(item), Some("relevant" | "partial"))
-    });
-    let maximally_on_topic = evidence
-        .docs
-        .first()
-        .is_some_and(|doc| qualifies(doc, &doc_terms));
-    if code_answers && !maximally_on_topic {
+    if docs_should_clear(&evidence.items, &evidence.docs, &code_terms, &doc_terms) {
         evidence.docs.clear();
         return;
     }
     evidence
         .answer_keys
         .extend(evidence.docs.iter().map(DocSection::citation));
-}
-
-/// Keep-all for rescue arrivals: a second round may only add, never
-/// remove. Judge verdicts on arrivals are telemetry for shadow audit,
-/// not a serving filter — an arrival the judge dismisses still serves
-/// (the first pass stands, the arrival contributes nothing new but is
-/// not withheld). Returns whether arrivals existed, for rescue
-/// accounting; never drops rows or citations.
-/// Make the rule reachable from integration tests.
-pub fn drop_unusable_arrivals(evidence: &mut Evidence, first_pass: &[u32]) -> bool {
-    let arrivals: Vec<u32> = evidence
-        .items
-        .iter()
-        .map(|item| item.symbol_id)
-        .filter(|id| !first_pass.contains(id))
-        .collect();
-    if arrivals.is_empty() {
-        return false;
-    }
-    // Shadow-only verdict note: arrivals dismissed by the judge stay
-    // served; the miss is named so audit can see the proposal quality.
-    let judged = evidence.items.iter().any(|item| {
-        matches!(
-            judge_label(item),
-            Some("relevant" | "partial" | "irrelevant")
-        )
-    });
-    if judged {
-        let usable_arrival = evidence.items.iter().any(|item| {
-            arrivals.contains(&item.symbol_id)
-                && matches!(judge_label(item), Some("relevant" | "partial"))
-        });
-        if !usable_arrival {
-            evidence.gaps.push(Gap {
-                kind: "rescue-unusable".to_string(),
-                detail: format!(
-                    "{} rescue arrival(s) judged unusable; served keep-all for audit",
-                    arrivals.len()
-                ),
-            });
-        }
-    }
-    // Keep-all: report that arrivals existed without removing them.
-    true
-}
-
-/// Drop duplicate rows by symbol identity, keeping the first occurrence
-/// (original pool order wins over second-round repeats) with citations.
-/// Rows and citations travel in lockstep everywhere; a mismatch is a bug.
-fn dedup_rows(evidence: &mut Evidence) {
-    debug_assert_eq!(evidence.items.len(), evidence.citations.len());
-    let mut seen = std::collections::HashSet::new();
-    let mut items = Vec::with_capacity(evidence.items.len());
-    let mut citations = Vec::with_capacity(evidence.citations.len());
-    for (item, citation) in evidence.items.drain(..).zip(evidence.citations.drain(..)) {
-        if seen.insert(row_identity_key(&item)) {
-            items.push(item);
-            citations.push(citation);
-        }
-    }
-    evidence.items = items;
-    evidence.citations = citations;
 }
 
 /// Stable content identity of one row: file, symbol, kind, declaration
@@ -2082,12 +1090,11 @@ pub fn collapse_rows(
                 // pool insertion order cannot flip which citation survives,
                 // then union edges and let staleness win.
                 let old = out[index].clone();
-                let (mut survivor, survivor_citation, other) =
-                    if item.symbol_id < old.0.symbol_id {
-                        (item, citation, old.0)
-                    } else {
-                        (old.0, old.1, item)
-                    };
+                let (mut survivor, survivor_citation, other) = if item.symbol_id < old.0.symbol_id {
+                    (item, citation, old.0)
+                } else {
+                    (old.0, old.1, item)
+                };
                 let mut callers = survivor.callers.clone();
                 callers.extend(other.callers.iter().cloned());
                 callers.sort();
@@ -2109,28 +1116,7 @@ pub fn collapse_rows(
     (out, merged)
 }
 
-/// Collapse same-code rows in place; rows and citations stay in lockstep.
-/// Returns how many rows folded into a survivor.
-fn collapse_evidence(evidence: &mut Evidence) -> usize {
-    debug_assert_eq!(evidence.items.len(), evidence.citations.len());
-    let rows: Vec<(EvidenceItem, Citation)> = evidence
-        .items
-        .drain(..)
-        .zip(evidence.citations.drain(..))
-        .collect();
-    let (kept, merged) = collapse_rows(rows);
-    for (item, citation) in kept {
-        evidence.items.push(item);
-        evidence.citations.push(citation);
-    }
-    merged
-}
-
-/// One-hop Defines/Calls neighbors of seed rows, plus incoming
-/// Implements (implementers) and Uses (users) edges. Fixed kind order
-/// keeps expansion deterministic; the pool stays bounded and every
-/// arrival is labelled, never silently merged.
-fn expand_graph(
+pub(crate) fn expand_graph(
     facade: &IndexFacade,
     config: &Settings,
     seeds: &[EvidenceItem],
@@ -2166,9 +1152,7 @@ fn expand_graph(
             ),
             (
                 false,
-                deps.get(&RelationKind::Calls)
-                    .cloned()
-                    .unwrap_or_default(),
+                deps.get(&RelationKind::Calls).cloned().unwrap_or_default(),
             ),
         ];
         for (is_implements, mut neighbors) in lanes {
@@ -2193,7 +1177,7 @@ fn expand_graph(
 
 /// File-shaped queries list the file's indexed members in file order.
 /// Listing needs no judge; order stays the index's file order.
-fn collect_file(
+pub(crate) fn collect_file(
     facade: &IndexFacade,
     config: &Settings,
     path: &str,
@@ -2264,11 +1248,7 @@ pub fn supplement_kind_rank(kind: &str) -> u8 {
 /// terms; ambiguous (two ids sharing a display name), missing, or unresolved
 /// subjects return `None` with no graph walk. Existing caps only.
 #[must_use]
-pub fn probe_subject_target(
-    facade: &IndexFacade,
-    terms: &[String],
-    depth: usize,
-) -> Option<u32> {
+pub fn probe_subject_target(facade: &IndexFacade, terms: &[String], depth: usize) -> Option<u32> {
     if terms.is_empty() {
         return None;
     }
@@ -2290,7 +1270,10 @@ pub fn probe_subject_target(
     let mut candidates = Vec::new();
     for hit in hits {
         let lower = hit.name.to_lowercase();
-        if terms.iter().all(|term| lower.contains(&term.to_lowercase())) {
+        if terms
+            .iter()
+            .all(|term| lower.contains(&term.to_lowercase()))
+        {
             candidates.push(hit.symbol_id.value());
         }
     }
@@ -2413,69 +1396,6 @@ pub fn probe_caller_target(
     }
 }
 
-fn shadow_recovery_probe(
-    facade: &IndexFacade,
-    config: &Settings,
-    query: &str,
-    evidence: &Evidence,
-    first_pass: &[u32],
-) {
-    if !config.recall.debug_flow {
-        return;
-    }
-    use crate::query::{Operation, Subject, interpret_structure};
-    let structured = interpret_structure(query);
-    let doubt = is_thin(evidence);
-    let terms: Vec<String> = match structured.subject {
-        Subject::Descriptive(terms) => terms,
-        Subject::Exact(name) => vec![name],
-        Subject::Unresolved => Vec::new(),
-    };
-    // Independent witness: the first pass already names the subject.
-    let witnessed = if terms.is_empty() {
-        false
-    } else {
-        evidence.items.iter().any(|item| {
-            let lower = item.symbol.to_lowercase();
-            terms.iter().all(|term| lower.contains(&term.to_lowercase()))
-        })
-    };
-    let eligible = doubt && !terms.is_empty() && !witnessed;
-    // One bounded operation, existing fresh rows only, no graph walk.
-    let mut opportunity: Option<u32> = None;
-    if eligible && !matches!(structured.operation, Operation::Unknown) {
-        if let Some(id) = probe_subject_target(facade, &terms, 5) {
-            if !first_pass.contains(&id)
-                && !evidence.items.iter().any(|item| item.symbol_id == id)
-            {
-                opportunity = Some(id);
-            }
-        }
-    }
-    debug_emit(
-        true,
-        "evidence.recovery_shadow",
-        query,
-        &[
-            ("eligible", eligible.to_string()),
-            ("doubt_thin", doubt.to_string()),
-            ("witnessed", witnessed.to_string()),
-            (
-                "operation",
-                format!("{:?}", structured.operation),
-            ),
-            ("opportunity", opportunity.map(|id| id.to_string()).unwrap_or_default()),
-        ],
-    );
-}
-
-/// Name-component matches the BM25 order buries: one indexed probe over
-/// the subject terms, kept only when a row's name contains a term.
-/// Ranked by query-term coverage first — interpreted follow-up terms may
-/// add rows but never outrank a match on the question's own words — then
-/// case-sensitive hit, shorter (more specific) names, then id.
-/// Deterministic, no model, no second taxonomy.
-/// Make the supplement helper reachable from integration tests.
 pub fn supplement_names(
     facade: &IndexFacade,
     config: &Settings,
@@ -2691,7 +1611,7 @@ pub fn supplement_names(
     }
     added
 }
-fn collect_resolved(
+pub(crate) fn collect_resolved(
     facade: &IndexFacade,
     config: &Settings,
     query: &str,
@@ -2900,7 +1820,7 @@ fn collect_resolved(
 }
 
 /// One resolved symbol plus its edge names; caller-seeking appends callers.
-fn collect_single(
+pub(crate) fn collect_single(
     facade: &IndexFacade,
     config: &Settings,
     intent: Intent,
@@ -2940,7 +1860,7 @@ fn collect_single(
 /// Candidates that are the same code under two index ids collapse first:
 /// a stale index makes one definition look like two, and a fake ambiguity
 /// would cost the answer its prose and its snippet.
-fn collect_ambiguous(
+pub(crate) fn collect_ambiguous(
     facade: &IndexFacade,
     intent: Intent,
     limit: usize,
@@ -3088,8 +2008,7 @@ pub fn fuse_pools(
             })
     };
     let mut fused_rows: Vec<Row> = Vec::new();
-    for (id_text, _) in
-        rrf_fuse_with_tie_key(&[eligible_lexical, eligible_semantic], identity_for)
+    for (id_text, _) in rrf_fuse_with_tie_key(&[eligible_lexical, eligible_semantic], identity_for)
     {
         let Ok(id) = id_text.parse::<u32>() else {
             continue;
@@ -3148,38 +2067,7 @@ pub fn fuse_pools(
     fused_rows
 }
 
-/// Rescue recall: a grounded path term routes through the existing
-/// deterministic file-scope arm (`is_path_query` → `collect_file`);
-/// anything else takes the standard recall pool. One round, no loops —
-/// the caller owns the single-dial budget. The model supplies terms,
-/// the rule table chooses the method: never model routing, no new arm.
-fn rescue_recall(
-    facade: &IndexFacade,
-    config: &Settings,
-    terms: &[String],
-    limit: usize,
-    excerpt_cap: usize,
-    evidence: &mut Evidence,
-) {
-    if let Some(path) = terms.iter().find(|term| is_path_query(term)) {
-        collect_file(facade, config, path, limit, excerpt_cap, evidence);
-    } else {
-        collect_recall(
-            facade,
-            &terms.join(" "),
-            limit,
-            excerpt_cap,
-            config,
-            evidence,
-        );
-    }
-}
-
-/// Both legs always run bounded; lexical first-non-empty still serves.
-/// The semantic attempt is record-only when lexical fires, so served
-/// bytes stay identical with the leg on or off. Timings ride the
-/// existing debug event as data, never as asserts.
-fn collect_recall(
+pub(crate) fn collect_recall(
     facade: &IndexFacade,
     query: &str,
     limit: usize,
@@ -3503,7 +2391,7 @@ fn collect_recall(
 }
 
 /// One item from a lexical hit, verified against live bytes.
-fn item_from_search(
+pub(crate) fn item_from_search(
     config: &Settings,
     hit: &crate::storage::tantivy::SearchResult,
     excerpt_cap: usize,
@@ -3560,7 +2448,7 @@ fn item_from_search(
 }
 
 /// Orientation answers from the project card; code recall never runs.
-fn collect_card(config: &Settings, evidence: &mut Evidence) {
+pub(crate) fn collect_card(config: &Settings, evidence: &mut Evidence) {
     let root = workspace_dir(config.workspace_root.as_deref());
     let card = build_card(&root);
     // The card's own sources are the only citations an orientation answer

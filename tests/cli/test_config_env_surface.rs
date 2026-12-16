@@ -31,11 +31,7 @@ fn codanna_binary() -> PathBuf {
     debug_bin
 }
 
-fn run_cli_env(
-    workspace: &Path,
-    args: &[&str],
-    envs: &[(&str, &str)],
-) -> (i32, String, String) {
+fn run_cli_env(workspace: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
     let bin = codanna_binary();
     let test_home = workspace.join(".home");
     std::fs::create_dir_all(&test_home).expect("create test home");
@@ -232,10 +228,7 @@ fn array_valued_key_rejection_names_the_toml_path() {
         &["list-dirs"],
         &[("CODANNA_INDEXING__INDEXED_PATHS", "[\"/tmp/a\", broken")],
     );
-    assert_ne!(
-        code, 0,
-        "a malformed array must fail closed"
-    );
+    assert_ne!(code, 0, "a malformed array must fail closed");
     assert!(
         stderr.contains("indexing.indexed_paths"),
         "rejection names the TOML path\nstderr:\n{stderr}"

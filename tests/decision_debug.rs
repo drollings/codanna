@@ -9,7 +9,10 @@ fn decision_debug_format_emits_jsonl() {
     );
     let value: serde_json::Value = serde_json::from_str(&line).expect("valid JSON line");
     assert_eq!(value["stage"], serde_json::json!("intent"));
-    assert_eq!(value["query"], serde_json::json!("who calls authenticate_user"));
+    assert_eq!(
+        value["query"],
+        serde_json::json!("who calls authenticate_user")
+    );
     assert_eq!(value["intent"], serde_json::json!("caller_seeking"));
     assert_eq!(value["confidence"], serde_json::json!("0.9"));
 }
@@ -53,6 +56,10 @@ fn decision_debug_flag_defaults_off_and_serves_identical_bytes() {
     for query in ["authenticate", "symbol_id:42", "how does login work"] {
         let a = quiet.search(query, 5, None, None, None);
         let b = loud.search(query, 5, None, None, None);
-        assert_eq!(format!("{a:?}"), format!("{b:?}"), "debug never changes bytes: {query}");
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "debug never changes bytes: {query}"
+        );
     }
 }

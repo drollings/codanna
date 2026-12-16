@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 
 use fluent_concurrency::cache::{Election, Singleflight};
-use fluent_llm::decision::DecisionBreaker;
+use fluent_decision::decision::DecisionBreaker;
 
 use super::cache::{VerdictCache, cache_key, from_decision, to_decision};
 use super::client::{
@@ -239,20 +239,18 @@ impl Ladder {
                 .join("\0")
         );
         match fluent_llm::client::block_on(self.flights.elect(batch_key)) {
-            Election::Leader(guard) => {
-                self.judge_miss_batch_as_leader(
-                    backend,
-                    ctx,
-                    &fingerprint,
-                    state,
-                    excerpts,
-                    &keys,
-                    &misses,
-                    &mut verdicts,
-                    &mut rungs,
-                    guard,
-                )
-            }
+            Election::Leader(guard) => self.judge_miss_batch_as_leader(
+                backend,
+                ctx,
+                &fingerprint,
+                state,
+                excerpts,
+                &keys,
+                &misses,
+                &mut verdicts,
+                &mut rungs,
+                guard,
+            ),
             Election::Waited => {
                 // The flight retired: recheck once. Hits are the leader's
                 // measured verdicts (shared as cache); rows still missing
@@ -338,8 +336,7 @@ impl Ladder {
                 };
             }
         };
-        let miss_texts: Vec<String> =
-            remaining.iter().map(|&i| excerpts[i].clone()).collect();
+        let miss_texts: Vec<String> = remaining.iter().map(|&i| excerpts[i].clone()).collect();
         match backend.judge(state, &miss_texts) {
             Ok(out) => {
                 let mut saw_invalid = false;
@@ -489,7 +486,9 @@ impl<'a> LadderBackend<'a> {
 
 impl DecideBackend for LadderBackend<'_> {
     fn judge(&self, state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
-        let outcome = self.ladder.judge_rows(self.inner, &self.ctx, state, excerpts);
+        let outcome = self
+            .ladder
+            .judge_rows(self.inner, &self.ctx, state, excerpts);
         if let Ok(mut rungs) = self.last_rungs.lock() {
             *rungs = outcome.rungs.clone();
         }
@@ -498,8 +497,7 @@ impl DecideBackend for LadderBackend<'_> {
                 "ladder fallback; serving deterministic order".to_string(),
             ));
         }
-        let verdicts: Vec<ScoreVerdict> =
-            outcome.verdicts.into_iter().flatten().collect();
+        let verdicts: Vec<ScoreVerdict> = outcome.verdicts.into_iter().flatten().collect();
         Ok(JudgeOutput {
             verdicts,
             audit: AuditRecord {

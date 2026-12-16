@@ -13,8 +13,8 @@
 
 use std::time::Duration;
 
+use fluent_decision::decision::anonymize_hook;
 use fluent_llm::client::{ChatOptions, LlmClient};
-use fluent_llm::decision::anonymize_hook;
 use fluent_llm::{ChatMessage, LlmConfig, LlmError};
 
 use super::client::{endpoint_host, model_fingerprint, next_call_id};
@@ -141,7 +141,8 @@ impl ChatClient {
             let timeout = self.timeout;
             let redacted = redacted.clone();
             let outcome = crate::semantic::remote::run_async(async move {
-                tokio::time::timeout(timeout, client.chat_async(ChatOptions::messages(redacted))).await
+                tokio::time::timeout(timeout, client.chat_async(ChatOptions::messages(redacted)))
+                    .await
             });
             match outcome {
                 Err(_) => {

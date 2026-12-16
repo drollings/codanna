@@ -176,10 +176,17 @@ fn decision_client_sequential_fallback_differing_states_two_posts() {
     let stub = stub_server("200 OK", body, 2);
     let client = DecideClient::new(&stub.url, "decision", 2_000).expect("client");
     let out = client
-        .judge_many(&[("state-a", &["excerpt-a".to_string()][..]), ("state-b", &["excerpt-b".to_string()][..])])
+        .judge_many(&[
+            ("state-a", &["excerpt-a".to_string()][..]),
+            ("state-b", &["excerpt-b".to_string()][..]),
+        ])
         .expect("sequential judge");
     assert_eq!(out.verdicts.len(), 2);
-    assert_eq!(stub.hits.load(Ordering::SeqCst), 2, "differing states post twice");
+    assert_eq!(
+        stub.hits.load(Ordering::SeqCst),
+        2,
+        "differing states post twice"
+    );
 }
 
 #[test]
@@ -300,14 +307,23 @@ fn decision_client_judge_batch_chunks_under_token_budget() {
     let excerpts: Vec<String> = (0..12).map(|_| excerpt.clone()).collect();
     let stub = dyn_stub_server(3);
     let client = DecideClient::new(&stub.url, "decision", 5_000).expect("client");
-    let out = client.judge("state", &excerpts).expect("chunked judge succeeds");
-    assert_eq!(out.verdicts.len(), excerpts.len(), "every row judged, in order");
+    let out = client
+        .judge("state", &excerpts)
+        .expect("chunked judge succeeds");
+    assert_eq!(
+        out.verdicts.len(),
+        excerpts.len(),
+        "every row judged, in order"
+    );
     assert!(
         out.verdicts.iter().all(|v| v.label == "relevant"),
         "stub verdicts land per chunk"
     );
     let hits = stub.hits.load(Ordering::SeqCst);
-    assert!(hits > 1, "oversized batch must split into multiple POSTs, got {hits}");
+    assert!(
+        hits > 1,
+        "oversized batch must split into multiple POSTs, got {hits}"
+    );
     let counts = stub.questions_per_post.lock().expect("counts lock");
     assert!(
         counts.iter().all(|n| *n <= 3),
@@ -382,8 +398,7 @@ fn retry_counts_physical_posts_by_typed_reason() {
             let _ = stream.write_all(response.as_bytes());
         }
     });
-    let client =
-        DecideClient::new(&format!("http://{addr}"), "decision", 2_000).expect("client");
+    let client = DecideClient::new(&format!("http://{addr}"), "decision", 2_000).expect("client");
     let out = client
         .judge("s", &["e".to_string()])
         .expect("transient retries");

@@ -1,0 +1,42 @@
+//! Docs adapter: admission and substantiation.
+
+/// Docs are admitted exactly when they qualify as an answer: store-verified
+/// or a heading hit grounding every required atom. Reuses the native
+/// `qualifies` rule so live grep and the generic admission agree.
+#[must_use]
+pub fn admits_doc(
+    section: &crate::cli::commands::explain::docs::DocSection,
+    terms: &[String],
+) -> bool {
+    crate::cli::commands::explain::docs::qualifies(section, terms)
+}
+
+/// Docs admission adapter: store-verified or term-naming sections qualify.
+pub struct CodannaDocsAdmission {
+    terms: Vec<String>,
+}
+
+impl CodannaDocsAdmission {
+    /// Build with caller-declared subject terms.
+    #[must_use]
+    pub fn new(terms: Vec<String>) -> Self {
+        Self { terms }
+    }
+}
+
+impl fluent_grounding::grounded::DocsAdmissionPolicy for CodannaDocsAdmission {
+    fn qualifies(&self, doc: &fluent_grounding::grounded::DocRecord) -> bool {
+        // Reuses the native qualification over scored fields carried in the
+        // typed payload so docs-only substantiation twins serving bytes.
+        let Some(payload) =
+            crate::grounding_adapter::payload::CodannaPayloadCodec::decode_doc(&doc.payload)
+        else {
+            return false;
+        };
+        if payload.store_verified {
+            return true;
+        }
+        let need = self.terms.len().max(1);
+        payload.heading_hit && payload.coverage >= need
+    }
+}

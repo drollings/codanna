@@ -63,7 +63,10 @@ fn write_settings(workspace: &Path, roots: &[&str]) {
     let literals = roots
         .iter()
         .map(|root| {
-            let abs = workspace.join(root).canonicalize().expect("root resolvable");
+            let abs = workspace
+                .join(root)
+                .canonicalize()
+                .expect("root resolvable");
             toml_path_literal(&abs)
         })
         .collect::<Vec<_>>()
@@ -322,11 +325,19 @@ fn user_layer_edit_keeps_effective_paths_project_edit_reloads() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
@@ -342,7 +353,11 @@ fn user_layer_edit_keeps_effective_paths_project_edit_reloads() {
     )
     .expect("touch user layer");
     assert!(
-        !wait_for_stderr(&session.stderr_rx, "index reloaded, refreshing", Duration::from_secs(6)),
+        !wait_for_stderr(
+            &session.stderr_rx,
+            "index reloaded, refreshing",
+            Duration::from_secs(6)
+        ),
         "a stripped user-layer edit must not move effective roots"
     );
     let (code, stdout) = list_dirs(workspace.path());
@@ -370,12 +385,7 @@ fn user_layer_edit_keeps_effective_paths_project_edit_reloads() {
         stdout.contains("alpha") && stdout.contains("beta") && !stdout.contains("bogus"),
         "reload carries project roots, never stripped user roots:\n{stdout}"
     );
-    let found = tools_call(
-        &mut session,
-        2,
-        "find_symbol",
-        json!({"name": "beta_one"}),
-    );
+    let found = tools_call(&mut session, 2, "find_symbol", json!({"name": "beta_one"}));
     assert!(
         !is_tool_error(&found) && tool_text(&found).contains("beta_one"),
         "added root is indexed after reload\n{found}"
@@ -394,11 +404,19 @@ fn delete_project_layer_reloads_to_defaults() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
@@ -427,7 +445,10 @@ fn delete_project_layer_reloads_to_defaults() {
         "index.meta drops the removed root: {meta:?}"
     );
     let live = tools_call(&mut session, 4, "get_index_info", json!({}));
-    assert!(!is_tool_error(&live), "server survives the deletion\n{live}");
+    assert!(
+        !is_tool_error(&live),
+        "server survives the deletion\n{live}"
+    );
 
     drop(session.stdin);
     wait_with_timeout(&mut session.child, Duration::from_secs(10));
@@ -444,11 +465,19 @@ fn create_layer_after_startup_is_watched() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
@@ -483,11 +512,19 @@ fn relative_config_matches_events() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
@@ -530,24 +567,39 @@ fn symlinked_user_layer_edit_reloads() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
 
     std::fs::write(&target, "[logging]\ndefault = \"info\"\n\n# touch\n").expect("edit target");
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[config] modified", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[config] modified",
+            Duration::from_secs(20)
+        ),
         "editing the symlink target did not match the user layer"
     );
     // Effective roots unchanged (user layer carries none), server healthy.
     let (code, stdout) = list_dirs(workspace.path());
     assert_eq!(code, 0, "server healthy");
-    assert!(stdout.contains("alpha"), "effective roots intact:\n{stdout}");
+    assert!(
+        stdout.contains("alpha"),
+        "effective roots intact:\n{stdout}"
+    );
     let live = tools_call(&mut session, 2, "get_index_info", json!({}));
     assert!(!is_tool_error(&live), "server survives\n{live}");
 
@@ -564,11 +616,19 @@ fn invalid_layer_rejected_server_survives() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
@@ -580,7 +640,11 @@ fn invalid_layer_rejected_server_survives() {
     )
     .expect("break settings");
     assert!(
-        wait_for_stderr(&session.stderr_rx, "config reload failed", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "config reload failed",
+            Duration::from_secs(20)
+        ),
         "invalid layer was not rejected"
     );
     let live = tools_call(&mut session, 2, "find_symbol", json!({"name": "alpha_one"}));
@@ -605,7 +669,11 @@ fn invalid_layer_rejected_server_survives() {
     );
     std::fs::write(workspace.path().join(".codanna/settings.toml"), text).expect("write");
     assert!(
-        wait_for_stderr(&session.stderr_rx, "reloaded config invalid", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "reloaded config invalid",
+            Duration::from_secs(20)
+        ),
         "invalid value was not rejected"
     );
     let log = session.stderr_log.lock().expect("log lock").join("\n");
@@ -614,7 +682,10 @@ fn invalid_layer_rejected_server_survives() {
         "rejection names the setting:\n{log}"
     );
     let live = tools_call(&mut session, 3, "find_symbol", json!({"name": "alpha_one"}));
-    assert!(!is_tool_error(&live), "server survives invalid values\n{live}");
+    assert!(
+        !is_tool_error(&live),
+        "server survives invalid values\n{live}"
+    );
 
     // Recovery: a valid edit reloads again.
     write_root(workspace.path(), "beta");
@@ -646,11 +717,19 @@ fn removing_root_drops_symbols_and_meta() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);
@@ -661,7 +740,11 @@ fn removing_root_drops_symbols_and_meta() {
     content.push_str("\npub fn alpha_two() -> i32 {\n    2\n}\n");
     std::fs::write(&alpha_file, content).expect("edit alpha");
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[code] modified", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[code] modified",
+            Duration::from_secs(20)
+        ),
         "control edit under kept root not observed"
     );
 
@@ -693,7 +776,11 @@ fn removing_root_drops_symbols_and_meta() {
     )
     .expect("edit dropped root");
     assert!(
-        !wait_for_stderr(&session.stderr_rx, "[code] modified", Duration::from_secs(6)),
+        !wait_for_stderr(
+            &session.stderr_rx,
+            "[code] modified",
+            Duration::from_secs(6)
+        ),
         "edits under a dropped root must not reindex (watch set shrunk)"
     );
 
@@ -710,11 +797,19 @@ fn removing_missing_root_still_removed() {
     // the serve-level line is the announcement once registration is
     // confirmed. Order is load-bearing: stderr is consumed as it is read.
     assert!(
-        wait_for_stderr(&session.stderr_rx, "[watcher] started", Duration::from_secs(20)),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "[watcher] started",
+            Duration::from_secs(20)
+        ),
         "watcher task did not start"
     );
     assert!(
-        wait_for_stderr(&session.stderr_rx, "Unified watcher started", crate::common::WATCHER_READY_TIMEOUT),
+        wait_for_stderr(
+            &session.stderr_rx,
+            "Unified watcher started",
+            crate::common::WATCHER_READY_TIMEOUT
+        ),
         "watcher did not become ready"
     );
     legacy_handshake(&mut session);

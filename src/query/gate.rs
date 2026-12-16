@@ -100,13 +100,7 @@ pub fn row_names_subject(terms: &[String], hit: &GroundedHit) -> bool {
     if terms.is_empty() {
         return true;
     }
-    let haystack = format!(
-        "{} {} {}",
-        hit.name,
-        hit.edge_names.join(" "),
-        hit.doc
-    )
-    .to_lowercase();
+    let haystack = format!("{} {} {}", hit.name, hit.edge_names.join(" "), hit.doc).to_lowercase();
     terms.iter().any(|term| haystack.contains(term.as_str()))
 }
 
@@ -119,13 +113,8 @@ pub fn subject_coverage(subject: &[String], hits: &[&GroundedHit]) -> f32 {
     let named = hits
         .iter()
         .filter(|hit| {
-            let haystack = format!(
-                "{} {} {}",
-                hit.name,
-                hit.edge_names.join(" "),
-                hit.doc
-            )
-            .to_lowercase();
+            let haystack =
+                format!("{} {} {}", hit.name, hit.edge_names.join(" "), hit.doc).to_lowercase();
             subject.iter().any(|term| haystack.contains(term.as_str()))
         })
         .count();
@@ -141,8 +130,10 @@ pub fn apply_gate(
     policy: &GatePolicy,
     attempted: &[Rung],
 ) -> GateDecision {
-    let grounded_counts: Vec<usize> =
-        hits.iter().map(|hit| grounded_atoms(query_terms, hit)).collect();
+    let grounded_counts: Vec<usize> = hits
+        .iter()
+        .map(|hit| grounded_atoms(query_terms, hit))
+        .collect();
     let floor = term_floor(query_terms);
 
     let best_vector = hits

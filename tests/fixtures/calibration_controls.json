@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "rescue_thin": {
+    "controls_must_not_fire": [
+      {"id": "resolved-single", "reason": "single resolved symbol serves directly"},
+      {"id": "caller-healthy", "reason": "caller route with relevant rows"},
+      {"id": "card-healthy", "reason": "orientation card serves without rescue"},
+      {"id": "recall-healthy", "reason": "recall pool with relevant rows"},
+      {"id": "docs-contentful", "reason": "docs-only contentful pool"},
+      {"id": "chat-off", "reason": "model legs disabled never rescue-dial"}
+    ],
+    "positives_must_fire_once": [
+      {"id": "empty-pool", "reason": "no rows served"},
+      {"id": "bare-top", "reason": "top row carries no signature or doc"},
+      {"id": "unjudged-thin", "reason": "thin unjudged pool"}
+    ]
+  },
+  "docs_clearing": {
+    "controls_must_retain": [
+      {"id": "docs-maximal", "reason": "docs already maximally on topic"},
+      {"id": "no-healthy-code", "reason": "no healthy code answer to clear over"},
+      {"id": "code-irrelevant", "reason": "code judged irrelevant"},
+      {"id": "code-unjudged", "reason": "code never judged"}
+    ],
+    "positives_must_clear": [
+      {"id": "healthy-relevant-plus-nonmaximal", "reason": "judged relevant code plus non-maximal doc"}
+    ]
+  },
+  "rerank_eligibility": {
+    "controls_zero_dials": [
+      {"id": "no-chat", "reason": "--no-chat skips chat legs"},
+      {"id": "plan-only", "reason": "plan-only never dials"},
+      {"id": "empty-pool", "reason": "nothing to permute"},
+      {"id": "single-row", "reason": "one row needs no permutation"},
+      {"id": "exact-route", "reason": "resolved routes never rerank"},
+      {"id": "caller-route", "reason": "caller routes never rerank"},
+      {"id": "file-route", "reason": "file listings never rerank"},
+      {"id": "card-route", "reason": "card answers never rerank"}
+    ],
+    "positives_one_dial": [
+      {"id": "recall-multi", "reason": "recall rung with more than one row"},
+      {"id": "list-multi", "reason": "ambiguity list with more than one row"}
+    ]
+  },
+  "judgment_caps": {
+    "config_keys": ["models.decision.max_candidates", "models.decision.max_excerpt_chars"],
+    "controls": [
+      {"id": "pool-at-cap", "reason": "every row attempted, no cap gap"},
+      {"id": "short-excerpts", "reason": "no excerpt-capped gap"}
+    ],
+    "positives": [
+      {"id": "pool-over-cap", "reason": "only first configured candidates attempted, rest unjudged capped"},
+      {"id": "long-excerpts", "reason": "long excerpts capped with excerpt-capped gap"}
+    ]
+  },
+  "gate_thresholds": {
+    "controls": [
+      {"id": "abstention-negative", "reason": "grounded pool must not abstain"},
+      {"id": "subject-naming-negative", "reason": "named subject must ground"},
+      {"id": "vector-margin-negative", "reason": "vector margin respected, no spurious drop"}
+    ],
+    "positives": [
+      {"id": "abstention-positive", "reason": "empty pool abstains with reasons"},
+      {"id": "docs-only-positive", "reason": "docs-only substantiates without code rows"}
+    ]
+  },
+  "producer_confidence": {
+    "note": "High Plan.confidence, Decision.confidence, or advisory marks must never change rank keys, drop rows, gate grounding, authorize prose, or persist authority without a passing CalibratedGate.",
+    "controls": [
+      {"id": "high-plan-confidence-wrong-outcome", "reason": "plan self-doubt stays display-only"},
+      {"id": "high-decision-confidence-ungrounded", "reason": "distribution mass stays metadata-only"},
+      {"id": "high-self-doubt-irrelevant", "reason": "advisory marks never drop without gate"}
+    ]
+  }
+}

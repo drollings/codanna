@@ -116,10 +116,7 @@ pub fn decision_selection(settings: &Settings) -> Option<&'static str> {
 /// Build one decision judge of an explicit kind. Local construction
 /// never fails; remote failure carries the client detail for the
 /// caller to render (benchmark exits, fix and shadow skip).
-pub fn backend_for_selection(
-    kind: &str,
-    settings: &Settings,
-) -> Result<JudgeBackend, String> {
+pub fn backend_for_selection(kind: &str, settings: &Settings) -> Result<JudgeBackend, String> {
     let spec = DecisionPoint::RecallRelevance.spec(settings);
     backend_for_selection_with_spec(kind, settings, &spec)
 }
@@ -129,7 +126,7 @@ pub fn backend_for_selection(
 pub fn backend_for_selection_with_spec(
     kind: &str,
     settings: &Settings,
-    spec: &fluent_llm::decision::QuestionSpec,
+    spec: &fluent_decision::decision::QuestionSpec,
 ) -> Result<JudgeBackend, String> {
     let decision = &settings.models.decision;
     match kind {
@@ -141,12 +138,8 @@ pub fn backend_for_selection_with_spec(
             )
             .with_spec(spec),
         )),
-        _ => DecideClient::new(
-            &decision.base_url,
-            &decision.model,
-            decision.timeout_ms,
-        )
-        .map(|client| JudgeBackend::Remote(client.with_spec(spec))),
+        _ => DecideClient::new(&decision.base_url, &decision.model, decision.timeout_ms)
+            .map(|client| JudgeBackend::Remote(client.with_spec(spec))),
     }
 }
 
@@ -154,7 +147,7 @@ pub fn backend_for_selection_with_spec(
 #[must_use]
 pub fn backend_for_relevance_spec(
     settings: &Settings,
-    spec: &fluent_llm::decision::QuestionSpec,
+    spec: &fluent_decision::decision::QuestionSpec,
 ) -> Option<JudgeBackend> {
     decision_selection(settings)
         .and_then(|kind| backend_for_selection_with_spec(kind, settings, spec).ok())
@@ -165,7 +158,7 @@ pub const CHOICE_EXCERPT_CHARS: usize = 384;
 
 /// Deterministic candidate slot order for one spec/pool.
 fn choice_candidate_order(
-    spec: &fluent_llm::decision::QuestionSpec,
+    spec: &fluent_decision::decision::QuestionSpec,
     excerpts: &[String],
 ) -> Vec<usize> {
     let slots: Vec<String> = (0..excerpts.len()).map(|i| i.to_string()).collect();
@@ -173,7 +166,8 @@ fn choice_candidate_order(
         .iter()
         .fold(0u64, |acc, excerpt| acc.wrapping_add(excerpt.len() as u64));
     let mut order = Vec::with_capacity(slots.len());
-    for slot in fluent_llm::decision::rotated_options(&slots, &spec.rotation, spec.seed, salt) {
+    for slot in fluent_decision::decision::rotated_options(&slots, &spec.rotation, spec.seed, salt)
+    {
         let Ok(index) = slot.parse::<usize>() else {
             return Vec::new();
         };
@@ -194,7 +188,13 @@ pub fn judge_choice_best(
     state: &str,
     excerpts: &[String],
 ) -> Option<usize> {
-    choice_best_for_point(backend, settings, state, excerpts, DecisionPoint::RecallRerank)
+    choice_best_for_point(
+        backend,
+        settings,
+        state,
+        excerpts,
+        DecisionPoint::RecallRerank,
+    )
 }
 
 /// Best-of-ambiguity choice over same-named candidates. Mirrors
@@ -239,7 +239,7 @@ fn choice_best_for_spec(
     backend: &JudgeBackend,
     state: &str,
     excerpts: &[String],
-    spec: &fluent_llm::decision::QuestionSpec,
+    spec: &fluent_decision::decision::QuestionSpec,
 ) -> Option<usize> {
     if excerpts.len() < 2 {
         return None;
@@ -333,8 +333,10 @@ pub fn twin_agreement(
     controls: &[bool],
 ) -> TwinOutcome {
     let rows = excerpts.len();
-    let (served, candid) = match (serving.judge(state, excerpts), candidate.judge(state, excerpts))
-    {
+    let (served, candid) = match (
+        serving.judge(state, excerpts),
+        candidate.judge(state, excerpts),
+    ) {
         (Ok(a), Ok(b)) => (a.verdicts, b.verdicts),
         _ => {
             return TwinOutcome {

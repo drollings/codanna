@@ -24,8 +24,7 @@ fn empty_facade(dir: &std::path::Path) -> codanna::indexing::facade::IndexFacade
 fn guard_held_blocks_then_rechecks_instead_of_refusing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
-    let lock_path =
-        codanna::cli::commands::explain::activity_lock_path(facade.settings());
+    let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
@@ -89,8 +88,7 @@ fn no_guard_refuses_immediately_without_penalty() {
 fn held_guard_past_deadline_refuses_as_still_running() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
-    let lock_path =
-        codanna::cli::commands::explain::activity_lock_path(facade.settings());
+    let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let _guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
@@ -110,14 +108,14 @@ fn held_guard_past_deadline_refuses_as_still_running() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn facade_write_succeeds_while_gate_waits() {    // Deadlock regression: the MCP handler must not hold the facade read
+async fn facade_write_succeeds_while_gate_waits() {
+    // Deadlock regression: the MCP handler must not hold the facade read
     // guard across the activity wait, or a concurrent writer (the indexer
     // being waited for) could never acquire.
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
     let facade = empty_facade(dir.path());
-    let lock_path =
-        codanna::cli::commands::explain::activity_lock_path(facade.settings());
+    let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let _guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
@@ -141,10 +139,7 @@ async fn facade_write_succeeds_while_gate_waits() {    // Deadlock regression: t
             codanna::cli::commands::explain::activity_lock_path(indexer.settings())
         };
         tokio::task::spawn_blocking(move || {
-            codanna::io::file_lock::FileLock::try_acquire_shared(
-                &path,
-                Duration::from_secs(5),
-            )
+            codanna::io::file_lock::FileLock::try_acquire_shared(&path, Duration::from_secs(5))
         })
         .await
         .ok()
@@ -207,12 +202,10 @@ fn pause_gate_calibration_control_never_waits() {
     // on an idle facade returns without touching the deadline.
     let start = Instant::now();
     let decision = codanna::cli::commands::explain::gate_decision(&facade);
-    assert!(
-        matches!(
-            decision,
-            codanna::cli::commands::explain::GateDecision::NoVectors { .. }
-        )
-    );
+    assert!(matches!(
+        decision,
+        codanna::cli::commands::explain::GateDecision::NoVectors { .. }
+    ));
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "control 3 (classification) waited {:?}, must be zero",
@@ -228,11 +221,9 @@ fn pause_gate_calibration_true_positive_waits_for_release() {
     for _ in 0..5 {
         let dir = tempfile::tempdir().expect("tempdir");
         let facade = empty_facade(dir.path());
-        let lock_path =
-            codanna::cli::commands::explain::activity_lock_path(facade.settings());
+        let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
         std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
-        let guard =
-            codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold");
+        let guard = codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold");
         let releaser = std::thread::spawn(move || {
             let _guard = guard;
             std::thread::sleep(Duration::from_millis(200));
@@ -245,7 +236,10 @@ fn pause_gate_calibration_true_positive_waits_for_release() {
         .expect_err("zero vectors after release");
         samples.push(start.elapsed());
         releaser.join().expect("join");
-        assert!(err.contains("holds 0 vectors"), "re-check after wait: {err}");
+        assert!(
+            err.contains("holds 0 vectors"),
+            "re-check after wait: {err}"
+        );
     }
     samples.sort();
     let median = samples[samples.len() / 2];

@@ -4,14 +4,15 @@ use codanna::decision::{
     load_goldens, run_report, should_gate_query, sweep_candidates,
 };
 
-const GOLDEN_REPORT: &str =
-    include_str!("../src/decision/calibration_report_golden.json");
+const GOLDEN_REPORT: &str = include_str!("../src/decision/calibration_report_golden.json");
 
 struct DownBackend;
 
 impl DecideBackend for DownBackend {
     fn judge(&self, _state: &str, _excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
-        Err(DecisionFault::Unavailable("test-transport-down".to_string()))
+        Err(DecisionFault::Unavailable(
+            "test-transport-down".to_string(),
+        ))
     }
 
     fn backend_name(&self) -> &'static str {

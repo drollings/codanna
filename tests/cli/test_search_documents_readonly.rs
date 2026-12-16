@@ -114,7 +114,13 @@ fn seed_workspace_with_sync(sync_on_read: bool) -> TempDir {
     );
     let (code, stdout, stderr) = run_cli(
         workspace.path(),
-        &["documents", "index", "--collection", "docs", "--no-progress"],
+        &[
+            "documents",
+            "index",
+            "--collection",
+            "docs",
+            "--no-progress",
+        ],
     );
     assert_eq!(
         code, 0,
@@ -478,10 +484,7 @@ fn search_documents_picks_up_watcher_lane_reindex() {
             break;
         }
     }
-    assert!(
-        lane_fired,
-        "watcher document lane did not reindex the edit"
-    );
+    assert!(lane_fired, "watcher document lane did not reindex the edit");
 
     let after = tools_call(
         &mut session,

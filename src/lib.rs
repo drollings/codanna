@@ -6,13 +6,14 @@ extern crate tree_sitter_kotlin_codanna as tree_sitter_kotlin;
 
 pub mod cli;
 pub mod config;
-pub mod decision;
 pub mod dead_code;
+pub mod decision;
 pub mod display;
 pub mod documents;
 pub mod dump;
 pub mod error;
 pub mod git;
+pub mod grounding_adapter;
 pub mod indexing;
 pub mod init;
 pub mod io;

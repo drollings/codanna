@@ -7,8 +7,8 @@
 //! `parse_symbol_id_text` accepts must resolve the same way. This is the
 //! test that would have caught the `"symbol_id: 3"` divergence.
 
-use codanna::mcp::service::SymbolTarget;
 use codanna::mcp::CodeIntelligenceServer;
+use codanna::mcp::service::SymbolTarget;
 use rmcp::handler::server::wrapper::Parameters;
 
 fn empty_setup() -> (tempfile::TempDir, CodeIntelligenceServer) {

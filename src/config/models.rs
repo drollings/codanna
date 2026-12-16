@@ -13,8 +13,7 @@ use super::defaults::{
     default_decision_backend, default_decision_base_url, default_decision_enabled,
     default_decision_local_model, default_decision_max_candidates,
     default_decision_max_excerpt_chars, default_decision_mode, default_decision_model,
-    default_decision_threshold_act, default_decision_threshold_review,
-    default_decision_timeout_ms,
+    default_decision_threshold_act, default_decision_threshold_review, default_decision_timeout_ms,
 };
 
 /// Timeout for the chat role; no legacy value exists (chat is new here).
@@ -159,7 +158,7 @@ impl DecisionModelConfig {
                     .to_string(),
             );
         }
-        let thresholds = fluent_llm::decision::ThresholdSet {
+        let thresholds = fluent_decision::decision::ThresholdSet {
             act: f64::from(self.threshold_act),
             review: f64::from(self.threshold_review),
         };
@@ -308,7 +307,7 @@ impl PointThresholds {
     /// Same ordering rule as the gate, naming the point. Reuses the
     /// shared set validator; the message stays in config terms.
     pub fn validate(&self, name: &str) -> Result<(), String> {
-        let set = fluent_llm::decision::ThresholdSet {
+        let set = fluent_decision::decision::ThresholdSet {
             act: f64::from(self.act),
             review: f64::from(self.review),
         };
@@ -400,8 +399,7 @@ pub(crate) fn check_endpoint_base_url(raw: &str) -> Result<(), String> {
         return Err(format!("{trimmed:?} has empty host"));
     }
     let lower = host.to_ascii_lowercase();
-    let loopback =
-        lower == "localhost" || lower == "::1" || is_loopback_ipv4(&lower);
+    let loopback = lower == "localhost" || lower == "::1" || is_loopback_ipv4(&lower);
     if scheme == "http" && !loopback {
         return Err(format!(
             "{trimmed:?} uses http with non-loopback host; use loopback or https"
@@ -438,10 +436,7 @@ fn is_private_ipv4(host: &str) -> bool {
 mod canonicalizer_sweep_tests {
     #[test]
     fn endpoint_validation_uses_shared_canonicalizer() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/config/models.rs"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/config/models.rs");
         let src = std::fs::read_to_string(path).expect("models source readable");
         let code = src
             .split("mod canonicalizer_sweep_tests")

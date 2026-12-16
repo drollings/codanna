@@ -193,9 +193,9 @@ pub fn choice_wire_body(
 /// Decodes server-assembled systemone answers; fluent's `decode_choice`
 /// assembles from raw chat logprobs instead (different layer, not a duplicate).
 pub fn choice_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeError> {
-    let obj = answer.as_object().ok_or_else(|| {
-        ScoreDecodeError::BadType("answer must be a JSON object".to_string())
-    })?;
+    let obj = answer
+        .as_object()
+        .ok_or_else(|| ScoreDecodeError::BadType("answer must be a JSON object".to_string()))?;
     let kind = obj
         .get("type")
         .and_then(Value::as_str)
@@ -236,9 +236,8 @@ pub fn choice_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeErr
         )));
     }
     if let Some(raw) = obj.get("confidence") {
-        let explicit = value_as_finite_f32(raw).ok_or_else(|| {
-            ScoreDecodeError::BadConfidence("non-finite confidence".to_string())
-        })?;
+        let explicit = value_as_finite_f32(raw)
+            .ok_or_else(|| ScoreDecodeError::BadConfidence("non-finite confidence".to_string()))?;
         let _ = explicit;
     }
     Ok(ScoreVerdict {
@@ -252,9 +251,9 @@ pub fn choice_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeErr
 /// Server-assembled systemone answers only; the twin leg keeps the
 /// hand-rolled wire byte-identical while fluent serves its own shape.
 pub fn score_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeError> {
-    let obj = answer.as_object().ok_or_else(|| {
-        ScoreDecodeError::BadType("answer must be a JSON object".to_string())
-    })?;
+    let obj = answer
+        .as_object()
+        .ok_or_else(|| ScoreDecodeError::BadType("answer must be a JSON object".to_string()))?;
     let kind = obj
         .get("type")
         .and_then(Value::as_str)
@@ -298,9 +297,7 @@ pub fn score_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeErro
                             .map(|score| score.to_string())
                     })
             })
-            .ok_or_else(|| {
-                ScoreDecodeError::MissingLabel(format!("no legend label for {k:?}"))
-            })?;
+            .ok_or_else(|| ScoreDecodeError::MissingLabel(format!("no legend label for {k:?}")))?;
         distribution.push((canonical_score_label(&raw), mass));
     }
     if distribution.is_empty() {
@@ -317,9 +314,8 @@ pub fn score_from_answer(answer: &Value) -> Result<ScoreVerdict, ScoreDecodeErro
     }
     // Explicit confidence must be numeric and finite; output stays top-1.
     if let Some(raw) = obj.get("confidence") {
-        let explicit = value_as_finite_f32(raw).ok_or_else(|| {
-            ScoreDecodeError::BadConfidence("non-finite confidence".to_string())
-        })?;
+        let explicit = value_as_finite_f32(raw)
+            .ok_or_else(|| ScoreDecodeError::BadConfidence("non-finite confidence".to_string()))?;
         let _ = explicit;
     }
     Ok(ScoreVerdict {
@@ -430,8 +426,10 @@ pub trait DecideBackend: Send + Sync {
             return self.judge("", &[]);
         }
         if batches.iter().all(|(s, _)| *s == batches[0].0) {
-            let merged: Vec<String> =
-                batches.iter().flat_map(|(_, e)| e.iter().cloned()).collect();
+            let merged: Vec<String> = batches
+                .iter()
+                .flat_map(|(_, e)| e.iter().cloned())
+                .collect();
             return self.judge(batches[0].0, &merged);
         }
         let mut verdicts = Vec::new();
@@ -516,7 +514,9 @@ impl DecideClient {
             endpoint,
             model: model.to_string(),
             host,
-            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            point: super::points::DecisionPoint::RecallRelevance
+                .id()
+                .to_string(),
             spec_version: super::points::DecisionPoint::RecallRelevance.version(),
             template: None,
         })
@@ -534,7 +534,7 @@ impl DecideClient {
     /// point id, and spec version move together so cache/audit identity
     /// can never disagree with the prompt bytes.
     #[must_use]
-    pub fn with_spec(mut self, spec: &fluent_llm::decision::QuestionSpec) -> Self {
+    pub fn with_spec(mut self, spec: &fluent_decision::decision::QuestionSpec) -> Self {
         self.point = spec.id.clone();
         self.spec_version = spec.version;
         self.template = Some(spec.prompt_template.clone());
@@ -578,14 +578,18 @@ impl DecideClient {
     /// runs on the full text first so a secret is scrubbed whole, never
     /// truncated into a leaking fragment; the budget then accounts the
     /// prepared (redacted) cost.
-    pub fn judge_batch(&self, state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
+    pub fn judge_batch(
+        &self,
+        state: &str,
+        excerpts: &[String],
+    ) -> Result<JudgeOutput, DecisionFault> {
         if excerpts.is_empty() {
             return Ok(JudgeOutput {
                 verdicts: Vec::new(),
                 audit: self.audit_skeleton(),
             });
         }
-        let hook = fluent_llm::decision::anonymize_hook();
+        let hook = fluent_decision::decision::anonymize_hook();
         let redacted_state = hook(state);
         let redacted: Vec<String> = excerpts.iter().map(|e| hook(e)).collect();
         let ranges = self.chunk_ranges(&redacted_state, &redacted);
@@ -618,9 +622,8 @@ impl DecideClient {
             Some(template) => batch_body_with_instructions(&self.model, state, excerpts, template),
             None => batch_body(&self.model, state, excerpts),
         };
-        let bytes = serde_json::to_vec(&body).map_err(|e| {
-            DecisionFault::Decode(format!("batch serialize failed: {e}"))
-        })?;
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| DecisionFault::Decode(format!("batch serialize failed: {e}")))?;
         self.post_once(&bytes)
     }
 
@@ -674,16 +677,15 @@ impl DecideClient {
                 audit: self.audit_skeleton(),
             });
         }
-        let hook = fluent_llm::decision::anonymize_hook();
+        let hook = fluent_decision::decision::anonymize_hook();
         let redacted_state = hook(state);
         let redacted: Vec<(String, String)> = candidates
             .iter()
             .map(|(key, excerpt)| (key.clone(), hook(excerpt)))
             .collect();
         let body = choice_wire_body(&self.model, &redacted_state, &redacted, instructions);
-        let bytes = serde_json::to_vec(&body).map_err(|e| {
-            DecisionFault::Decode(format!("batch serialize failed: {e}"))
-        })?;
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| DecisionFault::Decode(format!("batch serialize failed: {e}")))?;
         self.post_once_with(&bytes, choice_from_answer)
     }
 
@@ -765,16 +767,15 @@ impl DecideClient {
                     }
                 })?;
             let status = resp.status();
-            let raw = resp.bytes().await.map_err(|e| {
-                DecisionFault::Decode(format!("read body failed: {e}"))
-            })?;
+            let raw = resp
+                .bytes()
+                .await
+                .map_err(|e| DecisionFault::Decode(format!("read body failed: {e}")))?;
             Ok::<_, DecisionFault>((status, raw.to_vec()))
         });
         let (status, raw) = outcome?;
         if status.as_u16() == 501 || status.as_u16() == 405 {
-            return Err(DecisionFault::Rejected(format!(
-                "unsupported ({status})"
-            )));
+            return Err(DecisionFault::Rejected(format!("unsupported ({status})")));
         }
         if status.is_server_error() {
             return Err(DecisionFault::Unavailable(format!(
@@ -800,9 +801,8 @@ impl DecideClient {
         let response_bytes = raw.len();
         let payload: Value = serde_json::from_slice(raw)
             .map_err(|e| DecisionFault::Decode(format!("body decode failed: {e}")))?;
-        let answers = answer_map(&payload).ok_or_else(|| {
-            DecisionFault::Decode("missing answers object".to_string())
-        })?;
+        let answers = answer_map(&payload)
+            .ok_or_else(|| DecisionFault::Decode("missing answers object".to_string()))?;
         let count = answers.len();
         let mut verdicts = Vec::with_capacity(count);
         // q1..qN in order; a gap is a decode fault, never a silent skip.
@@ -869,9 +869,10 @@ impl DecideClient {
                     }
                 })?;
             let status = resp.status();
-            let raw = resp.bytes().await.map_err(|e| {
-                DecisionFault::Decode(format!("read body failed: {e}"))
-            })?;
+            let raw = resp
+                .bytes()
+                .await
+                .map_err(|e| DecisionFault::Decode(format!("read body failed: {e}")))?;
             Ok::<_, DecisionFault>((status, raw.to_vec()))
         });
         let (status, raw) = match outcome {
@@ -880,9 +881,7 @@ impl DecideClient {
             Err(other) => return Err(other),
         };
         if status.as_u16() == 501 || status.as_u16() == 405 {
-            return Err(DecisionFault::Rejected(format!(
-                "unsupported ({status})"
-            )));
+            return Err(DecisionFault::Rejected(format!("unsupported ({status})")));
         }
         if status.is_server_error() {
             return self.retry_once(bytes, decode);
@@ -958,10 +957,7 @@ fn answer_map(payload: &Value) -> Option<Map<String, Value>> {
 mod canonicalizer_sweep_tests {
     #[test]
     fn endpoint_host_uses_shared_canonicalizer() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/decision/client.rs"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/decision/client.rs");
         let src = std::fs::read_to_string(path).expect("client source readable");
         let code = src
             .split("mod canonicalizer_sweep_tests")
@@ -977,7 +973,6 @@ mod canonicalizer_sweep_tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod chunk_budget_tests {

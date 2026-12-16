@@ -81,9 +81,7 @@ impl DocumentIndex {
     /// reprocessed.
     pub fn rollback_batch(&self) -> StorageResult<()> {
         if self.writer.is_poisoned() {
-            tracing::warn!(
-                "Warning: Recovering from poisoned writer rwlock in rollback_batch"
-            );
+            tracing::warn!("Warning: Recovering from poisoned writer rwlock in rollback_batch");
         }
         let mut writer_lock = common_core::sync::lock_write(&self.writer);
         if let Some(mut writer) = writer_lock.take() {
@@ -103,9 +101,7 @@ impl DocumentIndex {
     /// Commit the current batch and reload the reader
     pub fn commit_batch(&self) -> StorageResult<()> {
         if self.writer.is_poisoned() {
-            tracing::warn!(
-                "Warning: Recovering from poisoned writer rwlock in commit_batch"
-            );
+            tracing::warn!("Warning: Recovering from poisoned writer rwlock in commit_batch");
         }
         let mut writer_lock = common_core::sync::lock_write(&self.writer);
         if let Some(mut writer) = writer_lock.take() {
@@ -211,9 +207,7 @@ impl DocumentIndex {
     /// Delete a symbol
     pub fn delete_symbol(&self, id: SymbolId) -> StorageResult<()> {
         if self.writer.is_poisoned() {
-            tracing::warn!(
-                "Warning: Recovering from poisoned writer rwlock in delete_symbol"
-            );
+            tracing::warn!("Warning: Recovering from poisoned writer rwlock in delete_symbol");
         }
         let writer_lock = common_core::sync::lock_read(&self.writer);
         let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
@@ -252,9 +246,7 @@ impl DocumentIndex {
         rel: &Relationship,
     ) -> StorageResult<()> {
         if self.writer.is_poisoned() {
-            tracing::warn!(
-                "Warning: Recovering from poisoned writer rwlock in store_relationship"
-            );
+            tracing::warn!("Warning: Recovering from poisoned writer rwlock in store_relationship");
         }
         let writer_lock = common_core::sync::lock_read(&self.writer);
         let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
@@ -332,9 +324,7 @@ impl DocumentIndex {
     /// Resolution logic happens in the resolution layer.
     pub fn store_import(&self, import: &crate::parsing::Import) -> StorageResult<()> {
         if self.writer.is_poisoned() {
-            tracing::warn!(
-                "Warning: Recovering from poisoned writer rwlock in store_import"
-            );
+            tracing::warn!("Warning: Recovering from poisoned writer rwlock in store_import");
         }
         let writer_lock = common_core::sync::lock_read(&self.writer);
         let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
@@ -404,9 +394,7 @@ impl DocumentIndex {
     /// Store metadata (counters, etc.)
     pub(crate) fn store_metadata(&self, key: MetadataKey, value: u64) -> StorageResult<()> {
         if self.writer.is_poisoned() {
-            tracing::warn!(
-                "Warning: Recovering from poisoned writer rwlock in store_metadata"
-            );
+            tracing::warn!("Warning: Recovering from poisoned writer rwlock in store_metadata");
         }
         let writer_lock = common_core::sync::lock_read(&self.writer);
         let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
@@ -495,10 +483,7 @@ mod tests {
 
     #[test]
     fn poison_recovery_uses_shared_lock_helpers() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/storage/tantivy/writer.rs"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/storage/tantivy/writer.rs");
         let src = std::fs::read_to_string(path).expect("writer source readable");
         let code = src.split("mod tests").next().unwrap_or(&src);
         assert!(

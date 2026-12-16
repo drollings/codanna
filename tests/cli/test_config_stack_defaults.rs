@@ -47,9 +47,7 @@ fn no_user_config_fixture_preserves_cross_file_call() {
     // Empty apart from indexed roots: language config must come from defaults.
     std::fs::write(
         &project_file,
-        format!(
-            "index_path = \".codanna/index\"\n\n[indexing]\nindexed_paths = [{src_literal}]\n"
-        ),
+        format!("index_path = \".codanna/index\"\n\n[indexing]\nindexed_paths = [{src_literal}]\n"),
     )
     .expect("write project settings");
 
@@ -59,7 +57,12 @@ fn no_user_config_fixture_preserves_cross_file_call() {
         "languages must come from the defaults layer even with --no-user-config"
     );
     assert!(
-        !loaded.settings.languages.get("rust").map(|c| c.extensions.is_empty()).unwrap_or(true),
+        !loaded
+            .settings
+            .languages
+            .get("rust")
+            .map(|c| c.extensions.is_empty())
+            .unwrap_or(true),
         "rust extensions must be inherited from the registry defaults"
     );
     // Anchor like production: the stack anchors relative roots against the
@@ -70,10 +73,9 @@ fn no_user_config_fixture_preserves_cross_file_call() {
         loaded.settings.indexing.indexed_paths = vec![src.clone()];
     }
 
-    let mut facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(
-        loaded.settings.clone(),
-    ))
-    .expect("facade builds");
+    let mut facade =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(loaded.settings.clone()))
+            .expect("facade builds");
     facade
         .index_directory(&src, true)
         .expect("index fixture dir");
@@ -152,10 +154,9 @@ fn partial_rust_layer_inherits_registry_extensions() {
         .enabled = true;
     loaded.settings.index_path = workspace.path().join(".codanna/index");
     loaded.settings.workspace_root = Some(workspace.path().to_path_buf());
-    let mut facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(
-        loaded.settings.clone(),
-    ))
-    .expect("facade builds");
+    let mut facade =
+        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(loaded.settings.clone()))
+            .expect("facade builds");
     facade
         .index_directory(&src, true)
         .expect("index fixture dir");

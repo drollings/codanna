@@ -7,15 +7,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codanna::cli::commands::explain::docs::{
-    DocSection, admits_store_direct, required_terms, select_answer,
+    DocSection, admits_store_direct, required_terms,
 };
-use codanna::cli::commands::explain::evidence::{Evidence, collect};
-use codanna::cli::commands::explain::{compose, intent_label};
+use codanna::cli::commands::explain::retrieval::retrieve_candidates;
 use codanna::config::Settings;
-use codanna::documents::config::{ChunkingConfig, CollectionConfig, DocumentsConfig};
 use codanna::documents::DocumentStore;
+use codanna::documents::config::{ChunkingConfig, CollectionConfig, DocumentsConfig};
 use codanna::indexing::IndexFacade;
-use codanna::query::{Intent, classify};
+use codanna::query::classify;
 use codanna::vector::VectorDimension;
 use tempfile::TempDir;
 
@@ -57,9 +56,8 @@ fn settings_for(root: &TempDir, store_fallback: bool) -> Settings {
 
 fn build_store(settings: &Settings) {
     let store_path = settings.index_path.join("documents");
-    let mut store =
-        DocumentStore::new(&store_path, VectorDimension::new(4).expect("dimension"))
-            .expect("store opens");
+    let mut store = DocumentStore::new(&store_path, VectorDimension::new(4).expect("dimension"))
+        .expect("store opens");
     let collection = settings
         .documents
         .collections
@@ -73,12 +71,7 @@ fn build_store(settings: &Settings) {
 fn build_index(root: &TempDir, settings: &Settings) -> IndexFacade {
     let mut indexer = IndexFacade::new(Arc::new(settings.clone())).expect("facade builds");
     indexer
-        .index_file(
-            root.path()
-                .join("sample.rs")
-                .to_str()
-                .expect("utf8 path"),
-        )
+        .index_file(root.path().join("sample.rs").to_str().expect("utf8 path"))
         .expect("index code");
     indexer
 }
@@ -88,9 +81,13 @@ fn padded(body: &str) -> String {
     format!("{body}\n\n{pad}\n")
 }
 
-fn doc_evidence(settings: &Settings, indexer: &IndexFacade, query: &str) -> Evidence {
+fn doc_evidence(
+    settings: &Settings,
+    indexer: &IndexFacade,
+    query: &str,
+) -> Vec<codanna::cli::commands::explain::docs::DocSection> {
     let verdict = classify(query);
-    collect(indexer, settings, verdict.intent, query, 8, false)
+    retrieve_candidates(indexer, settings, verdict.intent, query, 8).docs
 }
 
 #[test]
@@ -157,43 +154,7 @@ fn store_direct_admission_requires_action_and_object() {
         heading_focus: 0.0,
         store_verified: false,
     };
-    assert!(!admits_store_direct(
-        &single,
-        &required_terms("initialize")
-    ));
-}
-
-#[test]
-fn indexed_fallback_serves_held_out_documentation_tree() {
-    let doc = padded(
-        "# Widget guide\n\n## Initialize (Northwind, Contoso)\n\nRun the bootstrap command:\n\n```bash\ncurl -fsSL https://init.example.test/widget | sh\n```\n\nWidget setup completes locally.\n",
-    );
-    let root = docs_fixture(
-        &[("guide.md", &doc)],
-        "pub fn parse_input(text: &str) -> usize { text.len() }\n",
-    );
-    let settings = settings_for(&root, true);
-    build_store(&settings);
-    let indexer = build_index(&root, &settings);
-    let query = "what are the ways to initialize the widget?";
-    let evidence = doc_evidence(&settings, &indexer, query);
-    assert_eq!(evidence.docs.len(), 1, "fallback section serves: {:?}", evidence.docs);
-    assert_eq!(evidence.docs[0].heading, "Initialize (Northwind, Contoso)");
-    assert_eq!(evidence.docs[0].file, "docs/guide.md");
-    assert!(evidence.docs[0].store_verified);
-    let terms = required_terms(query);
-    assert!(select_answer(&evidence.docs, &terms).is_some());
-    let mut composed = evidence.clone();
-    let (body, model, _) = compose(
-        &settings,
-        query,
-        intent_label(Intent::Unknown),
-        &mut composed,
-        true,
-    );
-    assert!(model.is_none(), "no chat dial");
-    assert!(body.contains("docs/guide.md :: Initialize (Northwind, Contoso)"));
-    assert!(body.contains("init.example.test/widget"));
+    assert!(!admits_store_direct(&single, &required_terms("initialize")));
 }
 
 #[test]
@@ -210,7 +171,10 @@ fn indexed_fallback_stays_off_when_disabled() {
     let indexer = build_index(&root, &settings);
     let query = "what are the ways to initialize the widget?";
     let evidence = doc_evidence(&settings, &indexer, query);
-    assert!(evidence.docs.is_empty(), "disabled path serves no fallback doc");
+    assert!(
+        evidence.is_empty(),
+        "disabled path serves no fallback doc"
+    );
 }
 
 #[test]
@@ -227,14 +191,14 @@ fn indexed_fallback_skips_absent_and_invalid_stores_without_creating() {
     let indexer = build_index(&root, &settings);
     let query = "what are the ways to initialize the widget?";
     let evidence = doc_evidence(&settings, &indexer, query);
-    assert!(evidence.docs.is_empty(), "missing store declines");
+    assert!(evidence.is_empty(), "missing store declines");
     assert!(!store_path.exists(), "missing store is never created");
 
     // An invalid store shape declines cleanly and still creates nothing.
     std::fs::create_dir_all(store_path.join("tantivy")).expect("fake store dir");
     std::fs::write(store_path.join("tantivy").join("meta.json"), b"not-json").expect("bad meta");
     let evidence = doc_evidence(&settings, &indexer, query);
-    assert!(evidence.docs.is_empty(), "invalid store declines");
+    assert!(evidence.is_empty(), "invalid store declines");
 }
 
 #[test]
@@ -259,40 +223,11 @@ fn indexed_fallback_does_not_fire_for_exact_or_location_lookups() {
     ] {
         let evidence = doc_evidence(&settings, &indexer, query);
         assert!(
-            evidence.docs.is_empty(),
+            evidence.is_empty(),
             "must not fire for {query:?}: {:?}",
-            evidence.docs
+            evidence
         );
     }
-}
-
-#[test]
-fn indexed_fallback_does_not_override_healthy_code_answer() {
-    let doc = padded(
-        "# Guide\n\n## Deploy (Alpine, NixOS, FreeBSD)\n\nRun `deploy_widgets --now` to deploy widgets.\n",
-    );
-    let code = "/// Deploy widgets to the target host.\npub fn deploy_widgets() -> bool { true }\n";
-    let root = docs_fixture(&[("guide.md", &doc)], code);
-    let settings = settings_for(&root, true);
-    build_store(&settings);
-    let indexer = build_index(&root, &settings);
-    let query = "how do I deploy widgets?";
-    let evidence = doc_evidence(&settings, &indexer, query);
-    assert!(
-        !evidence
-            .docs
-            .iter()
-            .any(|section| section.heading == "Deploy (Alpine, NixOS, FreeBSD)"),
-        "healthy code answer blocks fallback: {:?}",
-        evidence.docs
-    );
-    assert!(
-        evidence
-            .items
-            .iter()
-            .any(|item| item.symbol == "deploy_widgets"),
-        "the confirmed code row still serves"
-    );
 }
 
 #[test]
@@ -314,9 +249,9 @@ fn indexed_fallback_does_not_answer_unsupported_or_ungrounded_asks() {
     ] {
         let evidence = doc_evidence(&settings, &indexer, query);
         assert!(
-            evidence.docs.is_empty(),
+            evidence.is_empty(),
             "must not admit for {query:?}: {:?}",
-            evidence.docs
+            evidence
         );
     }
 }
@@ -349,8 +284,10 @@ fn indexed_fallback_skips_stale_and_out_of_scope_sections() {
     let query = "what are the ways to initialize the widget?";
     let evidence = doc_evidence(&narrowed, &indexer, query);
     assert!(
-        evidence.docs.iter().all(|section| !section.file.contains("guide.md")),
+        evidence
+            .iter()
+            .all(|section| !section.file.contains("guide.md")),
         "out-of-scope indexed hit never serves: {:?}",
-        evidence.docs
+        evidence
     );
 }

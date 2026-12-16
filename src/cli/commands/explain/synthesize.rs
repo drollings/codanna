@@ -5,22 +5,13 @@
 //! deterministic digest with a named gap, never to silence.
 
 use crate::config::Settings;
-use crate::decision::{ChatClient, ChatFault};
-use crate::query::{Gap, debug_emit};
+use crate::decision::ChatClient;
 
 use super::docs::DocSection;
 use super::evidence::{EXPLAIN_ITEM_CHARS, EvidenceItem};
 
-/// Redacted + capped prompt text for --debug triage. Stderr only, never
-/// persisted; audit records stay metadata-only. Single redaction hook.
-fn debug_prompt(text: &str, cap: usize) -> String {
-    let hook = fluent_llm::decision::anonymize_hook();
-    crate::decision::truncate_excerpt(&hook(text), cap)
-}
-
 /// Evidence block cap for one prompt; overflow is labelled, never cut silent.
-pub const EXPLAIN_EVIDENCE_BUDGET_CHARS: usize = 2_500;
-/// Documentation block cap for one prompt; its own budget so a doc-heavy
+pub const EXPLAIN_EVIDENCE_BUDGET_CHARS: usize = 2_500;/// Documentation block cap for one prompt; its own budget so a doc-heavy
 /// answer never crowds out the code rows.
 pub const EXPLAIN_DOC_BUDGET_CHARS: usize = 1_200;
 /// Lines of a row's own source shown to the model.
@@ -43,24 +34,7 @@ pub struct ModelAudit {
     pub redacted: bool,
 }
 
-/// One synthesized answer plus how it was reached.
-#[derive(Debug, Clone)]
-pub struct Synthesis {
-    /// Markdown answer body.
-    pub body: String,
-    /// Present only when the model composed the body.
-    pub model: Option<ModelAudit>,
-    /// Degradation note when the digest served instead.
-    pub gap: Option<Gap>,
-}
-
-/// Compact one item for the prompt; headers carry the citation identity.
-/// Judge label and rung travel so prose focuses on relevant rows for the
-/// intent instead of treating every row as equal; numeric confidence is
-/// self-doubt display only and never enters the prompt. A row that carries
-/// its own source shows the head of it, so prose describes the code that
-/// is there rather than the signature the index remembered.
-fn item_prompt_text(item: &EvidenceItem) -> String {
+pub(crate) fn item_prompt_text(item: &EvidenceItem) -> String {
     let mut out = format!(
         "[{} :: {}] ({}, {})",
         item.file,
@@ -139,13 +113,17 @@ pub fn prompt_evidence(items: &[EvidenceItem]) -> (String, usize) {
 
 /// Ordered evidence packing with retained model-visible identities.
 /// Shared with `prompt_evidence`; the caller that gates prose uses the
-/// retained IDs as the sent reference set.
+/// retained IDs as the sent reference set. Composes the shared packing
+/// discipline (`anonymize` redaction before measuring, `ordered_fit_costs`
+/// admission, `truncate_excerpt` envelope) without forking it; the record
+/// format stays native so wire bytes never change. The adapter packs the
+/// same records through the shared rendered-view kernel instead.
 #[must_use]
 pub fn pack_evidence(items: &[EvidenceItem]) -> (String, usize, Vec<String>) {
     if items.is_empty() {
         return (String::new(), 0, Vec::new());
     }
-    let hook = fluent_llm::decision::anonymize_hook();
+    let hook = fluent_decision::decision::anonymize_hook();
     // Format whole records, then redact before measuring: the budget
     // binds what the model actually sees. Retained IDs are bare symbol
     // names, the same granularity the citation bar gates on.
@@ -214,7 +192,7 @@ pub fn pack_docs(docs: &[DocSection], budget_chars: usize) -> (String, bool, Vec
     if docs.is_empty() {
         return (String::new(), false, Vec::new());
     }
-    let hook = fluent_llm::decision::anonymize_hook();
+    let hook = fluent_decision::decision::anonymize_hook();
     let mut rendered: Vec<(String, String)> = Vec::with_capacity(docs.len());
     for doc in docs {
         let raw = format!("[{}]\n{}\n", doc.citation(), doc.text);
@@ -363,7 +341,7 @@ pub fn first_unsupported_claim(reply: &str, sent_keys: &[String]) -> Option<Stri
 /// that serves rows. Kept conservative: only explicit decline phrasing
 /// counts, never hedged prose that goes on to assert something.
 #[must_use]
-fn is_refusal(reply: &str) -> bool {
+pub(crate) fn is_refusal(reply: &str) -> bool {
     const MARKERS: &[&str] = &[
         "can't answer",
         "cannot answer",
@@ -777,181 +755,6 @@ pub fn parse_ranking_partial(reply: &str, count: usize) -> Option<Vec<usize>> {
     Some(order)
 }
 
-/// Advisory rerank over served rows: the chat model orders positions,
-/// never content. A valid permutation reorders; anything else serves
-/// the deterministic order with a named gap. Keep-all by construction.
-/// The listing carries deterministic signals (judge label, rung,
-/// freshness) so the model orchestrates them instead of guessing from
-/// names alone; intent scopes the relevance criterion.
-#[must_use]
-pub fn rerank(
-    config: &Settings,
-    query: &str,
-    intent_label: &str,
-    items: &[EvidenceItem],
-) -> (Option<Vec<usize>>, Option<Gap>) {
-    if items.len() < 2 {
-        return (None, None);
-    }
-    let Some(client) = ChatClient::for_settings(config) else {
-        return (None, None);
-    };
-    let mut listing = String::new();
-    for (index, item) in items.iter().enumerate() {
-        let head = item
-            .signature
-            .lines()
-            .next()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::trim)
-            .unwrap_or_else(|| {
-                item.doc
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .unwrap_or("(no summary indexed)")
-            });
-        let (label, rung) = match &item.judge {
-            Some(mark) => (mark.label.as_str(), mark.rung.as_str()),
-            None => ("unjudged", "deterministic"),
-        };
-        listing.push_str(&format!(
-            "{}. `{} :: {}` — {} [judge: {}, rung: {}, {}]\n",
-            index + 1,
-            item.file,
-            item.symbol,
-            head,
-            label,
-            rung,
-            item.freshness.as_str()
-        ));
-    }
-    let messages = vec![
-        fluent_llm::ChatMessage {
-            role: "system".to_string(),
-            content: "You rank code search results. Reply with ONLY a comma-separated list of the given numbers, most relevant first. No other text.".to_string(),
-        },
-        fluent_llm::ChatMessage {
-            role: "user".to_string(),
-            content: crate::decision::truncate_excerpt(
-                &format!("Question: {query}\nIntent: {intent_label}\nResults:\n{listing}\nRank all numbers by relevance to the intent."),
-                EXPLAIN_EVIDENCE_BUDGET_CHARS,
-            ),
-        },
-    ];
-    if config.recall.debug_flow {
-        debug_emit(
-            true,
-            "chat.rerank.prompt",
-            query,
-            &[
-                ("system", debug_prompt(&messages[0].content, 500)),
-                ("user", debug_prompt(&messages[1].content, 1000)),
-            ],
-        );
-    }
-    match client.send(&messages) {
-        Ok((reply, _audit)) => {
-            if config.recall.debug_flow {
-                debug_emit(
-                    true,
-                    "chat.rerank.reply",
-                    query,
-                    &[("reply_head", debug_prompt(&reply, 300))],
-                );
-            }
-            match parse_ranking(&reply, items.len())
-                .or_else(|| parse_ranking_partial(&reply, items.len()))
-            {
-                Some(order) => (Some(order), None),
-                None => (
-                    None,
-                    Some(Gap {
-                        kind: "rerank-ignored".to_string(),
-                        detail: "model reply was not a valid ranking; serving deterministic order"
-                            .to_string(),
-                    }),
-                ),
-            }
-        }
-        Err(fault) => (
-            None,
-            Some(Gap {
-                kind: "chat-degraded".to_string(),
-                detail: match fault {
-                    ChatFault::Unavailable(_) => "rerank unavailable; serving deterministic order",
-                    ChatFault::Rejected(_) => "rerank rejected; serving deterministic order",
-                    ChatFault::Timeout(_) => "rerank timed out; serving deterministic order",
-                }
-                .to_string(),
-            }),
-        ),
-    }
-}
-/// Interpret a thin result set through project docs: ask the chat model
-/// for search terms drawn verbatim from the supplied context. Returns the
-/// raw reply; grounding (verbatim containment) happens at the call site,
-/// which drops anything the retriever never showed the model.
-///
-/// One dial returns two labeled sections: IDENTIFIERS (single code
-/// identifiers, grounded against verbatim code) and PHRASES (short
-/// natural-language phrases, grounded against the project card and
-/// docs). Sections ground separately and merge downstream; a single
-/// dial preserves the one-dial-per-thin-run budget.
-#[must_use]
-pub fn interpret_terms(config: &Settings, query: &str, context: &str) -> (String, Option<Gap>) {
-    if query.trim().is_empty() || context.trim().is_empty() {
-        return (String::new(), None);
-    }
-    let Some(client) = ChatClient::for_settings(config) else {
-        return (String::new(), None);
-    };
-    let messages = vec![
-        fluent_llm::ChatMessage {
-            role: "system".to_string(),
-            content: "You expand a failed code search. Reply with EXACTLY two labeled sections and no other text. Section IDENTIFIERS: a comma-separated list of single code identifiers drawn VERBATIM from the Code context below. Section PHRASES: a comma-separated list of short phrases drawn VERBATIM from the Project context below. Ledger lines orient the choice and must never be emitted as terms. Example:\nIDENTIFIERS: foo_bar, BazQux\nPHRASES: hot reload, index watcher".to_string(),
-        },
-        fluent_llm::ChatMessage {
-            role: "user".to_string(),
-            content: crate::decision::truncate_excerpt(
-                &format!("Question: {query}\n\nContext:\n{context}\n\nList search terms."),
-                EXPLAIN_EVIDENCE_BUDGET_CHARS,
-            ),
-        },
-    ];
-    if config.recall.debug_flow {
-        debug_emit(
-            true,
-            "chat.interpret.prompt",
-            query,
-            &[
-                ("system", debug_prompt(&messages[0].content, 500)),
-                ("user", debug_prompt(&messages[1].content, 1000)),
-            ],
-        );
-    }
-    match client.send(&messages) {
-        Ok((reply, _audit)) => (reply, None),
-        Err(fault) => (
-            String::new(),
-            Some(Gap {
-                kind: "chat-degraded".to_string(),
-                detail: match fault {
-                    ChatFault::Unavailable(_) => {
-                        "interpretation unavailable; serving first-pass results"
-                    }
-                    ChatFault::Rejected(_) => "interpretation rejected; serving first-pass results",
-                    ChatFault::Timeout(_) => "interpretation timed out; serving first-pass results",
-                }
-                .to_string(),
-            }),
-        ),
-    }
-}
-
-/// Split a comma-separated reply into cleaned single tokens. Path
-/// separators survive the split so file identities stay whole for the
-/// verbatim grounding below; the shredder still atoms them for recall.
 pub(crate) fn split_terms(reply: &str) -> Vec<String> {
     reply
         .split(',')
@@ -1237,180 +1040,3 @@ pub fn user_message(
     )
 }
 
-/// Compose the answer: model prose when configured and cited, else digest.
-/// Intent/scope/domain scope the prose so claims stay relevant to what was
-/// asked; the citation bar still binds every claim to evidence keys.
-/// `rows` supply the served identities that short citations expand to.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn synthesize(
-    config: &Settings,
-    query: &str,
-    intent_label: &str,
-    scope: &str,
-    domain: &str,
-    evidence_text: &str,
-    keys: &[String],
-    rows: &[EvidenceItem],
-    docs: &[DocSection],
-    card_files: &[String],
-    fallback: &str,
-) -> Synthesis {
-    let Some(client) = ChatClient::for_settings(config) else {
-        return Synthesis {
-            body: fallback.to_string(),
-            model: None,
-            gap: Some(Gap {
-                kind: "chat-unconfigured".to_string(),
-                detail: "no [models.chat] endpoint; answering from deterministic digest"
-                    .to_string(),
-            }),
-        };
-    };
-    let messages = vec![
-        fluent_llm::ChatMessage {
-            role: "system".to_string(),
-            content: "You explain code from the shown evidence only. Reply in Markdown only: the direct answer in one or two sentences, then at most three bullets that add facts the lead did not. Never restate the lead in a bullet. Omit rows that do not answer the question. Every claim ends with the bracketed evidence key it rests on, exactly as shown in the evidence (for example `[src/foo.rs :: bar]` or `[README.md :: Heading]`); a reply with no such key is discarded. Never add a line about what the evidence lacks — the caller reports gaps itself. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.".to_string(),
-        },
-        fluent_llm::ChatMessage {
-            role: "user".to_string(),
-            content: user_message(query, intent_label, scope, domain, evidence_text),
-        },
-    ];
-    if config.recall.debug_flow {
-        debug_emit(
-            true,
-            "chat.synthesize.prompt",
-            query,
-            &[
-                ("system", debug_prompt(&messages[0].content, 500)),
-                ("user", debug_prompt(&messages[1].content, 1500)),
-            ],
-        );
-    }
-    match client.send(&messages) {
-        Ok((raw, audit)) => {
-            if config.recall.debug_flow {
-                debug_emit(
-                    true,
-                    "chat.synthesize.reply",
-                    query,
-                    &[("reply_head", debug_prompt(&raw, 400))],
-                );
-            }
-            let model = ModelAudit {
-                model: audit.model,
-                host: audit.host,
-                fingerprint: audit.model_fingerprint,
-                sent_chars: audit.sent_chars,
-                redacted: audit.redacted,
-            };
-            if is_tool_call_hallucination(&raw) {
-                Synthesis {
-                    body: fallback.to_string(),
-                    model: None,
-                    gap: Some(Gap {
-                        kind: "synthesis-toolcall".to_string(),
-                        detail: "model emitted tool-call syntax instead of prose; serving deterministic digest"
-                            .to_string(),
-                    }),
-                }
-            } else {
-                // Boilerplate out, short citations expanded, then the bar:
-                // tidying can only remove lines, and expansion only makes a
-                // citation more specific, so neither weakens the check.
-                let audit = audit_citations(&tidy_prose(&raw), rows, docs, card_files);
-                let reply = audit.text;
-                if reply.trim().is_empty() {
-                    Synthesis {
-                        body: fallback.to_string(),
-                        model: None,
-                        gap: Some(Gap {
-                            kind: "synthesis-uncited".to_string(),
-                            detail: "model reply carried no prose after tidying; serving deterministic digest"
-                                .to_string(),
-                        }),
-                    }
-                } else if is_refusal(&reply) && !reply_cites_evidence(&reply, keys) {
-                    // An honest refusal asserts nothing checkable: serve it
-                    // as prose with a named gap. Falling back to the digest
-                    // here would be strictly worse — the digest serves rows
-                    // where the model judged there is no answer. The
-                    // citation bars do not apply to a refusal: there is no
-                    // claim to witness, only a decline to record. A refusal
-                    // that also names evidence goes through the normal bars.
-                    Synthesis {
-                        body: reply,
-                        model: Some(model),
-                        gap: Some(Gap {
-                            kind: "synthesis-refused".to_string(),
-                            detail: "model declined to answer; serving the refusal as prose"
-                                .to_string(),
-                        }),
-                    }
-                } else if !audit.unresolved.is_empty() {
-                    Synthesis {
-                        body: fallback.to_string(),
-                        model: None,
-                        gap: Some(Gap {
-                            kind: "synthesis-invented-citation".to_string(),
-                            detail: format!(
-                                "model reply cited {} row(s) that were not served; serving deterministic digest",
-                                audit.unresolved.len()
-                            ),
-                        }),
-                    }
-                } else if reply_cites_evidence(&reply, keys) {
-                    // Per-unit membership: a valid cite elsewhere never
-                    // supports other claims. Every claim unit must name a
-                    // sent reference or the digest serves instead. This is
-                    // a necessary structural check, never proof of truth.
-                    if let Some(unsupported) = first_unsupported_claim(&reply, keys) {
-                        Synthesis {
-                            body: fallback.to_string(),
-                            model: None,
-                            gap: Some(Gap {
-                                kind: "synthesis-unsupported-claim".to_string(),
-                                detail: format!(
-                                    "model reply carried a claim without a sent citation ({}); serving deterministic digest",
-                                    crate::decision::truncate_excerpt(&unsupported, 160)
-                                ),
-                            }),
-                        }
-                    } else {
-                        Synthesis {
-                            body: reply,
-                            model: Some(model),
-                            gap: None,
-                        }
-                    }
-                } else {
-                    Synthesis {
-                        body: fallback.to_string(),
-                        model: None,
-                        gap: Some(Gap {
-                            kind: "synthesis-uncited".to_string(),
-                            detail: "model reply cited no evidence; serving deterministic digest"
-                                .to_string(),
-                        }),
-                    }
-                }
-            }
-        }
-        Err(fault) => Synthesis {
-            body: fallback.to_string(),
-            model: None,
-            gap: Some(Gap {
-                kind: "chat-degraded".to_string(),
-                detail: match fault {
-                    ChatFault::Unavailable(_) => "chat unavailable; serving deterministic digest",
-                    ChatFault::Rejected(_) => {
-                        "chat rejected the prompt; serving deterministic digest"
-                    }
-                    ChatFault::Timeout(_) => "chat timed out; serving deterministic digest",
-                }
-                .to_string(),
-            }),
-        },
-    }
-}

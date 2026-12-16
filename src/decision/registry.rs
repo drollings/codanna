@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use fluent_llm::decision::{
+use fluent_decision::decision::{
     CalibrationRegistry, DecisionKind, DecisionOption, DecisionTransport, RegistryEntry,
     SystemOneBackend, ThresholdSet, anonymize_hook, canary_suite, verify_canary,
 };
@@ -28,9 +28,10 @@ pub fn registry_path(settings: &Settings) -> PathBuf {
         Some(root) => root.join(&settings.index_path),
         None => settings.index_path.clone(),
     };
-    index_dir
-        .parent()
-        .map_or_else(|| PathBuf::from(REGISTRY_FILENAME), |dir| dir.join(REGISTRY_FILENAME))
+    index_dir.parent().map_or_else(
+        || PathBuf::from(REGISTRY_FILENAME),
+        |dir| dir.join(REGISTRY_FILENAME),
+    )
 }
 
 /// Stable hash of the frozen golden inputs; pins the calibrated dataset.
@@ -58,9 +59,9 @@ pub fn probe_canary(base_url: &str, model: &str, timeout_ms: u64) -> CanaryOutco
         .with_redact(anonymize_hook());
     let backend = SystemOneBackend::new(base_url.to_string(), transport);
     let timeout = std::time::Duration::from_millis(timeout_ms.max(1));
-    let requests: Vec<fluent_llm::decision::DecideRequest> = canary_suite()
+    let requests: Vec<fluent_decision::decision::DecideRequest> = canary_suite()
         .iter()
-        .map(|case| fluent_llm::decision::DecideRequest {
+        .map(|case| fluent_decision::decision::DecideRequest {
             prompt: case.prompt.clone(),
             state: String::new(),
             question: String::new(),
@@ -82,7 +83,7 @@ pub fn probe_canary(base_url: &str, model: &str, timeout_ms: u64) -> CanaryOutco
         })
         .collect();
     let outcomes = crate::semantic::remote::run_async(async move {
-        use fluent_llm::decision::DecideBackend as _;
+        use fluent_decision::decision::DecideBackend as _;
         backend.decide_batch(requests).await
     });
     let mut drifts = Vec::new();
@@ -115,17 +116,15 @@ pub fn promote_entry(
     goldens_version: u32,
 ) -> Result<RegistryEntry, String> {
     if !report.bars_met {
-        return Err(format!(
-            "no promotion: bars unmet ({})",
-            report.postmortem
-        ));
+        return Err(format!("no promotion: bars unmet ({})", report.postmortem));
     }
     if !canary.green {
         return Err(format!("no promotion: canary red ({:?})", canary.drifts));
     }
-    let selected = report.selected.as_ref().ok_or_else(|| {
-        "no promotion: bars met but no threshold pair selected".to_string()
-    })?;
+    let selected = report
+        .selected
+        .as_ref()
+        .ok_or_else(|| "no promotion: bars met but no threshold pair selected".to_string())?;
     let row = report
         .candidates
         .iter()
@@ -154,7 +153,7 @@ pub fn promote_entry(
         model_fingerprint: fingerprint.to_string(),
         question_version: point.version(),
         thresholds,
-        gate: fluent_llm::decision::GateReport {
+        gate: fluent_decision::decision::GateReport {
             threshold: f64::from(selected.act),
             precision: f64::from(row.precision.unwrap_or(0.0)),
             recall: f64::from(row.recall.unwrap_or(0.0)),
@@ -164,7 +163,7 @@ pub fn promote_entry(
             passed: true,
             date: stamp.clone(),
         },
-        provenance: fluent_llm::decision::CorpusProvenance {
+        provenance: fluent_decision::decision::CorpusProvenance {
             source: "codanna frozen goldens".to_string(),
             labeller: "golden set".to_string(),
             date: stamp,
@@ -216,13 +215,13 @@ pub fn authorize_versioned_point(
     version: u64,
     fingerprint: &str,
 ) -> AuthOutcome {
-    use fluent_llm::decision::CalibrationStatus;
+    use fluent_decision::decision::CalibrationStatus;
     let Some(registry) = registry else {
         return AuthOutcome::Shadow {
             reason: "no registry promoted".to_string(),
         };
     };
-    match fluent_llm::decision::authorize_pinned(
+    match fluent_decision::decision::authorize_pinned(
         registry,
         point.id(),
         fingerprint,

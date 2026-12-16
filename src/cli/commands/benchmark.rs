@@ -53,8 +53,7 @@ pub fn run_decision_report(
     promote: bool,
 ) {
     use crate::decision::{
-        DecisionPoint, backend_for_selection_with_spec, load_goldens, probe_canary,
-        run_report,
+        DecisionPoint, backend_for_selection_with_spec, load_goldens, probe_canary, run_report,
     };
 
     let decision = &config.models.decision;
@@ -74,7 +73,12 @@ pub fn run_decision_report(
             std::process::exit(2);
         }
     };
-    let report = run_report(&goldens, backend.as_backend(), backend.kind(), &decision.model);
+    let report = run_report(
+        &goldens,
+        backend.as_backend(),
+        backend.kind(),
+        &decision.model,
+    );
     // Canary probes the native endpoint; the local leg has no HTTP
     // surface, so a local report records unavailability, never green.
     let canary = match backend.kind() {
@@ -129,7 +133,7 @@ fn try_promote(
     goldens_version: u32,
 ) -> Result<std::path::PathBuf, String> {
     use crate::decision::{fingerprint_for, promote_entry, registry_path};
-    use fluent_llm::decision::CalibrationRegistry;
+    use fluent_decision::decision::CalibrationRegistry;
     let entry = promote_entry(
         report,
         &fingerprint_for(&report.model),

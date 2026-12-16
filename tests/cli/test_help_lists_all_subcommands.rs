@@ -34,8 +34,7 @@ fn help_lists_every_subcommand() {
         .output()
         .expect("codanna runs");
     assert!(out.status.success(), "--help exits 0");
-    let text =
-        String::from_utf8(out.stdout).expect("help output is UTF-8");
+    let text = String::from_utf8(out.stdout).expect("help output is UTF-8");
     for name in SUBCOMMANDS {
         assert!(
             text.lines().any(|line| line

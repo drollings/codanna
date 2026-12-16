@@ -83,34 +83,24 @@ fn planted_dead_single_crate() -> HashMap<Severity, Vec<String>> {
     out.entry(Severity::DeadPrivate)
         .or_default()
         .push("dead_private_helper@src/lib.rs".to_string());
-    out
-        .entry(Severity::UnusedPublicApi)
-        .or_default()
-        .extend(
-            [
-                "reexported_api@src/inner.rs",
-                "shared_api@src/lib.rs",
-                "shared_api@src/other.rs",
-                "unused_public_api@src/lib.rs",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-    out
-        .entry(Severity::TestOnlyCalled)
+    out.entry(Severity::UnusedPublicApi).or_default().extend(
+        [
+            "reexported_api@src/inner.rs",
+            "shared_api@src/lib.rs",
+            "shared_api@src/other.rs",
+            "unused_public_api@src/lib.rs",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    out.entry(Severity::TestOnlyCalled)
         .or_default()
         .push("test_only_api@src/lib.rs".to_string());
-    out
-        .entry(Severity::DispatchedUnknown)
-        .or_default()
-        .extend(
-            [
-                "dispatched_only@src/lib.rs",
-                "dispatched_only@src/lib.rs",
-            ]
+    out.entry(Severity::DispatchedUnknown).or_default().extend(
+        ["dispatched_only@src/lib.rs", "dispatched_only@src/lib.rs"]
             .iter()
             .map(|s| s.to_string()),
-        );
+    );
     for keys in out.values_mut() {
         keys.sort();
     }
@@ -319,8 +309,8 @@ fn sidecar_round_trip_carries_raw_evidence_only() {
     let index_dir = tempfile::tempdir().expect("tempdir");
     let b_root = fixture_root().join("b");
     record_external_uses(index_dir.path(), &b_root);
-    let text = std::fs::read_to_string(sidecar_path_for_index(index_dir.path()))
-        .expect("sidecar written");
+    let text =
+        std::fs::read_to_string(sidecar_path_for_index(index_dir.path())).expect("sidecar written");
     let rows: Vec<serde_json::Value> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -365,22 +355,12 @@ fn sidecar_round_trip_carries_raw_evidence_only() {
             .join("\n"),
     )
     .expect("write sidecar");
-    let report = collect_report_with_crate(
-        &facade,
-        std::slice::from_ref(&dep_root),
-        None,
-        None,
-    )
-    .expect("report");
+    let report = collect_report_with_crate(&facade, std::slice::from_ref(&dep_root), None, None)
+        .expect("report");
     let flat: HashSet<String> = report
         .candidates
         .iter()
-        .map(|c| {
-            candidate_key(
-                &c.symbol.name,
-                &c.symbol.file_path,
-            )
-        })
+        .map(|c| candidate_key(&c.symbol.name, &c.symbol.file_path))
         .collect();
     assert!(
         !flat.contains("shared_api@src/lib.rs"),

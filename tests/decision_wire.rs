@@ -52,7 +52,10 @@ fn decision_wire_batch_body_shared_state_two_questions() {
     let body = batch_body(
         "decision",
         "how to parse json",
-        &["fn parse_json() {}".to_string(), "struct JsonError".to_string()],
+        &[
+            "fn parse_json() {}".to_string(),
+            "struct JsonError".to_string(),
+        ],
     );
     assert_eq!(body["model"], json!("decision"));
     assert_eq!(body["state"], json!("how to parse json"));
@@ -64,20 +67,16 @@ fn decision_wire_batch_body_shared_state_two_questions() {
         assert!(!entry["text"].as_str().unwrap().is_empty(), "{key} text");
         // The endpoint rejects questions without human instructions.
         assert!(
-            entry["instructions"].as_str().is_some_and(|s| !s.is_empty()),
+            entry["instructions"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
             "{key} instructions"
         );
         // Criteria pin the 0/50/100 contract both backends share.
         let crit = entry["criteria"].as_array().expect("criteria array");
-        let values: Vec<i64> = crit
-            .iter()
-            .map(|c| c["value"].as_i64().unwrap())
-            .collect();
+        let values: Vec<i64> = crit.iter().map(|c| c["value"].as_i64().unwrap()).collect();
         assert_eq!(values, vec![0, 50, 100], "criteria values");
-        let labels: Vec<&str> = crit
-            .iter()
-            .map(|c| c["label"].as_str().unwrap())
-            .collect();
+        let labels: Vec<&str> = crit.iter().map(|c| c["label"].as_str().unwrap()).collect();
         assert_eq!(labels, vec!["irrelevant", "partial", "relevant"]);
         let _ = i;
     }
@@ -137,7 +136,10 @@ fn decision_wire_answer_score_shaped_legend_canonicalizes() {
     let v = score_from_answer(&ans).expect("score legend maps");
     assert_eq!(v.label, "relevant");
     assert_eq!(v.distribution[0].0, "relevant");
-    let mut rest: Vec<&str> = v.distribution[1..].iter().map(|(l, _)| l.as_str()).collect();
+    let mut rest: Vec<&str> = v.distribution[1..]
+        .iter()
+        .map(|(l, _)| l.as_str())
+        .collect();
     rest.sort_unstable();
     assert_eq!(rest, vec!["irrelevant", "partial"]);
 }
@@ -205,10 +207,7 @@ fn decision_wire_batch_body_with_instructions_overrides_rubric() {
     let rendered = custom["questions"]["q1"]["instructions"]
         .as_str()
         .expect("q1 instructions");
-    assert!(
-        rendered.starts_with("Rank it."),
-        "rubric leads: {rendered}"
-    );
+    assert!(rendered.starts_with("Rank it."), "rubric leads: {rendered}");
     assert!(
         rendered.ends_with("Excerpt:\ne"),
         "excerpt is model-visible: {rendered}"
@@ -266,11 +265,17 @@ fn decision_wire_choice_answer_rejects_bad_shapes() {
     .expect_err("unknown winner faults");
     assert!(err.to_string().contains("third"), "names key: {err}");
     // Empty distribution.
-    let err = choice_from_answer(&json!({"type": "choice", "choice": "first", "probabilities": {}}))
-        .expect_err("empty dist faults");
-    assert!(err.to_string().contains("distribution"), "names distribution: {err}");
+    let err =
+        choice_from_answer(&json!({"type": "choice", "choice": "first", "probabilities": {}}))
+            .expect_err("empty dist faults");
+    assert!(
+        err.to_string().contains("distribution"),
+        "names distribution: {err}"
+    );
     // Non-finite mass.
-    let err = choice_from_answer(&json!({"type": "choice", "choice": "first", "probabilities": {"first": "NaN"}}))
-        .expect_err("non-finite mass faults");
+    let err = choice_from_answer(
+        &json!({"type": "choice", "choice": "first", "probabilities": {"first": "NaN"}}),
+    )
+    .expect_err("non-finite mass faults");
     assert!(err.to_string().contains("mass"), "names mass: {err}");
 }

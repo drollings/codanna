@@ -50,20 +50,19 @@ pub fn run(args: PruneArgs, indexer: &IndexFacade) -> ExitCode {
     } else {
         Some(args.paths.as_slice())
     };
-    let report = match collect_report_with_crate(
-        indexer,
-        &dependents,
-        filter,
-        args.crate_name.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error: prune failed: {e}");
-            return ExitCode::GeneralError;
-        }
-    };
+    let report =
+        match collect_report_with_crate(indexer, &dependents, filter, args.crate_name.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Error: prune failed: {e}");
+                return ExitCode::GeneralError;
+            }
+        };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&render_json(&report)).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&render_json(&report)).unwrap_or_default()
+        );
     } else {
         println!("{}", render_text(&report));
     }

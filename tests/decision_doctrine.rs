@@ -14,7 +14,10 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn count_definitions(needle: &str) -> usize {
     let mut hits = 0;
-    for entry in walkdir::WalkDir::new("src").into_iter().filter_map(Result::ok) {
+    for entry in walkdir::WalkDir::new("src")
+        .into_iter()
+        .filter_map(Result::ok)
+    {
         if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
@@ -98,7 +101,10 @@ fn probe_and_audit_agree_on_endpoint_identity() {
     let legacy = DecideClient::new(&url, "decision", 2000).unwrap();
     let fluent = FluentBackend::new(&url, "decision", 2000);
     // Probe agrees the endpoint speaks the contract.
-    assert!(matches!(legacy.probe(), codanna::decision::ProbeOutcome::Supported));
+    assert!(matches!(
+        legacy.probe(),
+        codanna::decision::ProbeOutcome::Supported
+    ));
     // Both legs decode the same wire: winner, measures, keys and mass.
     let a_out = legacy.judge("s", &["e".to_string()]).unwrap();
     let b_out = fluent.judge("s", &["e".to_string()]).unwrap();
@@ -159,7 +165,10 @@ fn wire_stub(payloads: Vec<String>, statuses: Vec<String>) -> String {
                 }
             }
             let body = payloads.get(index).cloned().unwrap_or_default();
-            let status = statuses.get(index).cloned().unwrap_or_else(|| "200 OK".to_string());
+            let status = statuses
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| "200 OK".to_string());
             let response = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -241,7 +250,10 @@ fn authorized_with_shipped_thresholds_is_identical() {
         threshold_review: 0.45,
         ..Default::default()
     };
-    let auth = AuthOutcome::Authorized { act: 0.75, review: 0.45 };
+    let auth = AuthOutcome::Authorized {
+        act: 0.75,
+        review: 0.45,
+    };
     let effective = effective_config(&base, &auth);
     assert_eq!(effective.mode, base.mode);
     assert!((effective.threshold_act - base.threshold_act).abs() < f32::EPSILON);

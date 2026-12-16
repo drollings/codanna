@@ -27,7 +27,6 @@ pub struct DocumentsConfig {
     #[serde(default = "default_store_fallback")]
     pub store_fallback: bool,
 
-
     /// Default chunking configuration (applies to all collections unless overridden).
     #[serde(default)]
     pub defaults: ChunkingConfig,

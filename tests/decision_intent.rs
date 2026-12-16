@@ -108,8 +108,15 @@ fn decision_intent_vocabulary_pins() {
     assert!(codanna::query::is_filler("the"));
     assert!(!codanna::query::is_filler("parse"));
     let terms = significant_terms("Where does the AuthenticateUser live?");
-    assert!(terms.contains(&"authenticateuser".to_string()) || terms.contains(&"authenticate".to_string()));
-    assert!(!terms.iter().any(|t| t == "the" || t == "where" || t == "does"));
+    assert!(
+        terms.contains(&"authenticateuser".to_string())
+            || terms.contains(&"authenticate".to_string())
+    );
+    assert!(
+        !terms
+            .iter()
+            .any(|t| t == "the" || t == "where" || t == "does")
+    );
 }
 
 #[test]
@@ -162,7 +169,9 @@ fn decision_intent_validation_names_fields() {
         steer_threshold: 1.5,
         ..Default::default()
     };
-    let err = bad_threshold.validate().expect_err("bad threshold must fail");
+    let err = bad_threshold
+        .validate()
+        .expect_err("bad threshold must fail");
     assert!(err.contains("steer_threshold"), "names threshold: {err}");
     let nan_cfg = RecallConfig {
         vector_margin: f32::NAN,
@@ -239,7 +248,10 @@ fn decision_intent_steering_target_extracts_name() {
     );
     assert_eq!(steering_target("symbol_id:42"), None);
     // Intent-agnostic extraction: the caller only steers caller/definition intents.
-    assert_eq!(steering_target("how does login work"), Some("login".to_string()));
+    assert_eq!(
+        steering_target("how does login work"),
+        Some("login".to_string())
+    );
     assert_eq!(steering_target(""), None);
     assert_eq!(steering_target("who calls"), None);
 }
@@ -290,7 +302,10 @@ fn decision_intent_steer_subject_separates_bare_names_from_incidental_mentions()
     let positive = [
         ("where is the settings file parsed?", false),
         ("which module reads the toml configuration?", false),
-        ("where is the index stored on disk and what writes it?", false),
+        (
+            "where is the index stored on disk and what writes it?",
+            false,
+        ),
         ("which module persists the search index?", false),
         // One incidental snake_case mention in five terms stays incidental.
         ("how does the module handle dup_fn errors", false),
@@ -420,7 +435,10 @@ fn frozen_ask_subject_cases_pin_original_behavior() {
     assert_eq!(classify("IndexFacade::search").intent, Intent::Definition);
     // Incidental identifiers do not confer subject (one of two terms is not enough alone).
     // "Where is the file watcher?" mentions file but is about the watcher.
-    assert_eq!(classify("where is the file watcher?").intent, Intent::Definition);
+    assert_eq!(
+        classify("where is the file watcher?").intent,
+        Intent::Definition
+    );
     // "where does it decide…" is a code-location question, not a card.
     assert_eq!(
         classify("where does it decide between local and remote embeddings?").intent,
@@ -429,19 +447,32 @@ fn frozen_ask_subject_cases_pin_original_behavior() {
     );
     // Genuine ownership stays on the card; tour/start-reading currently
     // fall through to Unknown (pinned original behavior, fixed later).
-    assert_eq!(classify("who owns this project").intent, Intent::Orientation);
-    assert_eq!(classify("give me a tour of this repository").intent, Intent::Orientation);
+    assert_eq!(
+        classify("who owns this project").intent,
+        Intent::Orientation
+    );
+    assert_eq!(
+        classify("give me a tour of this repository").intent,
+        Intent::Orientation
+    );
     // Behavior change recorded in the roadmap: onboarding/tour wording now
     // routes through the shared Tour rule to the card plane instead of
     // falling through to Unknown/recall.
     assert_eq!(
-        classify("I am new here - what are the main pieces and where should I start reading?").intent,
+        classify("I am new here - what are the main pieces and where should I start reading?")
+            .intent,
         Intent::Orientation,
         "onboarding tour wording routes to the card"
     );
     // Caller pairs: ask phrases route, topic nouns do not.
-    assert_eq!(classify("who calls resolve_symbol_or_id?").intent, Intent::CallerSeeking);
-    assert_eq!(classify("what calls apply_budget?").intent, Intent::CallerSeeking);
+    assert_eq!(
+        classify("who calls resolve_symbol_or_id?").intent,
+        Intent::CallerSeeking
+    );
+    assert_eq!(
+        classify("what calls apply_budget?").intent,
+        Intent::CallerSeeking
+    );
     assert_eq!(
         classify("which call sites use the output budget helper?").intent,
         Intent::CallerSeeking,
@@ -483,12 +514,22 @@ fn structured_operation_and_subject_stay_separate() {
     assert_eq!(literal.operation, Operation::Lookup);
     assert!(matches!(literal.subject, Subject::Exact(_)));
     // Exact addresses win regardless of verbs.
-    for query in ["symbol_id:42", "src/cli/commands/explain/mod.rs", "authenticate_user"] {
+    for query in [
+        "symbol_id:42",
+        "src/cli/commands/explain/mod.rs",
+        "authenticate_user",
+    ] {
         let parsed = interpret_structure(query);
-        assert!(matches!(parsed.subject, Subject::Exact(_)), "exact: {query}");
+        assert!(
+            matches!(parsed.subject, Subject::Exact(_)),
+            "exact: {query}"
+        );
     }
     // Caller asks vs topic nouns.
-    assert_eq!(interpret_structure("who calls resolve_symbol_or_id?").operation, Operation::ListCallers);
+    assert_eq!(
+        interpret_structure("who calls resolve_symbol_or_id?").operation,
+        Operation::ListCallers
+    );
     let budget = interpret_structure("which call sites use the output budget helper?");
     assert_eq!(budget.operation, Operation::ListCallers);
     assert_eq!(
@@ -496,21 +537,45 @@ fn structured_operation_and_subject_stay_separate() {
         Subject::Descriptive(vec!["output".to_string(), "budget".to_string()]),
         "asking frame stripped, target terms kept"
     );
-    assert_ne!(interpret_structure("how are call relationships extracted and resolved?").operation, Operation::ListCallers);
-    assert_ne!(interpret_structure("how are call relationships extracted and resolved?").operation, Operation::ListCallers);
-    assert_ne!(interpret_structure("how are call sites discovered?").operation, Operation::ListCallers);
-    assert_ne!(interpret_structure("which graph database does it use for relationships?").operation, Operation::ListCallers);
+    assert_ne!(
+        interpret_structure("how are call relationships extracted and resolved?").operation,
+        Operation::ListCallers
+    );
+    assert_ne!(
+        interpret_structure("how are call relationships extracted and resolved?").operation,
+        Operation::ListCallers
+    );
+    assert_ne!(
+        interpret_structure("how are call sites discovered?").operation,
+        Operation::ListCallers
+    );
+    assert_ne!(
+        interpret_structure("which graph database does it use for relationships?").operation,
+        Operation::ListCallers
+    );
     // Where-does-it-decide is a locate with a descriptive subject.
     let decide = interpret_structure("where does it decide between local and remote embeddings?");
     assert_eq!(decide.operation, Operation::Locate);
     assert!(matches!(decide.subject, Subject::Descriptive(_)));
     // Tour stays tour; start-reading is a descriptive tour subject, not exact.
-    assert_eq!(interpret_structure("give me a tour of this repository").operation, Operation::Tour);
+    assert_eq!(
+        interpret_structure("give me a tour of this repository").operation,
+        Operation::Tour
+    );
     // Punctuation inside a longer phrase never confers exactness.
-    assert!(!matches!(interpret_structure("what is foo(bar)?").subject, Subject::Exact(_)));
-    assert!(!matches!(interpret_structure("see (file) for details").subject, Subject::Exact(_)));
+    assert!(!matches!(
+        interpret_structure("what is foo(bar)?").subject,
+        Subject::Exact(_)
+    ));
+    assert!(!matches!(
+        interpret_structure("see (file) for details").subject,
+        Subject::Exact(_)
+    ));
     // Unicode never becomes exact.
-    assert!(!matches!(interpret_structure("Де розбирається файл конфігурації?").subject, Subject::Exact(_)));
+    assert!(!matches!(
+        interpret_structure("Де розбирається файл конфігурації?").subject,
+        Subject::Exact(_)
+    ));
 }
 
 #[test]
@@ -519,7 +584,10 @@ fn structured_controls_never_confer_exactness_or_caller_route() {
     // Exact/file requests stay exact; descriptive never collapses.
     for query in ["symbol_id:99", "src/main.rs", "authenticate_user"] {
         let parsed = interpret_structure(query);
-        assert!(matches!(parsed.subject, Subject::Exact(_)), "exact stays exact: {query}");
+        assert!(
+            matches!(parsed.subject, Subject::Exact(_)),
+            "exact stays exact: {query}"
+        );
     }
     // Genuine cards and topic-noun graph questions never become caller asks.
     for query in [
@@ -531,14 +599,17 @@ fn structured_controls_never_confer_exactness_or_caller_route() {
         "where do the integration tests live?",
     ] {
         let parsed = interpret_structure(query);
-        assert_ne!(parsed.operation, Operation::ListCallers, "never caller: {query}");
+        assert_ne!(
+            parsed.operation,
+            Operation::ListCallers,
+            "never caller: {query}"
+        );
     }
     // Unresolved subjects abstain from resolution.
     let empty = interpret_structure("the and of");
     assert_eq!(empty.subject, Subject::Unresolved);
     assert_eq!(empty.operation, Operation::Unknown);
 }
-
 
 #[test]
 fn topic_words_alone_never_force_card_on_task_questions() {
@@ -579,14 +650,17 @@ fn topic_words_alone_never_force_card_on_task_questions() {
 
 #[test]
 fn tour_and_mechanism_frames_expose_operation_and_target() {
-    use codanna::query::{Intent, Operation, Subject, interpret_structure, mechanism_action_target};
+    use codanna::query::{
+        Intent, Operation, Subject, interpret_structure, mechanism_action_target,
+    };
     let tour = interpret_structure(
         "I am new here - what are the main pieces and where should I start reading?",
     );
     assert_eq!(tour.operation, Operation::Tour);
     assert_eq!(tour.subject, Subject::Unresolved);
     assert_eq!(
-        classify("I am new here - what are the main pieces and where should I start reading?").intent,
+        classify("I am new here - what are the main pieces and where should I start reading?")
+            .intent,
         Intent::Orientation
     );
     let explicit_tour = interpret_structure("give me a tour of this repository");
@@ -632,15 +706,21 @@ fn tour_and_mechanism_frames_expose_operation_and_target() {
 #[test]
 fn procedure_frame_shape_has_one_shared_owner() {
     use codanna::query::{is_procedure_frame, is_procedure_frame_query};
-    for term in ["way", "ways", "method", "methods", "step", "steps", "option", "options"] {
+    for term in [
+        "way", "ways", "method", "methods", "step", "steps", "option", "options",
+    ] {
         assert!(is_procedure_frame(term), "frame term: {term}");
     }
     assert!(!is_procedure_frame("install"));
     assert!(is_procedure_frame_query("what are the ways to install it?"));
     assert!(is_procedure_frame_query("steps to configure the tool"));
-    assert!(!is_procedure_frame_query("how does indexing work end to end?"));
+    assert!(!is_procedure_frame_query(
+        "how does indexing work end to end?"
+    ));
     // The docs owner re-exports the same predicate, no duplicate table.
-    assert!(codanna::cli::commands::explain::docs::is_procedure_frame("steps"));
+    assert!(codanna::cli::commands::explain::docs::is_procedure_frame(
+        "steps"
+    ));
 }
 
 #[test]
@@ -682,11 +762,14 @@ fn route_controls_fixture_has_zero_regressions() {
         let parsed = interpret_structure(&case.query);
         let intent_ok = intent_name(verdict.intent) == case.expected_intent;
         let operation_ok = operation_name(parsed.operation) == case.expected_operation;
-        let subject_ok = case.expected_subject.as_ref().is_none_or(|expected| match &parsed.subject {
-            Subject::Descriptive(terms) => terms == expected,
-            Subject::Exact(term) => expected.len() == 1 && expected[0] == *term,
-            Subject::Unresolved => expected.is_empty(),
-        });
+        let subject_ok =
+            case.expected_subject
+                .as_ref()
+                .is_none_or(|expected| match &parsed.subject {
+                    Subject::Descriptive(terms) => terms == expected,
+                    Subject::Exact(term) => expected.len() == 1 && expected[0] == *term,
+                    Subject::Unresolved => expected.is_empty(),
+                });
         let ok = intent_ok && operation_ok && subject_ok;
         if case.cohort == "target" {
             target_total += 1;
@@ -707,10 +790,7 @@ fn route_controls_fixture_has_zero_regressions() {
         } else if !ok {
             control_mismatches.push(format!(
                 "{}: got {:?}/{:?}/{:?}",
-                case.id,
-                verdict.intent,
-                parsed.operation,
-                parsed.subject
+                case.id, verdict.intent, parsed.operation, parsed.subject
             ));
         }
     }

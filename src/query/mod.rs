@@ -14,18 +14,19 @@ pub mod recall;
 pub mod vocabulary;
 
 pub use capability::{
-    CAPABILITIES_JSON, CAPABILITY_GOLDENS_JSON, DOC_WEIGHT, GoldenCapQuery, GoldenCapSymbol,
-    MODULE_WEIGHT, NAME_WEIGHT, CapabilityDomain, CapabilityTable, boost_by_capability,
-    capability_of_query, classify_symbol, load_capabilities, load_capability_goldens, table as capability_table,
+    CAPABILITIES_JSON, CAPABILITY_GOLDENS_JSON, CapabilityDomain, CapabilityTable, DOC_WEIGHT,
+    GoldenCapQuery, GoldenCapSymbol, MODULE_WEIGHT, NAME_WEIGHT, boost_by_capability,
+    capability_of_query, classify_symbol, load_capabilities, load_capability_goldens,
+    table as capability_table,
 };
 pub use cards::{
     ProjectCard, apply_budget, budget_for, build_card, finalize_output, render_card,
     should_serve_card, workspace_dir,
 };
 pub use cite::{
-    Citation, CollisionEntry, Freshness, Gap, GAP_AMBIGUITY, GAP_DROPPED_NEVER_SERVED,
+    Citation, CollisionEntry, Freshness, GAP_AMBIGUITY, GAP_DROPPED_NEVER_SERVED,
     GAP_NO_DEFINITION, GAP_NO_DOCSTRING, GAP_NO_MANIFEST, GAP_NO_README, GAP_STALE_EXCERPT,
-    GAP_TRUNCATED, ambiguity_gap, citation_line, cite_live, cite_live_anchored, cite_row,
+    GAP_TRUNCATED, Gap, ambiguity_gap, citation_line, cite_live, cite_live_anchored, cite_row,
     cite_row_anchored, cite_symbol, collision_entries, dropped_gap, gap_line, live_bytes_for,
     rollup, verify_excerpt, verify_excerpt_anchored,
 };
@@ -33,18 +34,22 @@ pub use debug::{emit as debug_emit, format_event as debug_format};
 pub use enforce::{DEMOTED_MARKER, DEMOTED_RELEVANCE, Enforced, enforce_ranking};
 pub use eval::{
     BASELINE_RECALL, Control, EvalReport, Expected, GOLDENS_JSON, GoldenPair, GoldenSet, MDE,
-    RecallReport, RecallSweepRow, SCORECARD_BASELINE_JSON, SWEEP_MARGIN, SWEEP_STEER, ScoredCase,
-    ScorecardBaseline, ScorecardMetrics, SweepCandidate, bars_hold, eval_report, load_goldens,
-    load_scorecard_baseline, run_recall_sweep, significant, sweep_candidates,
+    RecallReport, RecallSweepRow, SCORECARD_BASELINE_JSON, SWEEP_MARGIN, SWEEP_STEER,
+    ScorecardBaseline, ScorecardMetrics, ScoredCase, SweepCandidate, bars_hold, eval_report,
+    load_goldens, load_scorecard_baseline, run_recall_sweep, significant, sweep_candidates,
 };
 pub use gate::{
     GateDecision, GatePolicy, GroundedHit, apply_gate, grounded_atoms, row_names_subject,
     subject_coverage, term_floor, word_grounded_atoms,
 };
-pub use intent::{Intent, IntentVerdict, Operation, StructuredInterpretation, Subject, STEER_THRESHOLD, classify, interpret_structure, is_path_query, mechanism_action_target, steer_is_subject, steering_target, task_shape, task_shape_with};
+pub use intent::{
+    Intent, IntentVerdict, Operation, STEER_THRESHOLD, StructuredInterpretation, Subject, classify,
+    interpret_structure, is_path_query, mechanism_action_target, steer_is_subject, steering_target,
+    task_shape, task_shape_with,
+};
 pub use recall::{
-    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, apply_rank_floor,
-    recall_with, rrf_fuse, rrf_fuse_with_tie_key,
+    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, apply_rank_floor, recall_with,
+    rrf_fuse, rrf_fuse_with_tie_key,
 };
 pub use vocabulary::{
     TERM_CAP, contains_cjk, is_cjk_char, is_exact_id_query, is_filler, is_procedure_frame,

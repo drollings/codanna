@@ -397,18 +397,17 @@ impl CodeIntelligenceServer {
             let indexer = self.facade.read().await;
             indexer.settings().index_path.clone()
         };
-        let _activity = match crate::io::file_lock::IndexActivity::acquire_async(activity_path)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(e) => {
-                return Err(McpError::new(
-                    ErrorCode::INTERNAL_ERROR,
-                    format!("force-reindex cannot signal index activity: {e}"),
-                    None,
-                ));
-            }
-        };
+        let _activity =
+            match crate::io::file_lock::IndexActivity::acquire_async(activity_path).await {
+                Ok(guard) => guard,
+                Err(e) => {
+                    return Err(McpError::new(
+                        ErrorCode::INTERNAL_ERROR,
+                        format!("force-reindex cannot signal index activity: {e}"),
+                        None,
+                    ));
+                }
+            };
 
         // Scopes are fixed before any write: the single facade entry point
         // owns canonicalize → containment → deferred walk, and the write

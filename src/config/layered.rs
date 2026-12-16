@@ -352,12 +352,7 @@ fn is_known_path(path: &[String]) -> bool {
         ["guidance", "variables", _] => true,
         ["documents", key] => matches!(
             *key,
-            "enabled"
-                | "sync_on_read"
-                | "store_fallback"
-                | "defaults"
-                | "search"
-                | "collections"
+            "enabled" | "sync_on_read" | "store_fallback" | "defaults" | "search" | "collections"
         ),
         ["documents", "defaults", key] => matches!(
             *key,
@@ -899,8 +894,7 @@ fn apply_env_overrides(
                 },
             );
         }
-        toml::Value::try_from(&defaults)
-            .expect("defaults serialize for schema-directed coercion")
+        toml::Value::try_from(&defaults).expect("defaults serialize for schema-directed coercion")
     }
 
     /// Walk the exemplar to the dotted leaf; dynamic segments fall back
@@ -1204,15 +1198,10 @@ fn apply_env_overrides(
             .filter(|c| c.priority == top_priority)
             .collect();
         if contenders.len() > 1 {
-            let distinct_values: std::collections::HashSet<&str> = contenders
-                .iter()
-                .map(|c| c.raw.as_str())
-                .collect();
+            let distinct_values: std::collections::HashSet<&str> =
+                contenders.iter().map(|c| c.raw.as_str()).collect();
             if distinct_values.len() > 1 {
-                let keys: Vec<&str> = contenders
-                    .iter()
-                    .map(|c| c.raw_key.as_str())
-                    .collect();
+                let keys: Vec<&str> = contenders.iter().map(|c| c.raw_key.as_str()).collect();
                 eprintln!(
                     "Warning: ambiguous env overrides for {} from {} (values omitted); using {}",
                     dotted_key,

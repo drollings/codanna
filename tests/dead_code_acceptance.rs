@@ -75,7 +75,10 @@ fn single_crate_taxonomy_partitions_planted_cases() {
     );
     let by_severity = names_by_severity(&facade, &[]);
 
-    let dead_private = by_severity.get(&Severity::DeadPrivate).cloned().unwrap_or_default();
+    let dead_private = by_severity
+        .get(&Severity::DeadPrivate)
+        .cloned()
+        .unwrap_or_default();
     assert!(
         contains_named(&dead_private, "dead_private_helper"),
         "dead-private must contain the planted helper; got {dead_private:?}"
@@ -158,7 +161,10 @@ fn cross_crate_join_rescues_exact_api_only() {
         contains_named(&unused_api, "unused_public_api"),
         "unregistered dead API must stay dead with dependents; got {unused_api:?}"
     );
-    let dead_private = by_severity.get(&Severity::DeadPrivate).cloned().unwrap_or_default();
+    let dead_private = by_severity
+        .get(&Severity::DeadPrivate)
+        .cloned()
+        .unwrap_or_default();
     assert!(
         contains_named(&dead_private, "dead_private_helper"),
         "dead-private must stay dead with dependents; got {dead_private:?}"
@@ -227,7 +233,11 @@ fn decoy_same_name_different_module_stays_dead() {
             .collect::<Vec<_>>()
     );
     assert!(
-        shared[0].symbol.file_path.to_string().contains("src/other.rs"),
+        shared[0]
+            .symbol
+            .file_path
+            .to_string()
+            .contains("src/other.rs"),
         "remaining shared_api must be the decoy; got {}",
         shared[0].symbol.file_path
     );
@@ -270,8 +280,8 @@ fn missing_sidecar_dependent_yields_gap_not_failure() {
 fn attribute_harvest_prefers_production_test_prefix() {
     // Production helper merely named `test_*` must NOT be test-attributed;
     // nested `#[cfg(test)]` modules must be caught via the index field.
-    use codanna::{FileId, parsing::RustParser};
     use codanna::types::SymbolCounter;
+    use codanna::{FileId, parsing::RustParser};
     let code = "fn test_helper_prod() {}\n#[cfg(test)]\nmod outer {\n    #[cfg(test)]\n    mod inner {\n        fn nested_helper() {}\n    }\n}\n#[test]\nfn harness() {}\n";
     let mut parser = RustParser::new().expect("parser");
     let mut counter = SymbolCounter::new();
@@ -303,7 +313,7 @@ fn attribute_harvest_prefers_production_test_prefix() {
 
 #[test]
 fn exit_code_matrix_mirrors_check() {
-    use codanna::dead_code::{exit_code, Candidate, Report, Severity};
+    use codanna::dead_code::{Candidate, Report, Severity, exit_code};
     use codanna::io::ExitCode;
     // Clean -> 0.
     let clean = Report {

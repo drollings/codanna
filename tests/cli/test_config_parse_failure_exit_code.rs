@@ -123,7 +123,11 @@ fn settings_parse_failure_exits_config_error_and_init_force_recovers() {
 fn settings_validation_failures_exit_nonzero_naming_setting_and_range() {
     // (appended TOML, setting name, accepted-range hint)
     let cases: &[(&str, &str, &str)] = &[
-        ("[maintain]\nmax_waves = 0\n", "maintain", "greater than zero"),
+        (
+            "[maintain]\nmax_waves = 0\n",
+            "maintain",
+            "greater than zero",
+        ),
         (
             "tantivy_heap_mb = 5\n",
             "indexing.tantivy_heap_mb",
@@ -159,10 +163,7 @@ fn settings_validation_failures_exit_nonzero_naming_setting_and_range() {
         let workspace = TempDir::new().expect("temp dir");
         let (code, _, _) = run_cli(workspace.path(), &["init"]);
         assert_eq!(code, 0, "init should succeed for {setting}");
-        let settings_path = workspace
-            .path()
-            .join(".codanna")
-            .join("settings.toml");
+        let settings_path = workspace.path().join(".codanna").join("settings.toml");
         let mut settings =
             std::fs::read_to_string(&settings_path).expect("init writes settings.toml");
         settings.push('\n');

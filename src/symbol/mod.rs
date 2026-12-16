@@ -122,7 +122,7 @@ impl Symbol {
             visibility: Visibility::Private,
             scope_context: None, // Default to None for backward compatibility
             language_id: None,   // Default to None for backward compatibility
-            is_test: None,        // Unknown until the parser harvests it
+            is_test: None,       // Unknown until the parser harvests it
         }
     }
 

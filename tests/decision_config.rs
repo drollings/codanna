@@ -55,11 +55,7 @@ fn enabled_local() -> DecisionModelConfig {
     }
 }
 
-fn settings_with_decision(
-    backend: &str,
-    base_url: &str,
-    local_model: &str,
-) -> Settings {
+fn settings_with_decision(backend: &str, base_url: &str, local_model: &str) -> Settings {
     let mut settings = Settings::default();
     settings.models.decision.enabled = true;
     settings.models.decision.backend = backend.to_string();
@@ -102,10 +98,7 @@ fn decision_config_validation_local_blank_model_names_field() {
     let mut cfg = enabled_local();
     cfg.local_model = String::new();
     let err = cfg.validate().expect_err("blank local must fail for local");
-    assert!(
-        err.contains("local_model"),
-        "must name local_model: {err}"
-    );
+    assert!(err.contains("local_model"), "must name local_model: {err}");
 }
 
 #[test]
@@ -187,10 +180,7 @@ fn decision_config_env_overrides_pin() {
     unsafe {
         std::env::set_var("CI_MODELS__DECISION__ENABLED", "true");
         std::env::set_var("CI_MODELS__DECISION__BACKEND", "auto");
-        std::env::set_var(
-            "CI_MODELS__DECISION__BASE_URL",
-            "http://127.0.0.1:8100",
-        );
+        std::env::set_var("CI_MODELS__DECISION__BASE_URL", "http://127.0.0.1:8100");
         std::env::set_var(
             "CI_MODELS__DECISION__LOCAL_MODEL",
             "models/decision/decoder_q4.onnx",
@@ -223,10 +213,7 @@ fn decision_config_env_overrides_pin() {
     }
     assert!(settings.models.decision.enabled);
     assert_eq!(settings.models.decision.backend, "auto");
-    assert_eq!(
-        settings.models.decision.base_url,
-        "http://127.0.0.1:8100"
-    );
+    assert_eq!(settings.models.decision.base_url, "http://127.0.0.1:8100");
     assert_eq!(
         settings.models.decision.local_model,
         "models/decision/decoder_q4.onnx"

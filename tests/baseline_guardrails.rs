@@ -106,8 +106,8 @@ fn merged_stack_orders_env_last_and_resolver_ignores_ambient() {
         env::set_var(env_key, "env-token-value-00000000000000000000000000000002");
     }
     let merged_token = {
-        let loaded = codanna::config::layered::load_stack(Some(&project_file), false)
-            .expect("stack loads");
+        let loaded =
+            codanna::config::layered::load_stack(Some(&project_file), false).expect("stack loads");
         loaded.settings.server.token.clone()
     };
     let ambient_only_mode = {
@@ -170,14 +170,8 @@ fn disabled_semantic_skips_model_construction() {
         store.is_some(),
         "disabled semantic still loads the document store without building a generator"
     );
-    let has_embeddings = store
-        .expect("store loads")
-        .blocking_read()
-        .has_embeddings();
-    assert!(
-        !has_embeddings,
-        "disabled semantic loads without vectors"
-    );
+    let has_embeddings = store.expect("store loads").blocking_read().has_embeddings();
+    assert!(!has_embeddings, "disabled semantic loads without vectors");
 }
 
 /// The wire carries numeric measures beside labels: a measured score
@@ -188,9 +182,7 @@ fn decision_stubs_state_numeric_measures() {
     use codanna::decision::{DecideBackend, DecideClient, FluentBackend};
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
-    listener
-        .set_nonblocking(true)
-        .expect("stub nonblocking");
+    listener.set_nonblocking(true).expect("stub nonblocking");
     let addr = listener.local_addr().expect("stub addr");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_c = std::sync::Arc::clone(&stop);
@@ -234,7 +226,8 @@ fn decision_stubs_state_numeric_measures() {
                     "2": {"label": "relevant", "score": 100}
                 },
                 "confidence": 0.93,
-            }}}).to_string();
+            }}})
+            .to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                 payload.len()
@@ -291,9 +284,7 @@ fn stub_budget_covers_chunked_judging() {
     let seen_c = Arc::clone(&seen);
     let hits_c = Arc::clone(&hits);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
-    listener
-        .set_nonblocking(true)
-        .expect("stub nonblocking");
+    listener.set_nonblocking(true).expect("stub nonblocking");
     let addr = listener.local_addr().expect("stub addr");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
@@ -378,7 +369,11 @@ fn stub_budget_covers_chunked_judging() {
     let transcript = seen.lock().unwrap().clone();
     let total: usize = transcript
         .iter()
-        .map(|s| s.trim_start_matches("questions:").parse::<usize>().unwrap_or(0))
+        .map(|s| {
+            s.trim_start_matches("questions:")
+                .parse::<usize>()
+                .unwrap_or(0)
+        })
         .sum();
     assert_eq!(total, excerpts.len(), "chunks partition the batch exactly");
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -403,7 +398,8 @@ fn watcher_ready_uses_named_timeout() {
         let mut uses_literal = false;
         let mut prev = String::new();
         for line in source.lines() {
-            if (line.contains("Unified watcher started") || prev.contains("Unified watcher started"))
+            if (line.contains("Unified watcher started")
+                || prev.contains("Unified watcher started"))
                 && line.contains("from_secs(20)")
             {
                 uses_literal = true;
@@ -416,14 +412,10 @@ fn watcher_ready_uses_named_timeout() {
         {
             // Allow unrelated 20s waits (event lanes); only the startup
             // banner must use the constant. Check the startup lines precisely.
-            let startup_uses_literal = source
-                .lines()
-                .collect::<Vec<_>>()
-                .windows(4)
-                .any(|w| {
-                    w.iter().any(|l| l.contains("Unified watcher started"))
-                        && w.iter().any(|l| l.contains("from_secs(20)"))
-                });
+            let startup_uses_literal = source.lines().collect::<Vec<_>>().windows(4).any(|w| {
+                w.iter().any(|l| l.contains("Unified watcher started"))
+                    && w.iter().any(|l| l.contains("from_secs(20)"))
+            });
             assert!(
                 !startup_uses_literal,
                 "{file} startup-banner wait uses the named timeout"

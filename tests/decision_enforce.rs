@@ -136,7 +136,10 @@ fn decision_enforce_demote_before_drop_local() {
     let decision = decision_filter(&backend, &enforce_config(20), "state", &excerpts(4));
     let order: Vec<usize> = decision.actions.iter().map(|a| a.index).collect();
     assert_eq!(order, vec![0, 1, 3]);
-    assert_eq!((decision.kept, decision.demoted, decision.dropped), (1, 2, 1));
+    assert_eq!(
+        (decision.kept, decision.demoted, decision.dropped),
+        (1, 2, 1)
+    );
 }
 
 #[test]
@@ -188,14 +191,9 @@ fn decision_enforce_text_json_row_set_parity() {
     // Both renders project the same FilterDecision, so row sets match.
     let text_rows: Vec<usize> = decision.actions.iter().map(|a| a.index).collect();
     let json_rows: Vec<usize> = {
-        let value = serde_json::to_value(
-            decision
-                .actions
-                .iter()
-                .map(|a| a.index)
-                .collect::<Vec<_>>(),
-        )
-        .expect("json projection");
+        let value =
+            serde_json::to_value(decision.actions.iter().map(|a| a.index).collect::<Vec<_>>())
+                .expect("json projection");
         value
             .as_array()
             .expect("array")

@@ -4,7 +4,7 @@
 //! thresholds from `[models.points]` and the timeout from the decision
 //! endpoint; rendering itself lives in `prompts.rs`.
 
-use fluent_llm::decision::QuestionSpec;
+use fluent_decision::decision::QuestionSpec;
 
 use crate::config::{PointThresholds, Settings};
 
@@ -117,6 +117,4 @@ impl DecisionPoint {
             .rotation(rotation.to_string())
             .build()
     }
-
-
 }

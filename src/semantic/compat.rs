@@ -234,12 +234,12 @@ pub fn remote_target_for(
 /// Operator-only provisioning: persist a grant for the configured remote
 /// target. Never called from serving or MCP paths; the operator runs it
 /// explicitly when a new workspace/model/endpoint triple is approved.
-pub fn provision_remote_embedding_grant(
-    settings: &Settings,
-) -> Result<std::path::PathBuf, String> {
+pub fn provision_remote_embedding_grant(settings: &Settings) -> Result<std::path::PathBuf, String> {
     let source = resolve_embedding_source(settings, None)?;
     let (base_url, model) = match source {
-        EmbeddingSource::Remote { base_url, model, .. } => (base_url, model),
+        EmbeddingSource::Remote {
+            base_url, model, ..
+        } => (base_url, model),
         EmbeddingSource::Local { .. } => {
             return Err("no remote embedding target configured: nothing to authorize".to_string());
         }
@@ -269,12 +269,14 @@ pub fn check_compatible(
         return Err(SemanticSearchError::ModelInitError(format!(
             "Embedding backend kind changed (index={}, current={}); embedding spaces differ. Re-index with: codanna index <path> --force",
             if stamp.is_remote() { "remote" } else { "local" },
-            if source.is_remote() { "remote" } else { "local" },
+            if source.is_remote() {
+                "remote"
+            } else {
+                "local"
+            },
         )));
     }
-    if source.is_remote()
-        && stamp.generation != Some(SemanticMetadata::CHECKED_REMOTE_GENERATION)
-    {
+    if source.is_remote() && stamp.generation != Some(SemanticMetadata::CHECKED_REMOTE_GENERATION) {
         return Err(SemanticSearchError::ModelInitError(
             "Remote embedding generation is unverifiable (index predates checked row mapping). Re-index with: codanna index <path> --force".to_string(),
         ));
@@ -323,7 +325,11 @@ pub fn build_from_source(
     use crate::IndexError;
     use crate::semantic::remote::run_async;
     match source {
-        EmbeddingSource::Remote { base_url, model, dim } => {
+        EmbeddingSource::Remote {
+            base_url,
+            model,
+            dim,
+        } => {
             validate_remote_base(base_url).map_err(IndexError::General)?;
             if !is_loopback_base(base_url) {
                 let target = remote_target_for(settings, base_url, model);
@@ -355,8 +361,14 @@ pub fn build_from_source(
             let dim_owned = *dim;
             let timeout_ms = settings.models.embedding.timeout_ms;
             let embedder = run_async(async move {
-                RemoteEmbedder::new(&url_owned, &model_owned, dim_owned, api_key, Some(timeout_ms))
-                    .await
+                RemoteEmbedder::new(
+                    &url_owned,
+                    &model_owned,
+                    dim_owned,
+                    api_key,
+                    Some(timeout_ms),
+                )
+                .await
             })
             .map_err(|e| IndexError::General(format!("Remote embedder init failed: {e}")))?;
             let backend = super::EmbeddingBackend::Remote(std::sync::Arc::new(embedder));
@@ -368,10 +380,12 @@ pub fn build_from_source(
         }
         EmbeddingSource::Local { model } => {
             let pool_size = settings.semantic_search.embedding_threads;
-            let embedding_model = crate::vector::parse_embedding_model(model)
-                .map_err(|e| IndexError::General(format!("Failed to parse embedding model: {e}")))?;
-            let pool = super::EmbeddingPool::new(pool_size, embedding_model)
-                .map_err(|e| IndexError::General(format!("Local embedding pool init failed: {e}")))?;
+            let embedding_model = crate::vector::parse_embedding_model(model).map_err(|e| {
+                IndexError::General(format!("Failed to parse embedding model: {e}"))
+            })?;
+            let pool = super::EmbeddingPool::new(pool_size, embedding_model).map_err(|e| {
+                IndexError::General(format!("Local embedding pool init failed: {e}"))
+            })?;
             let backend = super::EmbeddingBackend::Local(pool);
             if let Some(stamp) = stamp {
                 check_compatible(source, stamp, backend.dimensions())

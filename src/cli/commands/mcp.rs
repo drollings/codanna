@@ -105,15 +105,10 @@ fn is_one_shot_string_field(tool: &str, key: &str) -> bool {
 
 /// Name the string field that received a bare non-string, if any, so the
 /// rejection can hint the quoted form.
-fn string_field_got_non_string(
-    tool: &str,
-    value: &serde_json::Value,
-) -> Option<String> {
+fn string_field_got_non_string(tool: &str, value: &serde_json::Value) -> Option<String> {
     let obj = value.as_object()?;
     for (key, val) in obj {
-        if is_one_shot_string_field(tool, key)
-            && (val.is_number() || val.is_boolean())
-        {
+        if is_one_shot_string_field(tool, key) && (val.is_number() || val.is_boolean()) {
             return Some(key.clone());
         }
     }
@@ -336,8 +331,7 @@ fn deserialize_request(
                 Ok(req) => req,
                 Err(e) => {
                     let sanitized = crate::mcp::service::sanitize_tool_param_error(&e.to_string());
-                    let mut message =
-                        format!("failed to deserialize parameters: {sanitized}");
+                    let mut message = format!("failed to deserialize parameters: {sanitized}");
                     if let Some(ref field) = non_string_field {
                         message.push_str(&format!(
                             " (field `{field}` expects a string; quote it, e.g. {field}:\"42\")"
@@ -593,14 +587,10 @@ pub async fn run(
                 SymbolResolution::NotFoundById(_)
                 | SymbolResolution::NotFoundByName(_)
                 | SymbolResolution::InvalidId(_) => Some(Vec::new()),
-                SymbolResolution::MissingParam => exit_invalid_args(
-                    &tool,
-                    &missing_param_message(&tool),
-                    json,
-                ),
-                SymbolResolution::Conflict(detail) => {
-                    exit_invalid_args(&tool, &detail, json)
+                SymbolResolution::MissingParam => {
+                    exit_invalid_args(&tool, &missing_param_message(&tool), json)
                 }
+                SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
             }
         }
         _ => None,
@@ -638,14 +628,10 @@ pub async fn run(
                 SymbolResolution::Ambiguous { name, candidates } => {
                     exit_ambiguous(EntityType::Calls, &name, candidates)
                 }
-                SymbolResolution::MissingParam => exit_invalid_args(
-                    &tool,
-                    &missing_param_message(&tool),
-                    json,
-                ),
-                SymbolResolution::Conflict(detail) => {
-                    exit_invalid_args(&tool, &detail, json)
+                SymbolResolution::MissingParam => {
+                    exit_invalid_args(&tool, &missing_param_message(&tool), json)
                 }
+                SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
             }
         }
         _ => None,
@@ -675,14 +661,10 @@ pub async fn run(
                 SymbolResolution::Ambiguous { name, candidates } => {
                     exit_ambiguous(EntityType::Callers, &name, candidates)
                 }
-                SymbolResolution::MissingParam => exit_invalid_args(
-                    &tool,
-                    &missing_param_message(&tool),
-                    json,
-                ),
-                SymbolResolution::Conflict(detail) => {
-                    exit_invalid_args(&tool, &detail, json)
+                SymbolResolution::MissingParam => {
+                    exit_invalid_args(&tool, &missing_param_message(&tool), json)
                 }
+                SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
             }
         }
         _ => None,
@@ -712,14 +694,10 @@ pub async fn run(
                 SymbolResolution::Ambiguous { name, candidates } => {
                     exit_ambiguous(EntityType::ImpactGraph, &name, candidates)
                 }
-                SymbolResolution::MissingParam => exit_invalid_args(
-                    &tool,
-                    &missing_param_message(&tool),
-                    json,
-                ),
-                SymbolResolution::Conflict(detail) => {
-                    exit_invalid_args(&tool, &detail, json)
+                SymbolResolution::MissingParam => {
+                    exit_invalid_args(&tool, &missing_param_message(&tool), json)
                 }
+                SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
             }
         }
         _ => None,
@@ -1123,19 +1101,13 @@ pub async fn run(
                 match resolve_symbol_or_id(&facade, &req.target, req.lang.as_deref()) {
                     SymbolResolution::Resolved { .. } | SymbolResolution::Ambiguous { .. } => 0,
                     SymbolResolution::NotFoundById(_) | SymbolResolution::NotFoundByName(_) => 1,
-                    SymbolResolution::InvalidId(raw) => exit_invalid_args(
-                        &tool,
-                        &format!("Invalid symbol_id format: {raw}"),
-                        json,
-                    ),
-                    SymbolResolution::MissingParam => exit_invalid_args(
-                        &tool,
-                        &missing_param_message(&tool),
-                        json,
-                    ),
-                    SymbolResolution::Conflict(detail) => {
-                        exit_invalid_args(&tool, &detail, json)
+                    SymbolResolution::InvalidId(raw) => {
+                        exit_invalid_args(&tool, &format!("Invalid symbol_id format: {raw}"), json)
                     }
+                    SymbolResolution::MissingParam => {
+                        exit_invalid_args(&tool, &missing_param_message(&tool), json)
+                    }
+                    SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
                 }
             }
             OneShotRequest::GetCalls(req) => {
@@ -1145,14 +1117,10 @@ pub async fn run(
                     | SymbolResolution::NotFoundByName(_)
                     | SymbolResolution::InvalidId(_) => 1,
                     SymbolResolution::Ambiguous { .. } => 2,
-                    SymbolResolution::MissingParam => exit_invalid_args(
-                        &tool,
-                        &missing_param_message(&tool),
-                        json,
-                    ),
-                    SymbolResolution::Conflict(detail) => {
-                        exit_invalid_args(&tool, &detail, json)
+                    SymbolResolution::MissingParam => {
+                        exit_invalid_args(&tool, &missing_param_message(&tool), json)
                     }
+                    SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
                 }
             }
             OneShotRequest::FindCallers(req) => {
@@ -1162,14 +1130,10 @@ pub async fn run(
                     | SymbolResolution::NotFoundByName(_)
                     | SymbolResolution::InvalidId(_) => 1,
                     SymbolResolution::Ambiguous { .. } => 2,
-                    SymbolResolution::MissingParam => exit_invalid_args(
-                        &tool,
-                        &missing_param_message(&tool),
-                        json,
-                    ),
-                    SymbolResolution::Conflict(detail) => {
-                        exit_invalid_args(&tool, &detail, json)
+                    SymbolResolution::MissingParam => {
+                        exit_invalid_args(&tool, &missing_param_message(&tool), json)
                     }
+                    SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
                 }
             }
             OneShotRequest::AnalyzeImpact(req) => {
@@ -1179,14 +1143,10 @@ pub async fn run(
                     | SymbolResolution::NotFoundByName(_)
                     | SymbolResolution::InvalidId(_) => 1,
                     SymbolResolution::Ambiguous { .. } => 2,
-                    SymbolResolution::MissingParam => exit_invalid_args(
-                        &tool,
-                        &missing_param_message(&tool),
-                        json,
-                    ),
-                    SymbolResolution::Conflict(detail) => {
-                        exit_invalid_args(&tool, &detail, json)
+                    SymbolResolution::MissingParam => {
+                        exit_invalid_args(&tool, &missing_param_message(&tool), json)
                     }
+                    SymbolResolution::Conflict(detail) => exit_invalid_args(&tool, &detail, json),
                 }
             }
             _ => 0,

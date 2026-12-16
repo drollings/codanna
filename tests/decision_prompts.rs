@@ -2,9 +2,7 @@
 //! recall shim carries each excerpt in the model-visible instructions.
 
 use codanna::config::Settings;
-use codanna::decision::{
-    DecisionPoint, batch_body, recall_batch_body, render_question,
-};
+use codanna::decision::{DecisionPoint, batch_body, recall_batch_body, render_question};
 use sha2::{Digest, Sha256};
 
 const GOLDENS: &str = include_str!("../src/decision/prompt_goldens.json");
@@ -78,11 +76,15 @@ fn recall_shim_carries_excerpts_in_instructions() {
             "excerpt model-visible: {rendered}"
         );
         assert_eq!(
-            entry["criteria"], legacy["questions"][key.as_str()]["criteria"]
+            entry["criteria"],
+            legacy["questions"][key.as_str()]["criteria"]
         );
     }
     let shim_bytes = serde_json::to_string(&shim).unwrap();
-    assert_eq!(sha(shim_bytes.as_bytes()), compat["sha256"].as_str().unwrap());
+    assert_eq!(
+        sha(shim_bytes.as_bytes()),
+        compat["sha256"].as_str().unwrap()
+    );
 }
 
 #[test]
@@ -99,7 +101,10 @@ fn recall_choice_matches_pinned_wire_bytes() {
         .collect();
     let shim = choice_batch_body(&settings, compat["state"].as_str().unwrap(), &excerpts);
     let shim_bytes = serde_json::to_string(&shim).unwrap();
-    assert_eq!(sha(shim_bytes.as_bytes()), compat["sha256"].as_str().unwrap());
+    assert_eq!(
+        sha(shim_bytes.as_bytes()),
+        compat["sha256"].as_str().unwrap()
+    );
     // Positional keys in served order; the template owns the words.
     let questions = shim["questions"]["q1"].as_object().unwrap();
     assert_eq!(questions["type"], serde_json::json!("choice"));
@@ -133,7 +138,7 @@ fn registry_specs_validate_and_carry_point_thresholds() {
 
 #[test]
 fn spec_validation_rejects_bad_shapes() {
-    use fluent_llm::decision::QuestionSpec;
+    use fluent_decision::decision::QuestionSpec;
     let good = DecisionPoint::RecallRelevance.spec(&Settings::default());
     let bad_kind = QuestionSpec::new()
         .id("x".to_string())
@@ -180,7 +185,10 @@ fn rotation_is_stable_per_question_and_spreads_across_questions() {
     let settings = Settings::default();
     let spec = DecisionPoint::SteerDisambiguate.spec(&settings);
     let a = render_question(&spec, "Widget", "1. A at f.rs:1\n2. B at g.rs:2");
-    assert_eq!(a, render_question(&spec, "Widget", "1. A at f.rs:1\n2. B at g.rs:2"));
+    assert_eq!(
+        a,
+        render_question(&spec, "Widget", "1. A at f.rs:1\n2. B at g.rs:2")
+    );
     let b = render_question(&spec, "Widget", "1. C at h.rs:3\n2. D at i.rs:4");
     assert_ne!(a, b, "rotation must spread option order across questions");
     // The unrotated anchor never spreads.

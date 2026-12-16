@@ -5,7 +5,7 @@
 //! measured verdicts are stored, never faults and never degraded rows.
 //! The admission rule lives in one place: [`should_store`].
 
-use fluent_llm::decision::{
+use fluent_decision::decision::{
     CacheKeyInput, Decision, DecisionCache, DecisionError, DecisionKind,
 };
 use std::future::Future;
@@ -40,10 +40,7 @@ pub fn cache_key(
         fingerprint: Some(fingerprint.to_string()),
         descriptions: Vec::new(),
         kind: DecisionKind::Score,
-        options: ["0", "50", "100"]
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        options: ["0", "50", "100"].iter().map(ToString::to_string).collect(),
     }
     .key()
 }
@@ -55,11 +52,7 @@ pub fn should_store(decided: &Decision) -> bool {
 }
 
 /// Lift a gate verdict into the shared decision shape for storage.
-pub fn to_decision(
-    verdict: &ScoreVerdict,
-    model: &str,
-    version: u64,
-) -> Result<Decision, String> {
+pub fn to_decision(verdict: &ScoreVerdict, model: &str, version: u64) -> Result<Decision, String> {
     let distribution: Vec<(String, f64)> = verdict
         .distribution
         .iter()

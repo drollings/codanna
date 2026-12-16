@@ -48,8 +48,7 @@ struct SmartStub {
 
 impl SmartStub {
     fn shutdown(mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         // Wake a blocked accept so the loop observes the flag.
         let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
         if let Some(handle) = self.handle.take() {
@@ -64,8 +63,7 @@ impl SmartStub {
 
 impl Drop for SmartStub {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -451,7 +449,11 @@ fn chunked_judging_partitions_without_loss() {
     let out = client
         .judge_batch("state", &excerpts)
         .expect("chunked batch judges");
-    assert_eq!(out.verdicts.len(), excerpts.len(), "every row judged in order");
+    assert_eq!(
+        out.verdicts.len(),
+        excerpts.len(),
+        "every row judged in order"
+    );
     assert!(
         out.verdicts.iter().all(|v| v.label == "relevant"),
         "each chunk decodes to the scripted verdict"
@@ -489,9 +491,7 @@ fn twin_choice_vs_score_live_on_frozen_goldens() {
         Ok(settings) => settings,
         Err(e) => panic!("live twin needs repo settings.toml: {e}"),
     };
-    let resolved = settings
-        .models
-        .resolved(&settings.semantic_search);
+    let resolved = settings.models.resolved(&settings.semantic_search);
     if !resolved.decision.enabled {
         panic!("live twin needs an enabled [models.decision] record");
     }
@@ -608,9 +608,7 @@ fn choice_goldens_live_agree_with_frozen_winners() {
         Ok(settings) => settings,
         Err(e) => panic!("live twin needs repo settings.toml: {e}"),
     };
-    let resolved = settings
-        .models
-        .resolved(&settings.semantic_search);
+    let resolved = settings.models.resolved(&settings.semantic_search);
     if !resolved.decision.enabled {
         panic!("live twin needs an enabled [models.decision] record");
     }

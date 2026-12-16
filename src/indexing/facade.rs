@@ -25,9 +25,7 @@
 
 use crate::config::Settings;
 use crate::indexing::pipeline::Pipeline;
-use crate::semantic::{
-    EmbeddingBackend, SemanticSearchError, SimpleSemanticSearch,
-};
+use crate::semantic::{EmbeddingBackend, SemanticSearchError, SimpleSemanticSearch};
 use crate::storage::{DocumentIndex, SearchResult};
 use crate::symbol::context::{ContextIncludes, SymbolContext, SymbolRelationships};
 use crate::{FileId, IndexError, RelationKind, Relationship, Symbol, SymbolId, SymbolKind};
@@ -227,15 +225,37 @@ impl IndexFacade {
         &self.index_base
     }
 
+    /// Share serving-time backends with a re-opened facade over the same
+    /// index.
+    ///
+    /// The generic serving bridge re-opens the on-disk index per query;
+    /// the re-opened facade would otherwise lose in-memory serving state
+    /// the original built (loaded vector backend, embedding pool, load
+    /// health) and its legs would degrade against an identical index.
+    /// Sharing keeps serving reads identical: no reindex, no writes, no
+    /// new backend construction. Backends stay `Arc`-shared and
+    /// mutex-guarded exactly as concurrent serving reads already use
+    /// them on the original.
+    pub(crate) fn share_serving_backends(&mut self, other: &IndexFacade) {
+        if self.semantic_search.is_none() {
+            self.semantic_search = other.semantic_search.clone();
+        }
+        if self.embedding_pool.is_none() {
+            self.embedding_pool = other.embedding_pool.clone();
+        }
+        self.semantic_incompatible = other.semantic_incompatible;
+        if self.semantic_metadata_snapshot.is_none() {
+            self.semantic_metadata_snapshot = other.semantic_metadata_snapshot.clone();
+        }
+    }
+
     // =========================================================================
     // Semantic Search Management
     // =========================================================================
 
     /// Enable semantic search with the configured model.
     pub fn enable_semantic_search(&mut self) -> FacadeResult<()> {
-        use crate::semantic::{
-            build_from_source, load_stamp, resolve_embedding_source,
-        };
+        use crate::semantic::{build_from_source, load_stamp, resolve_embedding_source};
         let semantic_path = self.index_base.join("semantic");
         std::fs::create_dir_all(&semantic_path)?;
 
@@ -1169,11 +1189,21 @@ impl IndexFacade {
         let cfg = &self.settings.recall;
         let debug = cfg.debug_flow;
         if !cfg.is_enforce() || !(cfg.ladder || cfg.gate) {
-            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "legacy".to_string())]);
+            crate::query::debug_emit(
+                debug,
+                "recall.gated",
+                query,
+                &[("mode", "legacy".to_string())],
+            );
             return Ok(GatedRows::legacy(results));
         }
         if crate::query::is_exact_id_query(query) {
-            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "bypass-exact".to_string())]);
+            crate::query::debug_emit(
+                debug,
+                "recall.gated",
+                query,
+                &[("mode", "bypass-exact".to_string())],
+            );
             return Ok(GatedRows::legacy(results));
         }
         // Ladder: precise first, phrase on empty when the rung is on.
@@ -1223,15 +1253,11 @@ impl IndexFacade {
                 },
             );
         let (ladder, attempted) = match fired {
-            Some((crate::query::Rung::Precise, hits)) => {
-                (hits, vec![crate::query::Rung::Precise])
-            }
-            Some((crate::query::Rung::Phrase, hits)) => {
-                (
-                    hits,
-                    vec![crate::query::Rung::Precise, crate::query::Rung::Phrase],
-                )
-            }
+            Some((crate::query::Rung::Precise, hits)) => (hits, vec![crate::query::Rung::Precise]),
+            Some((crate::query::Rung::Phrase, hits)) => (
+                hits,
+                vec![crate::query::Rung::Precise, crate::query::Rung::Phrase],
+            ),
             _ => {
                 let attempted = if phrase_tried.get() {
                     vec![crate::query::Rung::Precise, crate::query::Rung::Phrase]
@@ -1264,11 +1290,21 @@ impl IndexFacade {
         let cfg = &self.settings.recall;
         let debug = cfg.debug_flow;
         if !cfg.is_enforce() || !(cfg.ladder || cfg.gate) {
-            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "legacy".to_string())]);
+            crate::query::debug_emit(
+                debug,
+                "recall.gated",
+                query,
+                &[("mode", "legacy".to_string())],
+            );
             return Ok(GatedRows::legacy(results));
         }
         if crate::query::is_exact_id_query(query) {
-            crate::query::debug_emit(debug, "recall.gated", query, &[("mode", "bypass-exact".to_string())]);
+            crate::query::debug_emit(
+                debug,
+                "recall.gated",
+                query,
+                &[("mode", "bypass-exact".to_string())],
+            );
             return Ok(GatedRows::legacy(results));
         }
         // Precise backing audit: would lexical grounding have suppressed this?
@@ -1386,7 +1422,10 @@ impl IndexFacade {
                 ("demoted", decision.demoted.len().to_string()),
                 ("would_drop", decision.dropped.len().to_string()),
                 ("unjudged", decision.unjudged.len().to_string()),
-                ("doctrine_abstained", decision.doctrine_abstained.to_string()),
+                (
+                    "doctrine_abstained",
+                    decision.doctrine_abstained.to_string(),
+                ),
                 ("capabilities", query_caps.join("+")),
             ],
         );
@@ -1426,7 +1465,9 @@ impl IndexFacade {
         let outcome = crate::decision::probe_decision(&self.settings);
         if let Some(ProbeOutcome::Unsupported(detail)) = &outcome {
             tracing::warn!(target: "decision", "decision probe unsupported; shadow measurement skipped (serving judgment unaffected): {detail}");
-            let _ = self.decision_probe.set(ProbeOutcome::Unsupported(detail.clone()));
+            let _ = self
+                .decision_probe
+                .set(ProbeOutcome::Unsupported(detail.clone()));
             return None;
         }
         if let Some(o) = outcome {
@@ -1473,8 +1514,7 @@ impl IndexFacade {
                     .take(3)
                     .map(|(caller, _)| caller.name.to_string())
                     .collect();
-                let caller_refs: Vec<&str> =
-                    callers.iter().map(String::as_str).collect();
+                let caller_refs: Vec<&str> = callers.iter().map(String::as_str).collect();
                 crate::decision::build_excerpt(
                     symbol.signature.as_deref(),
                     symbol.doc_comment.as_deref(),
@@ -1515,8 +1555,7 @@ impl IndexFacade {
             Some(ladder) => {
                 let (model, endpoint) = crate::decision::recall_pair(&self.settings);
                 let ctx = crate::decision::recall_ctx(&model, &endpoint, false);
-                let composed =
-                    crate::decision::LadderBackend::new(ladder, backend.as_ref(), ctx);
+                let composed = crate::decision::LadderBackend::new(ladder, backend.as_ref(), ctx);
                 let _ = crate::decision::decision_filter(&composed, cfg, &state, &excerpts);
             }
             None => {
@@ -2154,7 +2193,10 @@ pub fn format_semantic_status(
                     source.model()
                 )
             } else {
-                format!("Semantic search enabled (model: {}, threshold: {threshold})", source.model())
+                format!(
+                    "Semantic search enabled (model: {}, threshold: {threshold})",
+                    source.model()
+                )
             }
         }
         Err(detail) => format!("Semantic search misconfigured: {detail}"),

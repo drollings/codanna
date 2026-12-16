@@ -123,7 +123,9 @@ pub fn is_test_path(file_path: &str) -> bool {
         || lower.contains("/examples/")
         || lower.ends_with("_test.rs")
         || lower.contains("_test.rs")
-        || lower.split('/').any(|seg| seg == "tests" || seg == "benches" || seg == "examples")
+        || lower
+            .split('/')
+            .any(|seg| seg == "tests" || seg == "benches" || seg == "examples")
 }
 
 /// Portable relative path for test-path checks.
@@ -236,8 +238,7 @@ fn direct_attr_above(lines: &[&str], start_line: usize, test_only: bool) -> bool
             }
         }
         if line.starts_with("#[") || line.starts_with("#!") {
-            let normalized: String =
-                line.chars().filter(|c| !c.is_whitespace()).collect();
+            let normalized: String = line.chars().filter(|c| !c.is_whitespace()).collect();
             if normalized == "#[test]" {
                 return true;
             }
@@ -264,10 +265,7 @@ pub fn path_filter_matches(portable: &str, needle: &str) -> bool {
         let absolute = raw.trim().trim_matches('/');
         return portable == absolute || absolute.ends_with(&format!("/{portable}"));
     }
-    let needle = raw
-        .trim_matches('/')
-        .trim_start_matches("./")
-        .trim();
+    let needle = raw.trim_matches('/').trim_start_matches("./").trim();
     if needle.is_empty() {
         return true;
     }
@@ -327,11 +325,7 @@ pub fn is_test_caller(facade: &IndexFacade, caller: &Symbol) -> bool {
     is_test_caller_cached(facade, caller, &mut cache)
 }
 
-fn is_test_caller_cached(
-    facade: &IndexFacade,
-    caller: &Symbol,
-    cache: &mut FileTextCache,
-) -> bool {
+fn is_test_caller_cached(facade: &IndexFacade, caller: &Symbol, cache: &mut FileTextCache) -> bool {
     // Index-time attribute wins; old indexes (None) fall back.
     if let Some(is_test) = caller.is_test {
         return is_test;
@@ -348,11 +342,7 @@ pub fn is_excluded(facade: &IndexFacade, symbol: &Symbol) -> bool {
     is_excluded_cached(facade, symbol, &mut cache)
 }
 
-fn is_excluded_cached(
-    facade: &IndexFacade,
-    symbol: &Symbol,
-    cache: &mut FileTextCache,
-) -> bool {
+fn is_excluded_cached(facade: &IndexFacade, symbol: &Symbol, cache: &mut FileTextCache) -> bool {
     if symbol.name.as_ref() == "main" {
         return true;
     }
@@ -473,11 +463,14 @@ fn module_from_file_path(file_path: &str) -> Option<String> {
     let normalized = file_path.replace('\\', "/");
     let lower = normalized.to_lowercase();
     // Find the crate-relative suffix after the last `/src/`.
-    let after_src = lower.rfind("/src/").map(|i| &normalized[i + 5..]).or_else(|| {
-        normalized
-            .strip_prefix("src/")
-            .or_else(|| normalized.strip_prefix("./src/"))
-    })?;
+    let after_src = lower
+        .rfind("/src/")
+        .map(|i| &normalized[i + 5..])
+        .or_else(|| {
+            normalized
+                .strip_prefix("src/")
+                .or_else(|| normalized.strip_prefix("./src/"))
+        })?;
     let without_ext = after_src.strip_suffix(".rs").unwrap_or(after_src);
     if without_ext == "lib" || without_ext == "mod" || without_ext == "main" {
         return Some(String::new());
@@ -535,7 +528,9 @@ pub fn read_external_sidecar(dep: &Path) -> Option<Vec<ExternalUse>> {
 fn sidecar_candidates(dep: &Path) -> Vec<PathBuf> {
     vec![
         dep.join("external-uses.jsonl"),
-        dep.join(".codanna").join("index").join("external-uses.jsonl"),
+        dep.join(".codanna")
+            .join("index")
+            .join("external-uses.jsonl"),
         dep.join("index").join("external-uses.jsonl"),
     ]
 }
@@ -1059,8 +1054,7 @@ pub fn collect_report_with_crate(
 
     // Index external uses by (crate, path, name) for exact join. Test
     // callers (marked `__test__`) never rescue.
-    let mut rescue_index: HashMap<(String, String, String), Vec<(String, String)>> =
-        HashMap::new();
+    let mut rescue_index: HashMap<(String, String, String), Vec<(String, String)>> = HashMap::new();
     for (dep_label, row) in &external_uses {
         if row.caller.contains("__test__") {
             continue;
@@ -1077,11 +1071,7 @@ pub fn collect_report_with_crate(
         }
         for path in paths {
             rescue_index
-                .entry((
-                    row.target_crate.clone(),
-                    path,
-                    row.target_name.clone(),
-                ))
+                .entry((row.target_crate.clone(), path, row.target_name.clone()))
                 .or_default()
                 .push((dep_label.clone(), row.caller.clone()));
         }
@@ -1390,7 +1380,10 @@ pub fn render_text(report: &Report) -> String {
                 .collect();
             let mut text = shown.join(", ");
             if candidate.caller_count > candidate.callers.len() {
-                text.push_str(&format!(" +{} more", candidate.caller_count - candidate.callers.len()));
+                text.push_str(&format!(
+                    " +{} more",
+                    candidate.caller_count - candidate.callers.len()
+                ));
             }
             text
         };
@@ -1477,7 +1470,10 @@ mod tests {
             strip_use_prefix("pub(in crate) use foo::bar;"),
             Some("foo::bar")
         );
-        assert_eq!(strip_use_prefix("use foo::bar; // comment"), Some("foo::bar"));
+        assert_eq!(
+            strip_use_prefix("use foo::bar; // comment"),
+            Some("foo::bar")
+        );
         assert_eq!(strip_use_prefix("fn foo() {}"), None);
         // Not a visibility prefix: must not parse.
         assert_eq!(strip_use_prefix("publisher::x;"), None);
@@ -1498,7 +1494,12 @@ mod tests {
         let rows = parse_use_body("crate_a::api_one as renamed");
         assert_eq!(
             rows,
-            vec![("crate_a".to_string(), "".to_string(), "api_one".to_string(), false)]
+            vec![(
+                "crate_a".to_string(),
+                "".to_string(),
+                "api_one".to_string(),
+                false
+            )]
         );
         let mut rows = parse_use_body("crate_a::{api_two, api_three}");
         rows.sort();
@@ -1522,10 +1523,7 @@ mod tests {
         assert!(path_filter_matches("src/other.rs", "src/other"));
         assert!(path_filter_matches("src/other.rs", "src"));
         assert!(!path_filter_matches("src/another.rs", "other"));
-        assert!(path_filter_matches(
-            "src/other.rs",
-            "/tmp/rtf/src/other.rs"
-        ));
+        assert!(path_filter_matches("src/other.rs", "/tmp/rtf/src/other.rs"));
         assert!(!path_filter_matches(
             "src/other.rs",
             "/tmp/rtf/src/another.rs"

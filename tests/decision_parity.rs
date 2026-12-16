@@ -41,10 +41,7 @@ use std::sync::Mutex;
 
 impl DecideBackend for Stub {
     fn judge(&self, state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
-        self.calls
-            .lock()
-            .expect("lock")
-            .push(state.to_string());
+        self.calls.lock().expect("lock").push(state.to_string());
         Ok(JudgeOutput {
             verdicts: self.verdicts.iter().take(excerpts.len()).cloned().collect(),
             audit: AuditRecord {
@@ -110,17 +107,10 @@ fn decision_parity_text_json_row_sets_identical() {
 fn decision_parity_budget_caps_at_one_choke_point() {
     struct Counting;
     impl DecideBackend for Counting {
-        fn judge(
-            &self,
-            _state: &str,
-            excerpts: &[String],
-        ) -> Result<JudgeOutput, DecisionFault> {
+        fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
             assert!(excerpts.len() <= 20, "cap enforced before judging");
             Ok(JudgeOutput {
-                verdicts: excerpts
-                    .iter()
-                    .map(|_| verdict("relevant", 0.9))
-                    .collect(),
+                verdicts: excerpts.iter().map(|_| verdict("relevant", 0.9)).collect(),
                 audit: AuditRecord {
                     call_id: 1,
                     model: "decision".to_string(),
@@ -155,9 +145,7 @@ fn decision_parity_budget_caps_at_one_choke_point() {
 fn decision_parity_docs_cover_new_keys() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("settings.toml");
-    Settings::default()
-        .save(&path)
-        .expect("save with comments");
+    Settings::default().save(&path).expect("save with comments");
     let text = std::fs::read_to_string(&path).expect("read back");
     for key in [
         "[models.decision]",
@@ -217,7 +205,10 @@ fn stub_server(status: &str, body: String, requests: usize) -> (String, Arc<Atom
     (format!("http://{addr}"), hits)
 }
 
-fn facade_with_remote(base_url: &str, dir: &tempfile::TempDir) -> codanna::indexing::facade::IndexFacade {
+fn facade_with_remote(
+    base_url: &str,
+    dir: &tempfile::TempDir,
+) -> codanna::indexing::facade::IndexFacade {
     let mut settings = Settings {
         index_path: dir.path().join("index"),
         workspace_root: None,
@@ -254,7 +245,10 @@ fn decision_parity_probe_unreachable_stays_degraded_open() {
     let facade = facade_with_remote(&format!("http://127.0.0.1:{port}"), &dir);
     let outcome = facade.probe_decision_backend();
     assert!(
-        matches!(outcome, Some(codanna::decision::ProbeOutcome::Unreachable(_))),
+        matches!(
+            outcome,
+            Some(codanna::decision::ProbeOutcome::Unreachable(_))
+        ),
         "unreachable degrades open: {outcome:?}"
     );
 }

@@ -148,14 +148,19 @@ fn fix_with_only_unindexed_files_reports_and_skips_the_loop() {
     std::thread::sleep(std::time::Duration::from_secs(3));
 
     let (exit, stdout, stderr) = run_cli(workspace, &["fix", "--json"]);
-    assert_eq!(exit, 0, "no indexed files is a clean result:\n{stdout}\n{stderr}");
+    assert_eq!(
+        exit, 0,
+        "no indexed files is a clean result:\n{stdout}\n{stderr}"
+    );
     let json: serde_json::Value =
         serde_json::from_str(&stdout).expect("stdout is one JSON document");
     let skipped = json["unindexed_skipped"]
         .as_array()
         .expect("machine-readable skipped list");
     assert!(
-        skipped.iter().any(|v| v.as_str().unwrap_or("").contains("only_new.rs")),
+        skipped
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("only_new.rs")),
         "JSON names the skipped file: {json}"
     );
 }

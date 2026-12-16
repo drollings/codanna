@@ -282,8 +282,10 @@ pub fn run_report(
                 )
             })
             .collect();
-        let refs: Vec<(&str, &[String])> =
-            owned.iter().map(|(q, e)| (q.as_str(), e.as_slice())).collect();
+        let refs: Vec<(&str, &[String])> = owned
+            .iter()
+            .map(|(q, e)| (q.as_str(), e.as_slice()))
+            .collect();
         if let Ok(out) = backend.judge_many(&refs) {
             let mut verdicts = out.verdicts.into_iter();
             for (_, members) in &groups {
@@ -377,7 +379,11 @@ pub fn run_report(
         });
     }
 
-    let control_drops = candidates.iter().map(|c| c.control_drops).max().unwrap_or(0);
+    let control_drops = candidates
+        .iter()
+        .map(|c| c.control_drops)
+        .max()
+        .unwrap_or(0);
     let selected = candidates
         .iter()
         .find(|row| bars_hold(row, BASELINE_RECALL))

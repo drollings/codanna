@@ -1,7 +1,7 @@
 use codanna::query::{
-    GAP_AMBIGUITY, GAP_DROPPED_NEVER_SERVED, GAP_NO_DEFINITION, GAP_NO_DOCSTRING,
+    Freshness, GAP_AMBIGUITY, GAP_DROPPED_NEVER_SERVED, GAP_NO_DEFINITION, GAP_NO_DOCSTRING,
     GAP_STALE_EXCERPT, ambiguity_gap, cite_symbol, collision_entries, dropped_gap, rollup,
-    verify_excerpt, Freshness,
+    verify_excerpt,
 };
 use codanna::{FileId, Range, Symbol, SymbolId, SymbolKind};
 
@@ -30,10 +30,7 @@ fn decision_cite_verify_fresh_stale_unverified() {
         verify_excerpt(live, Some("fn add(a: i32) -> i32")),
         Freshness::Fresh
     );
-    assert_eq!(
-        verify_excerpt(live, Some("fn removed()")),
-        Freshness::Stale
-    );
+    assert_eq!(verify_excerpt(live, Some("fn removed()")), Freshness::Stale);
     assert_eq!(verify_excerpt(None, Some("fn add")), Freshness::Unverified);
     assert_eq!(verify_excerpt(live, None), Freshness::Unverified);
     assert_eq!(verify_excerpt(live, Some("   ")), Freshness::Unverified);
@@ -63,7 +60,12 @@ fn decision_cite_rollup_worst_wins() {
 #[test]
 fn decision_cite_symbol_fresh_and_gaps() {
     let live = "fn add(a: i32) -> i32 {\n    // Adds two numbers\n}";
-    let s = symbol("add", 7, Some("fn add(a: i32) -> i32"), Some("Adds two numbers"));
+    let s = symbol(
+        "add",
+        7,
+        Some("fn add(a: i32) -> i32"),
+        Some("Adds two numbers"),
+    );
     let (citation, gaps, freshness) = cite_symbol(&s, Some(live));
     assert_eq!(citation.symbol_id, 7);
     assert_eq!(citation.file, "src/lib.rs");
@@ -74,7 +76,10 @@ fn decision_cite_symbol_fresh_and_gaps() {
     let line = codanna::query::citation_line(&citation);
     assert!(line.contains("src/lib.rs"));
     assert!(line.contains("add"));
-    assert!(!line.contains(':') || line.contains("Citation:"), "no line numbers: {line}");
+    assert!(
+        !line.contains(':') || line.contains("Citation:"),
+        "no line numbers: {line}"
+    );
 }
 
 #[test]

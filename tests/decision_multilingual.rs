@@ -2,8 +2,8 @@
 
 use codanna::cli::commands::explain::docs::grep as docs_grep;
 use codanna::query::{
-    GroundedHit, TERM_CAP, classify, is_cjk_char, is_filler, row_names_subject,
-    significant_terms, tokens_with_camel_subtokens, word_grounded_atoms,
+    GroundedHit, TERM_CAP, classify, is_cjk_char, is_filler, row_names_subject, significant_terms,
+    tokens_with_camel_subtokens, word_grounded_atoms,
 };
 
 #[test]
@@ -53,10 +53,16 @@ fn multilingual_tokenization_cohort_separates_scripts_without_control_drift() {
     assert!(!terms.is_empty());
     assert!(terms.len() <= TERM_CAP, "bounded by shared cap");
     assert_eq!(terms, significant_terms(&long_cjk));
-    assert!(terms.iter().all(|t| !is_filler(t)), "single CJK chars load-bearing");
+    assert!(
+        terms.iter().all(|t| !is_filler(t)),
+        "single CJK chars load-bearing"
+    );
     assert!(is_filler("я"), "two-byte filler rule unchanged");
     assert!(!is_filler("да"), "longer Cyrillic word survives byte rule");
-    assert!(!is_filler("是"), "three-byte CJK single char survives byte rule");
+    assert!(
+        !is_filler("是"),
+        "three-byte CJK single char survives byte rule"
+    );
 }
 
 #[test]
@@ -88,7 +94,10 @@ fn cjk_grounding_docs_and_non_english_tripwires_stay_safe() {
     assert!(!docs.is_empty(), "CJK docs section admitted");
     assert_eq!(docs[0].heading, "配置指南");
 
-    assert_eq!(classify("symbol_id:42").intent, codanna::query::Intent::Exact);
+    assert_eq!(
+        classify("symbol_id:42").intent,
+        codanna::query::Intent::Exact
+    );
     assert_eq!(
         classify("who calls authenticate_user").intent,
         codanna::query::Intent::CallerSeeking

@@ -15,7 +15,9 @@
 //! bars are green guardrails calibrated to the measured baseline — they
 //! fail on regression, never on unearned quality.
 
-use codanna::cli::commands::explain::evidence::collect;
+use codanna::cli::commands::explain::evidence::EvidenceItem;
+use codanna::cli::commands::explain::retrieval::retrieve_candidates;
+use codanna::indexing::facade::IndexFacade;
 use codanna::config::Settings;
 use codanna::query::{Intent, classify};
 use std::collections::HashSet;
@@ -32,6 +34,33 @@ struct DeterministicArm {
     /// Arm-specific expectation override; defaults to the case any_of.
     #[serde(default)]
     want: Vec<String>,
+}
+
+
+/// Shared retrieval candidates for one question: the explain arm's
+/// deterministic pool (rows in lockstep with citations, route scope,
+/// and card material), without any model dials.
+struct CandidateEvidence {
+    items: Vec<EvidenceItem>,
+    citations: usize,
+    scope: String,
+    card_text: Option<String>,
+}
+
+fn collect_candidates(
+    indexer: &IndexFacade,
+    settings: &Settings,
+    intent: Intent,
+    question: &str,
+    limit: usize,
+) -> CandidateEvidence {
+    let bundle = retrieve_candidates(indexer, settings, intent, question, limit);
+    CandidateEvidence {
+        citations: bundle.rows.len(),
+        items: bundle.rows.iter().map(|(item, _)| item.clone()).collect(),
+        scope: bundle.facts.scope.clone(),
+        card_text: bundle.card_text.clone().or_else(|| bundle.facts.card_text.clone()),
+    }
 }
 
 fn default_top() -> usize {
@@ -288,18 +317,17 @@ fn agent_corpus_reports_explain_vs_deterministic() {
         let first_case = case.id == corpus.cases[0].id;
 
         // Explain arm: deterministic evidence path, no chat dials.
-        let evidence = collect(
+        let evidence = collect_candidates(
             &indexer,
             &settings,
             verdict.intent,
             &case.question,
             32,
-            false,
         );
         // Structural invariants hold on every arm, every run.
         assert_eq!(
             evidence.items.len(),
-            evidence.citations.len(),
+            evidence.citations,
             "citations track rows: {}",
             case.id
         );
@@ -559,7 +587,7 @@ fn agent_corpus_reports_explain_vs_deterministic() {
         let mut para_marks: Vec<String> = Vec::new();
         for para in &case.paraphrases {
             let verdict = classify(para);
-            let evidence = collect(&indexer, &settings, verdict.intent, para, 8, false);
+            let evidence = collect_candidates(&indexer, &settings, verdict.intent, para, 8);
             let top = evidence
                 .items
                 .first()
@@ -812,7 +840,9 @@ fn semantic_threshold_sweep_reports_operating_point() {
 /// reason recorded in the roadmap — never silently re-baselined.
 #[test]
 fn decision_battery_experiment_inputs_frozen() {
-    use codanna::decision::{BASELINE_RECALL as DECISION_BASELINE, load_goldens as load_decision_goldens};
+    use codanna::decision::{
+        BASELINE_RECALL as DECISION_BASELINE, load_goldens as load_decision_goldens,
+    };
     use codanna::query::{
         BASELINE_RECALL as RECALL_BASELINE, MDE, SWEEP_MARGIN, SWEEP_STEER,
         load_goldens as load_recall_goldens, load_scorecard_baseline,
@@ -836,7 +866,11 @@ fn decision_battery_experiment_inputs_frozen() {
     assert_eq!(cases.len(), 60, "newcomer + verifiable cases");
     let blind = cases
         .iter()
-        .filter(|c| c.get("blind").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        .filter(|c| {
+            c.get("blind")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
         .count();
     assert_eq!(blind, 23, "blind holdout slice never tuned against");
     let mut ids = std::collections::HashSet::new();
@@ -847,7 +881,10 @@ fn decision_battery_experiment_inputs_frozen() {
             case["expected_intent"].as_str().unwrap_or(""),
             "exact" | "definition" | "caller_seeking" | "conceptual" | "orientation" | "unknown"
         ));
-        assert!(case.get("expect").is_some(), "every case carries expectations");
+        assert!(
+            case.get("expect").is_some(),
+            "every case carries expectations"
+        );
     }
 
     // Golden scorer inputs (hashes also pinned by the ratchet twins).
@@ -870,12 +907,18 @@ fn decision_battery_experiment_inputs_frozen() {
     );
 
     // Pre-registered bars and grids: observed task bars, never mass alone.
-    assert!((MDE - 0.05).abs() < f32::EPSILON, "smallest meaningful effect");
+    assert!(
+        (MDE - 0.05).abs() < f32::EPSILON,
+        "smallest meaningful effect"
+    );
     assert_eq!(RECALL_BASELINE, 1.0);
     assert_eq!(DECISION_BASELINE, 1.0);
     assert_eq!(SWEEP_STEER, [0.6, 0.7, 0.8]);
     assert_eq!(SWEEP_MARGIN, [0.1, 0.2, 0.3]);
-    assert_eq!(codanna::decision::calibration::SWEEP_ACTS, [0.65, 0.75, 0.85]);
+    assert_eq!(
+        codanna::decision::calibration::SWEEP_ACTS,
+        [0.65, 0.75, 0.85]
+    );
     assert_eq!(
         codanna::decision::calibration::SWEEP_REVIEWS,
         [0.35, 0.45, 0.55]
@@ -890,5 +933,8 @@ fn decision_battery_experiment_inputs_frozen() {
     assert!((decision.threshold_review - 0.45).abs() < f32::EPSILON);
 
     // Checked generation pins: no silent drift of the embedding input.
-    assert_eq!(codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION, 1);
+    assert_eq!(
+        codanna::semantic::SemanticMetadata::CHECKED_REMOTE_GENERATION,
+        1
+    );
 }

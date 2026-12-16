@@ -64,7 +64,10 @@ impl DecideBackend for StubBackend {
 }
 
 fn authorized() -> AuthOutcome {
-    AuthOutcome::Authorized { act: 0.75, review: 0.45 }
+    AuthOutcome::Authorized {
+        act: 0.75,
+        review: 0.45,
+    }
 }
 
 #[test]
@@ -119,7 +122,9 @@ fn maintain_triage_residual_holds_on_weak_verdict() {
 fn maintain_triage_residual_needs_human_without_classes() {
     let backend = StubBackend { confidence: 0.95 };
     let config = DecisionModelConfig::default();
-    let shadow = AuthOutcome::Shadow { reason: "test hold".to_string() };
+    let shadow = AuthOutcome::Shadow {
+        reason: "test hold".to_string(),
+    };
     let verdict = triage_residual(&backend, &config, "E0308", &[], None, &shadow);
     assert!(matches!(verdict, TriageVerdict::NeedsHuman));
 }

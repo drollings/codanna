@@ -97,10 +97,11 @@ fn vectors_setup() -> (tempfile::TempDir, codanna::indexing::facade::IndexFacade
     settings.semantic_search.remote_url = Some(url);
     settings.semantic_search.remote_model = Some("stub-model".to_string());
     settings.semantic_search.remote_dim = Some(8);
-    let mut facade =
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
-    facade.enable_semantic_search().expect("stub backend builds");
+    let mut facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+        .expect("facade builds");
+    facade
+        .enable_semantic_search()
+        .expect("stub backend builds");
     facade
         .index_directory(dir.path(), true)
         .expect("index fixture with stub vectors");
@@ -118,9 +119,8 @@ fn tiny_setup() -> (tempfile::TempDir, codanna::indexing::facade::IndexFacade) {
         workspace_root: Some(dir.path().to_path_buf()),
         ..Default::default()
     };
-    let facade =
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
+    let facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+        .expect("facade builds");
     (dir, facade)
 }
 
@@ -182,8 +182,7 @@ async fn explain_plan_json_returns_machine_twin() {
         .expect("handler succeeds");
     assert!(!is_tool_error(&out));
     let text = explain_text(&out);
-    let value: serde_json::Value =
-        serde_json::from_str(&text).expect("json format parses");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("json format parses");
     assert_eq!(
         value["query"].as_str(),
         Some("where does auth live"),
@@ -456,10 +455,11 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
     settings.semantic_search.remote_url = Some(url);
     settings.semantic_search.remote_model = Some("stub-model".to_string());
     settings.semantic_search.remote_dim = Some(8);
-    let mut facade =
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
-    facade.enable_semantic_search().expect("stub backend builds");
+    let mut facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+        .expect("facade builds");
+    facade
+        .enable_semantic_search()
+        .expect("stub backend builds");
     facade
         .index_directory(dir.path(), true)
         .expect("index fixture with stub vectors");
@@ -504,7 +504,10 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
         .expect("first block");
     let cli_json: serde_json::Value = serde_json::from_str(&body).expect("cli parses");
     let mcp_json: serde_json::Value = serde_json::from_str(first).expect("mcp parses");
-    assert_eq!(cli_json["evidence"], mcp_json["evidence"], "ordering fixture rows identical");
+    assert_eq!(
+        cli_json["evidence"], mcp_json["evidence"],
+        "ordering fixture rows identical"
+    );
     assert_eq!(cli_json["answer"], mcp_json["answer"]);
     assert_eq!(cli_json["gaps"], mcp_json["gaps"]);
 }

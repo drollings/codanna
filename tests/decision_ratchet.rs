@@ -1,7 +1,7 @@
 use codanna::query::{
-    Intent, apply_budget, budget_for, classify, finalize_output, load_capabilities,
+    GAP_TRUNCATED, Intent, apply_budget, budget_for, classify, finalize_output, load_capabilities,
     load_capability_goldens, load_goldens, load_scorecard_baseline, should_serve_card,
-    significant_terms, GAP_TRUNCATED,
+    significant_terms,
 };
 
 fn sha_hex(body: &str) -> String {
@@ -58,7 +58,10 @@ fn decision_ratchet_scorecard_holds_frozen_baselines() {
         })
         .count() as f32
         / sym_goldens.len().max(1) as f32;
-    let judged_queries: Vec<_> = query_goldens.iter().filter(|g| !g.expected.is_empty()).collect();
+    let judged_queries: Vec<_> = query_goldens
+        .iter()
+        .filter(|g| !g.expected.is_empty())
+        .collect();
     let query_top1 = judged_queries
         .iter()
         .filter(|g| {
@@ -119,7 +122,10 @@ fn decision_ratchet_recall_docs_cover_keys_and_contracts() {
         "Calibration:",
         "14/14",
     ] {
-        assert!(text.contains(contract), "generated config documents {contract}");
+        assert!(
+            text.contains(contract),
+            "generated config documents {contract}"
+        );
     }
 }
 
@@ -255,8 +261,17 @@ fn decision_ratchet_point_planes_hold_frozen_battery() {
     let mde = baseline["mde"].as_f64().unwrap();
     assert!(mde > 0.0, "MDE tolerance stays positive");
     // One scorer only: the calibration report measures the point.
-    let report = run_report(&load_goldens().unwrap(), &GoldenCorrect::scripted(), "script", "decision");
-    assert!(report.bars_met, "scripted-correct earns: {}", report.postmortem);
+    let report = run_report(
+        &load_goldens().unwrap(),
+        &GoldenCorrect::scripted(),
+        "script",
+        "decision",
+    );
+    assert!(
+        report.bars_met,
+        "scripted-correct earns: {}",
+        report.postmortem
+    );
     let selected = report.selected.clone().expect("a pair selected");
     let row = report
         .candidates
@@ -274,7 +289,10 @@ fn decision_ratchet_point_planes_hold_frozen_battery() {
         );
     }
     let drops = report.control_drops;
-    assert_eq!(drops, baseline["recall"]["control_drops"].as_u64().unwrap() as usize);
+    assert_eq!(
+        drops,
+        baseline["recall"]["control_drops"].as_u64().unwrap() as usize
+    );
 }
 
 #[test]
@@ -294,7 +312,9 @@ fn decision_ratchet_ladder_honesty_and_breaker_silence() {
     let mut first_labels = Vec::new();
     let mut groups = 0;
     let mut states: Vec<(String, Vec<String>)> = Vec::new();
-    for pair in goldens.pairs.iter().filter(|p| p.control.is_none() || p.control == Some(codanna::decision::Control::Provenance)) {
+    for pair in goldens.pairs.iter().filter(|p| {
+        p.control.is_none() || p.control == Some(codanna::decision::Control::Provenance)
+    }) {
         match states.iter_mut().find(|(q, _)| q == &pair.query) {
             Some((_, members)) => members.push(pair.excerpt.clone()),
             None => states.push((pair.query.clone(), vec![pair.excerpt.clone()])),
@@ -302,14 +322,35 @@ fn decision_ratchet_ladder_honesty_and_breaker_silence() {
     }
     for (state, excerpts) in &states {
         let first = ladder.judge_rows(&backend, &ctx, state, excerpts);
-        assert!(first.rungs.iter().all(|r| *r == codanna::decision::Rung::Judged));
+        assert!(
+            first
+                .rungs
+                .iter()
+                .all(|r| *r == codanna::decision::Rung::Judged)
+        );
         first_labels.push(
-            first.verdicts.iter().map(|v| v.as_ref().unwrap().label.clone()).collect::<Vec<_>>(),
+            first
+                .verdicts
+                .iter()
+                .map(|v| v.as_ref().unwrap().label.clone())
+                .collect::<Vec<_>>(),
         );
         let second = ladder.judge_rows(&backend, &ctx, state, excerpts);
-        assert!(second.rungs.iter().all(|r| *r == codanna::decision::Rung::Cache));
-        let relabelled = second.verdicts.iter().map(|v| v.as_ref().unwrap().label.clone()).collect::<Vec<_>>();
-        assert_eq!(first_labels[groups], relabelled, "cache serves identical verdicts");
+        assert!(
+            second
+                .rungs
+                .iter()
+                .all(|r| *r == codanna::decision::Rung::Cache)
+        );
+        let relabelled = second
+            .verdicts
+            .iter()
+            .map(|v| v.as_ref().unwrap().label.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            first_labels[groups], relabelled,
+            "cache serves identical verdicts"
+        );
         groups += 1;
     }
     assert!(groups > 0);
@@ -319,7 +360,7 @@ fn decision_ratchet_ladder_honesty_and_breaker_silence() {
 
 #[test]
 fn decision_ratchet_redaction_covers_secret_shapes() {
-    use fluent_llm::decision::anonymize_hook;
+    use fluent_decision::decision::anonymize_hook;
     let hook = anonymize_hook();
     let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
     let shapes = baseline["redaction"]["shapes"].as_array().unwrap();
@@ -337,5 +378,8 @@ fn decision_ratchet_redaction_covers_secret_shapes() {
             misses += 1;
         }
     }
-    assert_eq!(misses, baseline["redaction"]["misses"].as_u64().unwrap() as usize);
+    assert_eq!(
+        misses,
+        baseline["redaction"]["misses"].as_u64().unwrap() as usize
+    );
 }

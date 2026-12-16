@@ -809,7 +809,13 @@ fn one_shot_string_field_rejects_bare_number_with_quoted_hint() {
 
     let (code, stdout, stderr) = run_cli(
         workspace.path(),
-        &["mcp", "search_symbols", "query:unique_target", "limit:10", "--json"],
+        &[
+            "mcp",
+            "search_symbols",
+            "query:unique_target",
+            "limit:10",
+            "--json",
+        ],
     );
     assert_eq!(
         code, 0,

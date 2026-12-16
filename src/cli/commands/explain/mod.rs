@@ -11,27 +11,21 @@ pub mod plan;
 mod project;
 pub mod rank;
 pub mod render;
+pub mod retrieval;
 pub mod snippet;
 pub mod synthesize;
 
 pub use plan::{ExplainPlan, intent_label, plan, planned_searches, render_json, render_text};
 
+use std::sync::Arc;
+
 use crate::config::Settings;
 use crate::indexing::IndexFacade;
 use crate::io::ExitCode;
-use crate::query::{
-    GAP_TRUNCATED, Gap, GroundedHit, Intent, apply_budget, classify, debug_emit, row_names_subject,
-};
+use crate::query::classify;
 
-use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence, collect};
-use render::{
-    Answer, DoctrineProvenance, Provenance, Substantiation, render_answer_json, render_markdown,
-};
-use synthesize::{
-    EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS, EXPLAIN_QUESTION_CHARS, ModelAudit,
-    Synthesis, USER_MESSAGE_CAP, deterministic_digest, file_digest, pack_docs, pack_evidence,
-    synthesize, user_message,
-};
+use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence};
+use render::{render_answer_json, render_markdown};
 
 /// Arguments for the explain command.
 pub struct ExplainArgs {
@@ -228,29 +222,14 @@ pub struct ExplainOutput {
     pub notes: Vec<String>,
 }
 
-/// Run the explain command: plan, collect, synthesize, render.
+/// Run the explain command through the generic grounded engine:
+/// plan, shared retrieval, adapter policies, synthesis, render.
 pub fn run(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
-    run_with_vector_check(args, indexer, true)
+    render_outcome(&args, answer_generic_blocking(&args, indexer))
 }
 
-/// Deterministic fixture runner: same rendering without the vector
-/// precondition. Tests covering recall, synthesis, and rendering opt in
-/// explicitly; serving paths always use `run`.
-#[doc(hidden)]
-pub fn run_without_vector_precondition(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
-    run_with_vector_check(args, indexer, false)
-}
-
-fn run_with_vector_check(
-    args: ExplainArgs,
-    indexer: &IndexFacade,
-    enforce_vectors: bool,
-) -> ExitCode {
-    let outcome = if enforce_vectors {
-        answer(&args, indexer)
-    } else {
-        answer_without_vector_precondition(&args, indexer)
-    };
+/// Print one structured answer exactly like serving paths do.
+fn render_outcome(args: &ExplainArgs, outcome: Result<ExplainOutput, String>) -> ExitCode {
     match outcome {
         Err(detail) => {
             eprintln!("Error: {detail}");
@@ -279,80 +258,90 @@ fn run_with_vector_check(
     }
 }
 
+/// Deterministic fixture runner: same rendering without the vector
+/// precondition. Tests covering recall, synthesis, and rendering opt in
+/// explicitly; serving paths always use `run`.
+#[doc(hidden)]
+pub fn run_without_vector_precondition(args: ExplainArgs, indexer: &IndexFacade) -> ExitCode {
+    render_outcome(
+        &args,
+        answer_generic_without_vector_precondition_blocking(&args, indexer),
+    )
+}
+
 /// Answer a question without printing: the shared pipeline behind the CLI
 /// and the MCP `explain` tool. `Err` carries the one-line diagnostic the
 /// CLI prints as `Error: {detail}` and MCP returns as a tool error.
 pub fn answer(args: &ExplainArgs, indexer: &IndexFacade) -> Result<ExplainOutput, String> {
-    answer_with_vector_check(args, indexer, true)
+    answer_generic_blocking(args, indexer)
 }
 
-/// Deterministic fixture seam: the same pipeline without the vector
-/// precondition. Integration tests covering recall, synthesis, and
-/// rendering opt in explicitly here so a strict production gate cannot
-/// be bypassed silently from serving paths, which always use `answer`.
+/// Generic-engine answer.
+///
+/// Runs the same question exclusively through `GroundedEngine` with live
+/// retrieval sources plus adapter projection/rank/grounding/docs/
+/// substantiation/fallback policies, then maps back to the render
+/// `Answer` shape. Vector gate and plan-only behave as serving always
+/// has.
+pub async fn answer_generic(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+) -> Result<ExplainOutput, String> {
+    answer_generic_with_vector_check(args, indexer, true).await
+}
+
+/// Deterministic generic seam without the vector precondition (hermetic
+/// live tests: temp workspace, lexical only, zero dials).
 #[doc(hidden)]
-pub fn answer_without_vector_precondition(
+pub async fn answer_generic_without_vector_precondition(
     args: &ExplainArgs,
     indexer: &IndexFacade,
 ) -> Result<ExplainOutput, String> {
-    answer_with_vector_check(args, indexer, false)
+    answer_generic_with_vector_check(args, indexer, false).await
 }
 
-fn answer_with_vector_check(
+async fn answer_generic_with_vector_check(
     args: &ExplainArgs,
     indexer: &IndexFacade,
     enforce_vectors: bool,
 ) -> Result<ExplainOutput, String> {
-    if args.plan_only {
-        return match plan(&args.query) {
-            Err(detail) => Err(detail),
-            Ok(current) => {
-                let body = if args.json {
-                    ExplainBody::Json(render_json(&current).to_string())
-                } else {
-                    ExplainBody::Markdown(render_text(&current))
-                };
-                Ok(ExplainOutput {
-                    body,
-                    notes: Vec::new(),
-                })
-            }
-        };
-    }
-    let prepared = prepare_collected(args, indexer, enforce_vectors)?;
-    finish_prepared(args, prepared)
-}
-
-/// Owned code evidence plus the settings snapshot behind it, ready for any
-/// additional document lookup before the final composition. The snapshot
-/// freezes budgets and model authorization at collection time; later stages
-/// never re-read live settings or re-collect code rows.
-struct PreparedAnswer {
-    query: String,
-    intent: Intent,
-    confidence: f32,
-    subject: Vec<String>,
-    limit: usize,
-    no_chat: bool,
-    plan_only: bool,
-    evidence: Evidence,
-    settings: Settings,
-}
-
-fn prepare_collected(
-    args: &ExplainArgs,
-    indexer: &IndexFacade,
-    enforce_vectors: bool,
-) -> Result<PreparedAnswer, String> {
+    use crate::grounding_adapter::live as generic_live;
     let query = args.query.join(" ");
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
     }
-    // Shared precondition: a genuine vector fault refuses even if lexical
-    // retrieval would succeed, so bypassing the outer wait adapter cannot
-    // silently serve a lexical-only full answer. No waiting here; the
-    // caller owns the wait discipline and the guard release around it.
-    // Deterministic fixtures opt out explicitly through the seam above.
+    if args.plan_only {
+        // Plan-only never touches the index or sources: the pure planner
+        // runs through the generic engine, then the adapter renderer maps
+        // back to the native plan twins.
+        let query_text = query.clone();
+        let terms: Vec<String> = Vec::new();
+        let generic_query = crate::grounding_adapter::planner::to_generic_query(
+            &query_text,
+            &terms,
+        );
+        let engine = fluent_grounding::grounded::GroundedEngine::builder()
+            .planner(std::sync::Arc::new(
+                crate::grounding_adapter::planner::CodannaPlanner::new(),
+            )
+                as std::sync::Arc<dyn fluent_grounding::grounded::Planner>)
+            .build()
+            .map_err(|error| format!("generic plan failed: {error}"))?;
+        let generic_plan = engine
+            .plan(&generic_query)
+            .map_err(|error| format!("generic plan failed: {error:?}"))?;
+        let (json_body, text_body) =
+            crate::grounding_adapter::render::render_native_plan_twins(&generic_plan);
+        let body = if args.json {
+            ExplainBody::Json(json_body)
+        } else {
+            ExplainBody::Markdown(text_body)
+        };
+        return Ok(ExplainOutput {
+            body,
+            notes: Vec::new(),
+        });
+    }
     if enforce_vectors {
         match gate_decision(indexer) {
             GateDecision::Ready => {}
@@ -364,315 +353,130 @@ fn prepare_collected(
             }
         }
     }
-    let config: &Settings = indexer.settings();
     let verdict = classify(&query);
+    let planned = plan(&args.query)?;
     let limit = args
         .limit
         .unwrap_or(EXPLAIN_DEFAULT_LIMIT)
         .clamp(1, EXPLAIN_MAX_ITEMS);
-    let evidence = collect(
-        indexer,
-        config,
-        verdict.intent,
+    let settings = Arc::clone(indexer.settings());
+    let facade_arc: Arc<IndexFacade> = Arc::new(shared_serving_facade(indexer));
+    // Model legs mirror native gating: judgment runs whenever the decision
+    // backend is usable (it never generates prose); chat legs run unless
+    // `--no-chat` skips them. Stages self-gate to zero dials when their
+    // backends are missing or misconfigured.
+    let with_judgment = true;
+    let with_chat = !args.no_chat;
+    let (native_answer, generic_answer, calls, latency_ms) = generic_live::answer_live_generic(
         &query,
+        verdict.intent,
+        &planned,
+        facade_arc,
+        Arc::clone(&settings),
         limit,
-        !args.no_chat,
+        args.no_chat,
+        with_judgment,
+        with_chat,
+    )
+    .await?;
+    let _ = (calls, latency_ms);
+    let declined = generic_answer
+        .gaps
+        .iter()
+        .any(|gap| gap.kind.as_str() == "choice-declined");
+    // The notes channel names *judgment* degradation exactly like
+    // native (whose flag is set only by the advisory judge). The
+    // engine-wide degraded flag also trips on rerank/refine/source
+    // faults, which would over-claim "no usable verdicts" whenever any
+    // other leg hiccuped — key off the judgment audits instead.
+    let judgment_degraded = generic_answer
+        .provenance
+        .judgments
+        .iter()
+        .any(|audit| audit.degraded);
+    let notes = crate::grounding_adapter::answer::capability_notes(
+        &settings,
+        judgment_degraded,
+        declined,
+        args.no_chat,
     );
-    Ok(PreparedAnswer {
-        query,
-        intent: verdict.intent,
-        confidence: verdict.confidence,
-        subject: verdict.subject,
-        limit,
-        no_chat: args.no_chat,
-        plan_only: args.plan_only,
-        evidence,
-        settings: config.clone(),
-    })
+    Ok(finish_native_from_generic(args, native_answer, notes))
 }
 
-fn finish_prepared(args: &ExplainArgs, prepared: PreparedAnswer) -> Result<ExplainOutput, String> {
-    let PreparedAnswer {
-        query,
-        intent,
-        confidence,
-        subject,
-        limit,
-        no_chat,
-        plan_only,
-        mut evidence,
-        settings,
-    } = prepared;
-    let _ = limit;
-    let config: &Settings = &settings;
-    let route = route_of(intent, &evidence);
-    // Advisory rerank over the served set: positions only, keep-all by
-    // construction. A verified permutation reorders serving rows; an
-    // invalid or missing one keeps deterministic order. Nothing is ever
-    // dropped: ordering is the only thing the model may change.
-    let mut reranked = false;
-    // Model legs are advisory: a leg that fails to respond costs its
-    // contribution (judged order, chat permutation, prose) and is named,
-    // never the answer. (`--no-chat` skips the chat legs outright;
-    // plan-only returns before any dial, and empty evidence abstains
-    // without dialing.)
-    let model_expected = !no_chat && !plan_only;
-    let mut model_faults: Vec<String> = Vec::new();
-    // Chat rerank over the served set: positions only, keep-all by
-    // construction. A verified permutation is applied to items/citations
-    // in lockstep and reported; an invalid or missing one keeps
-    // deterministic order. Intent scopes relevance; judge labels steer,
-    // never bind.
-    if !no_chat
-        && (evidence.recall_rung.is_some() || evidence.list_only)
-        && evidence.items.len() > 1
-    {
-        // Advisory rerank over the served set: positions only, keep-all
-        // by construction, deterministic fallback on any invalid reply.
-        // Intent scopes relevance; judge labels steer, never bind.
-        let (order, gap) =
-            synthesize::rerank(config, &query, intent_label(intent), &evidence.items);
-        if let Some(gap) = gap {
-            if model_expected {
-                model_faults.push(format!("chat rerank failed to respond ({})", gap.detail));
-            }
-            evidence.gaps.push(gap);
-        }
-        if let Some(permutation) = order {
-            // Verified-permutes: the proposal must be a permutation of
-            // the served positions, else it is ignored (the gap from
-            // `rerank` already names the miss). A well-formed proposal
-            // reorders serving rows; nothing is dropped.
-            let valid = permutation.len() == evidence.items.len() && {
-                let mut sorted = permutation.clone();
-                sorted.sort_unstable();
-                sorted.into_iter().enumerate().all(|(i, v)| i == v)
-            };
-            if valid {
-                evidence::apply_permutation(
-                    &mut evidence.items,
-                    &mut evidence.citations,
-                    &permutation,
-                );
-                reranked = true;
-                debug_emit(
-                    config.recall.debug_flow,
-                    "chat.rerank.applied",
-                    &query,
-                    &[
-                        ("proposed", format!("{permutation:?}")),
-                        ("served", "reranked".to_string()),
-                    ],
-                );
-            }
-        }
-        debug_emit(
-            config.recall.debug_flow,
-            "evidence.final_order",
-            &query,
-            &[
-                (
-                    "served",
-                    evidence
-                        .items
-                        .iter()
-                        .take(8)
-                        .map(|item| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-                ("count", evidence.items.len().to_string()),
-                ("reranked", reranked.to_string()),
-            ],
-        );
-    }
-    let (body, model, extra_gap) =
-        compose(config, &query, intent_label(intent), &mut evidence, no_chat);
-    if let Some(gap) = extra_gap {
-        // An unconfigured chat leg is already named before collection;
-        // repeating it here would print the same sentence twice.
-        if model_expected && gap.kind != "synthesis-withheld" && gap.kind != "chat-unconfigured" {
-            model_faults.push(format!("chat synthesis failed to respond ({})", gap.detail));
-        }
-        evidence.gaps.push(gap);
-    }
-    if evidence.doctrine_abstained && !evidence.doctrine_reasons.is_empty() {
-        evidence.gaps.push(Gap {
-            kind: "abstain".to_string(),
-            detail: evidence.doctrine_reasons.join("; "),
-        });
-    }
-    // Degraded judging on a digest-served answer (the `--no-chat` path)
-    // is named, never silent: order is deterministic, not judged.
-    if evidence.degraded && !evidence.items.is_empty() {
-        evidence.gaps.push(Gap {
-            kind: "judge-degraded".to_string(),
-            detail: "relevance judging unavailable; serving deterministic order".to_string(),
-        });
-    }
-    // The capability probe lives here so both transports narrate it: a
-    // missing or unusable chat/decision endpoint produces a note in
-    // `ExplainOutput::notes` on the CLI and over MCP alike. Same
-    // constructors as the dispatch probe, no network.
-    // A leg that failed to respond is reported, not fatal: the
-    // deterministic path answers without it, and refusing would trade a
-    // usable cited answer for nothing. Judge degradation (faults, open
-    // breaker, short replies, unavailable ladder) and declined remote
-    // choices are recorded on the evidence; rerank/synthesis faults
-    // arrive as gaps above. Rescue-pass dials stay best-effort.
-    let mut notes = Vec::new();
-    if model_expected {
-        let chat_usable = synthesize::chat_usable(config);
-        let decision = &config.models.decision;
-        let decision_usable = decision.enabled
-            && decision.validate().is_ok()
-            && crate::decision::backend_for(crate::decision::ModelRole::Decision, config).is_some();
-        if !chat_usable {
-            model_faults.push(
-                "chat: no usable [models.chat] endpoint; the digest serves instead of prose."
-                    .to_string(),
-            );
-        }
-        if !decision_usable {
-            model_faults.push(
-                "decision: no usable [models.decision] backend; rows serve in deterministic order."
-                    .to_string(),
-            );
-        }
-        if evidence.degraded {
-            model_faults.push("decision judging degraded (no usable verdicts)".to_string());
-        }
-        if evidence.choice_fault {
-            model_faults.push("decision choice declined to choose".to_string());
-        }
-    }
-    if !model_faults.is_empty() {
-        let chat = &config.models.chat;
-        let decision = &config.models.decision;
-        notes.push("Note: explain answered without full model capability:".to_string());
-        for fault in &model_faults {
-            notes.push(format!("  - {fault}"));
-        }
-        notes.push(format!(
-            "Endpoints: chat {} model '{}' | decision {} model '{}'. Order and body follow the deterministic path.",
-            chat.base_url, chat.model, decision.base_url, decision.model
-        ));
-    }
-    let (body, budget_gap) = apply_budget(&body, intent);
-    if let Some(gap) = budget_gap {
-        evidence.gaps.push(gap);
-    }
-    let planned = planned_searches(intent)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    // Body source is derivable here exactly once: card wins, then a
-    // served model audit, then abstention, else the offline digest.
-    let body_source = if evidence.card_text.is_some() {
-        "project card"
-    } else if model.is_some() {
-        "chat synthesis"
-    } else if evidence.items.is_empty() {
-        "abstain"
+/// Blocking wrapper for sync CLI call sites.
+///
+/// The CLI entry runs inside the process runtime, where a bare
+/// `handle.block_on` on a current-thread runtime panics and a fresh
+/// current-thread runtime would strand nested sync bridges (the
+/// semantic embed path blocks synchronously inside retrieval). The
+/// shared runtime kernel owns this boundary: inside the multi-thread
+/// runtime it bridges via `block_in_place` exactly like the native
+/// sync path, and outside any runtime it drives the shared runtime.
+pub fn answer_generic_blocking(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+) -> Result<ExplainOutput, String> {
+    common_core::runtime::block_on(answer_generic(args, indexer))
+}
+
+/// Blocking without-vector-precondition seam for hermetic tests.
+#[doc(hidden)]
+pub fn answer_generic_without_vector_precondition_blocking(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+) -> Result<ExplainOutput, String> {
+    common_core::runtime::block_on(answer_generic_with_vector_check(args, indexer, false))
+}
+
+/// Render a generic-backed native answer with the native twins + notes.
+///
+/// Notes mirror the native capability channel (same probes, same lines),
+/// computed from the generic provenance by the caller.
+fn finish_native_from_generic(
+    args: &ExplainArgs,
+    answer: crate::cli::commands::explain::render::Answer,
+    notes: Vec<String>,
+) -> ExplainOutput {
+    let body = if args.json {
+        ExplainBody::Json(render_answer_json(&answer).to_string())
     } else {
-        "deterministic digest"
-    }
-    .to_string();
-    let answer = Answer {
-        query: query.clone(),
-        intent: intent_label(intent).to_string(),
-        confidence,
-        subject,
-        terms: evidence::order_terms_original(&query),
-        domain: evidence.domain.clone(),
-        scope: evidence.scope.clone(),
-        planned_searches: planned,
-        body,
-        evidence: evidence.items.clone(),
-        docs: evidence.docs.clone(),
-        gaps: evidence.gaps.clone(),
-        provenance: Provenance {
-            route,
-            body_source,
-            auth: evidence.auth.clone(),
-            judged: evidence.judged,
-            rungs: evidence.rungs.clone(),
-            degraded: evidence.degraded,
-            model,
-            reranked,
-            followup: evidence.followup_terms.clone(),
-            interpreted: evidence.interpreted_fresh,
-            doctrine: DoctrineProvenance {
-                abstained: evidence.doctrine_abstained,
-                reasons: evidence.doctrine_reasons.clone(),
-            },
-            row_labels: row_label_counts(&evidence),
-            substantiation: substantiation_of(&evidence),
-        },
+        ExplainBody::Markdown(render_markdown(&answer, args.trace))
     };
-    Ok(ExplainOutput {
-        body: if args.json {
-            ExplainBody::Json(render_answer_json(&answer).to_string())
-        } else {
-            ExplainBody::Markdown(render_markdown(&answer, args.trace))
-        },
-        notes,
-    })
+    ExplainOutput { body, notes }
 }
 
-/// Why prose was or was not written over the served pool. The single
-/// place that decides: documentation substantiates on its own, an
-/// unjudged pool falls back to top-row content, otherwise the grounding
-/// gate's own doubt vetoes even a partial row. The judge's labels rank
-/// rows; they never override the gate's abstention.
-#[must_use]
-pub fn substantiation_of(evidence: &Evidence) -> Substantiation {
-    if docs::substantiates(&evidence.docs) {
-        return Substantiation::DocsOnly;
-    }
-    let judged_ran = evidence.items.iter().any(|item| {
-        matches!(
-            item.judge.as_ref().map(|mark| mark.label.as_str()),
-            Some("relevant" | "partial" | "irrelevant")
-        )
-    });
-    if !judged_ran {
-        if evidence.items.is_empty() {
-            let mut reasons = evidence.doctrine_reasons.clone();
-            if reasons.is_empty() {
-                reasons.push("no evidence".to_string());
-            }
-            return Substantiation::Ungrounded { reasons };
-        }
-        let contentful = evidence
-            .items
-            .first()
-            .is_some_and(|top| !top.signature.is_empty() || !top.doc.is_empty());
-        if contentful {
-            return Substantiation::Grounded;
-        }
-        return Substantiation::Ungrounded {
-            reasons: vec!["no judged rows and the top row carries no content".to_string()],
-        };
-    }
-    if evidence.doctrine_abstained {
-        let mut reasons = evidence.doctrine_reasons.clone();
-        if reasons.is_empty() {
-            reasons.push("grounding abstained".to_string());
-        }
-        return Substantiation::Ungrounded { reasons };
-    }
-    for item in &evidence.items {
-        if matches!(
-            item.judge.as_ref().map(|mark| mark.label.as_str()),
-            Some("relevant" | "partial")
-        ) {
-            return Substantiation::Grounded;
-        }
-    }
-    Substantiation::Ungrounded {
-        reasons: vec!["no served row was judged relevant".to_string()],
-    }
+/// Shared serving facade for live generic sources.
+///
+/// `IndexFacade` is not `Clone`; live sources hold `Arc<IndexFacade>`.
+/// Serving reads are read-only, so the generic bridge shares the
+/// underlying document index and serving backends (semantic search,
+/// embedding pool) with the caller's facade via `from_components` +
+/// `share_serving_backends` instead of re-opening the on-disk index.
+/// The pipeline is freshly constructed over the same settings (serving
+/// never mutates through it). No reindex, no writes.
+fn shared_serving_facade(indexer: &IndexFacade) -> IndexFacade {
+    let settings = Arc::clone(indexer.settings());
+    let pipeline = crate::indexing::Pipeline::with_settings(Arc::clone(&settings));
+    let mut facade = IndexFacade::from_components(
+        Arc::clone(indexer.document_index()),
+        pipeline,
+        None,
+        settings,
+    );
+    facade.share_serving_backends(indexer);
+    facade
+}
+
+/// Deterministic fixture seam: the same pipeline without the vector
+/// precondition. Integration tests covering recall, synthesis, and
+/// rendering opt in explicitly here so a strict production gate cannot
+/// be bypassed silently from serving paths, which always use `answer`.
+#[doc(hidden)]
+pub fn answer_without_vector_precondition(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+) -> Result<ExplainOutput, String> {
+    answer_generic_without_vector_precondition_blocking(args, indexer)
 }
 
 /// Count of served rows per judge label. Unmarked rows count as
@@ -690,410 +494,6 @@ pub fn row_label_counts(evidence: &Evidence) -> std::collections::BTreeMap<Strin
         *counts.entry(label.to_string()).or_insert(0) += 1;
     }
     counts
-}
-
-/// Routing label for provenance: how evidence was reached.
-fn route_of(intent: Intent, evidence: &Evidence) -> String {
-    if evidence.scope == "file" {
-        return "file scope".to_string();
-    }
-    if intent == Intent::Orientation || evidence.card_text.is_some() {
-        return "card".to_string();
-    }
-    if evidence.items.is_empty() {
-        return "abstain".to_string();
-    }
-    if evidence.list_only {
-        return "ambiguity-list".to_string();
-    }
-    if let Some(rung) = &evidence.recall_rung {
-        return format!("ladder recall ({rung})");
-    }
-    if evidence.scope == "single-symbol" {
-        return "steer single-symbol".to_string();
-    }
-    "steer multi-symbol".to_string()
-}
-
-/// Compose the body: empty evidence abstains without dialing, lists and
-/// `--no-chat` serve the digest, otherwise the model earns its turn.
-/// Intent scopes prose relevance; the citation bar still binds claims.
-pub fn compose(
-    config: &Settings,
-    query: &str,
-    intent: &str,
-    evidence: &mut Evidence,
-    no_chat: bool,
-) -> (String, Option<ModelAudit>, Option<Gap>) {
-    // Earned doc-only answer: zero code rows but a verified, task-qualified
-    // section serves a citable excerpt. Generic, unqualified, or empty doc
-    // pools still abstain below. Single selection point; unverified docs
-    // never activate prose.
-    let terms = evidence::order_terms(query);
-    let doc_terms = docs::required_terms(query);
-    let qualified_doc: Option<docs::DocSection> = if evidence.card_text.is_none() {
-        docs::select_answer(&evidence.docs, &doc_terms).cloned()
-    } else {
-        None
-    };
-    if evidence.items.is_empty() && evidence.card_text.is_none() {
-        match qualified_doc.as_ref() {
-            Some(doc) => {
-                let excerpt = docs::digest_excerpt(doc);
-                if no_chat {
-                    return (excerpt, None, None);
-                }
-                // Chat-allowed path keeps only task-qualified sections for
-                // synthesis; unqualified sections never reach prose.
-                let qualified: Vec<_> = evidence
-                    .docs
-                    .iter()
-                    .filter(|section| docs::qualifies(section, &doc_terms))
-                    .cloned()
-                    .collect();
-                if qualified.is_empty() {
-                    return ("No evidence met this question.".to_string(), None, None);
-                }
-                evidence.docs = qualified;
-                // Fall through to the shared doc-carrying composition below.
-            }
-            None => {
-                return ("No evidence met this question.".to_string(), None, None);
-            }
-        }
-    }
-    // A task-qualified doc section (heading names the question and the
-    // section grounds every required query atom) decides the answer over a
-    // code pool that merely shares a word. Exact lookups, listings, file
-    // scopes, caller lists, and cards keep their own paths.
-    let doc_leads = qualified_doc.is_some()
-        && !evidence.list_only
-        && evidence.scope != "file"
-        && evidence.scope != "single-symbol"
-        && intent != intent_label(Intent::CallerSeeking)
-        && intent != intent_label(Intent::Exact);
-    // Two views of the same rows. The model sees only rows that earn it:
-    // a row the judge read and dismissed anchors nothing, and prose over it
-    // attaches claims to evidence that answers none of them. The digest
-    // keeps the primary row as its anchor — a deterministic listing cannot
-    // mis-cite, and the inline caveat already names the dismissed pool.
-    // The rest still serve (JSON, and a counted line in Markdown).
-    //
-    // Listings are exempt from the relevance gate: an ambiguity list is
-    // the answer, and a caller list answers "who calls" by being the
-    // callers. Filtering those by term overlap drops exactly the rows the
-    // question asked for.
-    let structural = evidence.list_only || intent == intent_label(Intent::CallerSeeking);
-    let mut prompt_rows: Vec<evidence::EvidenceItem> = evidence
-        .items
-        .iter()
-        .filter(|item| {
-            structural || (evidence::worth_serving(item, &terms) && !evidence::is_dismissed(item))
-        })
-        .cloned()
-        .collect();
-    let digest_rows: Vec<evidence::EvidenceItem> = evidence
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(index, item)| structural || *index == 0 || evidence::worth_serving(item, &terms))
-        .map(|(_, item)| item.clone())
-        .collect();
-    // A caller the `Code` section already shows as a call site (file, line,
-    // and the calling text) teaches nothing again as a bare one-liner; the
-    // rows that survive are the callers no call site covered.
-    let digest_rows: Vec<evidence::EvidenceItem> = if intent == intent_label(Intent::CallerSeeking)
-    {
-        let shown: Vec<(&str, &str)> = evidence
-            .items
-            .first()
-            .map(|primary| {
-                primary
-                    .usage
-                    .iter()
-                    .map(|site| (site.file.as_str(), site.symbol.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        digest_rows
-            .into_iter()
-            .enumerate()
-            .filter(|(index, item)| {
-                *index == 0
-                    || !shown
-                        .iter()
-                        .any(|(file, symbol)| *file == item.file && *symbol == item.symbol)
-            })
-            .map(|(_, item)| item)
-            .collect()
-    } else {
-        digest_rows
-    };
-    if doc_leads {
-        evidence
-            .docs
-            .retain(|section| docs::qualifies(section, &doc_terms));
-        prompt_rows.clear();
-    }
-    let hidden = if doc_leads {
-        0
-    } else {
-        evidence.items.len().saturating_sub(prompt_rows.len())
-    };
-    if hidden > 0 {
-        evidence.gaps.push(Gap {
-            kind: GAP_TRUNCATED.to_string(),
-            detail: format!(
-                "{hidden} candidate row(s) share no term with the question; not shown to the model"
-            ),
-        });
-    }
-    // Whether a doc section decides the question on its own: a top
-    // section that is maximally on-topic (heading hit plus every query
-    // term), or documentation standing alone beside a code pool that
-    // shares no term at all. Beside such sections the code pool is
-    // commentary; without one, served docs are context, not an answer.
-    let docs_carry = evidence
-        .docs
-        .first()
-        .is_some_and(|doc| docs::qualifies(doc, &doc_terms))
-        || (!evidence.docs.is_empty()
-            && !evidence
-                .items
-                .iter()
-                .any(|item| evidence::coverage_of(item, &terms) > 0));
-    // Nothing confirmed anywhere: the gate abstained or the judge
-    // dismissed every served row.
-    let unanswered = evidence.doctrine_abstained
-        || evidence
-            .gaps
-            .iter()
-            .any(|gap| gap.kind == "no-relevant-hit");
-    let fallback = match &evidence.card_text {
-        Some(card) => card.clone(),
-        None if evidence.scope == "file" => file_digest(&evidence.items),
-        // A task-qualified documentation section decides the question;
-        // deterministic path serves its citable excerpt, and chat failures
-        // fall back to the same excerpt. Candidate code rows stay in JSON.
-        None if doc_leads => qualified_doc
-            .as_ref()
-            .map(docs::digest_excerpt)
-            .unwrap_or_default(),
-        // Documentation answers and an ungrounded code pool: leading the
-        // body with a code row that shares no term would read as the
-        // answer. The `Docs` section carries it; the rows stay in JSON.
-        // A top section that is maximally on-topic decides; otherwise
-        // the miss is named below, even with docs present.
-        None if docs_carry => {
-            "No code row grounds the question; the documentation sections below answer this."
-                .to_string()
-        }
-        // Refusal in the body, not just the margins: when nothing served
-        // is confirmed and no doc section decides the question, the digest
-        // says so up front in plain abstention vocabulary. The rows (and
-        // any served sections) still render below for audit; only the
-        // narrative is withheld. A JSON consumer reading `answer` sees
-        // the doubt, not just the Markdown margins.
-        None if unanswered => {
-            format!(
-                "No code row was judged relevant; treat the rows below as best-effort candidates.\n\n{}",
-                deterministic_digest(&digest_rows)
-            )
-        }
-        None => deterministic_digest(&digest_rows),
-    };
-    // Listings, file indexes, and caller questions are indexes, not
-    // narratives: the deterministic listing serves directly, no model turn
-    // earns them. "Who calls X" is answered by the call sites themselves,
-    // and prose over a flat edge list is where a model swaps directions.
-    if evidence.list_only
-        || evidence.scope == "file"
-        || no_chat
-        || intent == intent_label(Intent::CallerSeeking)
-    {
-        return (fallback, None, None);
-    }
-    // Prose over a pool that answers nothing is how a model invents an
-    // answer: it will connect whatever rows it was shown. When the
-    // grounding gate abstained or the judge found nothing relevant, the
-    // digest serves and names the miss. Rows still serve; only the
-    // narrative is withheld. Unjudged pools (no decision backend) carry
-    // no producer doubt, so they still earn prose.
-    if evidence.card_text.is_none() {
-        match substantiation_of(evidence) {
-            Substantiation::Grounded | Substantiation::DocsOnly => {}
-            Substantiation::Ungrounded { reasons } => {
-                let detail = if reasons.is_empty() {
-                    "no served row was judged relevant; prose withheld, digest served".to_string()
-                } else {
-                    format!("{}; prose withheld, digest served", reasons.join("; "))
-                };
-                return (
-                    fallback,
-                    None,
-                    Some(Gap {
-                        kind: "synthesis-withheld".to_string(),
-                        detail,
-                    }),
-                );
-            }
-        }
-    }
-    // Joint whole-record budgeting under one cap: the question display
-    // is capped first (labelled), then evidence keeps whole redacted
-    // records in order, then docs keep whole sections in the remainder.
-    // Nothing char-cuts a citation record; over-budget tails are omitted
-    // whole with known counts. Budgets bind model-visible bytes
-    // (redacted before the cut); retained IDs are the sent set prose
-    // must cite.
-    let question_capped = crate::decision::truncate_excerpt(query, EXPLAIN_QUESTION_CHARS);
-    if question_capped.chars().count() < query.chars().count() {
-        evidence.gaps.push(Gap {
-            kind: GAP_TRUNCATED.to_string(),
-            detail: format!(
-                "question capped at {EXPLAIN_QUESTION_CHARS} chars for the prompt; full question stays in provenance"
-            ),
-        });
-    }
-    let (mut evidence_text, dropped, retained_rows) = match &evidence.card_text {
-        Some(card) => {
-            let capped = crate::decision::truncate_excerpt(card, EXPLAIN_EVIDENCE_BUDGET_CHARS);
-            let cut = capped.len() < card.len();
-            // An orientation answer cites the files the card was read
-            // from; without them the model invents a heading to cite.
-            let sources = if evidence.card_files.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\nCard sources (cite these, e.g. [{}]): {}\n",
-                    evidence.card_files[0],
-                    evidence.card_files.join(", ")
-                )
-            };
-            (format!("{capped}{sources}"), usize::from(cut), Vec::new())
-        }
-        None => {
-            let (text, dropped, ids) = pack_evidence(&prompt_rows);
-            (text, dropped, ids)
-        }
-    };
-    // Envelope overhead for the joint cap: format with empty evidence
-    // and measure, so docs fit the remainder whole.
-    let overhead = user_message(
-        &question_capped,
-        intent,
-        &evidence.scope,
-        &evidence.domain,
-        "",
-    )
-    .len();
-    let docs_room = USER_MESSAGE_CAP
-        .saturating_sub(overhead)
-        .saturating_sub(evidence_text.len())
-        .saturating_sub(1);
-    let docs_budget = docs_room.min(EXPLAIN_DOC_BUDGET_CHARS);
-    // Documentation sections join the prompt under their own budget, so
-    // prose can cite `file :: heading` the same way it cites code rows.
-    // Whole sections only; a cut tail is omitted whole, never split.
-    let (docs_text, docs_cut, retained_docs) = if evidence.docs.is_empty() {
-        (String::new(), false, Vec::new())
-    } else if docs_budget == 0 {
-        (String::new(), true, Vec::new())
-    } else {
-        pack_docs(&evidence.docs, docs_budget)
-    };
-    if docs_cut {
-        evidence.gaps.push(Gap {
-            kind: GAP_TRUNCATED.to_string(),
-            detail: format!(
-                "documentation block capped at {docs_budget} chars for the prompt; whole sections only"
-            ),
-        });
-    }
-    let mut sent_keys: Vec<String> = retained_rows;
-    if evidence.card_text.is_some() {
-        sent_keys.extend(evidence.answer_keys.iter().cloned());
-    }
-    sent_keys.extend(retained_docs.iter().cloned());
-    sent_keys.sort();
-    sent_keys.dedup();
-    if !docs_text.is_empty() {
-        evidence_text = format!("{evidence_text}\n{docs_text}");
-    }
-    if dropped > 0 {
-        evidence.gaps.push(Gap {
-            kind: GAP_TRUNCATED.to_string(),
-            detail: format!("{dropped} evidence row(s) beyond the prompt budget"),
-        });
-    }
-    debug_emit(
-        config.recall.debug_flow,
-        "prompt.pack",
-        &question_capped,
-        &[
-            ("retained", sent_keys.join(",")),
-            ("evidence_chars", evidence_text.len().to_string()),
-            ("question_capped", question_capped.len().to_string()),
-        ],
-    );
-    let Synthesis { body, model, gap } = synthesize(
-        config,
-        &question_capped,
-        intent,
-        &evidence.scope,
-        &evidence.domain,
-        &evidence_text,
-        &sent_keys,
-        &evidence.items,
-        &evidence.docs,
-        &evidence.card_files,
-        &fallback,
-    );
-    // Sufficiency is not correctness, and this is not a correctness gate:
-    // it only refuses to narrate when no served row even names what was
-    // asked about. Citations can be valid while answering nothing (the
-    // model cites what it was shown), so prose over a pool that never
-    // names the subject reads as an answer without being one. Lists, file
-    // indexes, caller answers, card answers, and documentation answers
-    // are all exempt: each is the answer by construction, not a narrative
-    // over the pool.
-    if model.is_some()
-        && evidence.card_text.is_none()
-        && evidence.docs.is_empty()
-        && !evidence.items.is_empty()
-        && !pool_names_subject(&evidence.items, &terms)
-    {
-        return (
-            fallback,
-            None,
-            Some(Gap {
-                kind: "synthesis-withheld".to_string(),
-                detail: "no served row names the question subject; prose withheld, digest served"
-                    .to_string(),
-            }),
-        );
-    }
-    (body, model, gap)
-}
-
-/// True when at least one served row names the question's subject in its
-/// symbol, edges, or doc comment — the shared subject-coverage question,
-/// asked per row. A row can ground query terms through its signature
-/// while answering nothing; naming is the stricter, subject-side bar.
-fn pool_names_subject(items: &[evidence::EvidenceItem], terms: &[String]) -> bool {
-    items.iter().any(|item| {
-        row_names_subject(
-            terms,
-            &GroundedHit {
-                id: item.symbol_id.to_string(),
-                name: item.symbol.clone(),
-                content: String::new(),
-                doc: item.doc.clone(),
-                vector_score: None,
-                edge_names: [item.callers.clone(), item.callees.clone()].concat(),
-            },
-        )
-    })
 }
 
 #[cfg(test)]
@@ -1136,41 +536,5 @@ mod tests {
             other => panic!("directory marker must probe Io, got {other:?}"),
         }
         assert!(!activity_present(&settings));
-    }
-
-    #[test]
-    fn prepared_seam_preserves_serving_bytes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let settings = crate::Settings {
-            index_path: dir.path().join("index"),
-            workspace_root: None,
-            ..Default::default()
-        };
-        let indexer = crate::indexing::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
-        let args = ExplainArgs {
-            query: vec!["flibbertigibbet wobble quark".to_string()],
-            json: true,
-            plan_only: false,
-            limit: None,
-            no_chat: true,
-            trace: false,
-        };
-        let direct = answer_without_vector_precondition(&args, &indexer).expect("direct serves");
-        let prepared =
-            prepare_collected(&args, &indexer, false).expect("prepare collects owned evidence");
-        // The facade is no longer needed: finishing uses only the snapshot.
-        drop(indexer);
-        let finished = finish_prepared(&args, prepared).expect("finish composes");
-        let direct_body = match direct.body {
-            ExplainBody::Json(text) => text,
-            ExplainBody::Markdown(text) => text,
-        };
-        let finished_body = match finished.body {
-            ExplainBody::Json(text) => text,
-            ExplainBody::Markdown(text) => text,
-        };
-        assert_eq!(direct_body, finished_body, "seam is byte-identical");
-        assert_eq!(direct.notes, finished.notes);
     }
 }

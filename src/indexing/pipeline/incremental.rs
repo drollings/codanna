@@ -277,12 +277,9 @@ impl Pipeline {
         // pure function of doc text, so regenerating identical docs is
         // pure cost. Unknown files and changed docs still regenerate.
         if !embed_batch.candidates.is_empty() {
-            use crate::indexing::freshness::{
-                FreshnessStore, StoreState, retain_changed_docs,
-            };
+            use crate::indexing::freshness::{FreshnessStore, StoreState, retain_changed_docs};
             let key = normalized_path.to_string_lossy().to_string();
-            if let StoreState::Clean(store) =
-                FreshnessStore::open(&self.settings.index_path, true)
+            if let StoreState::Clean(store) = FreshnessStore::open(&self.settings.index_path, true)
             {
                 if let Some(known) = store.file_symbols(&key) {
                     let known_docs: std::collections::HashMap<&str, &str> = known
@@ -292,11 +289,7 @@ impl Pipeline {
                     if let Ok(live) = index.find_symbols_by_file(file_id) {
                         let live_names: std::collections::HashMap<crate::SymbolId, &str> =
                             live.iter().map(|s| (s.id, s.name.as_ref())).collect();
-                        retain_changed_docs(
-                            &mut embed_batch.candidates,
-                            &known_docs,
-                            &live_names,
-                        );
+                        retain_changed_docs(&mut embed_batch.candidates, &known_docs, &live_names);
                     }
                 }
             }
@@ -818,8 +811,10 @@ impl Pipeline {
                 touched,
             )?;
             if !gone.is_empty() {
-                let keys: Vec<String> =
-                    gone.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                let keys: Vec<String> = gone
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
                 forget_indexed_files(&self.settings.index_path, &keys)?;
             }
             Ok(())

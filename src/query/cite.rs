@@ -292,8 +292,16 @@ pub fn cite_live_anchored(
     let live = live_bytes_for(root, file);
     // No bytes: no verifiable definition, even with an anchor.
     if live.is_none() {
-        let (citation, gaps, _) =
-            cite_row_anchored(file, name, symbol_id, kind, signature, doc, None, anchor_line);
+        let (citation, gaps, _) = cite_row_anchored(
+            file,
+            name,
+            symbol_id,
+            kind,
+            signature,
+            doc,
+            None,
+            anchor_line,
+        );
         return (citation, gaps, Freshness::Unverified);
     }
     // Anchor required for a confirmed identity: present bytes plus a

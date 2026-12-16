@@ -109,7 +109,10 @@ fn decision_local_stub_taxonomy_and_audit() {
     assert_eq!(out.verdicts[0].label, "relevant");
     assert_eq!(out.audit.host, "local");
     let flat = serde_json::to_value(&out.audit).expect("audit serializes");
-    assert!(!flat.to_string().contains(secret), "no prompt bytes in audit");
+    assert!(
+        !flat.to_string().contains(secret),
+        "no prompt bytes in audit"
+    );
     assert_eq!(stub.rows_seen.lock().expect("lock").len(), 1);
 }
 
@@ -119,8 +122,7 @@ fn decision_local_live_decoder_smoke() {
     let Some(path) = std::env::var_os("CODANNA_DECISION_LIVE_MODEL") else {
         return;
     };
-    let backend =
-        LocalDecideBackend::new(&path.to_string_lossy(), "decision", 2000);
+    let backend = LocalDecideBackend::new(&path.to_string_lossy(), "decision", 2000);
     // Never panics; either judging path or a labelled degrade is fine.
     let _ = backend.judge("probe state", &["probe excerpt".to_string()]);
 }

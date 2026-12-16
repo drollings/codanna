@@ -126,7 +126,12 @@ fn coverage_reason(path: &Path, settings: &Settings) -> SkipReason {
 pub fn run_add_dir(path: PathBuf, cli_config: Option<&Path>, include_user: bool) {
     let config_path = resolve_config_path(cli_config);
 
-    match add_paths_to_settings(std::slice::from_ref(&path), &config_path, false, include_user) {
+    match add_paths_to_settings(
+        std::slice::from_ref(&path),
+        &config_path,
+        false,
+        include_user,
+    ) {
         Ok((settings, added_paths, skipped_paths)) => {
             if !added_paths.is_empty() {
                 println!("Added directory to indexed paths: {}", path.display());

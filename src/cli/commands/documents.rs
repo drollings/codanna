@@ -497,10 +497,7 @@ fn run_add_collection(
     }
 
     // Reload the effective stack to report the merged result.
-    let reloaded = match Settings::load_stack_with_provenance(
-        Some(&config_path),
-        include_user,
-    ) {
+    let reloaded = match Settings::load_stack_with_provenance(Some(&config_path), include_user) {
         Ok(loaded) => loaded.settings,
         Err(e) => {
             eprintln!("Error loading settings: {e}");

@@ -65,10 +65,7 @@ pub fn rrf_fuse(lists: &[Vec<String>]) -> Vec<(String, f32)> {
 /// identities. One kernel serves both legacy id-tie callers and content-
 /// identity callers.
 #[must_use]
-pub fn rrf_fuse_with_tie_key<K, F>(
-    lists: &[Vec<String>],
-    tie_key: F,
-) -> Vec<(String, f32)>
+pub fn rrf_fuse_with_tie_key<K, F>(lists: &[Vec<String>], tie_key: F) -> Vec<(String, f32)>
 where
     K: Ord,
     F: Fn(&str) -> K,
@@ -114,7 +111,8 @@ pub fn apply_rank_floor(
 /// First-non-empty-wins; later rungs never execute once one fires.
 /// Selection rides the shared ordered walk so the short-circuit rule
 /// lives in one place; the audit still names every attempted rung.
-pub fn recall_with(    precise: Vec<RecallHit>,
+pub fn recall_with(
+    precise: Vec<RecallHit>,
     phrase: impl FnOnce() -> Vec<RecallHit>,
     vector: impl FnOnce() -> Vec<RecallHit>,
 ) -> (Vec<RecallHit>, RecallAudit) {
@@ -239,10 +237,7 @@ mod characterization {
     #[test]
     fn cosine_degenerate_inputs_read_as_zero() {
         assert_eq!(vector_math::cosine_similarity_f32(&[], &[]), 0.0);
-        assert_eq!(
-            vector_math::cosine_similarity_f32(&[1.0, 0.0], &[1.0]),
-            0.0
-        );
+        assert_eq!(vector_math::cosine_similarity_f32(&[1.0, 0.0], &[1.0]), 0.0);
         assert_eq!(
             vector_math::cosine_similarity_f32(&[0.0, 0.0], &[1.0, 0.0]),
             0.0
@@ -258,8 +253,8 @@ mod characterization {
 
     #[test]
     fn later_rungs_run_only_when_reached() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let phrase_runs = Arc::new(AtomicUsize::new(0));
         let vector_runs = Arc::new(AtomicUsize::new(0));
         let phrase_c = Arc::clone(&phrase_runs);
@@ -295,8 +290,7 @@ mod characterization {
     #[test]
     fn rank_floor_keeps_lone_deep_votes() {
         let lexical: HashSet<String> = ["a".to_string()].into_iter().collect();
-        let vector_ids: Vec<String> =
-            (1..=60).map(|i| format!("v{i}")).collect();
+        let vector_ids: Vec<String> = (1..=60).map(|i| format!("v{i}")).collect();
         let mut with_backing = vector_ids.clone();
         with_backing.push("a".to_string());
         let dropped = apply_rank_floor(&with_backing, &lexical, 50);

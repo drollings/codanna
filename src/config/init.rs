@@ -186,9 +186,6 @@ impl Settings {
                 } else {
                     result.push_str("\n# Max candidates judged per call; rest pass unjudged\n");
                 }
-
-
-
             } else if line.starts_with("max_excerpt_chars = ") {
                 result
                     .push_str("\n# Max excerpt chars per candidate, identical for both backends\n");

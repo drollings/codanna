@@ -552,7 +552,12 @@ async fn main() {
         if config.indexing.indexed_paths.is_empty() {
             eprintln!("Error: no index found. Run 'codanna index <path>' to build one.");
         } else {
-            let roots: Vec<String> = config.indexing.indexed_paths.iter().map(|p| p.display().to_string()).collect();
+            let roots: Vec<String> = config
+                .indexing
+                .indexed_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
             eprintln!(
                 "Error: no index found for configured root(s) {}; run 'codanna index' to build vectors before asking.",
                 roots.join(", ")
@@ -834,7 +839,11 @@ async fn main() {
         // mutating startup state. Indexing stays an explicit
         // `codanna index` (or watcher) operation.
         let is_read_only_serve = matches!(cli.command, Commands::Explain { .. });
-        if !is_read_only_serve && persistence.exists() && !is_force_index && !index_command_fresh_index {
+        if !is_read_only_serve
+            && persistence.exists()
+            && !is_force_index
+            && !index_command_fresh_index
+        {
             // Load stored indexed_paths from metadata
             match IndexMetadata::load(&config.index_path) {
                 Ok(metadata) => {
@@ -1285,7 +1294,10 @@ async fn main() {
         Commands::GrantRemoteEmbedding => {
             match codanna::semantic::provision_remote_embedding_grant(&config) {
                 Ok(path) => {
-                    println!("Granted remote embeddings; grant written to {}", path.display());
+                    println!(
+                        "Granted remote embeddings; grant written to {}",
+                        path.display()
+                    );
                 }
                 Err(e) => {
                     eprintln!("Error: {e}");

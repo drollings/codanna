@@ -226,10 +226,7 @@ fn get_calls_text_names_def_and_call_site() {
     let workspace = TempDir::new().expect("temp dir");
     setup(workspace.path());
 
-    let (code, stdout, _) = run_cli(
-        workspace.path(),
-        &["mcp", "get_calls", "name:line_caller"],
-    );
+    let (code, stdout, _) = run_cli(workspace.path(), &["mcp", "get_calls", "name:line_caller"]);
     assert_eq!(code, 0, "stdout:\n{stdout}");
     let line = stdout
         .lines()

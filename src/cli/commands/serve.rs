@@ -20,7 +20,10 @@ pub struct ServeLock {
 
 #[derive(Debug)]
 pub enum ServeLockError {
-    AlreadyRunning { pid: Option<u32>, lock_path: PathBuf },
+    AlreadyRunning {
+        pid: Option<u32>,
+        lock_path: PathBuf,
+    },
     Io(std::io::Error),
 }
 
@@ -95,11 +98,7 @@ pub fn effective_mode(http_flag: bool, https_flag: bool, config_mode: &str) -> &
 /// default. Otherwise the configured bind wins, except an unspecified
 /// bind under HTTPS keeps the historical 8443 default.
 #[must_use]
-pub fn effective_bind(
-    explicit: Option<&str>,
-    config_bind: &str,
-    mode: &str,
-) -> String {
+pub fn effective_bind(explicit: Option<&str>, config_bind: &str, mode: &str) -> String {
     if let Some(bind) = explicit {
         return bind.to_string();
     }
@@ -517,8 +516,7 @@ mod serve_lock_tests {
         // trusted, so neither blocks startup.
         for marker in ["", "not-a-pid", &std::process::id().to_string()] {
             std::fs::write(&lock_path, marker).unwrap();
-            let _guard =
-                ServeLock::acquire(dir.path()).expect("marker must not block startup");
+            let _guard = ServeLock::acquire(dir.path()).expect("marker must not block startup");
         }
     }
 }

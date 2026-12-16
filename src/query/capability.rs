@@ -59,7 +59,10 @@ pub fn load_capabilities() -> Result<CapabilityTable, String> {
     let mut seen = HashMap::new();
     for entry in file.domains {
         if entry.id.trim().is_empty() || entry.terms.is_empty() {
-            return Err(format!("capability {:?} has blank id or no terms", entry.id));
+            return Err(format!(
+                "capability {:?} has blank id or no terms",
+                entry.id
+            ));
         }
         if seen.insert(entry.id.clone(), true).is_some() {
             return Err(format!("duplicate capability id {:?}", entry.id));
@@ -81,7 +84,10 @@ pub fn load_capabilities() -> Result<CapabilityTable, String> {
 fn field_score(tokens: &[String], terms: &[String], weight: f32) -> f32 {
     let mut hits = 0u32;
     for term in terms {
-        if tokens.iter().any(|token| token == term || token.contains(term.as_str())) {
+        if tokens
+            .iter()
+            .any(|token| token == term || token.contains(term.as_str()))
+        {
             hits += 1;
         }
     }

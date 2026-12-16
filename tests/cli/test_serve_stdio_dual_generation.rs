@@ -344,7 +344,11 @@ fn serve_stdio_legacy_handshake_unaffected() {
     let list = tools["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("legacy tools/list returns tools\n{tools}"));
-    assert_eq!(list.len(), 10, "all 10 tools on the legacy session\n{tools}");
+    assert_eq!(
+        list.len(),
+        10,
+        "all 10 tools on the legacy session\n{tools}"
+    );
     assert!(
         list.iter().any(|t| t["name"] == "explain"),
         "explain is served on the legacy session\n{tools}"
@@ -1113,7 +1117,10 @@ fn sigkill_holder_next_serve_starts() {
 
     holder.child.kill().expect("SIGKILL the holder");
     let status = holder.child.wait().expect("reap holder");
-    assert!(!status.success(), "holder died from the kill, got {status:?}");
+    assert!(
+        !status.success(),
+        "holder died from the kill, got {status:?}"
+    );
 
     // No cleanup: the replacement starts and handshakes.
     let mut next = spawn_serve(workspace.path());

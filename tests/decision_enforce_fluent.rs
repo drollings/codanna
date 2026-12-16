@@ -8,7 +8,7 @@ use codanna::decision::{
     effective_config, model_fingerprint, recall_ctx, recall_pair,
 };
 use codanna::maintain::{Escalation, WaveReport, triage_residual};
-use fluent_llm::decision::{CalibrationRegistry, authorize};
+use fluent_decision::decision::{CalibrationRegistry, authorize};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -303,9 +303,7 @@ fn fluent_empty_excerpts_judge_nothing_without_dialing() {
     use codanna::decision::FluentBackend;
     // No server exists at this URL; empty input must return before any send.
     let fluent = FluentBackend::new("http://127.0.0.1:9", "decision", 500);
-    let out = fluent
-        .judge("state", &[])
-        .expect("empty judges nothing");
+    let out = fluent.judge("state", &[]).expect("empty judges nothing");
     assert!(out.verdicts.is_empty());
     assert_eq!(out.audit.request_bytes, 0);
     assert_eq!(out.audit.response_bytes, 0);
@@ -431,7 +429,11 @@ fn fluent_rejection_taxonomy_matches_legacy_without_retry() {
         matches!(err, codanna::decision::DecisionFault::Rejected(_)),
         "legacy parity, got {err:?}"
     );
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "no retries");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "no retries"
+    );
 }
 
 #[test]
@@ -501,5 +503,8 @@ fn fluent_audit_bytes_are_redacted_actuals() {
     // metadata for the trusted path, not estimates.
     assert_eq!(out.audit.request_bytes, 0);
     let encoded = serde_json::to_string(&out.audit).expect("encode audit");
-    assert!(!encoded.contains("192.168.1.1"), "audit leaks secret: {encoded}");
+    assert!(
+        !encoded.contains("192.168.1.1"),
+        "audit leaks secret: {encoded}"
+    );
 }

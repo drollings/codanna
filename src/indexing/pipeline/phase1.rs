@@ -4,8 +4,7 @@ use super::stages::{CollectStage, DiscoverStage, IndexStage, ReadStage};
 use super::{
     EmbedOptions, FileBarriers, FileBindings, FileSource, ParseStage, Phase1Options, Pipeline,
     PipelineError, PipelineMetrics, PipelineResult, ProgressSink, SemanticEmbedStage, StageMetrics,
-    StageTracker, SymbolLookupCache, UnresolvedRelationship, init_parser_cache,
-    spawn_stage_thread,
+    StageTracker, SymbolLookupCache, UnresolvedRelationship, init_parser_cache, spawn_stage_thread,
 };
 use crate::indexing::IndexStats;
 use crate::storage::DocumentIndex;

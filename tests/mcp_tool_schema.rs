@@ -370,8 +370,7 @@ fn accepted_hints_name_exactly_the_schema_properties() {
         let mut hinted: Vec<String> = if hint == format!("{tool} accepts no key:value parameters") {
             Vec::new()
         } else {
-            hint
-                .strip_prefix(&format!("Accepted parameters for {tool}: "))
+            hint.strip_prefix(&format!("Accepted parameters for {tool}: "))
                 .unwrap_or_else(|| panic!("{tool} hint shape: {hint}"))
                 .split(", ")
                 .map(str::to_string)

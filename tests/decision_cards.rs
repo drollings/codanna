@@ -20,10 +20,7 @@ fn full_fixture() -> Vec<(&'static str, &'static str)> {
             "Cargo.toml",
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
         ),
-        (
-            "README.md",
-            "# Demo\n\nA demo workspace for card tests.\n",
-        ),
+        ("README.md", "# Demo\n\nA demo workspace for card tests.\n"),
         ("src/main.rs", "fn main() {}\n"),
         ("src/lib.rs", "pub fn help() {}\n"),
     ]
@@ -38,7 +35,11 @@ fn decision_cards_build_deterministic_without_abs_paths() {
     assert_eq!(first.stable_json(), second.stable_json());
     let other = build_card(b.path());
     assert_eq!(first.stable_json(), other.stable_json());
-    assert!(!first.stable_json().contains(&a.path().display().to_string()));
+    assert!(
+        !first
+            .stable_json()
+            .contains(&a.path().display().to_string())
+    );
     assert_eq!(first.name, "demo");
     assert!(first.layout.contains(&"src".to_string()));
 }
@@ -117,13 +118,11 @@ fn decision_cards_flags_restore_legacy() {
     }
     // Untouched code-recall path serves identical bytes either way.
     let dir = tempfile::tempdir().expect("tempdir");
-    let settings = |recall: codanna::config::RecallConfig| {
-        codanna::config::Settings {
-            index_path: dir.path().join("index"),
-            workspace_root: None,
-            recall,
-            ..Default::default()
-        }
+    let settings = |recall: codanna::config::RecallConfig| codanna::config::Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: None,
+        recall,
+        ..Default::default()
     };
     let a = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings(
         codanna::config::RecallConfig::default(),
@@ -151,9 +150,8 @@ async fn decision_cards_serve_without_semantic_search() {
         workspace_root: Some(dir.path().to_path_buf()),
         ..Default::default()
     };
-    let facade =
-        codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
+    let facade = codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings))
+        .expect("facade builds");
     let server = CodeIntelligenceServer::new(facade);
     let out = server
         .semantic_search_with_context(Parameters(
@@ -182,7 +180,10 @@ async fn decision_cards_serve_without_semantic_search() {
 #[test]
 fn decision_cards_readme_lead_drops_markup_keeps_prose_fresh() {
     let dir = fixture_root(&[
-        ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        ),
         (
             "README.md",
             "<div align=\"center\">\n\n[![badge](https://img.shields.io/x)](#)\n\n# Demo\n\nA demo workspace for card tests.\n",
@@ -190,13 +191,29 @@ fn decision_cards_readme_lead_drops_markup_keeps_prose_fresh() {
         ("src/lib.rs", "pub fn help() {}\n"),
     ]);
     let card = build_card(dir.path());
-    assert!(card.readme_lead.contains("# Demo"), "title prose kept: {}", card.readme_lead);
+    assert!(
+        card.readme_lead.contains("# Demo"),
+        "title prose kept: {}",
+        card.readme_lead
+    );
     assert!(
         card.readme_lead.contains("A demo workspace"),
         "lead prose kept: {}",
         card.readme_lead
     );
-    assert!(!card.readme_lead.contains("<div"), "markup dropped: {}", card.readme_lead);
-    assert!(!card.readme_lead.contains("shields.io"), "badges dropped: {}", card.readme_lead);
-    assert_eq!(card.freshness.as_str(), "fresh", "kept lines verify verbatim");
+    assert!(
+        !card.readme_lead.contains("<div"),
+        "markup dropped: {}",
+        card.readme_lead
+    );
+    assert!(
+        !card.readme_lead.contains("shields.io"),
+        "badges dropped: {}",
+        card.readme_lead
+    );
+    assert_eq!(
+        card.freshness.as_str(),
+        "fresh",
+        "kept lines verify verbatim"
+    );
 }

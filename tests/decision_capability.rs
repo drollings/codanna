@@ -63,7 +63,11 @@ fn decision_capability_queries_top1_bar() {
         let terms = significant_terms(&gold.query);
         let ranked = capability_of_query(&table, &terms);
         if gold.expected.is_empty() {
-            assert!(ranked.is_empty(), "nothing should match {}: {ranked:?}", gold.id);
+            assert!(
+                ranked.is_empty(),
+                "nothing should match {}: {ranked:?}",
+                gold.id
+            );
             continue;
         }
         total += 1;

@@ -102,7 +102,11 @@ impl CodeIntelligenceServer {
             no_chat: req.no_chat,
             trace: req.trace,
         };
-        match crate::cli::commands::explain::answer(&args, &indexer) {
+        // Same serving path as the CLI; this async context awaits the
+        // generic engine directly instead of blocking.
+        let outcome =
+            crate::cli::commands::explain::answer_generic(&args, &indexer).await;
+        match outcome {
             Err(detail) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Error: {detail}"
             ))])),

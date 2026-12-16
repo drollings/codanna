@@ -123,6 +123,8 @@ fluent-wvr = { path = "../monorepo/src/fluent-wvr", default-features = false }
 # off so no weight runtime or bundled SQLite enters this graph; the decision
 # and chat surface codanna composes needs neither).
 fluent-llm = { path = "../monorepo/src/llm", default-features = false }
+fluent-decision = { path = "../monorepo/src/decision", default-features = false }
+fluent-grounding = { path = "../monorepo/src/grounding", default-features = false }
 # Trial: rule-based English lemmatizer (embedded tables, no model weights,
 # no downloads) as an upgrade for hand-rolled stem variants in query
 # vocabulary. Scoped to ASCII terms with stem fallback; non-English text
@@ -183,3 +185,28 @@ harness = false
 
 [target."cfg(windows)".dependencies]
 dunce = "1.0.5"
+
+[[test]]
+name = "grounding_parity"
+path = "tests/grounding_parity.rs"
+
+[[test]]
+name = "decision_explain"
+path = "tests/decision_explain.rs"
+
+[[test]]
+name = "mcp_explain"
+path = "tests/mcp_explain.rs"
+
+[[test]]
+name = "generic_live"
+path = "tests/generic_live.rs"
+
+[[test]]
+name = "explain_contract"
+path = "tests/explain_contract.rs"
+
+[[test]]
+name = "calibration"
+path = "tests/calibration.rs"
+

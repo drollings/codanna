@@ -64,14 +64,11 @@ impl ConfigFileHandler {
         explicit: Option<PathBuf>,
         include_user: bool,
     ) -> Result<Self, WatchError> {
-        let settings_paths =
-            super::super::stack_watch_paths(explicit.as_deref(), include_user);
-        let loaded =
-            Settings::load_stack_with_provenance(explicit.as_deref(), include_user).map_err(
-                |e| WatchError::ConfigError {
-                    reason: format!("Failed to load config stack: {e}"),
-                },
-            )?;
+        let settings_paths = super::super::stack_watch_paths(explicit.as_deref(), include_user);
+        let loaded = Settings::load_stack_with_provenance(explicit.as_deref(), include_user)
+            .map_err(|e| WatchError::ConfigError {
+                reason: format!("Failed to load config stack: {e}"),
+            })?;
 
         let initial_paths: HashSet<PathBuf> =
             loaded.settings.indexing.indexed_paths.into_iter().collect();
@@ -98,7 +95,10 @@ impl ConfigFileHandler {
             if self.include_user {
                 stack_paths.push(crate::config::layered::user_config_path());
             }
-            let project = self.explicit.clone().or_else(Settings::find_workspace_config);
+            let project = self
+                .explicit
+                .clone()
+                .or_else(Settings::find_workspace_config);
             if let Some(path) = project
                 && !stack_paths.iter().any(|p| p == &path)
             {
@@ -147,8 +147,7 @@ impl ConfigFileHandler {
         };
         let reloaded = tokio::task::spawn_blocking(move || {
             if let Some(path) = legacy_path {
-                Settings::load_from(&path)
-                    .map_err(|e| format!("config reload failed: {e}"))
+                Settings::load_from(&path).map_err(|e| format!("config reload failed: {e}"))
             } else {
                 Settings::load_stack_with_provenance(explicit.as_deref(), include_user)
                     .map(|loaded| loaded.settings)
@@ -170,8 +169,7 @@ impl ConfigFileHandler {
                 reason: format!("reloaded config invalid: {reason}"),
             })?;
 
-        let new_paths: HashSet<PathBuf> =
-            reloaded.indexing.indexed_paths.into_iter().collect();
+        let new_paths: HashSet<PathBuf> = reloaded.indexing.indexed_paths.into_iter().collect();
 
         let last_paths = self.last_indexed_paths.read().await;
 
@@ -231,9 +229,7 @@ impl WatchHandler for ConfigFileHandler {
                 roots.push(parent.to_path_buf());
             }
         }
-        if self.stack_mode
-            && self.explicit.is_none()
-            && Settings::find_workspace_config().is_none()
+        if self.stack_mode && self.explicit.is_none() && Settings::find_workspace_config().is_none()
         {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if !roots.contains(&cwd) {
@@ -330,7 +326,9 @@ mod tests {
         // Still uncommitted: the same diff reports again.
         let (added_again, _) = handler.compute_diff().await.unwrap();
         assert_eq!(added_again, vec![root_b.clone()]);
-        handler.note_reload_applied(std::slice::from_ref(&root_b), &[]).await;
+        handler
+            .note_reload_applied(std::slice::from_ref(&root_b), &[])
+            .await;
         let (added_after, removed_after) = handler.compute_diff().await.unwrap();
         assert!(added_after.is_empty() && removed_after.is_empty());
     }
@@ -362,7 +360,10 @@ mod tests {
         let handler = ConfigFileHandler::new(layer.clone()).unwrap();
         std::fs::write(&layer, "[indexing\nbroken toml = = =\n").unwrap();
 
-        let err = handler.compute_diff().await.expect_err("invalid TOML must fail");
+        let err = handler
+            .compute_diff()
+            .await
+            .expect_err("invalid TOML must fail");
         assert!(
             err.to_string().contains("config reload failed"),
             "rejection names the reload: {err}"

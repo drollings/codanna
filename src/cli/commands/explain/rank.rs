@@ -5,7 +5,10 @@
 //! never leak into the task-value stage. Ordering is a staged lexicographic
 //! key rather than a weighted sum, so each feature's intent is inspectable.
 
-use crate::query::{GroundedHit, Intent, Operation, Subject, classify, interpret_structure, row_names_subject, word_grounded_atoms};
+use crate::query::{
+    GroundedHit, Intent, Operation, Subject, classify, interpret_structure, row_names_subject,
+    word_grounded_atoms,
+};
 
 use super::evidence::{EvidenceItem, is_definition_kind, path_penalty};
 
@@ -201,10 +204,9 @@ fn edge_witness(item: &EvidenceItem, shape: &QueryShape) -> u8 {
         vector_score: None,
         edge_names,
     };
-    let query_match = !shape.terms.is_empty()
-        && row_names_subject(&shape.terms, &edge_hit);
-    let subject_match = !shape.subject_terms.is_empty()
-        && row_names_subject(&shape.subject_terms, &edge_hit);
+    let query_match = !shape.terms.is_empty() && row_names_subject(&shape.terms, &edge_hit);
+    let subject_match =
+        !shape.subject_terms.is_empty() && row_names_subject(&shape.subject_terms, &edge_hit);
     u8::from(query_match || subject_match)
 }
 
@@ -258,10 +260,7 @@ fn operation_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
 
 /// Pure task-value feature projection for one row.
 #[must_use]
-pub fn task_value_features(
-    item: &EvidenceItem,
-    shape: &QueryShape,
-) -> TaskValueFeatures {
+pub fn task_value_features(item: &EvidenceItem, shape: &QueryShape) -> TaskValueFeatures {
     let hit = grounded_hit(item);
     let path_penalty = path_penalty(&item.file, &item.symbol);
     let production = match path_penalty {

@@ -103,7 +103,9 @@ impl LocalDecideBackend {
             model: model.to_string(),
             max_excerpt_chars,
             runner: Arc::new(runner),
-            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            point: super::points::DecisionPoint::RecallRelevance
+                .id()
+                .to_string(),
             spec_version: super::points::DecisionPoint::RecallRelevance.version(),
         }
     }
@@ -120,7 +122,9 @@ impl LocalDecideBackend {
             model: model.to_string(),
             max_excerpt_chars,
             runner,
-            point: super::points::DecisionPoint::RecallRelevance.id().to_string(),
+            point: super::points::DecisionPoint::RecallRelevance
+                .id()
+                .to_string(),
             spec_version: super::points::DecisionPoint::RecallRelevance.version(),
         }
     }
@@ -136,7 +140,7 @@ impl LocalDecideBackend {
     /// Attribute subsequent judgments to a complete pinned spec (id and
     /// version travel together).
     #[must_use]
-    pub fn with_spec(mut self, spec: &fluent_llm::decision::QuestionSpec) -> Self {
+    pub fn with_spec(mut self, spec: &fluent_decision::decision::QuestionSpec) -> Self {
         self.point = spec.id.clone();
         self.spec_version = spec.version;
         self
@@ -164,10 +168,7 @@ impl LocalDecideBackend {
                 "local judge present but the tokenizer pin has not landed".to_string(),
             );
         }
-        ProbeOutcome::Unreachable(format!(
-            "local model missing: {:?}",
-            self.local_model
-        ))
+        ProbeOutcome::Unreachable(format!("local model missing: {:?}", self.local_model))
     }
 }
 

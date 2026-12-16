@@ -2,9 +2,9 @@
 
 use codanna::config::Settings;
 use codanna::decision::{
-    CHAT_MAX_CHARS, LADDER_BREAKER_COOLDOWN_MS, LADDER_BREAKER_THRESHOLD, LADDER_CACHE_CAPACITY,
-    MAX_QUESTIONS_PER_ROW, DecideBackend, DecisionFault, JudgeOutput, ScoreVerdict, decision_filter,
-    pack_rows, truncate_excerpt,
+    CHAT_MAX_CHARS, DecideBackend, DecisionFault, JudgeOutput, LADDER_BREAKER_COOLDOWN_MS,
+    LADDER_BREAKER_THRESHOLD, LADDER_CACHE_CAPACITY, MAX_QUESTIONS_PER_ROW, ScoreVerdict,
+    decision_filter, pack_rows, truncate_excerpt,
 };
 use std::sync::Mutex;
 
@@ -85,7 +85,9 @@ fn judge_cap_bounds_every_call() {
         max_candidates: 5,
         ..Default::default()
     };
-    let backend = Counting { seen: Mutex::new(0) };
+    let backend = Counting {
+        seen: Mutex::new(0),
+    };
     let excerpts: Vec<String> = (0..12).map(|i| format!("excerpt {i}")).collect();
     let filtered = decision_filter(&backend, &config, "s", &excerpts);
     assert_eq!(*backend.seen.lock().unwrap(), 5, "head capped");
@@ -98,8 +100,15 @@ fn pack_rows_respects_row_and_token_budgets() {
     let _g = lock();
     let excerpts: Vec<String> = (0..20).map(|i| format!("excerpt {i}")).collect();
     let rows = pack_rows("state", &excerpts, 2000);
-    assert!(rows.len() >= 2, "20 questions exceed one row: {}", rows.len());
-    assert!(rows.iter().all(|r| r.questions.len() <= MAX_QUESTIONS_PER_ROW));
+    assert!(
+        rows.len() >= 2,
+        "20 questions exceed one row: {}",
+        rows.len()
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.questions.len() <= MAX_QUESTIONS_PER_ROW)
+    );
     let total: usize = rows.iter().map(|r| r.questions.len()).sum();
     assert_eq!(total, 20, "no question lost or duplicated");
 }

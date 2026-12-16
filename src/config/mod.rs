@@ -435,7 +435,6 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_max_candidates")]
     pub max_candidates: usize,
 
-
     /// Emit JSONL recall-flow diagnostics to stderr (CLI --debug only)
     #[serde(skip)]
     pub debug_flow: bool,
@@ -1573,7 +1572,9 @@ max_chunk_chars = 2500
                 token: Some(bad.to_string()),
                 ..Default::default()
             };
-            let err = config.validate().expect_err("explicit invalid token must fail");
+            let err = config
+                .validate()
+                .expect_err("explicit invalid token must fail");
             assert!(
                 err.contains("server.token"),
                 "error names the setting: {err}"

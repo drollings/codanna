@@ -110,8 +110,7 @@ fn timeout_retries_once_then_succeeds() {
             });
         }
     });
-    let client =
-        ChatClient::new(&format!("http://{addr}"), "probe-model", 300).unwrap();
+    let client = ChatClient::new(&format!("http://{addr}"), "probe-model", 300).unwrap();
     let (reply, _) = client.send(&user("ping")).expect("retry heals");
     assert_eq!(reply, "warm");
     assert_eq!(*hits.lock().unwrap(), 2, "exactly one retry");

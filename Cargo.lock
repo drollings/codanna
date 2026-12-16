@@ -724,6 +724,8 @@ dependencies = [
  "fastembed",
  "figment",
  "fluent-concurrency",
+ "fluent-decision",
+ "fluent-grounding",
  "fluent-llm",
  "fluent-mcp",
  "fluent-wvr",
@@ -1542,6 +1544,43 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fluent-decision"
+version = "0.2.0"
+dependencies = [
+ "bon",
+ "common-core",
+ "fluent-concurrency",
+ "fluent-llm",
+ "fluent-wvr",
+ "futures-util",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "fluent-grounding"
+version = "0.2.0"
+dependencies = [
+ "bon",
+ "common-core",
+ "fluent-concurrency",
+ "fluent-decision",
+ "fluent-llm",
+ "fluent-wvr",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "vector-search",
 ]
 
 [[package]]
