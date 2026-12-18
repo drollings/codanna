@@ -86,6 +86,8 @@ pub struct CodeIntelligenceServer {
     /// not the transport: stdio constructors set it true, the HTTP/HTTPS
     /// constructor sets it false.
     allow_index_writes: bool,
+    /// Shared admission for blocking explain work across MCP requests.
+    pub explain_service: Arc<crate::cli::commands::explain::ExplainService>,
 }
 
 impl CodeIntelligenceServer {
@@ -97,6 +99,7 @@ impl CodeIntelligenceServer {
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
             allow_index_writes: true,
+            explain_service: Arc::new(crate::cli::commands::explain::ExplainService::default()),
         }
     }
 
@@ -109,6 +112,7 @@ impl CodeIntelligenceServer {
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
             allow_index_writes: true,
+            explain_service: Arc::new(crate::cli::commands::explain::ExplainService::default()),
         }
     }
 
@@ -121,6 +125,7 @@ impl CodeIntelligenceServer {
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
             allow_index_writes: false,
+            explain_service: Arc::new(crate::cli::commands::explain::ExplainService::default()),
         }
     }
 
@@ -130,6 +135,16 @@ impl CodeIntelligenceServer {
         broadcaster: Arc<crate::mcp::notifications::NotificationBroadcaster>,
     ) -> Self {
         self.broadcaster = Some(broadcaster);
+        self
+    }
+
+    /// Replace the shared explain admission service (tests/embedding callers).
+    #[must_use]
+    pub fn with_explain_service(
+        mut self,
+        service: Arc<crate::cli::commands::explain::ExplainService>,
+    ) -> Self {
+        self.explain_service = service;
         self
     }
 

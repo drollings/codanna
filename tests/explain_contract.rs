@@ -29,9 +29,7 @@ fn args_for(question: &str, json: bool, trace: bool) -> ExplainArgs {
     }
 }
 
-fn body_text(
-    out: &codanna::cli::commands::explain::ExplainOutput,
-) -> String {
+fn body_text(out: &codanna::cli::commands::explain::ExplainOutput) -> String {
     match &out.body {
         codanna::cli::commands::explain::ExplainBody::Json(body) => body.clone(),
         codanna::cli::commands::explain::ExplainBody::Markdown(body) => body.clone(),
@@ -114,11 +112,10 @@ fn answer_json_markdown_twins_and_provenance_fields() {
             trace,
             ..args_for("what is multiply", true, false)
         };
-        let out = answer_without_vector_precondition(&args, &live.facade)
-            .expect("native answer builds");
+        let out =
+            answer_without_vector_precondition(&args, &live.facade).expect("native answer builds");
         let body = body_text(&out);
-        let value: serde_json::Value =
-            serde_json::from_str(&body).expect("answer JSON parses");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("answer JSON parses");
         for field in [
             "query",
             "intent",
@@ -156,8 +153,8 @@ fn answer_json_markdown_twins_and_provenance_fields() {
             trace,
             ..args_for("what is multiply", false, false)
         };
-        let md_out = answer_without_vector_precondition(&md_args, &live.facade)
-            .expect("markdown builds");
+        let md_out =
+            answer_without_vector_precondition(&md_args, &live.facade).expect("markdown builds");
         let md = body_text(&md_out);
         assert!(!md.is_empty());
         // Both twins cite the same top file when evidence is served.
@@ -166,10 +163,7 @@ fn answer_json_markdown_twins_and_provenance_fields() {
             let symbol = top["symbol"].as_str().unwrap_or("");
             if !file.is_empty() && !symbol.is_empty() {
                 let key = format!("{file} :: {symbol}");
-                assert!(
-                    body.contains(&key) || md.contains(&key),
-                    "twins cite {key}"
-                );
+                assert!(body.contains(&key) || md.contains(&key), "twins cite {key}");
             }
         }
         // Notes channel exists and stays UTF-8 joinable.
@@ -196,8 +190,7 @@ fn answer_live_scenarios_are_deterministic() {
             &answer_without_vector_precondition(&args, &live.facade).expect("second builds"),
         );
         assert_eq!(first, second, "deterministic: {question}");
-        let value: serde_json::Value =
-            serde_json::from_str(&first).expect("parses");
+        let value: serde_json::Value = serde_json::from_str(&first).expect("parses");
         assert!(value.get("evidence").is_some());
         assert!(value.get("gaps").is_some());
     }
@@ -240,8 +233,7 @@ fn plan_only_and_empty_pools_make_zero_dials() {
         plan_only: true,
         ..args_for("what is multiply", true, false)
     };
-    let out = answer_without_vector_precondition(&args, &live.facade)
-        .expect("plan-only builds");
+    let out = answer_without_vector_precondition(&args, &live.facade).expect("plan-only builds");
     let body = body_text(&out);
     assert!(body.contains("multiply") || body.contains("planned"));
 
@@ -389,8 +381,7 @@ fn payload_round_trip_and_golden_shape() {
         assert_eq!(payload.doc, item.doc);
         // Content key mirrors native identity byte-for-byte.
         let key = CodannaPayloadCodec::content_key_for_payload(&payload);
-        let native =
-            codanna::grounding_adapter::source::content_key_for(&item);
+        let native = codanna::grounding_adapter::source::content_key_for(&item);
         assert_eq!(key, native);
     }
     for doc in common::fixture_docs() {
@@ -460,9 +451,7 @@ fn payload_projection_matches_native_semantics() {
         .collect();
     assert!(projection.contentful(&records[0]));
     assert!(!projection.contentful(&records[2]), "bare row stays bare");
-    assert!(projection
-        .grounding_text(&records[0])
-        .contains("foo"));
+    assert!(projection.grounding_text(&records[0]).contains("foo"));
     assert!(projection.subject_text(&records[0]).contains("foo"));
 }
 
@@ -482,26 +471,27 @@ fn pure_planner_maps_native_routes_and_fails_closed() {
         ("xyzzy unseen wobble quark", "unknown"),
     ];
     for (question, _intent) in cases {
-        let native =
-            codanna::cli::commands::explain::plan(&words(question)).expect("native plans");
+        let native = codanna::cli::commands::explain::plan(&words(question)).expect("native plans");
         let query = to_generic_query(question, &[]);
         let generic = planner_impl.plan(&query).expect("pure plans");
         assert_eq!(generic.route, native.intent, "{question}");
         assert_eq!(generic.terms, native.subject, "{question}");
+        assert_eq!(generic.lookups.len(), 1, "{question}");
         assert_eq!(
-            generic.lookups.len(),
-            native.planned_searches.len(),
+            generic.lookups[0].name,
+            codanna::grounding_adapter::planner::RETRIEVAL_LOOKUP,
             "{question}"
         );
     }
     // Path queries map to file-scope without index reads.
     let query = to_generic_query("src/lib.rs", &[]);
     let generic = planner_impl.plan(&query).expect("path plans");
-    assert_eq!(generic.lookups[0].name, "file-scope");
+    assert_eq!(
+        generic.lookups[0].name,
+        codanna::grounding_adapter::planner::RETRIEVAL_LOOKUP
+    );
     // Blank fails closed.
-    assert!(planner_impl
-        .plan(&to_generic_query("   ", &[]))
-        .is_err());
+    assert!(planner_impl.plan(&to_generic_query("   ", &[])).is_err());
 }
 
 #[test]
@@ -514,9 +504,11 @@ fn adapter_plan_renderer_emits_native_bytes() {
         let query = codanna::grounding_adapter::planner::to_generic_query(question, &[]);
         let generic = planner_impl.plan(&query).expect("pure plans");
         let (json_body, text_body) =
-            codanna::grounding_adapter::render::render_native_plan_twins(&generic);
-        let expected_json =
-            codanna::cli::commands::explain::render_json(&native).to_string();
+            codanna::grounding_adapter::render::render_native_plan_twins_with_searches(
+                &generic,
+                &native.planned_searches,
+            );
+        let expected_json = codanna::cli::commands::explain::render_json(&native).to_string();
         let expected_text = codanna::cli::commands::explain::render_text(&native);
         assert_eq!(json_body, expected_json, "{question}");
         assert_eq!(text_body, expected_text, "{question}");
@@ -524,7 +516,8 @@ fn adapter_plan_renderer_emits_native_bytes() {
 }
 
 #[test]
-fn plan_only_uses_generic_engine_with_zero_sources() {    // Counting source proves plan-only touches no source.
+fn plan_only_uses_generic_engine_with_zero_sources() {
+    // Counting source proves plan-only touches no source.
     let (source, calls) = common::counting_source("find_symbol", vec![], vec![]);
     assert_eq!(common::load_calls(&calls), 0);
     let _ = source;
@@ -532,10 +525,10 @@ fn plan_only_uses_generic_engine_with_zero_sources() {    // Counting source pro
     let question = "where is foo defined";
     let native = codanna::cli::commands::explain::plan(&words(question)).expect("plans");
     let engine = fluent_grounding::grounded::GroundedEngine::builder()
-        .planner(std::sync::Arc::new(
-            codanna::grounding_adapter::planner::CodannaPlanner::new(),
+        .planner(
+            std::sync::Arc::new(codanna::grounding_adapter::planner::CodannaPlanner::new())
+                as std::sync::Arc<dyn fluent_grounding::grounded::Planner>,
         )
-            as std::sync::Arc<dyn fluent_grounding::grounded::Planner>)
         .build()
         .expect("engine builds");
     let query = codanna::grounding_adapter::planner::to_generic_query(question, &[]);
@@ -562,7 +555,11 @@ fn workspace_snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<Strin
                 }
                 stack.push(path);
             } else if path.is_file() {
-                let rel = path.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
                 let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 out.insert(rel, len);
             }
@@ -575,11 +572,13 @@ fn workspace_snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<Strin
 fn retrieval_only_makes_zero_dials_and_zero_writes() {
     let live = common::live_workspace();
     let before = workspace_snapshot(live._dir.path());
-    assert!(!live
-        ._dir
-        .path()
-        .join(".codanna/interpret-cache.json")
-        .exists());
+    assert!(
+        !live
+            ._dir
+            .path()
+            .join(".codanna/interpret-cache.json")
+            .exists()
+    );
     // Retrieval-only head with model legs conceptually enabled: no judge,
     // no interpret, no rescue, no cache reads/writes by construction.
     for intent in [
@@ -601,11 +600,13 @@ fn retrieval_only_makes_zero_dials_and_zero_writes() {
     }
     let after = workspace_snapshot(live._dir.path());
     assert_eq!(before, after, "retrieval writes nothing");
-    assert!(!live
-        ._dir
-        .path()
-        .join(".codanna/interpret-cache.json")
-        .exists());
+    assert!(
+        !live
+            ._dir
+            .path()
+            .join(".codanna/interpret-cache.json")
+            .exists()
+    );
 }
 
 #[test]
@@ -675,7 +676,11 @@ fn adapter_rank_applies_task_value_key_on_every_route() {
     };
     let definition = key_for("definition", vec!["foo".to_string()]);
     for route in ["caller", "file-scope", "card", "recall", "ambiguity-list"] {
-        assert_eq!(key_for(route, vec!["foo".to_string()]), definition, "route {route}");
+        assert_eq!(
+            key_for(route, vec!["foo".to_string()]),
+            definition,
+            "route {route}"
+        );
     }
     // Declared policy terms never enter the key either: ordering reads the
     // question text exactly like native `sort_by_rank`.
@@ -739,16 +744,18 @@ fn adapter_rank_advisory_tier_reads_effective_marks() {
     let rank = codanna::grounding_adapter::rank::CodannaRank;
     let tier_for = |label: Option<&str>| {
         let mut item = common::fixture_items()[0].clone();
-        item.judge = label.map(|label| {
-            codanna::cli::commands::explain::evidence::JudgeMark {
+        item.judge = label.map(
+            |label| codanna::cli::commands::explain::evidence::JudgeMark {
                 label: label.to_string(),
                 confidence: 0.5,
                 rung: "judged".to_string(),
-            }
-        });
+            },
+        );
         let mut record = codanna::grounding_adapter::source::to_generic_record(&item);
         if label == Some("post-judged") {
-            record.advisories.push(AdvisoryMark::new("relevance", "partial"));
+            record
+                .advisories
+                .push(AdvisoryMark::new("relevance", "partial"));
         }
         rank.advisory_tier(&record)
     };
@@ -756,7 +763,11 @@ fn adapter_rank_advisory_tier_reads_effective_marks() {
     assert_eq!(tier_for(Some("partial")), 1);
     assert_eq!(tier_for(Some("irrelevant")), 0);
     assert_eq!(tier_for(None), 0);
-    assert_eq!(tier_for(Some("post-judged")), 1, "advisory wins over snapshot");
+    assert_eq!(
+        tier_for(Some("post-judged")),
+        1,
+        "advisory wins over snapshot"
+    );
 }
 
 #[test]
@@ -779,8 +790,7 @@ fn grounding_policy_uses_configured_margin() {
     let mut second = first.clone();
     second.symbol = "rest".to_string();
     second.symbol_id = 2;
-    let to_scored = |item: &codanna::cli::commands::explain::evidence::EvidenceItem,
-                      score: f32| {
+    let to_scored = |item: &codanna::cli::commands::explain::evidence::EvidenceItem, score: f32| {
         let mut value = codanna::grounding_adapter::payload::CodannaPayloadCodec::encode_item(item);
         value["vector_score"] = serde_json::json!(score);
         let mut record = codanna::grounding_adapter::source::to_generic_record(item);
@@ -836,7 +846,10 @@ fn grounding_policy_uses_configured_margin() {
         &hits,
         &terms,
         0.2,
-        &codanna::query::GatePolicy { fail_open: true, strict: false },
+        &codanna::query::GatePolicy {
+            fail_open: true,
+            strict: false,
+        },
         &[],
     );
     assert_eq!(native_narrow.dropped, vec![1]);
@@ -844,7 +857,10 @@ fn grounding_policy_uses_configured_margin() {
         &hits,
         &terms,
         0.5,
-        &codanna::query::GatePolicy { fail_open: true, strict: false },
+        &codanna::query::GatePolicy {
+            fail_open: true,
+            strict: false,
+        },
         &[],
     );
     assert!(native_wide.dropped.is_empty());
@@ -881,13 +897,15 @@ fn docs_arbitration_clears_like_native() {
             .enable_all()
             .build()
             .expect("runtime builds");
-        runtime.block_on(policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
-            query: &query,
-            plan: &plan,
-            records,
-            docs: &docs,
-            projection: &projection,
-        }))
+        runtime.block_on(
+            policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
+                query: &query,
+                plan: &plan,
+                records,
+                docs: &docs,
+                projection: &projection,
+            }),
+        )
     };
     // First doc maximally on-topic: healthy code keeps docs.
     let outcome = run(&[judged_record.clone()]).expect("arbitrates");
@@ -900,13 +918,15 @@ fn docs_arbitration_clears_like_native() {
         .build()
         .expect("runtime builds");
     let outcome = runtime
-        .block_on(policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
-            query: &query,
-            plan: &plan,
-            records: &[judged_record],
-            docs: &weak_docs,
-            projection: &projection,
-        }))
+        .block_on(
+            policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
+                query: &query,
+                plan: &plan,
+                records: &[judged_record],
+                docs: &weak_docs,
+                projection: &projection,
+            }),
+        )
         .expect("arbitrates");
     assert_eq!(outcome.withheld.len(), 1, "non-maximal docs clear");
     // Unjudged pool never clears, even with weak docs.
@@ -962,8 +982,7 @@ fn gap_codec_maps_and_never_drops() {
 fn request_context_shares_one_retrieval() {
     use std::sync::Arc;
     let live = common::live_workspace();
-    let planned =
-        codanna::cli::commands::explain::plan(&words("what is multiply")).expect("plans");
+    let planned = codanna::cli::commands::explain::plan(&words("what is multiply")).expect("plans");
     let bundle = Arc::new(
         codanna::cli::commands::explain::retrieval::retrieve_candidates(
             &live.facade,
@@ -998,9 +1017,11 @@ fn request_context_shares_one_retrieval() {
     assert_eq!(context.subject, planned.subject);
     assert_eq!(context.planned_searches, planned.planned_searches);
     // Native twins agree on the presentation facts.
-    let native =
-        answer_without_vector_precondition(&args_for("what is multiply", true, false), &live.facade)
-            .expect("native answers");
+    let native = answer_without_vector_precondition(
+        &args_for("what is multiply", true, false),
+        &live.facade,
+    )
+    .expect("native answers");
     let body = body_text(&native);
     let value: serde_json::Value = serde_json::from_str(&body).expect("parses");
     assert_eq!(value["scope"].as_str(), Some(context.scope.as_str()));
@@ -1017,11 +1038,9 @@ async fn answer_mapping_replays_native_twins() {
         "who calls worker_step",
         "xyzzy unseen wobble quark",
     ] {
-        let native_out = answer_without_vector_precondition(
-            &args_for(question, true, false),
-            &live.facade,
-        )
-        .expect("native answers");
+        let native_out =
+            answer_without_vector_precondition(&args_for(question, true, false), &live.facade)
+                .expect("native answers");
         let generic_out =
             codanna::cli::commands::explain::answer_generic_without_vector_precondition(
                 &args_for(question, true, false),
@@ -1036,22 +1055,37 @@ async fn answer_mapping_replays_native_twins() {
         let generic_value: serde_json::Value =
             serde_json::from_str(&generic_body).expect("generic parses");
         // Plan twins agree.
-        assert_eq!(native_value["intent"], generic_value["intent"], "{question}");
-        assert_eq!(native_value["subject"], generic_value["subject"], "{question}");
+        assert_eq!(
+            native_value["intent"], generic_value["intent"],
+            "{question}"
+        );
+        assert_eq!(
+            native_value["subject"], generic_value["subject"],
+            "{question}"
+        );
         assert_eq!(
             native_value["planned_searches"], generic_value["planned_searches"],
             "{question}"
         );
         // Row order, citation identity, and freshness twin the native pool.
-        assert_eq!(native_value["evidence"], generic_value["evidence"], "{question}");
+        assert_eq!(
+            native_value["evidence"], generic_value["evidence"],
+            "{question}"
+        );
         // Fallback body serves legacy digest bytes on both paths.
-        assert_eq!(native_value["answer"], generic_value["answer"], "{question}");
+        assert_eq!(
+            native_value["answer"], generic_value["answer"],
+            "{question}"
+        );
         // Docs twin, including docs-only/store states.
         assert_eq!(native_value["docs"], generic_value["docs"], "{question}");
         // Markdown twin names the same cited facts on both paths.
         let native_md = body_text(
             &answer_without_vector_precondition(
-                &ExplainArgs { json: false, ..args_for(question, false, false) },
+                &ExplainArgs {
+                    json: false,
+                    ..args_for(question, false, false)
+                },
                 &live.facade,
             )
             .expect("markdown answers"),
@@ -1106,20 +1140,19 @@ fn judgment_projection_matches_native_inputs() {
     let long = format!("{}?", "q ".repeat(400));
     let long_query = fluent_grounding::grounded::Query::new(long.clone());
     let state = projection.state(&long_query, &plan);
-    assert!(state.chars().count() <= 600, "state truncated to the excerpt cap");
+    assert!(
+        state.chars().count() <= 600,
+        "state truncated to the excerpt cap"
+    );
     assert!(long.starts_with(state.chars().take(10).collect::<String>().as_str()));
     // Excerpts are the served record texts verbatim.
-    let record = codanna::grounding_adapter::source::to_generic_record(
-        &common::fixture_items()[0],
-    );
+    let record = codanna::grounding_adapter::source::to_generic_record(&common::fixture_items()[0]);
     assert_eq!(projection.excerpt(&record), record.text);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn shadow_judgment_wire_parity_via_scripted_backend() {
-    use fluent_decision::decision::{
-        Decision, DecisionTransport, ScriptedDecideBackend,
-    };
+    use fluent_decision::decision::{Decision, DecisionTransport, ScriptedDecideBackend};
     use fluent_grounding::grounded::{JudgmentInput, JudgmentStage};
     let backend = Arc::new(ScriptedDecideBackend::canned(
         Decision::from_distribution(
@@ -1190,8 +1223,7 @@ async fn shadow_judgment_wire_parity_via_scripted_backend() {
     for (request, record) in sent.iter().zip(records.iter()) {
         assert_eq!(request.state, "what is foo", "bare-query state");
         assert_eq!(request.question, record.text, "verbatim excerpt");
-        let labels: Vec<String> =
-            request.options.iter().map(|o| o.label.clone()).collect();
+        let labels: Vec<String> = request.options.iter().map(|o| o.label.clone()).collect();
         assert_eq!(labels, expected_ballot, "pinned ballot bytes");
     }
 }
@@ -1236,7 +1268,10 @@ fn bridge_maps_native_verdicts_single_call() {
         .block_on(bridge.decide(request("fn foo()")))
         .expect("decides");
     assert_eq!(decided.label, "relevant");
-    assert!((decided.confidence - 0.9).abs() < 1e-6, "top-1 mass stays confidence");
+    assert!(
+        (decided.confidence - 0.9).abs() < 1e-6,
+        "top-1 mass stays confidence"
+    );
     assert_eq!(decided.distribution.len(), 3);
     // Batch groups one shared state into one native judge call.
     let decided_all = runtime
@@ -1274,8 +1309,14 @@ fn resolve_choice_position_mapping() {
         resolve_choice_position(Some(9), 3, true),
         ChoiceAction::Shadow { position: 9 }
     );
-    assert_eq!(resolve_choice_position(None, 3, true), ChoiceAction::Declined);
-    assert_eq!(resolve_choice_position(None, 3, false), ChoiceAction::Silent);
+    assert_eq!(
+        resolve_choice_position(None, 3, true),
+        ChoiceAction::Declined
+    );
+    assert_eq!(
+        resolve_choice_position(None, 3, false),
+        ChoiceAction::Silent
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1290,8 +1331,7 @@ async fn file_and_card_routes_zero_dials_with_usable_backend() {
     settings.models.decision.model = "test-model".to_string();
     let settings = std::sync::Arc::new(settings);
     let run = |question: &str| {
-        let planned =
-            codanna::cli::commands::explain::plan(&words(question)).expect("plans");
+        let planned = codanna::cli::commands::explain::plan(&words(question)).expect("plans");
         let intent = codanna::query::classify(question).intent;
         let facade = std::sync::Arc::new(
             codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
@@ -1302,24 +1342,28 @@ async fn file_and_card_routes_zero_dials_with_usable_backend() {
     // File scope: native skips judging by scope; the adapter gate skips the
     // stage, so no dials and no judgment gaps or marks.
     let (question, intent, planned, facade) = run("simple.rs");
-    let (native, generic, calls, _) =
-        codanna::grounding_adapter::live::answer_live_generic(
-            &question,
-            intent,
-            &planned,
-            facade,
-            std::sync::Arc::clone(&settings),
-            8,
-            true,
-            true,
-            false,
-        )
-        .await
-        .expect("file answer");
-    assert!(generic.provenance.judgments.is_empty(), "file scope: zero dials");
+    let (native, generic, calls, _) = codanna::grounding_adapter::live::answer_live_generic(
+        &question,
+        intent,
+        &planned,
+        facade,
+        std::sync::Arc::clone(&settings),
+        8,
+        true,
+        true,
+        false,
+    )
+    .await
+    .expect("file answer");
     assert!(
-        generic.gaps.iter().all(|gap| !gap.detail.contains("judg")
-            || !gap.detail.contains("judgment")),
+        generic.provenance.judgments.is_empty(),
+        "file scope: zero dials"
+    );
+    assert!(
+        generic
+            .gaps
+            .iter()
+            .all(|gap| !gap.detail.contains("judg") || !gap.detail.contains("judgment")),
         "file scope: no judgment gaps"
     );
     let _ = (native, calls);
@@ -1362,27 +1406,28 @@ async fn attached_judgment_marks_shadow_keep_all_over_loopback() {
         codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
             .expect("facade re-opens"),
     );
-    let (native, generic, calls, _) =
-        codanna::grounding_adapter::live::answer_live_generic(
-            question,
-            intent,
-            &planned,
-            facade,
-            std::sync::Arc::clone(&settings),
-            8,
-            true,
-            true,
-            false,
-        )
-        .await
-        .expect("recall answer");
-    assert!(!generic.provenance.judgments.is_empty(), "shadow marks recorded");
-    assert!(!generic.provenance.degraded, "working judge is not degraded");
-    let generic_order: Vec<&str> = generic
-        .records
-        .iter()
-        .map(|r| r.id.as_str())
-        .collect();
+    let (native, generic, calls, _) = codanna::grounding_adapter::live::answer_live_generic(
+        question,
+        intent,
+        &planned,
+        facade,
+        std::sync::Arc::clone(&settings),
+        8,
+        true,
+        true,
+        false,
+    )
+    .await
+    .expect("recall answer");
+    assert!(
+        !generic.provenance.judgments.is_empty(),
+        "shadow marks recorded"
+    );
+    assert!(
+        !generic.provenance.degraded,
+        "working judge is not degraded"
+    );
+    let generic_order: Vec<&str> = generic.records.iter().map(|r| r.id.as_str()).collect();
     for record in &generic.records {
         assert!(
             record
@@ -1403,7 +1448,10 @@ async fn attached_judgment_marks_shadow_keep_all_over_loopback() {
         assert_eq!(&record.citation.key, key, "shadow keeps order");
     }
     let _ = calls;
-    assert!(stub.dials() > 0, "judgment dials through the shared backend");
+    assert!(
+        stub.dials() > 0,
+        "judgment dials through the shared backend"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1437,17 +1485,24 @@ async fn judgment_fault_degrades_open_with_no_trusted_marks() {
     )
     .await
     .expect("recall answer");
-    assert!(generic.provenance.judgments.is_empty(), "fault: no marks invented");
+    assert!(
+        generic.provenance.judgments.is_empty(),
+        "fault: no marks invented"
+    );
     assert!(generic.provenance.degraded, "fault: degraded");
     assert!(
-        generic.records.iter().flat_map(|r| r.advisories.iter()).all(|mark| mark.label != "relevant" && mark.label != "partial"),
+        generic
+            .records
+            .iter()
+            .flat_map(|r| r.advisories.iter())
+            .all(|mark| mark.label != "relevant" && mark.label != "partial"),
         "fault: no trusted marks"
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn calibrated_enforce_drops_only_through_passing_gate() {
-    use fluent_decision::decision::{Decision, DecisionCache, DecisionBreaker};
+    use fluent_decision::decision::{Decision, DecisionBreaker, DecisionCache};
     use fluent_grounding::grounded::{JudgmentInput, JudgmentMode, JudgmentStage};
     let build = |mode: fluent_grounding::grounded::JudgmentMode,
                  gate: Option<fluent_decision::decision::CalibratedGate>| {
@@ -1483,12 +1538,8 @@ async fn calibrated_enforce_drops_only_through_passing_gate() {
     };
     let records = || {
         vec![
-            codanna::grounding_adapter::source::to_generic_record(
-                &common::fixture_items()[0],
-            ),
-            codanna::grounding_adapter::source::to_generic_record(
-                &common::fixture_items()[1],
-            ),
+            codanna::grounding_adapter::source::to_generic_record(&common::fixture_items()[0]),
+            codanna::grounding_adapter::source::to_generic_record(&common::fixture_items()[1]),
         ]
     };
     let query = fluent_grounding::grounded::Query::new("what is foo");
@@ -1501,7 +1552,10 @@ async fn calibrated_enforce_drops_only_through_passing_gate() {
             records: &records(),
         })
         .await;
-    assert!(!outcome.authorized_drops.is_empty(), "passing gate authorizes drops");
+    assert!(
+        !outcome.authorized_drops.is_empty(),
+        "passing gate authorizes drops"
+    );
     // No gate: high-confidence uncalibrated labels never drop.
     let outcome = build(JudgmentMode::Enforce, None)
         .judge(JudgmentInput {
@@ -1510,7 +1564,10 @@ async fn calibrated_enforce_drops_only_through_passing_gate() {
             records: &records(),
         })
         .await;
-    assert!(outcome.authorized_drops.is_empty(), "ungated labels never drop");
+    assert!(
+        outcome.authorized_drops.is_empty(),
+        "ungated labels never drop"
+    );
     // Shadow never drops, whatever the labels say.
     let outcome = build(JudgmentMode::Shadow, Some(common::passing_gate()))
         .judge(JudgmentInput {
@@ -1551,20 +1608,22 @@ async fn calibrated_enforce_drops_only_through_passing_gate() {
         "degraded verdicts never drop"
     );
     // Fingerprint mismatch fails closed at construction.
-    assert!(fluent_grounding::grounded::LlmJudgmentStage::new(
-        codanna::decision::DecisionPoint::RecallRelevance
-            .spec(&codanna::config::Settings::default()),
-        fluent_decision::decision::DecisionTransport::local_only(),
-        DecisionCache::try_new(16).expect("cache"),
-        DecisionBreaker::new(5, 60_000).expect("breaker"),
-        None,
-        None,
-        JudgmentMode::Shadow,
-        "http://127.0.0.1:9",
-        "other-model",
-        fluent_llm::chat_transport::model_fingerprint("codanna-test-model"),
-    )
-    .is_err());
+    assert!(
+        fluent_grounding::grounded::LlmJudgmentStage::new(
+            codanna::decision::DecisionPoint::RecallRelevance
+                .spec(&codanna::config::Settings::default()),
+            fluent_decision::decision::DecisionTransport::local_only(),
+            DecisionCache::try_new(16).expect("cache"),
+            DecisionBreaker::new(5, 60_000).expect("breaker"),
+            None,
+            None,
+            JudgmentMode::Shadow,
+            "http://127.0.0.1:9",
+            "other-model",
+            fluent_llm::chat_transport::model_fingerprint("codanna-test-model"),
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1587,14 +1646,17 @@ async fn choice_floats_winner_keep_all_over_loopback() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    eprintln!("BACKEND={:?} OPTS={:?} DIALS={}", backend.kind(), codanna::decision::DecisionPoint::RecallRerank.spec(&settings).options(), stub.dials());
-    let expected = codanna::decision::endpoints::judge_choice_best(
-        &backend,
-        &settings,
-        state,
-        &pool,
-    )
-    .expect("loopback chooses");
+    eprintln!(
+        "BACKEND={:?} OPTS={:?} DIALS={}",
+        backend.kind(),
+        codanna::decision::DecisionPoint::RecallRerank
+            .spec(&settings)
+            .options(),
+        stub.dials()
+    );
+    let expected =
+        codanna::decision::endpoints::judge_choice_best(&backend, &settings, state, &pool)
+            .expect("loopback chooses");
     assert!(stub.dials() > 0, "choice dials once");
     // Request shape: pinned rerank spec template, capped candidates.
     let bodies = stub.received();
@@ -1608,7 +1670,10 @@ async fn choice_floats_winner_keep_all_over_loopback() {
         let questions = value["questions"].as_object().expect("questions");
         assert_eq!(questions.len(), 1, "single choice question");
         let question = &questions["q1"];
-        assert_eq!(question["instructions"].as_str(), Some(expected_template.as_str()));
+        assert_eq!(
+            question["instructions"].as_str(),
+            Some(expected_template.as_str())
+        );
         let criteria = question["criteria"].as_object().expect("criteria");
         assert!(criteria.len() <= 6, "pool capped at six");
         for excerpt in criteria.values().filter_map(|v| v.as_str()) {
@@ -1658,19 +1723,36 @@ async fn choice_floats_winner_keep_all_over_loopback() {
         .await;
     if expected > 0 && expected < records.len() {
         assert_eq!(outcome.position, Some(expected), "winner floats");
-        assert!(outcome.gaps.iter().any(|gap| gap.kind.as_str() == "choice-floated"
-            && gap.detail.contains(&format!("position {expected}"))));
-        assert!(outcome.marks.iter().any(|(_, mark)| mark.rung.as_deref() == Some("choice")));
+        assert!(
+            outcome
+                .gaps
+                .iter()
+                .any(|gap| gap.kind.as_str() == "choice-floated"
+                    && gap.detail.contains(&format!("position {expected}")))
+        );
+        assert!(
+            outcome
+                .marks
+                .iter()
+                .any(|(_, mark)| mark.rung.as_deref() == Some("choice"))
+        );
     } else {
         assert!(outcome.position.is_none(), "already-first stays");
-        assert!(outcome.gaps.iter().any(|gap| gap.kind.as_str() == "choice-shadow"));
+        assert!(
+            outcome
+                .gaps
+                .iter()
+                .any(|gap| gap.kind.as_str() == "choice-shadow")
+        );
     }
     // Absent backend: no stage, order preserved by construction.
-    assert!(codanna::grounding_adapter::decision::codanna_choice_stage(
-        &codanna::config::Settings::default(),
-        false
-    )
-    .is_none());
+    assert!(
+        codanna::grounding_adapter::decision::codanna_choice_stage(
+            &codanna::config::Settings::default(),
+            false
+        )
+        .is_none()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1709,8 +1791,7 @@ fn governed_stage_for_stub(
     query: &str,
 ) -> codanna::grounding_adapter::chat::CodannaGovernedChatStage {
     use codanna::grounding_adapter::prompts::CodannaPromptProjection;
-    let transport =
-        fluent_llm::chat_transport::ChatTransport::new(stub_url, "test-model");
+    let transport = fluent_llm::chat_transport::ChatTransport::new(stub_url, "test-model");
     let projection = std::sync::Arc::new(CodannaPromptProjection::new(
         query.to_string(),
         "definition".to_string(),
@@ -1726,7 +1807,11 @@ fn governed_stage_for_stub(
     .expect("stage builds")
 }
 
-fn scored_record(id: &str, citation: &str, text: &str) -> fluent_grounding::grounded::EvidenceRecord {
+fn scored_record(
+    id: &str,
+    citation: &str,
+    text: &str,
+) -> fluent_grounding::grounded::EvidenceRecord {
     fluent_grounding::grounded::EvidenceRecord::new(
         fluent_grounding::grounded::EvidenceId::new(id),
         fluent_grounding::grounded::Citation::new(citation, "file", citation),
@@ -1736,7 +1821,7 @@ fn scored_record(id: &str, citation: &str, text: &str) -> fluent_grounding::grou
 
 #[test]
 fn prompt_wording_matches_native_builders() {
-    use codanna::grounding_adapter::prompts as prompts;
+    use codanna::grounding_adapter::prompts;
     // System prompts are the native sentences verbatim.
     assert!(prompts::SYNTHESIS_SYSTEM.contains("shown evidence only"));
     assert!(prompts::RERANK_SYSTEM.contains("comma-separated list"));
@@ -1765,7 +1850,10 @@ fn prompt_wording_matches_native_builders() {
         let (id, citation, text) = projection.evidence_view(&record);
         assert_eq!(id, "src/lib.rs:0000000001");
         assert_eq!(citation, "src/lib.rs :: foo");
-        assert!(text.contains("[src/lib.rs :: foo]"), "citation identity heads the view");
+        assert!(
+            text.contains("[src/lib.rs :: foo]"),
+            "citation identity heads the view"
+        );
         assert!(text.contains("fn foo(alpha: u32)"), "signature travels");
         let prompt = projection.rerank_prompt(std::slice::from_ref(&record));
         assert!(prompt.contains(codanna::grounding_adapter::prompts::RERANK_SYSTEM));
@@ -1808,7 +1896,12 @@ async fn interpret_grounds_verbatim_two_sections() {
         messages[0]["content"].as_str(),
         Some(codanna::grounding_adapter::prompts::INTERPRET_SYSTEM)
     );
-    assert!(messages[1]["content"].as_str().unwrap_or("").contains("Question: what does multiply do"));
+    assert!(
+        messages[1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Question: what does multiply do")
+    );
     assert!(
         !bodies[0].contains("alice@example.com"),
         "prompts are redacted before the cap"
@@ -1871,7 +1964,8 @@ async fn rerank_permutes_keep_all_over_loopback() {
 #[tokio::test(flavor = "multi_thread")]
 async fn synthesis_serves_cited_prose_with_metadata_only_audit() {
     use fluent_grounding::grounded::ChatSynthesizer;
-    let stub = common::ChatStub::canned("The multiply function scales its argument [src/lib.rs :: foo].");
+    let stub =
+        common::ChatStub::canned("The multiply function scales its argument [src/lib.rs :: foo].");
     let stage = governed_stage_for_stub(&stub.url, "what is foo");
     let records = vec![codanna::grounding_adapter::source::to_generic_record(
         &common::fixture_items()[0],
@@ -1944,7 +2038,8 @@ fn synthesis_refusal_unsupported_invented_toolcall_matrix() {
         SynthesisVerdict::Fallback(gaps) => {
             assert!(!gaps.is_empty(), "invented citations are named");
             assert!(
-                gaps.iter().any(|g| g.kind.as_str() == "synthesis-invented-citation"),
+                gaps.iter()
+                    .any(|g| g.kind.as_str() == "synthesis-invented-citation"),
                 "invented citations named in the native taxonomy"
             );
         }
@@ -1966,20 +2061,50 @@ fn zero_dial_matrix_for_chat_stages() {
     // stage — zero dials by construction (no transport is ever built).
     let settings = codanna::config::Settings::default();
     assert!(
-        codanna::grounding_adapter::live::live_chat_stage(&settings, true, "q", "definition", "multi-symbol", "general", false, &[]).is_none(),
+        codanna::grounding_adapter::live::live_chat_stage(
+            &settings,
+            true,
+            "q",
+            "definition",
+            "multi-symbol",
+            "general",
+            false,
+            &[]
+        )
+        .is_none(),
         "--no-chat makes zero dials"
     );
     let mut disabled = codanna::config::Settings::default();
     disabled.models.chat.enabled = false;
     assert!(
-        codanna::grounding_adapter::live::live_chat_stage(&disabled, false, "q", "definition", "multi-symbol", "general", false, &[]).is_none(),
+        codanna::grounding_adapter::live::live_chat_stage(
+            &disabled,
+            false,
+            "q",
+            "definition",
+            "multi-symbol",
+            "general",
+            false,
+            &[]
+        )
+        .is_none(),
         "disabled chat makes zero dials"
     );
     let mut invalid = codanna::config::Settings::default();
     invalid.models.chat.enabled = true;
     invalid.models.chat.base_url = "not a url".to_string();
     assert!(
-        codanna::grounding_adapter::live::live_chat_stage(&invalid, false, "q", "definition", "multi-symbol", "general", false, &[]).is_none(),
+        codanna::grounding_adapter::live::live_chat_stage(
+            &invalid,
+            false,
+            "q",
+            "definition",
+            "multi-symbol",
+            "general",
+            false,
+            &[]
+        )
+        .is_none(),
         "invalid endpoint makes zero dials"
     );
 }
@@ -2001,7 +2126,10 @@ async fn rerank_gate_eligibility_matrix() {
         scored_record("1", "f :: a", "alpha one"),
         scored_record("2", "f :: b", "alpha two"),
     ];
-    assert!(gate.allow(&query, &plan, &rows), "eligible pool earns one dial");
+    assert!(
+        gate.allow(&query, &plan, &rows),
+        "eligible pool earns one dial"
+    );
     let abort = fluent_concurrency::stream::StreamAbort::new();
     let _ = stage.rerank(&rows, abort).await;
     assert_eq!(stub.dials(), 1);
@@ -2013,11 +2141,21 @@ async fn rerank_gate_eligibility_matrix() {
     assert!(order.is_none() && gaps.is_empty());
     assert_eq!(quiet.dials(), 0, "single row never dials");
     // No-chat, file-scope-shaped, and single-row pools are denied.
-    let denied = codanna::grounding_adapter::chat::CodannaRerankGate::new(true, Some("lexical".to_string()), false);
+    let denied = codanna::grounding_adapter::chat::CodannaRerankGate::new(
+        true,
+        Some("lexical".to_string()),
+        false,
+    );
     assert!(!denied.allow(&query, &plan, &rows), "no-chat denies");
     let file_gate = codanna::grounding_adapter::chat::CodannaRerankGate::new(false, None, false);
-    assert!(!file_gate.allow(&query, &plan, &rows), "non-recall routes deny");
-    assert!(!file_gate.allow(&query, &plan, &rows[..1]), "single rows deny");
+    assert!(
+        !file_gate.allow(&query, &plan, &rows),
+        "non-recall routes deny"
+    );
+    assert!(
+        !file_gate.allow(&query, &plan, &rows[..1]),
+        "single rows deny"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2065,7 +2203,8 @@ async fn ungrounded_pool_skips_synthesis_without_dials() {
             "a".to_string(),
             bare_source as std::sync::Arc<dyn fluent_grounding::grounded::EvidenceSource>,
         )
-        .chat_stage(std::sync::Arc::new(stage) as std::sync::Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
+        .chat_stage(std::sync::Arc::new(stage)
+            as std::sync::Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
         .fallback_body_policy(std::sync::Arc::new(
             codanna::grounding_adapter::answer::CodannaFallbackBodyPolicy {
                 scope: "none".to_string(),
@@ -2073,7 +2212,8 @@ async fn ungrounded_pool_skips_synthesis_without_dials() {
                 card_text: None,
                 no_chat: true,
             },
-        ) as std::sync::Arc<dyn fluent_grounding::grounded::FallbackBodyPolicy>)
+        )
+            as std::sync::Arc<dyn fluent_grounding::grounded::FallbackBodyPolicy>)
         .build()
         .expect("engine builds");
     let answer = engine
@@ -2105,9 +2245,15 @@ async fn ungrounded_pool_skips_synthesis_without_dials() {
             &bare
         ))
     );
-    assert_eq!(answer.body, expected, "fallback body twins the native digest");
+    assert_eq!(
+        answer.body, expected,
+        "fallback body twins the native digest"
+    );
     assert!(
-        answer.gaps.iter().any(|gap| gap.kind.as_str() == "synthesis-withheld"),
+        answer
+            .gaps
+            .iter()
+            .any(|gap| gap.kind.as_str() == "synthesis-withheld"),
         "skipped synthesis is named"
     );
 }
@@ -2137,9 +2283,16 @@ fn capability_notes_twin_native_channel() {
         args.no_chat,
     );
     assert_eq!(native.notes, generic_notes, "notes twin the native channel");
-    assert!(!generic_notes.is_empty(), "missing legs are named, never silent");
+    assert!(
+        !generic_notes.is_empty(),
+        "missing legs are named, never silent"
+    );
     assert!(generic_notes.iter().any(|n| n.contains("chat: no usable")));
-    assert!(generic_notes.iter().any(|n| n.contains("decision: no usable")));
+    assert!(
+        generic_notes
+            .iter()
+            .any(|n| n.contains("decision: no usable"))
+    );
     assert!(generic_notes.iter().any(|n| n.contains("Endpoints:")));
 }
 
@@ -2150,9 +2303,7 @@ fn capability_notes_twin_native_channel() {
 fn trigger_answer(
     records: &[fluent_grounding::grounded::EvidenceRecord],
 ) -> fluent_grounding::grounded::GroundedAnswer {
-    use fluent_grounding::grounded::{
-        AnswerProvenance, BodySource, GroundedAnswer, Query,
-    };
+    use fluent_grounding::grounded::{AnswerProvenance, BodySource, GroundedAnswer, Query};
     let plan = fluent_grounding::grounded::Plan::new("how does foo work", "conceptual");
     GroundedAnswer {
         query: Query::new("how does foo work"),
@@ -2198,9 +2349,7 @@ fn rescue_trigger_matches_native_is_thin() {
     use codanna::grounding_adapter::rescue::CodannaRescueTrigger;
     use fluent_grounding::grounded::RescueTrigger;
     let trigger = CodannaRescueTrigger;
-    let plan_c = || {
-        fluent_grounding::grounded::Plan::new("how does foo work", "conceptual")
-    };
+    let plan_c = || fluent_grounding::grounded::Plan::new("how does foo work", "conceptual");
     let plan_d = || fluent_grounding::grounded::Plan::new("foo", "definition");
     let native_thin = |items: &[codanna::cli::commands::explain::evidence::EvidenceItem]| {
         codanna::cli::commands::explain::evidence::is_thin(&native_evidence_of(items, &[]))
@@ -2320,13 +2469,22 @@ fn rescue_mapper_identity_never_reruns_first_pass() {
     // Caps bound new work with accounting; blank terms map to nothing.
     let (new, gaps) = dedupe_rescue_lookups(
         &plan,
-        &["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string(), "e".to_string()],
+        &[
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+            "e".to_string(),
+        ],
         &mapper,
         2,
     );
     assert_eq!(new.len(), 2, "max_new caps rescue");
     assert!(!gaps.is_empty(), "cap named");
-    assert!(mapper.lookup_for_term("   ").is_none(), "blank terms map to nothing");
+    assert!(
+        mapper.lookup_for_term("   ").is_none(),
+        "blank terms map to nothing"
+    );
 }
 
 #[test]
@@ -2353,7 +2511,10 @@ fn rescue_context_builds_native_sections_without_retrieval() {
     });
     assert!(outcome.context.contains("Ledger"), "ledger travels");
     assert!(outcome.context.contains("conceptual"), "intent travels");
-    assert!(outcome.context.contains("Code context"), "code corpus travels");
+    assert!(
+        outcome.context.contains("Code context"),
+        "code corpus travels"
+    );
     assert!(outcome.context.contains("foo alpha"), "weak rows travel");
     assert!(outcome.context.contains("Known gaps"), "gaps travel");
     assert!(outcome.context.contains("capped"), "gap detail travels");
@@ -2363,12 +2524,11 @@ fn rescue_context_builds_native_sections_without_retrieval() {
 
 #[test]
 fn interpret_grounds_verbatim_and_drops_ungrounded() {
-    use codanna::grounding_adapter::prompts as prompts;
+    use codanna::grounding_adapter::prompts;
     // Two labeled sections split and ground separately.
     let (identifiers, phrases) =
         prompts::split_reply_sections("IDENTIFIERS: foo, bar\nPHRASES: hot reload, other");
-    let grounded =
-        prompts::ground_identifiers(&identifiers, "fn foo() {}\nfn bar() {}\n");
+    let grounded = prompts::ground_identifiers(&identifiers, "fn foo() {}\nfn bar() {}\n");
     assert!(grounded.contains(&"foo".to_string()));
     assert!(grounded.contains(&"bar".to_string()));
     let grounded_docs = prompts::ground_doc_phrases(&phrases, "hot reload now\n");
@@ -2378,9 +2538,7 @@ fn interpret_grounds_verbatim_and_drops_ungrounded() {
     assert!(prompts::ground_doc_phrases("PHRASES: zzzznonsense", "other docs").is_empty());
 }
 
-fn workspace_snapshot_limited(
-    dir: &std::path::Path,
-) -> std::collections::BTreeMap<String, u64> {
+fn workspace_snapshot_limited(dir: &std::path::Path) -> std::collections::BTreeMap<String, u64> {
     let mut out = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(top) = stack.pop() {
@@ -2394,7 +2552,11 @@ fn workspace_snapshot_limited(
                 }
                 stack.push(path);
             } else if path.is_file() {
-                let rel = path.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
                 let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 out.insert(rel, len);
             }
@@ -2420,33 +2582,40 @@ async fn serving_writes_nothing_with_model_legs_enabled() {
     settings.models.decision.model = "test-model".to_string();
     let settings = std::sync::Arc::new(settings);
     let before = workspace_snapshot_limited(live._dir.path());
-    for question in ["what is multiply", "how does multiply work", "xyzzy unseen wobble quark"] {
+    for question in [
+        "what is multiply",
+        "how does multiply work",
+        "xyzzy unseen wobble quark",
+    ] {
         let planned = codanna::cli::commands::explain::plan(&words(question)).expect("plans");
         let intent = codanna::query::classify(question).intent;
         let facade = std::sync::Arc::new(
             codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
                 .expect("facade re-opens"),
         );
-        let (native, generic, calls, _) =
-            codanna::grounding_adapter::live::answer_live_generic(
-                question,
-                intent,
-                &planned,
-                facade,
-                std::sync::Arc::clone(&settings),
-                8,
-                false,
-                true,
-                true,
-            )
-            .await
-            .expect("live answer");
+        let (native, generic, calls, _) = codanna::grounding_adapter::live::answer_live_generic(
+            question,
+            intent,
+            &planned,
+            facade,
+            std::sync::Arc::clone(&settings),
+            8,
+            false,
+            true,
+            true,
+        )
+        .await
+        .expect("live answer");
         let _ = (native, generic, calls);
     }
     let after = workspace_snapshot_limited(live._dir.path());
     assert_eq!(before, after, "generic serving writes nothing");
     assert!(
-        !live._dir.path().join(".codanna/interpret-cache.json").exists(),
+        !live
+            ._dir
+            .path()
+            .join(".codanna/interpret-cache.json")
+            .exists(),
         "no implicit interpret-cache writes"
     );
     // No adapter path may touch the native interpret cache helpers.
@@ -2457,16 +2626,26 @@ async fn serving_writes_nothing_with_model_legs_enabled() {
             adapter_text.push_str(&std::fs::read_to_string(entry.path()).expect("file reads"));
         }
     }
-    assert!(!adapter_text.contains("lookup_cached"), "no cache reads in adapter");
-    assert!(!adapter_text.contains("store_terms"), "no cache writes in adapter");
-    assert!(!adapter_text.contains("interpret-cache"), "no cache paths in adapter");
+    assert!(
+        !adapter_text.contains("lookup_cached"),
+        "no cache reads in adapter"
+    );
+    assert!(
+        !adapter_text.contains("store_terms"),
+        "no cache writes in adapter"
+    );
+    assert!(
+        !adapter_text.contains("interpret-cache"),
+        "no cache paths in adapter"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rescue_round_bounded_cost_and_hashed_provenance() {
     // Thin pool (judge-dismissed) with model legs: exactly one rescue
     // round, bounded new lookups, hashed (never raw) follow-up terms.
-    let chat_stub = common::ChatStub::canned("IDENTIFIERS: multiply\nPHRASES: nothing matches this");
+    let chat_stub =
+        common::ChatStub::canned("IDENTIFIERS: multiply\nPHRASES: nothing matches this");
     let decision_stub = common::DecisionStub::canned("1", "irrelevant");
     let live = common::live_workspace();
     let mut settings = (*live.settings).clone();
@@ -2492,20 +2671,19 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
         ),
     );
     let first_pass_lookups = planned.planned_searches.len();
-    let (_, generic, rescue_calls, _) =
-        codanna::grounding_adapter::live::answer_live_generic(
-            question,
-            intent,
-            &planned,
-            facade,
-            std::sync::Arc::clone(&settings),
-            8,
-            false,
-            true,
-            true,
-        )
-        .await
-        .expect("live answer");
+    let (_, generic, rescue_calls, _) = codanna::grounding_adapter::live::answer_live_generic(
+        question,
+        intent,
+        &planned,
+        facade,
+        std::sync::Arc::clone(&settings),
+        8,
+        false,
+        true,
+        true,
+    )
+    .await
+    .expect("live answer");
     let _ = calls;
     // Post-rescue re-judgment ran over the merged pool: first-pass rows
     // carry two advisory marks (initial pass plus re-judgment), while any
@@ -2522,7 +2700,10 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
     );
     let bodies = chat_stub.received();
     assert_eq!(
-        bodies.iter().filter(|b| b.contains("List search terms")).count(),
+        bodies
+            .iter()
+            .filter(|b| b.contains("List search terms"))
+            .count(),
         1,
         "exactly one interpretation dial for the single rescue round"
     );
@@ -2544,7 +2725,11 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
         assert!(term.chars().all(|c| c.is_ascii_hexdigit()));
     }
     assert!(
-        !generic.provenance.followup_terms.iter().any(|t| t == "multiply"),
+        !generic
+            .provenance
+            .followup_terms
+            .iter()
+            .any(|t| t == "multiply"),
         "no raw terms leak into provenance"
     );
     let _ = bundle;
@@ -2611,23 +2796,40 @@ fn synthesis_dialect_parity_matrix() {
     };
     // Bare-symbol bracket citation: native sent keys are bare symbols.
     let (verdict, _) = run("The foo function scales its argument [foo].");
-    assert!(matches!(verdict, SynthesisVerdict::Serve(_, _)), "bare bracket serves: {verdict:?}");
-    // Unbracketed mention naming the sent symbol verbatim.
+    assert!(
+        matches!(verdict, SynthesisVerdict::Serve(_, _)),
+        "bare bracket serves: {verdict:?}"
+    );
+    // A bare mention without an explicit citation is not a sent reference.
     let (verdict, _) = run("The foo function in src/lib.rs scales its argument.");
-    assert!(matches!(verdict, SynthesisVerdict::Serve(_, _)), "unbracketed mention serves: {verdict:?}");
+    assert!(
+        matches!(verdict, SynthesisVerdict::Fallback(_)),
+        "uncited mention falls back: {verdict:?}"
+    );
     // Boilerplate intro is a claim unit with no sent reference: both
     // dialects fall back (native tidy does not strip this line either).
-    let (verdict, _) = run("Based on the evidence provided:\nfoo scales its argument [src/lib.rs :: foo].");
-    assert!(matches!(verdict, SynthesisVerdict::Fallback(_)), "boilerplate unit falls back: {verdict:?}");
+    let (verdict, _) =
+        run("Based on the evidence provided:\nfoo scales its argument [src/lib.rs :: foo].");
+    assert!(
+        matches!(verdict, SynthesisVerdict::Fallback(_)),
+        "boilerplate unit falls back: {verdict:?}"
+    );
     // Multi-sentence honest refusal serves with the refusal gap.
-    let (verdict, _) = run("I cannot answer this from the served evidence. No code row was judged relevant.");
+    let (verdict, _) =
+        run("I cannot answer this from the served evidence. No code row was judged relevant.");
     match verdict {
         SynthesisVerdict::Serve(_, gaps) => {
-            assert!(gaps.iter().any(|g| g.kind.as_str() == "synthesis-refused"), "refusal gap named");
+            assert!(
+                gaps.iter().any(|g| g.kind.as_str() == "synthesis-refused"),
+                "refusal gap named"
+            );
         }
         other => panic!("multi-unit refusal must serve: {other:?}"),
     }
     // Full citation form still serves.
     let (verdict, _) = run("The multiply function scales its argument [src/lib.rs :: foo].");
-    assert!(matches!(verdict, SynthesisVerdict::Serve(_, _)), "full citation serves: {verdict:?}");
+    assert!(
+        matches!(verdict, SynthesisVerdict::Serve(_, _)),
+        "full citation serves: {verdict:?}"
+    );
 }

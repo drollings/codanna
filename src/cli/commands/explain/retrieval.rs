@@ -13,7 +13,7 @@ use crate::query::Intent;
 
 use super::docs::DocSection;
 use super::evidence::{
-    Evidence, EvidenceItem, EXPLAIN_GRAPH_ROWS, EXPLAIN_GRAPH_SEEDS, EXPLAIN_NAME_ROWS,
+    EXPLAIN_GRAPH_ROWS, EXPLAIN_GRAPH_SEEDS, EXPLAIN_NAME_ROWS, Evidence, EvidenceItem,
     collect_card, collect_docs, collect_file, collect_recall, collect_resolved, collect_single,
     enrich_sources, expand_graph, new_evidence, order_terms, probe_subject_target,
     retain_grounded_appends, scope_of, supplement_names, wants_docs,
@@ -121,12 +121,7 @@ pub fn retrieve_candidates(
                     &mut evidence,
                     &source,
                 );
-                enrich_sources(
-                    facade,
-                    config,
-                    &mut evidence.items,
-                    &order_terms(query),
-                );
+                enrich_sources(facade, config, &mut evidence.items, &order_terms(query));
             }
             evidence.scope = "project".to_string();
             return bundle_from_head_complete(&mut evidence);
@@ -184,22 +179,12 @@ pub fn retrieve_candidates(
         Intent::Conceptual | Intent::Unknown => {
             let mut routed = false;
             if intent == Intent::Conceptual
-                && let Some(subject) =
-                    crate::query::mechanism_action_target(query)
+                && let Some(subject) = crate::query::mechanism_action_target(query)
             {
                 use crate::query::Subject;
                 match subject {
-                    Subject::Exact(target)
-                        if crate::query::is_path_query(&target) =>
-                    {
-                        collect_file(
-                            facade,
-                            config,
-                            &target,
-                            limit,
-                            excerpt_cap,
-                            &mut evidence,
-                        );
+                    Subject::Exact(target) if crate::query::is_path_query(&target) => {
+                        collect_file(facade, config, &target, limit, excerpt_cap, &mut evidence);
                         routed = true;
                     }
                     Subject::Exact(name) => {

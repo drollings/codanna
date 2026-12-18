@@ -6,6 +6,9 @@
 
 use fluent_grounding::grounded::{Plan, PlannedLookup, Query};
 
+/// Single executable composite acquisition lookup for Codanna serving.
+pub const RETRIEVAL_LOOKUP: &str = "codanna-retrieval";
+
 /// Map one classified verdict onto a bounded generic plan.
 fn map_verdict(
     query_text: &str,
@@ -17,10 +20,7 @@ fn map_verdict(
     let mut generic = Plan::new(query_text.to_string(), intent_label.to_string());
     generic.confidence = f64::from(confidence);
     generic.terms = subject;
-    generic.lookups = planned_searches
-        .iter()
-        .map(PlannedLookup::new)
-        .collect();
+    generic.lookups = planned_searches.iter().map(PlannedLookup::new).collect();
     generic
 }
 
@@ -66,14 +66,7 @@ impl fluent_grounding::grounded::Planner for CodannaPlanner {
             return Err(fluent_grounding::grounded::PlanError::EmptyQuery);
         }
         let verdict = crate::query::classify(&query.text);
-        let planned = if crate::query::is_path_query(&query.text) {
-            vec!["file-scope".to_string()]
-        } else {
-            crate::cli::commands::explain::plan::planned_searches(verdict.intent)
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        };
+        let planned = vec![RETRIEVAL_LOOKUP.to_string()];
         let subject = if query.terms.is_empty() {
             verdict.subject
         } else {

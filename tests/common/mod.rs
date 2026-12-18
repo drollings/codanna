@@ -36,11 +36,7 @@ pub fn make_item(
     doc: &str,
     freshness: Freshness,
     fused_standing: u16,
-    judge: Option<(
-        &str,
-        f32,
-        &str,
-    )>,
+    judge: Option<(&str, f32, &str)>,
     implements_arrival: bool,
 ) -> EvidenceItem {
     EvidenceItem {
@@ -197,19 +193,9 @@ pub fn counting_source(
     name: &str,
     records: Vec<fluent_grounding::grounded::EvidenceRecord>,
     docs: Vec<fluent_grounding::grounded::DocRecord>,
-) -> (
-    Arc<FixtureSource>,
-    Arc<AtomicUsize>,
-) {
+) -> (Arc<FixtureSource>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let source = Arc::new(
-        FixtureSource::new(
-            name,
-            records,
-            docs,
-            Arc::clone(&calls),
-        ),
-    );
+    let source = Arc::new(FixtureSource::new(name, records, docs, Arc::clone(&calls)));
     (source, calls)
 }
 
@@ -303,10 +289,7 @@ impl TermMapper {
 }
 
 impl fluent_grounding::grounded::RescueMapper for TermMapper {
-    fn lookup_for_term(
-        &self,
-        term: &str,
-    ) -> Option<fluent_grounding::grounded::PlannedLookup> {
+    fn lookup_for_term(&self, term: &str) -> Option<fluent_grounding::grounded::PlannedLookup> {
         if term.trim().is_empty() {
             return None;
         }
@@ -331,7 +314,8 @@ impl ChatStub {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
         let addr = listener.local_addr().expect("stub addr");
         let hits: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
-        let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&hits);
         let seen_bodies = Arc::clone(&bodies);
         std::thread::spawn(move || {
@@ -354,7 +338,9 @@ impl ChatStub {
                                 header_end = Some(pos + 4);
                                 let head = String::from_utf8_lossy(&raw[..pos + 4]).to_string();
                                 for line in head.lines() {
-                                    if let Some(rest) = line.to_lowercase().strip_prefix("content-length:") {
+                                    if let Some(rest) =
+                                        line.to_lowercase().strip_prefix("content-length:")
+                                    {
                                         content_len = rest.trim().parse().unwrap_or(0);
                                     }
                                 }
@@ -372,9 +358,10 @@ impl ChatStub {
                             Err(_) => break,
                         }
                     }
-                    seen_bodies.lock().expect("lock").push(
-                        String::from_utf8_lossy(&raw[header_len..]).to_string(),
-                    );
+                    seen_bodies
+                        .lock()
+                        .expect("lock")
+                        .push(String::from_utf8_lossy(&raw[header_len..]).to_string());
                 }
                 let payload =
                     serde_json::json!({"choices": [{"message": {"role": "assistant", "content": reply}}]})
@@ -495,15 +482,15 @@ impl fluent_grounding::grounded::Planner for FixedPlanPlanner {
         &self,
         _query: &fluent_grounding::grounded::Query,
     ) -> Result<fluent_grounding::grounded::Plan, fluent_grounding::grounded::PlanError> {
-        Ok(codanna::grounding_adapter::planner::to_generic_plan(&self.plan))
+        Ok(codanna::grounding_adapter::planner::to_generic_plan(
+            &self.plan,
+        ))
     }
 }
 
 /// Build a fixed native plan for one question (harness oracle).
 #[must_use]
-pub fn fixed_plan(
-    question_words: &[String],
-) -> codanna::cli::commands::explain::plan::ExplainPlan {
+pub fn fixed_plan(question_words: &[String]) -> codanna::cli::commands::explain::plan::ExplainPlan {
     codanna::cli::commands::explain::plan::plan(question_words).expect("fixture plan builds")
 }
 
@@ -515,14 +502,15 @@ pub fn fixed_plan(
 /// with live settings; this fixed-settings helper is test-only.
 #[must_use]
 pub fn relevance_spec() -> fluent_decision::decision::QuestionSpec {
-    codanna::decision::DecisionPoint::RecallRelevance
-        .spec(&codanna::config::Settings::default())
+    codanna::decision::DecisionPoint::RecallRelevance.spec(&codanna::config::Settings::default())
 }
 
 /// Scripted backend for harness parity (zero dials).
 #[must_use]
 pub fn scripted_stub() -> std::sync::Arc<fluent_decision::decision::ScriptedDecideBackend> {
-    std::sync::Arc::new(fluent_decision::decision::ScriptedDecideBackend::new(vec![]))
+    std::sync::Arc::new(fluent_decision::decision::ScriptedDecideBackend::new(
+        vec![],
+    ))
 }
 
 /// Build a harness judgment stage (shadow, zero dials when backend absent).
@@ -663,7 +651,8 @@ impl DecisionStub {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
         let addr = listener.local_addr().expect("stub addr");
         let hits: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
-        let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_hits = Arc::clone(&hits);
         let seen_bodies = Arc::clone(&bodies);
         let winner = choice_winner.to_string();
@@ -698,7 +687,9 @@ impl DecisionStub {
                         Err(_) => break,
                     }
                 }
-                let Some(header_len) = header_end else { continue };
+                let Some(header_len) = header_end else {
+                    continue;
+                };
                 while raw.len() < header_len + content_len {
                     match stream.read(&mut buf) {
                         Ok(0) => break,
@@ -778,7 +769,6 @@ fn decision_stub_reply(body: &str, winner: &str, label: &str) -> String {
     }
     serde_json::json!({ "answers": answers }).to_string()
 }
-
 
 /// Harness governed chat stage (test support only, zero dials when idle).
 ///
@@ -895,21 +885,15 @@ pub struct LiveWorkspace {
 #[must_use]
 pub fn live_workspace() -> LiveWorkspace {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::copy(
-        "tests/fixtures/simple.rs",
-        dir.path().join("simple.rs"),
-    )
-    .expect("copy simple.rs fixture");
+    std::fs::copy("tests/fixtures/simple.rs", dir.path().join("simple.rs"))
+        .expect("copy simple.rs fixture");
     std::fs::write(
         dir.path().join("mechanism.rs"),
         "fn orchestrator() {\n    worker_step();\n}\nfn worker_step() {}\n",
     )
     .expect("write mechanism.rs");
-    std::fs::write(
-        dir.path().join("README.md"),
-        "# Foo\nfoo alpha beta\n",
-    )
-    .expect("write README.md");
+    std::fs::write(dir.path().join("README.md"), "# Foo\nfoo alpha beta\n")
+        .expect("write README.md");
     let settings = codanna::config::Settings {
         index_path: dir.path().join("index"),
         workspace_root: Some(dir.path().to_path_buf()),
@@ -952,38 +936,39 @@ pub async fn run_generic_end_to_end(
     usize,
     u128,
 ) {
+    use fluent_grounding::grounded::{GroundedConfig, GroundedEngine};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use fluent_grounding::grounded::{GroundedConfig, GroundedEngine};
 
     let calls = Arc::new(AtomicUsize::new(0));
     let mut builder = GroundedEngine::builder();
     for name in &lookups {
-        let src = Arc::new(
-            FixtureSource::new(
-                name.clone(),
-                records.clone(),
-                docs.clone(),
-                Arc::clone(&calls),
-            ),
-        );
+        let src = Arc::new(FixtureSource::new(
+            name.clone(),
+            records.clone(),
+            docs.clone(),
+            Arc::clone(&calls),
+        ));
         builder = builder.source(
             name.clone(),
             src as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
         );
     }
     let engine = builder
-        .projection(Arc::new(
-            codanna::grounding_adapter::projection::CodannaProjection,
-        ) as Arc<dyn fluent_grounding::grounded::RecordProjection>)
+        .projection(
+            Arc::new(codanna::grounding_adapter::projection::CodannaProjection)
+                as Arc<dyn fluent_grounding::grounded::RecordProjection>,
+        )
         .rank_policy(Arc::new(codanna::grounding_adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
             codanna::grounding_adapter::grounding::CodannaGroundingPolicy::default(),
-        ) as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .docs_admission_policy(Arc::new(
             codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
-        ) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("generic end-to-end engine builds");

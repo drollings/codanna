@@ -18,6 +18,277 @@ use fluent_grounding::grounded::{
 
 use crate::grounding_adapter::prompts::CodannaPromptProjection;
 
+/// Codanna presentation dialect: explicit `path :: symbol` citations,
+/// bracket shorthand, and the native tidy/refusal vocabulary. Resolution
+/// consults only exact-sent witness descriptors supplied by the ledger.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodannaCitationDialect;
+
+impl CodannaCitationDialect {
+    fn normalized(reference: &str) -> String {
+        reference
+            .trim()
+            .trim_matches(|c| c == '`' || c == '[' || c == ']')
+            .replace("::", " :: ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+impl fluent_llm::pack::CitationDialect for CodannaCitationDialect {
+    fn claim_units(&self, prose: &str) -> Vec<String> {
+        crate::cli::commands::explain::synthesize::claim_units(prose)
+    }
+
+    fn citations_in(&self, claim: &str) -> Vec<String> {
+        let chars: Vec<char> = claim.chars().collect();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < chars.len() {
+            if chars[index] == ':' && chars.get(index + 1) == Some(&':') {
+                let mut start = index;
+                while start > 0 && chars[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                while start > 0
+                    && (chars[start - 1].is_alphanumeric()
+                        || matches!(chars[start - 1], '_' | '.' | '/' | '-'))
+                {
+                    start -= 1;
+                }
+                let mut end = index + 2;
+                while end < chars.len() && chars[end].is_whitespace() {
+                    end += 1;
+                }
+                let sym_start = end;
+                let delimiter = if chars[..start]
+                    .iter()
+                    .rev()
+                    .take_while(|c| **c != '\n')
+                    .any(|c| *c == '[')
+                {
+                    Some(']')
+                } else {
+                    None
+                };
+                match delimiter {
+                    Some(close) => {
+                        while end < chars.len() && chars[end] != close && chars[end] != '\n' {
+                            end += 1;
+                        }
+                    }
+                    None => {
+                        while end < chars.len()
+                            && (chars[end].is_alphanumeric() || chars[end] == '_')
+                        {
+                            end += 1;
+                        }
+                    }
+                }
+                let path: String = chars[start..index].iter().collect();
+                let symbol: String = chars[sym_start..end].iter().collect();
+                let path = path.trim().to_string();
+                let symbol = symbol.trim().to_string();
+                if !path.is_empty() && !symbol.is_empty() {
+                    out.push(format!("{path} :: {symbol}"));
+                }
+                index = end.max(index + 2);
+                continue;
+            }
+            index += 1;
+        }
+        if out.is_empty() {
+            let raw: String = chars.iter().collect();
+            let mut cursor = 0;
+            while let Some(open_rel) = raw[cursor..].find('[') {
+                let open = cursor + open_rel + 1;
+                let Some(close_rel) = raw[open..].find(']') else {
+                    break;
+                };
+                let close = open + close_rel;
+                let inner = raw[open..close].trim();
+                if !inner.is_empty() && !inner.contains("::") {
+                    out.push(inner.to_string());
+                }
+                cursor = close + 1;
+            }
+        }
+        out
+    }
+
+    fn resolve_reference(
+        &self,
+        reference: &str,
+        witnesses: &[fluent_llm::chat_transport::WitnessDescriptor],
+    ) -> fluent_llm::pack::ReferenceResolution {
+        let norm = Self::normalized(reference);
+        if norm.is_empty() {
+            return fluent_llm::pack::ReferenceResolution::Unknown;
+        }
+        let matches: Vec<_> = if let Some((path, symbol)) = norm.split_once(" :: ") {
+            witnesses
+                .iter()
+                .filter(|witness| {
+                    witness.citation.as_deref().is_some_and(|citation| {
+                        let cite = Self::normalized(citation);
+                        cite.split_once(" :: ").is_some_and(|(file, name)| {
+                            name == symbol && (file == path || file.ends_with(path))
+                        })
+                    })
+                })
+                .cloned()
+                .collect()
+        } else {
+            witnesses
+                .iter()
+                .filter(|witness| {
+                    witness.citation.as_deref().is_some_and(|citation| {
+                        let cite = Self::normalized(citation);
+                        cite.split_once(" :: ")
+                            .is_some_and(|(_, symbol)| symbol == norm)
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        match matches.len() {
+            0 => fluent_llm::pack::ReferenceResolution::Unknown,
+            1 => fluent_llm::pack::ReferenceResolution::Unique(
+                matches.into_iter().next().expect("one"),
+            ),
+            _ => fluent_llm::pack::ReferenceResolution::Ambiguous(matches),
+        }
+    }
+
+    fn normalize_prose(&self, prose: &str) -> String {
+        crate::cli::commands::explain::synthesize::tidy_prose(prose)
+    }
+
+    fn is_honest_refusal(&self, prose: &str) -> bool {
+        crate::cli::commands::explain::synthesize::is_refusal(prose)
+    }
+}
+
+struct CodannaSynthesisPresentation {
+    query: String,
+    intent_label: String,
+    scope: String,
+    domain: String,
+}
+
+impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPresentation {
+    fn render_unit(&self, unit: &fluent_llm::chat_transport::PromptUnit) -> String {
+        unit.text.clone()
+    }
+
+    fn compose(
+        &self,
+        sections: &[(fluent_llm::chat_transport::WitnessCategory, String)],
+    ) -> Vec<fluent_llm::protocol::ChatMessage> {
+        use crate::cli::commands::explain::synthesize as native_syn;
+        use fluent_llm::chat_transport::WitnessCategory;
+        let evidence = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Evidence)
+            .map_or("", |(_, text)| text.as_str());
+        let docs = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Docs)
+            .map_or("", |(_, text)| text.as_str());
+        let combined = if docs.is_empty() {
+            evidence.to_string()
+        } else if evidence.is_empty() {
+            format!("Documentation:\n{docs}")
+        } else {
+            format!("{evidence}\nDocumentation:\n{docs}")
+        };
+        let question_capped =
+            crate::decision::truncate_excerpt(&self.query, native_syn::EXPLAIN_QUESTION_CHARS);
+        vec![
+            fluent_llm::protocol::ChatMessage {
+                role: "system".to_string(),
+                content: crate::grounding_adapter::prompts::SYNTHESIS_SYSTEM.to_string(),
+            },
+            fluent_llm::protocol::ChatMessage {
+                role: "user".to_string(),
+                content: native_syn::user_message(
+                    &question_capped,
+                    &self.intent_label,
+                    &self.scope,
+                    &self.domain,
+                    &combined,
+                ),
+            },
+        ]
+    }
+}
+
+struct CodannaInterpretPresentation {
+    query: String,
+}
+
+impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPresentation {
+    fn render_unit(&self, unit: &fluent_llm::chat_transport::PromptUnit) -> String {
+        unit.text.clone()
+    }
+
+    fn compose(
+        &self,
+        sections: &[(fluent_llm::chat_transport::WitnessCategory, String)],
+    ) -> Vec<fluent_llm::protocol::ChatMessage> {
+        use fluent_llm::chat_transport::WitnessCategory;
+        let context = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Context)
+            .map_or("", |(_, text)| text.as_str());
+        vec![
+            fluent_llm::protocol::ChatMessage {
+                role: "system".to_string(),
+                content: crate::grounding_adapter::prompts::INTERPRET_SYSTEM.to_string(),
+            },
+            fluent_llm::protocol::ChatMessage {
+                role: "user".to_string(),
+                content: crate::grounding_adapter::prompts::interpret_user_message(
+                    &self.query,
+                    context,
+                ),
+            },
+        ]
+    }
+}
+
+/// Native rendering unit text for one evidence item.
+fn evidence_prompt_unit(
+    record: &fluent_grounding::grounded::EvidenceRecord,
+    item: &crate::cli::commands::explain::evidence::EvidenceItem,
+) -> fluent_llm::chat_transport::PromptUnit {
+    use crate::cli::commands::explain::synthesize as native_syn;
+    let citation = format!("{} :: {}", item.file, item.symbol);
+    fluent_llm::chat_transport::PromptUnit {
+        category: fluent_llm::chat_transport::WitnessCategory::Evidence,
+        pool: "evidence".to_string(),
+        id: record.id.0.clone(),
+        citation: Some(citation),
+        text: native_syn::item_prompt_text(item),
+    }
+}
+
+/// Native rendering unit text for one documentation section.
+fn doc_prompt_unit(
+    record: &fluent_grounding::grounded::DocRecord,
+    section: &crate::cli::commands::explain::docs::DocSection,
+) -> fluent_llm::chat_transport::PromptUnit {
+    let citation = section.citation();
+    fluent_llm::chat_transport::PromptUnit {
+        category: fluent_llm::chat_transport::WitnessCategory::Docs,
+        pool: "docs".to_string(),
+        id: record.id.0.clone(),
+        citation: Some(citation.clone()),
+        text: format!("[{citation}]\n{}\n", section.text),
+    }
+}
+
 /// Production governed chat stage: native wording, shared kernels.
 pub struct CodannaGovernedChatStage {
     inner: LlmChatStage,
@@ -31,6 +302,8 @@ pub struct CodannaGovernedChatStage {
     /// Files the project card was built from (native citation audit
     /// card-file expansion inputs).
     card_files: Vec<String>,
+    /// Whether a project card is present on this request.
+    card_present: bool,
 }
 
 impl CodannaGovernedChatStage {
@@ -52,7 +325,7 @@ impl CodannaGovernedChatStage {
             doc_budget.max(1),
         )?
         .with_prompt_projection(
-            projection.clone() as Arc<dyn fluent_grounding::grounded::ChatPromptProjection>,
+            projection.clone() as Arc<dyn fluent_grounding::grounded::ChatPromptProjection>
         );
         Ok(Self {
             inner,
@@ -62,6 +335,7 @@ impl CodannaGovernedChatStage {
             doc_budget: doc_budget.max(1),
             list_only: false,
             card_files: Vec::new(),
+            card_present: false,
         })
     }
 
@@ -79,14 +353,16 @@ impl CodannaGovernedChatStage {
         self
     }
 
-    /// Native-dialect synthesis over the shared governed transport:
-    /// native prompt-row filtering, native packing (evidence + joint
-    /// docs budget), the native two-message envelope, and the native
-    /// audit sequence (tidy → invented-citation expansion → refusal →
-    /// per-unit membership over bare sent keys). The generic stage's
-    /// strict token audit is a different, deliberately stricter
-    /// dialect for generic consumers; Codanna serving twins the native
-    /// audit byte for byte through the shared native helpers.
+    /// Set whether a project card is present for presentation filtering.
+    #[must_use]
+    pub fn with_card_present(mut self, card_present: bool) -> Self {
+        self.card_present = card_present;
+        self
+    }
+
+    /// Native-dialect synthesis over the shared governed transport and
+    /// attributed packing. Prompt wording and dialect stay here; witness
+    /// identity, redaction, bounding and claim validation are shared.
     fn synthesize_native(
         &self,
         records: &[fluent_grounding::grounded::EvidenceRecord],
@@ -101,72 +377,92 @@ impl CodannaGovernedChatStage {
             .iter()
             .map(crate::grounding_adapter::answer::evidence_item_from_record)
             .collect();
+        let intent_label = self.projection.intent_label().to_string();
+        let scope = self.projection.scope().to_string();
+        let domain = self.projection.domain().to_string();
+        let doc_terms = crate::cli::commands::explain::docs::required_terms(&query);
         let doc_sections: Vec<crate::cli::commands::explain::docs::DocSection> = docs
             .iter()
             .map(crate::grounding_adapter::answer::doc_section_from_record)
             .collect();
-        let intent_label = self.projection.intent_label().to_string();
-        let scope = self.projection.scope().to_string();
-        let domain = self.projection.domain().to_string();
-        let structural = self.list_only
-            || intent_label == crate::query::Intent::CallerSeeking.label();
-        let terms = evidence::order_terms(&query);
-        let prompt_rows: Vec<evidence::EvidenceItem> = items
-            .iter()
-            .filter(|item| {
-                structural
-                    || (evidence::worth_serving(item, &terms)
-                        && !evidence::is_dismissed(item))
-            })
-            .cloned()
-            .collect();
-        let (mut evidence_text, _dropped, retained_rows) =
-            native_syn::pack_evidence(&prompt_rows);
-        let question_capped =
-            crate::decision::truncate_excerpt(&query, native_syn::EXPLAIN_QUESTION_CHARS);
-        let overhead = native_syn::user_message(&question_capped, &intent_label, &scope, &domain, "").len();
-        let docs_room = native_syn::USER_MESSAGE_CAP
-            .saturating_sub(overhead)
-            .saturating_sub(evidence_text.len())
-            .saturating_sub(1);
-        let docs_budget = docs_room.min(native_syn::EXPLAIN_DOC_BUDGET_CHARS);
-        let (docs_text, retained_docs) = if doc_sections.is_empty() || docs_budget == 0 {
-            (String::new(), Vec::new())
-        } else {
-            let (text, _cut, ids) = native_syn::pack_docs(&doc_sections, docs_budget);
-            (text, ids)
+        let doc_keep: Vec<bool> = {
+            let empty_pool = records.is_empty() && !self.card_present;
+            if empty_pool
+                && crate::cli::commands::explain::docs::select_answer(&doc_sections, &doc_terms)
+                    .is_some()
+            {
+                doc_sections
+                    .iter()
+                    .map(|section| {
+                        crate::cli::commands::explain::docs::qualifies(section, &doc_terms)
+                    })
+                    .collect()
+            } else {
+                let doc_leads =
+                    crate::cli::commands::explain::docs::select_answer(&doc_sections, &doc_terms)
+                        .is_some()
+                        && !self.list_only
+                        && scope != "file"
+                        && scope != "single-symbol"
+                        && intent_label != crate::query::Intent::CallerSeeking.label()
+                        && intent_label != crate::query::Intent::Exact.label();
+                doc_sections
+                    .iter()
+                    .map(|section| {
+                        !doc_leads
+                            || crate::cli::commands::explain::docs::qualifies(section, &doc_terms)
+                    })
+                    .collect()
+            }
         };
-        let mut sent_keys: Vec<String> = retained_rows;
-        sent_keys.extend(retained_docs);
-        sent_keys.sort();
-        sent_keys.dedup();
-        if !docs_text.is_empty() {
-            evidence_text = format!("{evidence_text}\n{docs_text}");
+        let structural =
+            self.list_only || intent_label == crate::query::Intent::CallerSeeking.label();
+        let terms = evidence::order_terms(&query);
+        let mut units = Vec::new();
+        for (record, item) in records.iter().zip(&items) {
+            if structural
+                || (evidence::worth_serving(item, &terms) && !evidence::is_dismissed(item))
+            {
+                units.push(evidence_prompt_unit(record, item));
+            }
         }
-        let messages = vec![
-            fluent_llm::protocol::ChatMessage {
-                role: "system".to_string(),
-                content: crate::grounding_adapter::prompts::SYNTHESIS_SYSTEM.to_string(),
-            },
-            fluent_llm::protocol::ChatMessage {
-                role: "user".to_string(),
-                content: native_syn::user_message(
-                    &question_capped,
-                    &intent_label,
-                    &scope,
-                    &domain,
-                    &evidence_text,
+        for ((record, section), keep) in docs.iter().zip(&doc_sections).zip(&doc_keep) {
+            if *keep {
+                units.push(doc_prompt_unit(record, section));
+            }
+        }
+        let presentation = CodannaSynthesisPresentation {
+            query,
+            intent_label,
+            scope,
+            domain,
+        };
+        let evidence_budget =
+            crate::cli::commands::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS;
+        let doc_budget = crate::cli::commands::explain::synthesize::EXPLAIN_DOC_BUDGET_CHARS;
+        let docs_inner_budget = doc_budget.saturating_sub("Documentation:\n".len());
+        let total_budget = self.interpret_budget + self.doc_budget + 1024;
+        let prepared = self.transport.prepare_evidence_turn(
+            &units,
+            &[
+                (
+                    fluent_llm::chat_transport::WitnessCategory::Evidence,
+                    evidence_budget,
                 ),
-            },
-        ];
-        let transport = self.transport.clone();
-        let budget = self.interpret_budget + self.doc_budget + 1024;
-        let card_files = self.card_files.clone();
+                (
+                    fluent_llm::chat_transport::WitnessCategory::Docs,
+                    docs_inner_budget,
+                ),
+            ],
+            &presentation,
+            total_budget,
+        );
         let substantiation = substantiation.clone();
+        let omission_gaps = |ledger: &fluent_llm::chat_transport::WitnessLedger| {
+            fluent_grounding::grounded::prompt_omission_gaps(ledger)
+        };
         Box::pin(async move {
-            let gap = |kind: &str, detail: String| {
-                Gap::new(GapKind::new(kind.to_string()), detail)
-            };
+            let gap = |kind: &str, detail: String| Gap::new(GapKind::new(kind.to_string()), detail);
             if !substantiation.is_substantiated() {
                 return (
                     SynthesisVerdict::Fallback(vec![gap(
@@ -176,11 +472,23 @@ impl CodannaGovernedChatStage {
                     None,
                 );
             }
-            match transport
-                .send_capped_messages_with_abort(&messages, budget, abort)
+            let Ok(turn) = prepared else {
+                return (
+                    SynthesisVerdict::Fallback(vec![gap(
+                        GapKind::MODEL_FAULT,
+                        "synthesis transport fault; deterministic fallback".to_string(),
+                    )]),
+                    None,
+                );
+            };
+            match self
+                .transport
+                .send_prepared_evidence_turn_with_abort(turn, abort)
                 .await
             {
-                Ok((raw, audit)) => {
+                Ok((raw, audit, ledger)) => {
+                    use fluent_llm::pack::CitationDialect as _;
+                    let dialect = CodannaCitationDialect;
                     let model_audit = ModelAudit {
                         model: audit.model.clone(),
                         host: audit.host.clone(),
@@ -198,13 +506,7 @@ impl CodannaGovernedChatStage {
                             None,
                         );
                     }
-                    let citation = native_syn::audit_citations(
-                        &native_syn::tidy_prose(&raw),
-                        &items,
-                        &doc_sections,
-                        &card_files,
-                    );
-                    let reply = citation.text;
+                    let reply = dialect.normalize_prose(&raw);
                     if reply.trim().is_empty() {
                         return (
                             SynthesisVerdict::Fallback(vec![gap(
@@ -215,57 +517,41 @@ impl CodannaGovernedChatStage {
                             None,
                         );
                     }
-                    if native_syn::is_refusal(&reply)
-                        && !native_syn::reply_cites_evidence(&reply, &sent_keys)
-                    {
-                        return (
-                            SynthesisVerdict::Serve(
-                                reply,
-                                vec![gap(
-                                    "synthesis-refused",
-                                    "model declined to answer; serving the refusal as prose"
-                                        .to_string(),
-                                )],
-                            ),
-                            Some(model_audit),
-                        );
+                    if dialect.is_honest_refusal(&reply) {
+                        let mut gaps = vec![gap(
+                            "synthesis-refused",
+                            "model declined to answer; serving the refusal as prose".to_string(),
+                        )];
+                        gaps.extend(omission_gaps(&ledger));
+                        return (SynthesisVerdict::Serve(reply, gaps), Some(model_audit));
                     }
-                    if !citation.unresolved.is_empty() {
+                    let claim_audit =
+                        fluent_llm::pack::audit_claims_against_ledger(&reply, &ledger, &dialect);
+                    if !claim_audit.unresolved.is_empty() {
                         return (
                             SynthesisVerdict::Fallback(vec![gap(
                                 "synthesis-invented-citation",
                                 format!(
                                     "model reply cited {} row(s) that were not served; serving deterministic digest",
-                                    citation.unresolved.len()
+                                    claim_audit.unresolved.len()
                                 ),
                             )]),
                             None,
                         );
                     }
-                    if native_syn::reply_cites_evidence(&reply, &sent_keys) {
-                        if let Some(unsupported) =
-                            native_syn::first_unsupported_claim(&reply, &sent_keys)
-                        {
-                            return (
-                                SynthesisVerdict::Fallback(vec![gap(
-                                    "synthesis-unsupported-claim",
-                                    format!(
-                                        "model reply carried a claim without a sent citation ({}); serving deterministic digest",
-                                        crate::decision::truncate_excerpt(&unsupported, 160)
-                                    ),
-                                )]),
-                                None,
-                            );
-                        }
-                        return (SynthesisVerdict::Serve(reply, Vec::new()), Some(model_audit));
+                    if claim_audit.unsupported_claim.is_some() {
+                        return (
+                            SynthesisVerdict::Fallback(vec![gap(
+                                "synthesis-uncited",
+                                "model reply made a claim without a retained sent citation; serving deterministic digest"
+                                    .to_string(),
+                            )]),
+                            None,
+                        );
                     }
                     (
-                        SynthesisVerdict::Fallback(vec![gap(
-                            "synthesis-uncited",
-                            "model reply cited no evidence; serving deterministic digest"
-                                .to_string(),
-                        )]),
-                        None,
+                        SynthesisVerdict::Serve(reply, omission_gaps(&ledger)),
+                        Some(model_audit),
                     )
                 }
                 Err(_) => (
@@ -306,29 +592,45 @@ impl CodannaGovernedChatStage {
                 + '_,
         >,
     > {
-        use crate::grounding_adapter::prompts;
         if query_text.trim().is_empty() || context.trim().is_empty() {
             return Box::pin(async move { (InterpretationOutcome::default(), None) });
         }
-        let messages = vec![
-            fluent_llm::protocol::ChatMessage {
-                role: "system".to_string(),
-                content: prompts::INTERPRET_SYSTEM.to_string(),
-            },
-            fluent_llm::protocol::ChatMessage {
-                role: "user".to_string(),
-                content: prompts::interpret_user_message(query_text, context),
-            },
-        ];
-        let transport = self.transport.clone();
-        let budget = self.interpret_budget;
-        let context = context.to_string();
+        let presentation = CodannaInterpretPresentation {
+            query: query_text.to_string(),
+        };
+        let prepared = self.transport.prepare_evidence_turn(
+            &[fluent_llm::chat_transport::PromptUnit {
+                category: fluent_llm::chat_transport::WitnessCategory::Context,
+                pool: "context".to_string(),
+                id: "context".to_string(),
+                citation: None,
+                text: context.to_string(),
+            }],
+            &[(
+                fluent_llm::chat_transport::WitnessCategory::Context,
+                usize::MAX,
+            )],
+            &presentation,
+            self.interpret_budget,
+        );
+        let original_context = context.to_string();
         Box::pin(async move {
-            let reply = match transport
-                .send_capped_messages_with_abort(&messages, budget, abort)
+            let Ok(turn) = prepared else {
+                return (
+                    InterpretationOutcome {
+                        grounded_terms: Vec::new(),
+                        ungrounded_dropped: 0,
+                        gaps: vec![Self::interpret_fault_gap()],
+                    },
+                    None,
+                );
+            };
+            let (reply, _audit, ledger) = match self
+                .transport
+                .send_prepared_evidence_turn_with_abort(turn, abort)
                 .await
             {
-                Ok((reply, _audit)) => reply,
+                Ok(result) => result,
                 Err(_) => {
                     return (
                         InterpretationOutcome {
@@ -343,16 +645,31 @@ impl CodannaGovernedChatStage {
             if reply.trim().is_empty() {
                 return (InterpretationOutcome::default(), None);
             }
+            use crate::grounding_adapter::prompts;
             let (identifiers, phrases) = prompts::split_reply_sections(&reply);
-            let mut terms = prompts::ground_identifiers(&identifiers, &context);
-            let mut phrased = prompts::ground_doc_phrases(&phrases, &context);
+            let mut terms = prompts::ground_identifiers(&identifiers, &original_context);
+            let mut phrased = prompts::ground_doc_phrases(&phrases, &original_context);
+            let before = terms.len() + phrased.len();
+            terms.retain(|term| {
+                ledger.retains_term(
+                    term,
+                    &[fluent_llm::chat_transport::WitnessCategory::Context],
+                )
+            });
+            phrased.retain(|term| {
+                ledger.retains_term(
+                    term,
+                    &[fluent_llm::chat_transport::WitnessCategory::Context],
+                )
+            });
             terms.append(&mut phrased);
             terms.sort();
             terms.dedup();
             terms.truncate(crate::cli::commands::explain::evidence::EXPLAIN_NAME_TERMS);
+            let dropped = before.saturating_sub(terms.len());
             let mut outcome = InterpretationOutcome {
                 grounded_terms: terms,
-                ungrounded_dropped: 0,
+                ungrounded_dropped: dropped,
                 gaps: Vec::new(),
             };
             if outcome.grounded_terms.is_empty() {
@@ -360,7 +677,7 @@ impl CodannaGovernedChatStage {
                     fluent_grounding::grounded::GapKind::new(
                         fluent_grounding::grounded::GapKind::MODEL_FAULT,
                     ),
-                    "model terms matched no retrieved context; proceeding without them",
+                    "model terms matched no retained context; proceeding without them",
                 ));
             }
             (outcome, None)
@@ -488,8 +805,6 @@ impl fluent_grounding::grounded::RerankGate for CodannaRerankGate {
         _plan: &fluent_grounding::grounded::Plan,
         records: &[fluent_grounding::grounded::EvidenceRecord],
     ) -> bool {
-        !self.no_chat
-            && (self.recall_rung.is_some() || self.list_only)
-            && records.len() > 1
+        !self.no_chat && (self.recall_rung.is_some() || self.list_only) && records.len() > 1
     }
 }

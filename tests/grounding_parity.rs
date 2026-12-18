@@ -44,7 +44,12 @@ fn plan_route_terms_and_searches_match_generic() {
         planner_impl.plan(&query).expect("planner maps")
     };
     assert_eq!(via_trait.route, plan.intent);
-    assert_eq!(via_trait.lookups.len(), plan.planned_searches.len());
+    assert_eq!(via_trait.lookups.len(), 1);
+    assert_eq!(
+        via_trait.lookups[0].name,
+        planner::RETRIEVAL_LOOKUP,
+        "production planner describes one executable composite acquisition"
+    );
 }
 
 #[test]
@@ -61,15 +66,18 @@ fn plan_corpus_routes_terms_lookups_and_twins_match() {
         version: u32,
         cases: Vec<Case>,
     }
-    let body =
-        std::fs::read_to_string("tests/fixtures/explain_corpus.json").expect("corpus reads");
+    let body = std::fs::read_to_string("tests/fixtures/explain_corpus.json").expect("corpus reads");
     let corpus: Corpus = serde_json::from_str(&body).expect("corpus parses");
     assert_eq!(corpus.version, 1);
     assert!(!corpus.cases.is_empty());
     for case in &corpus.cases {
         let planned = explain_plan(&words(&case.question)).expect("case plans");
         assert_eq!(planned.intent, case.intent, "route: {}", case.id);
-        assert_eq!(planned.planned_searches, case.searches, "lookups: {}", case.id);
+        assert_eq!(
+            planned.planned_searches, case.searches,
+            "lookups: {}",
+            case.id
+        );
         let generic = planner::to_generic_plan(&planned);
         assert_eq!(generic.route, planned.intent, "generic route: {}", case.id);
         assert_eq!(generic.terms, planned.subject, "generic terms: {}", case.id);
@@ -80,8 +88,7 @@ fn plan_corpus_routes_terms_lookups_and_twins_match() {
             case.id
         );
         // Plan JSON/text twins name the same facts (route, terms, lookups).
-        let (json, text) =
-            codanna::grounding_adapter::render::render_plan_twins(&generic);
+        let (json, text) = codanna::grounding_adapter::render::render_plan_twins(&generic);
         for fact in [generic.route.as_str()]
             .into_iter()
             .chain(generic.terms.iter().map(String::as_str))
@@ -96,7 +103,10 @@ fn plan_corpus_routes_terms_lookups_and_twins_match() {
         // Native JSON/text twins agree on the same facts.
         let native_json = codanna::cli::commands::explain::plan::render_json(&planned);
         let native_text = codanna::cli::commands::explain::plan::render_text(&planned);
-        assert_eq!(native_json["intent"].as_str(), Some(planned.intent.as_str()));
+        assert_eq!(
+            native_json["intent"].as_str(),
+            Some(planned.intent.as_str())
+        );
         assert!(native_text.contains(planned.intent.as_str()));
         for search in &planned.planned_searches {
             assert!(native_text.contains(search));
@@ -199,13 +209,11 @@ fn docs_admission_twins_native_qualifies() {
     };
     let terms = vec!["foo".to_string()];
     assert!(codanna::cli::commands::explain::docs::qualifies(
-        &qualified,
-        &terms
+        &qualified, &terms
     ));
     assert!(docs::admits_doc(&qualified, &terms));
     let generic = source::to_generic_doc(&qualified);
-    let admission =
-        codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone());
+    let admission = codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone());
     use fluent_grounding::grounded::DocsAdmissionPolicy;
     assert!(admission.qualifies(&generic));
     // Unqualified: no hit, no coverage, unverified.
@@ -304,10 +312,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
     // signature/doc), never the mutable index id.
     {
         use codanna::cli::commands::explain::evidence::row_identity_key;
-        assert_ne!(
-            row_identity_key(&items[0]),
-            row_identity_key(&items[1])
-        );
+        assert_ne!(row_identity_key(&items[0]), row_identity_key(&items[1]));
     }
     let records: Vec<fluent_grounding::grounded::EvidenceRecord> =
         items.iter().map(sadapter::to_generic_record).collect();
@@ -344,7 +349,8 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
         .rank_policy(Arc::new(rank::CodannaRank) as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
             codanna::grounding_adapter::grounding::CodannaGroundingPolicy::default(),
-        ) as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("engine builds");
@@ -361,17 +367,21 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(answer.plan.lookups.len(), 1);
     // Freshness rollup: stale row present, stale gap emitted.
-    assert!(answer
-        .records
-        .iter()
-        .any(|r| r.freshness == fluent_grounding::grounded::Freshness::Stale));
+    assert!(
+        answer
+            .records
+            .iter()
+            .any(|r| r.freshness == fluent_grounding::grounded::Freshness::Stale)
+    );
     // Rungs travel: fixture rung is deterministic on both paths.
     assert!(answer.provenance.rungs.iter().all(|r| r == "deterministic"));
     // Row/doc gaps travel with rows.
-    assert!(answer
-        .records
-        .iter()
-        .any(|r| r.gaps.iter().any(|g| g.kind.as_str() == "stale-excerpt")));
+    assert!(
+        answer
+            .records
+            .iter()
+            .any(|r| r.gaps.iter().any(|g| g.kind.as_str() == "stale-excerpt"))
+    );
     // CLI/MCP twin equality: JSON and Markdown name the same facts.
     let (json, markdown) = codanna::grounding_adapter::render::render_twins(&answer);
     assert!(json.contains("src/lib.rs :: foo"));
@@ -381,7 +391,14 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
     let bytes: usize = answer.records.iter().map(|r| r.text.len()).sum();
     eprintln!(
         "{}",
-        common::report_cost("recall-pool", calls.load(Ordering::SeqCst), 0, chars, bytes, latency_ms)
+        common::report_cost(
+            "recall-pool",
+            calls.load(Ordering::SeqCst),
+            0,
+            chars,
+            bytes,
+            latency_ms
+        )
     );
     // Generic crates contain no Codanna nouns.
     for path in [
@@ -417,10 +434,8 @@ async fn resolved_answer_structure_twins_native_and_generic() {
     let terms = vec!["foo".to_string(), "alpha".to_string()];
     let records: Vec<fluent_grounding::grounded::EvidenceRecord> =
         items.iter().map(sadapter::to_generic_record).collect();
-    let docs: Vec<fluent_grounding::grounded::DocRecord> = doc_sections
-        .iter()
-        .map(sadapter::to_generic_doc)
-        .collect();
+    let docs: Vec<fluent_grounding::grounded::DocRecord> =
+        doc_sections.iter().map(sadapter::to_generic_doc).collect();
     // Citation keys twin file :: symbol / file :: heading.
     assert_eq!(records[0].citation.key, "src/lib.rs :: foo");
     assert_eq!(docs[0].citation.key, "README.md :: Foo");
@@ -439,10 +454,12 @@ async fn resolved_answer_structure_twins_native_and_generic() {
         .rank_policy(Arc::new(rank::CodannaRank) as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
             codanna::grounding_adapter::grounding::CodannaGroundingPolicy::default(),
-        ) as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .docs_admission_policy(Arc::new(
             codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
-        ) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("engine builds");
@@ -464,7 +481,10 @@ async fn resolved_answer_structure_twins_native_and_generic() {
         .iter()
         .map(|item| item.freshness.as_str().to_string())
         .collect();
-    assert_eq!(generic_fresh, expected_fresh, "freshness twins {generic_fresh:?}");
+    assert_eq!(
+        generic_fresh, expected_fresh,
+        "freshness twins {generic_fresh:?}"
+    );
     // Rungs twin deterministic (unjudged fixtures).
     assert_eq!(answer.provenance.rungs.len(), 3);
     assert!(answer.provenance.rungs.iter().all(|r| r == "deterministic"));
@@ -472,7 +492,12 @@ async fn resolved_answer_structure_twins_native_and_generic() {
     // named dropped gap (admission), never silent.
     assert_eq!(answer.docs.len(), 1);
     assert_eq!(answer.docs[0].citation.key, "README.md :: Foo");
-    assert!(answer.gaps.iter().any(|g| g.kind.as_str() == "dropped-never-served" || g.kind.as_str() == "dropped"));
+    assert!(
+        answer
+            .gaps
+            .iter()
+            .any(|g| g.kind.as_str() == "dropped-never-served" || g.kind.as_str() == "dropped")
+    );
     // Substantiation is docs-only (served docs win).
     assert_eq!(
         answer.provenance.substantiation,
@@ -485,7 +510,14 @@ async fn resolved_answer_structure_twins_native_and_generic() {
         + answer.docs.iter().map(|d| d.text.len()).sum::<usize>();
     eprintln!(
         "{}",
-        common::report_cost("resolved-answer", common::load_calls(&calls), 0, chars, chars, latency_ms)
+        common::report_cost(
+            "resolved-answer",
+            common::load_calls(&calls),
+            0,
+            chars,
+            chars,
+            latency_ms
+        )
     );
 
     // Docs-only / store fallback: empty code pool + qualified doc serves the
@@ -504,7 +536,8 @@ async fn resolved_answer_structure_twins_native_and_generic() {
         )
         .docs_admission_policy(Arc::new(
             codanna::grounding_adapter::docs::CodannaDocsAdmission::new(vec!["foo".to_string()]),
-        ) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("doc-only engine builds");
@@ -664,10 +697,7 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
         .await
         .expect("empty answer");
     assert!(empty.records.is_empty());
-    assert!(empty
-        .gaps
-        .iter()
-        .any(|g| g.kind.as_str() == "abstain"));
+    assert!(empty.gaps.iter().any(|g| g.kind.as_str() == "abstain"));
     assert!(
         matches!(
             empty.provenance.substantiation,
@@ -747,14 +777,17 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
         .await
         .expect("mixed answer");
     // Rollup is stale when any row is stale; gaps name stale/unverified.
-    assert!(mixed_answer
-        .records
-        .iter()
-        .any(|r| r.gaps.iter().any(|g| g.kind.as_str() == "stale-excerpt")));
-    assert!(mixed_answer
-        .records
-        .iter()
-        .any(|r| r.gaps.iter().any(|g| g.kind.as_str() == "unverified-evidence")));
+    assert!(
+        mixed_answer
+            .records
+            .iter()
+            .any(|r| r.gaps.iter().any(|g| g.kind.as_str() == "stale-excerpt"))
+    );
+    assert!(mixed_answer.records.iter().any(|r| {
+        r.gaps
+            .iter()
+            .any(|g| g.kind.as_str() == "unverified-evidence")
+    }));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -767,7 +800,10 @@ async fn edge_source_fault_and_missing_lookup_name_gaps_without_query_leaks() {
         common::fixture_records().into_iter().take(1).collect();
     let (good, good_calls) = common::counting_source("find", records, Vec::new());
     let fault_calls = Arc::new(AtomicUsize::new(0));
-    let faulty = Arc::new(common::FaultingSource::new("faulty", Arc::clone(&fault_calls)));
+    let faulty = Arc::new(common::FaultingSource::new(
+        "faulty",
+        Arc::clone(&fault_calls),
+    ));
     // Plan names find + faulty + missing (no registered source).
     let plan = fluent_grounding::grounded::Plan::new(query_text, "definition")
         .with_terms(vec!["foo".to_string()])
@@ -836,9 +872,7 @@ fn edge_missing_vector_refusal_names_cause_with_zero_calls() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn decision_shadow_never_reorders_or_drops() {
-    use fluent_grounding::grounded::{
-        GroundedConfig, GroundedEngine, JudgmentMode, Query,
-    };
+    use fluent_grounding::grounded::{GroundedConfig, GroundedEngine, JudgmentMode, Query};
 
     let records = common::fixture_records();
     let before: Vec<String> = records.iter().map(|r| r.id.0.clone()).collect();
@@ -910,8 +944,7 @@ async fn decision_advisory_keep_all_exact_bijection_with_lockstep() {
         degraded: false,
         gaps: Vec::new(),
     };
-    let stage =
-        fluent_grounding::grounded::ScriptedJudgmentStage::new(outcome);
+    let stage = fluent_grounding::grounded::ScriptedJudgmentStage::new(outcome);
     let records = common::fixture_records();
     let before_keys: Vec<String> = records.iter().map(|r| r.citation.key.clone()).collect();
     let (source, calls) = common::counting_source("find", records, Vec::new());
@@ -933,7 +966,11 @@ async fn decision_advisory_keep_all_exact_bijection_with_lockstep() {
     assert_eq!(answer.records.len(), 3);
     let mut sorted_before = before_keys.clone();
     sorted_before.sort();
-    let mut sorted_after: Vec<String> = answer.records.iter().map(|r| r.citation.key.clone()).collect();
+    let mut sorted_after: Vec<String> = answer
+        .records
+        .iter()
+        .map(|r| r.citation.key.clone())
+        .collect();
     sorted_after.sort();
     assert_eq!(sorted_before, sorted_after);
     // Permutation applied: position 2 (bare) first.
@@ -948,8 +985,7 @@ async fn decision_advisory_keep_all_exact_bijection_with_lockstep() {
         degraded: false,
         gaps: Vec::new(),
     };
-    let bad_stage =
-        fluent_grounding::grounded::ScriptedJudgmentStage::new(bad_outcome);
+    let bad_stage = fluent_grounding::grounded::ScriptedJudgmentStage::new(bad_outcome);
     let (bad_source, _) = common::counting_source("find", common::fixture_records(), Vec::new());
     let bad_engine = GroundedEngine::builder()
         .source(
@@ -965,10 +1001,7 @@ async fn decision_advisory_keep_all_exact_bijection_with_lockstep() {
         .await
         .expect("bad advisory answer");
     assert_eq!(bad.records.len(), 3);
-    assert!(bad
-        .gaps
-        .iter()
-        .any(|g| g.kind.as_str() == "model-fault"));
+    assert!(bad.gaps.iter().any(|g| g.kind.as_str() == "model-fault"));
     let _ = JudgmentMode::Advisory;
 }
 
@@ -1004,15 +1037,20 @@ async fn decision_enforce_drops_only_with_passing_gate() {
         .expect("enforce answer");
     // Dropped exactly the irrelevant row, with accounting + gap.
     assert_eq!(answer.records.len(), 2);
-    assert!(!answer
-        .records
-        .iter()
-        .any(|r| r.citation.key == "src/lib.rs :: bar"));
+    assert!(
+        !answer
+            .records
+            .iter()
+            .any(|r| r.citation.key == "src/lib.rs :: bar")
+    );
     assert_eq!(answer.provenance.selection.dropped_record_ids.len(), 1);
-    assert!(answer
-        .gaps
-        .iter()
-        .any(|g| g.kind.as_str() == "dropped-never-served" || g.kind.as_str().contains("dropped")));
+    assert!(
+        answer
+            .gaps
+            .iter()
+            .any(|g| g.kind.as_str() == "dropped-never-served"
+                || g.kind.as_str().contains("dropped"))
+    );
     assert_eq!(common::load_calls(&calls), 1);
 
     // High confidence alone never drops without a gate.
@@ -1055,14 +1093,19 @@ async fn decision_enforce_drops_only_with_passing_gate() {
         None,
         JudgmentMode::Shadow,
     );
-    let (degraded_source, _) =
-        common::counting_source("find", common::fixture_records().into_iter().take(1).collect(), Vec::new());
+    let (degraded_source, _) = common::counting_source(
+        "find",
+        common::fixture_records().into_iter().take(1).collect(),
+        Vec::new(),
+    );
     let degraded_engine = GroundedEngine::builder()
         .source(
             "find",
             degraded_source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
         )
-        .judgment_stage(Arc::new(degraded_stage) as Arc<dyn fluent_grounding::grounded::JudgmentStage>)
+        .judgment_stage(
+            Arc::new(degraded_stage) as Arc<dyn fluent_grounding::grounded::JudgmentStage>
+        )
         .config(GroundedConfig::default())
         .build()
         .expect("degraded builds");
@@ -1079,8 +1122,8 @@ async fn decision_enforce_drops_only_with_passing_gate() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn chat_interpret_verbatim_plus_one_rescue_round() {
-    use fluent_grounding::grounded::{GroundedConfig, GroundedEngine, Query};
     use fluent_concurrency::stream::StreamAbort;
+    use fluent_grounding::grounded::{GroundedConfig, GroundedEngine, Query};
 
     // First pass is empty; rescue adds at most one new lookup, zero re-runs.
     let first_calls = Arc::new(AtomicUsize::new(0));
@@ -1118,8 +1161,12 @@ async fn chat_interpret_verbatim_plus_one_rescue_round() {
         .with_terms(vec!["foo".to_string()])
         .with_lookups(vec![fluent_grounding::grounded::PlannedLookup::new("find")]);
     let mapper = common::TermMapper::new("rescue");
-    let (new_lookups, cap_gaps) =
-        fluent_grounding::grounded::dedupe_rescue_lookups(&first_plan, &["rescued".to_string()], &mapper, 1);
+    let (new_lookups, cap_gaps) = fluent_grounding::grounded::dedupe_rescue_lookups(
+        &first_plan,
+        &["rescued".to_string()],
+        &mapper,
+        1,
+    );
     assert_eq!(new_lookups.len(), 1);
     assert_eq!(new_lookups[0].name, "rescue");
     assert!(cap_gaps.is_empty());
@@ -1134,10 +1181,7 @@ async fn chat_interpret_verbatim_plus_one_rescue_round() {
     // Cap binds new work: distinct (name, params) identities exceed max_new.
     struct DistinctMapper;
     impl fluent_grounding::grounded::RescueMapper for DistinctMapper {
-        fn lookup_for_term(
-            &self,
-            term: &str,
-        ) -> Option<fluent_grounding::grounded::PlannedLookup> {
+        fn lookup_for_term(&self, term: &str) -> Option<fluent_grounding::grounded::PlannedLookup> {
             if term.trim().is_empty() {
                 return None;
             }
@@ -1158,12 +1202,13 @@ async fn chat_interpret_verbatim_plus_one_rescue_round() {
     // Engine rescue: empty first pass triggers one round, first-pass
     // priority kept, interpreted/followup set, abort/deadline applies.
     let stub = common::ChatStub::canned("rescued");
-    let transport =
-        fluent_llm::chat_transport::ChatTransport::new(&stub.url, "harness-model");
-    let chat_stage = common::codanna_chat_stage(transport)
-        .expect("chat stage builds");
+    let transport = fluent_llm::chat_transport::ChatTransport::new(&stub.url, "harness-model");
+    let chat_stage = common::codanna_chat_stage(transport).expect("chat stage builds");
     let engine = GroundedEngine::builder()
-        .source("find", first as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
+        .source(
+            "find",
+            first as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
         .source(
             "rescue",
             rescue_source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
@@ -1184,7 +1229,12 @@ async fn chat_interpret_verbatim_plus_one_rescue_round() {
     // One rescue round served the new row; first pass never re-ran.
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     assert_eq!(rescue_calls.load(Ordering::SeqCst), 1);
-    assert!(answer.records.iter().any(|r| r.citation.key.contains("rescued")));
+    assert!(
+        answer
+            .records
+            .iter()
+            .any(|r| r.citation.key.contains("rescued"))
+    );
     // Abort applies: cancelled rescue dials nothing extra.
     let abort = StreamAbort::new();
     abort.cancel();
@@ -1195,8 +1245,7 @@ async fn chat_interpret_verbatim_plus_one_rescue_round() {
 async fn chat_rerank_keep_all_full_partial_invalid() {
     // Full permutation reorders keep-all.
     let mut records = common::fixture_records();
-    let (applied, gaps) =
-        fluent_grounding::grounded::apply_rerank(&mut records, "[2, 0, 1]");
+    let (applied, gaps) = fluent_grounding::grounded::apply_rerank(&mut records, "[2, 0, 1]");
     // pack parser is 0-based in generic core; native is 1-based. Accept
     // either by testing the shared parser directly below.
     let _ = (applied, gaps);
@@ -1223,15 +1272,17 @@ async fn chat_rerank_keep_all_full_partial_invalid() {
     // Keep-all rerank via engine chat stage with a stub reply.
     let stub = common::ChatStub::canned("[1, 0]");
     let transport = fluent_llm::chat_transport::ChatTransport::new(&stub.url, "harness-model");
-    let chat_stage = common::codanna_chat_stage(transport)
-        .expect("rerank stage builds");
+    let chat_stage = common::codanna_chat_stage(transport).expect("rerank stage builds");
     let (source, calls) = common::counting_source(
         "find",
         common::fixture_records().into_iter().take(2).collect(),
         Vec::new(),
     );
     let engine = fluent_grounding::grounded::GroundedEngine::builder()
-        .source("find", source as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
+        .source(
+            "find",
+            source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
         .chat_stage(Arc::new(chat_stage) as Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
         .config(fluent_grounding::grounded::GroundedConfig::default())
         .build()
@@ -1249,15 +1300,17 @@ async fn chat_rerank_keep_all_full_partial_invalid() {
     let bad_stub = common::ChatStub::canned("the second one looks best");
     let bad_transport =
         fluent_llm::chat_transport::ChatTransport::new(&bad_stub.url, "harness-model");
-    let bad_stage = common::codanna_chat_stage(bad_transport)
-        .expect("bad rerank builds");
+    let bad_stage = common::codanna_chat_stage(bad_transport).expect("bad rerank builds");
     let (bad_source, _) = common::counting_source(
         "find",
         common::fixture_records().into_iter().take(2).collect(),
         Vec::new(),
     );
     let bad_engine = fluent_grounding::grounded::GroundedEngine::builder()
-        .source("find", bad_source as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
+        .source(
+            "find",
+            bad_source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
         .chat_stage(Arc::new(bad_stage) as Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
         .config(fluent_grounding::grounded::GroundedConfig::default())
         .build()
@@ -1267,10 +1320,7 @@ async fn chat_rerank_keep_all_full_partial_invalid() {
         .await
         .expect("bad rerank answer");
     assert_eq!(bad.records.len(), 2);
-    assert!(bad
-        .gaps
-        .iter()
-        .any(|g| g.kind.as_str() == "model-fault"));
+    assert!(bad.gaps.iter().any(|g| g.kind.as_str() == "model-fault"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1280,7 +1330,10 @@ async fn chat_synthesis_gated_prose_or_digest_with_gaps() {
     // Ungrounded synthesis makes zero dials: no chat stage means digest.
     let (source, calls) = common::counting_source("find", common::fixture_records(), Vec::new());
     let engine = GroundedEngine::builder()
-        .source("find", source as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
+        .source(
+            "find",
+            source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
         .config(GroundedConfig {
             grounding_mode: "enforce".to_string(),
             ..GroundedConfig::default()
@@ -1293,7 +1346,10 @@ async fn chat_synthesis_gated_prose_or_digest_with_gaps() {
         .await
         .expect("ungrounded answer");
     assert_eq!(common::load_calls(&calls), 1);
-    assert!(answer.provenance.model.is_none(), "no prose without chat stage");
+    assert!(
+        answer.provenance.model.is_none(),
+        "no prose without chat stage"
+    );
 
     // Gated synthesis via audit_synthesis: only substantiated pools serve.
     let grounded = fluent_grounding::grounded::Substantiation::Grounded;
@@ -1363,8 +1419,7 @@ async fn chat_synthesis_gated_prose_or_digest_with_gaps() {
     // Served prose carries ModelAudit metadata-only; fallback carries none.
     let stub = common::ChatStub::canned("[src/lib.rs :: foo] fixes foo.");
     let transport = fluent_llm::chat_transport::ChatTransport::new(&stub.url, "harness-model");
-    let chat_stage = common::codanna_chat_stage(transport)
-        .expect("synth stage builds");
+    let chat_stage = common::codanna_chat_stage(transport).expect("synth stage builds");
     // Pack the served views the same way the stage does; digest fallback
     // reuses the same pack core (no second digest owner).
     let views = vec![fluent_llm::pack::PackView {
@@ -1397,15 +1452,20 @@ async fn twins_generic_json_markdown_name_same_facts() {
     let docs = vec![source::to_generic_doc(&common::qualified_doc())];
     let (source, _) = common::counting_source("find", records, docs);
     let engine = GroundedEngine::builder()
-        .source("find", source as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
-        .projection(Arc::new(
-            codanna::grounding_adapter::projection::CodannaProjection,
-        ) as Arc<dyn fluent_grounding::grounded::RecordProjection>)
+        .source(
+            "find",
+            source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
+        .projection(
+            Arc::new(codanna::grounding_adapter::projection::CodannaProjection)
+                as Arc<dyn fluent_grounding::grounded::RecordProjection>,
+        )
         .rank_policy(Arc::new(codanna::grounding_adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .docs_admission_policy(Arc::new(
             codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
-        ) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
+        )
+            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("twin engine builds");
@@ -1413,8 +1473,7 @@ async fn twins_generic_json_markdown_name_same_facts() {
         .answer(Query::new(common::fixture_query()).with_terms(terms))
         .await
         .expect("twin answer");
-    let (json, markdown) =
-        codanna::grounding_adapter::render::render_twins(&answer);
+    let (json, markdown) = codanna::grounding_adapter::render::render_twins(&answer);
     let value: serde_json::Value = serde_json::from_str(&json).expect("json parses");
     // Same facts in both twins (route, body source, substantiation kind).
     for fact in [
@@ -1484,7 +1543,11 @@ async fn cost_no_stage_exactly_one_call_per_lookup_zero_dials() {
     ));
     let b = Arc::new(common::FixtureSource::new(
         "search",
-        common::fixture_records().into_iter().skip(1).take(1).collect(),
+        common::fixture_records()
+            .into_iter()
+            .skip(1)
+            .take(1)
+            .collect(),
         Vec::new(),
         Arc::clone(&b_calls),
     ));
@@ -1495,8 +1558,14 @@ async fn cost_no_stage_exactly_one_call_per_lookup_zero_dials() {
             fluent_grounding::grounded::PlannedLookup::new("search"),
         ]);
     let engine = GroundedEngine::builder()
-        .source("find", a as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
-        .source("search", b as Arc<dyn fluent_grounding::grounded::EvidenceSource>)
+        .source(
+            "find",
+            a as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
+        .source(
+            "search",
+            b as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+        )
         .config(GroundedConfig::default())
         .build()
         .expect("cost engine builds");
@@ -1550,8 +1619,7 @@ async fn generic_end_to_end_full_batch_report() {
             let planned = explain_plan(&words(text)).expect("bench question plans");
             let generic = planner::to_generic_plan(&planned);
             let terms = generic.terms.clone();
-            let lookups: Vec<String> =
-                generic.lookups.iter().map(|l| l.name.clone()).collect();
+            let lookups: Vec<String> = generic.lookups.iter().map(|l| l.name.clone()).collect();
             let (answer, calls, chars, latency) = common::run_generic_end_to_end(
                 text,
                 &planned.intent,
@@ -1569,8 +1637,7 @@ async fn generic_end_to_end_full_batch_report() {
             assert_eq!(calls, lookups.len(), "one call per lookup {label}");
             assert!(answer.provenance.judgments.is_empty(), "zero dials {label}");
             assert!(answer.provenance.model.is_none(), "zero dials {label}");
-            let (ajson, amarkdown) =
-                codanna::grounding_adapter::render::render_twins(&answer);
+            let (ajson, amarkdown) = codanna::grounding_adapter::render::render_twins(&answer);
             assert!(ajson.contains(&answer.provenance.route), "twin {label}");
             assert!(amarkdown.contains(&answer.provenance.route), "twin {label}");
             total_calls += calls;
@@ -1590,9 +1657,11 @@ async fn generic_end_to_end_full_batch_report() {
             wall_ms
         )
     );
-    eprintln!("generic-e2e variants={variants} mismatches={mismatches} avg_latency_ms={} avg_chars={}",
+    eprintln!(
+        "generic-e2e variants={variants} mismatches={mismatches} avg_latency_ms={} avg_chars={}",
         total_latency / variants.max(1) as u128,
-        total_chars / variants.max(1));
+        total_chars / variants.max(1)
+    );
     assert_eq!(variants, 74);
     assert_eq!(mismatches, 0);
 }
@@ -1670,7 +1739,13 @@ fn invariants_reuse_shared_kernels_and_no_codanna_nouns() {
                     violations.push(format!("{entry:?}:{lineno} leaks codanna: {line}"));
                 }
             }
-            for noun in ["find_symbol", "search_symbols", "find_callers", "get_calls", "project_card"] {
+            for noun in [
+                "find_symbol",
+                "search_symbols",
+                "find_callers",
+                "get_calls",
+                "project_card",
+            ] {
                 if text.contains(noun) {
                     violations.push(format!("{entry:?} leaks {noun}"));
                 }
@@ -1689,17 +1764,17 @@ fn invariants_reuse_shared_kernels_and_no_codanna_nouns() {
         "name = \"mcp_explain\"",
         "name = \"generic_live\"",
     ] {
-        assert!(manifest.contains(target), "explicit test target kept: {target}");
+        assert!(
+            manifest.contains(target),
+            "explicit test target kept: {target}"
+        );
     }
 
     // Shared kernel spot checks (reuse, not reimplementation).
     // `vector_math` is the leaf kernel; `vector_search::math` and the query
     // RRF helpers compose it. The harness asserts the same constant and term
     // flow through both paths.
-    assert_eq!(
-        vector_math::DEFAULT_RRF_K,
-        codanna::query::RRF_K
-    );
+    assert_eq!(vector_math::DEFAULT_RRF_K, codanna::query::RRF_K);
     let term = vector_math::rrf_term(vector_math::DEFAULT_RRF_K, 1);
     assert!(term > 0.0);
     // RRF fusion is deterministic with id-asc tie-breaks on both paths.
@@ -1710,17 +1785,18 @@ fn invariants_reuse_shared_kernels_and_no_codanna_nouns() {
     assert_eq!(fused[0].0, "a");
     let generic_fused = fluent_grounding::grounded::rrf_fuse_ids(&[]);
     assert!(generic_fused.is_empty());
-    let fit = fluent_llm::ContextPacker::ordered_fit_costs(
-        &[("a", 2u64, &"payload")],
-        10u64,
-    );
+    let fit = fluent_llm::ContextPacker::ordered_fit_costs(&[("a", 2u64, &"payload")], 10u64);
     assert_eq!(fit.retained.len(), 1);
     let views = vec![fluent_llm::pack::PackView {
         id: "id".to_string(),
         citation: "file :: symbol".to_string(),
         text: "body".to_string(),
     }];
-    assert!(fluent_llm::pack::pack_views(&views, 100).text.contains("file :: symbol"));
+    assert!(
+        fluent_llm::pack::pack_views(&views, 100)
+            .text
+            .contains("file :: symbol")
+    );
     assert!(fluent_llm::pack::digest_views(&views).contains("file :: symbol"));
 }
 

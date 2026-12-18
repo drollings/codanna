@@ -13,9 +13,8 @@ use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 use crate::query::{
     Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung, ambiguity_gap,
     apply_rank_floor, build_card, capability_of_query, capability_table, cite_row_anchored,
-    classify_symbol, debug_emit, interpret_structure, is_path_query, live_bytes_for,
-    render_card, rrf_fuse_with_tie_key, significant_terms,
-    steer_is_subject, steering_target, workspace_dir,
+    classify_symbol, debug_emit, interpret_structure, is_path_query, live_bytes_for, render_card,
+    rrf_fuse_with_tie_key, significant_terms, steer_is_subject, steering_target, workspace_dir,
 };
 
 use super::docs::{
@@ -1008,13 +1007,16 @@ pub fn docs_should_clear(
         coverage_of(item, code_terms) > 0
             && matches!(judge_label(item), Some("relevant" | "partial"))
     });
-    let maximally_on_topic = docs
-        .first()
-        .is_some_and(|doc| qualifies(doc, doc_terms));
+    let maximally_on_topic = docs.first().is_some_and(|doc| qualifies(doc, doc_terms));
     code_answers && !maximally_on_topic
 }
 
-pub(crate) fn collect_docs(config: &Settings, intent: Intent, query: &str, evidence: &mut Evidence) {
+pub(crate) fn collect_docs(
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    evidence: &mut Evidence,
+) {
     if !wants_docs(intent) || evidence.list_only {
         return;
     }

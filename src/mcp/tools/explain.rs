@@ -4,6 +4,8 @@ use rmcp::model::ErrorData as McpError;
 use rmcp::model::*;
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
+use std::sync::Arc;
+
 use crate::mcp::requests::ExplainRequest;
 use crate::mcp::server::CodeIntelligenceServer;
 
@@ -104,8 +106,12 @@ impl CodeIntelligenceServer {
         };
         // Same serving path as the CLI; this async context awaits the
         // generic engine directly instead of blocking.
-        let outcome =
-            crate::cli::commands::explain::answer_generic(&args, &indexer).await;
+        let outcome = crate::cli::commands::explain::answer_generic_with_service(
+            &args,
+            &indexer,
+            Arc::clone(&self.explain_service),
+        )
+        .await;
         match outcome {
             Err(detail) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Error: {detail}"

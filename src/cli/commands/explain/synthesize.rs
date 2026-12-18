@@ -11,7 +11,8 @@ use super::docs::DocSection;
 use super::evidence::{EXPLAIN_ITEM_CHARS, EvidenceItem};
 
 /// Evidence block cap for one prompt; overflow is labelled, never cut silent.
-pub const EXPLAIN_EVIDENCE_BUDGET_CHARS: usize = 2_500;/// Documentation block cap for one prompt; its own budget so a doc-heavy
+pub const EXPLAIN_EVIDENCE_BUDGET_CHARS: usize = 2_500;
+/// Documentation block cap for one prompt; its own budget so a doc-heavy
 /// answer never crowds out the code rows.
 pub const EXPLAIN_DOC_BUDGET_CHARS: usize = 1_200;
 /// Lines of a row's own source shown to the model.
@@ -1039,4 +1040,3 @@ pub fn user_message(
         "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: the direct answer first, then at most three bullets that add new facts, each ending with its bracketed evidence key."
     )
 }
-

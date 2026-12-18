@@ -12,12 +12,15 @@ mod project;
 pub mod rank;
 pub mod render;
 pub mod retrieval;
+pub mod service;
 pub mod snippet;
 pub mod synthesize;
 
 pub use plan::{ExplainPlan, intent_label, plan, planned_searches, render_json, render_text};
 
 use std::sync::Arc;
+
+pub use service::ExplainService;
 
 use crate::config::Settings;
 use crate::indexing::IndexFacade;
@@ -287,7 +290,17 @@ pub async fn answer_generic(
     args: &ExplainArgs,
     indexer: &IndexFacade,
 ) -> Result<ExplainOutput, String> {
-    answer_generic_with_vector_check(args, indexer, true).await
+    let service = Arc::new(ExplainService::default());
+    answer_generic_with_service(args, indexer, service).await
+}
+
+/// Answer through a caller-owned shared explain service.
+pub async fn answer_generic_with_service(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+    service: Arc<ExplainService>,
+) -> Result<ExplainOutput, String> {
+    answer_generic_with_vector_check(args, indexer, true, service).await
 }
 
 /// Deterministic generic seam without the vector precondition (hermetic
@@ -297,13 +310,28 @@ pub async fn answer_generic_without_vector_precondition(
     args: &ExplainArgs,
     indexer: &IndexFacade,
 ) -> Result<ExplainOutput, String> {
-    answer_generic_with_vector_check(args, indexer, false).await
+    answer_generic_without_vector_precondition_with_service(
+        args,
+        indexer,
+        Arc::new(ExplainService::default()),
+    )
+    .await
+}
+
+/// Deterministic seam sharing a caller-owned service.
+pub async fn answer_generic_without_vector_precondition_with_service(
+    args: &ExplainArgs,
+    indexer: &IndexFacade,
+    service: Arc<ExplainService>,
+) -> Result<ExplainOutput, String> {
+    answer_generic_with_vector_check(args, indexer, false, service).await
 }
 
 async fn answer_generic_with_vector_check(
     args: &ExplainArgs,
     indexer: &IndexFacade,
     enforce_vectors: bool,
+    service: Arc<ExplainService>,
 ) -> Result<ExplainOutput, String> {
     use crate::grounding_adapter::live as generic_live;
     let query = args.query.join(" ");
@@ -316,22 +344,24 @@ async fn answer_generic_with_vector_check(
         // back to the native plan twins.
         let query_text = query.clone();
         let terms: Vec<String> = Vec::new();
-        let generic_query = crate::grounding_adapter::planner::to_generic_query(
-            &query_text,
-            &terms,
-        );
+        let generic_query =
+            crate::grounding_adapter::planner::to_generic_query(&query_text, &terms);
         let engine = fluent_grounding::grounded::GroundedEngine::builder()
-            .planner(std::sync::Arc::new(
-                crate::grounding_adapter::planner::CodannaPlanner::new(),
+            .planner(
+                std::sync::Arc::new(crate::grounding_adapter::planner::CodannaPlanner::new())
+                    as std::sync::Arc<dyn fluent_grounding::grounded::Planner>,
             )
-                as std::sync::Arc<dyn fluent_grounding::grounded::Planner>)
             .build()
             .map_err(|error| format!("generic plan failed: {error}"))?;
         let generic_plan = engine
             .plan(&generic_query)
             .map_err(|error| format!("generic plan failed: {error:?}"))?;
+        let native_plan = crate::cli::commands::explain::plan::plan(&args.query)?;
         let (json_body, text_body) =
-            crate::grounding_adapter::render::render_native_plan_twins(&generic_plan);
+            crate::grounding_adapter::render::render_native_plan_twins_with_searches(
+                &generic_plan,
+                &native_plan.planned_searches,
+            );
         let body = if args.json {
             ExplainBody::Json(json_body)
         } else {
@@ -367,18 +397,20 @@ async fn answer_generic_with_vector_check(
     // backends are missing or misconfigured.
     let with_judgment = true;
     let with_chat = !args.no_chat;
-    let (native_answer, generic_answer, calls, latency_ms) = generic_live::answer_live_generic(
-        &query,
-        verdict.intent,
-        &planned,
-        facade_arc,
-        Arc::clone(&settings),
-        limit,
-        args.no_chat,
-        with_judgment,
-        with_chat,
-    )
-    .await?;
+    let (native_answer, generic_answer, calls, latency_ms) =
+        generic_live::answer_live_generic_with_service(
+            &query,
+            verdict.intent,
+            &planned,
+            facade_arc,
+            Arc::clone(&settings),
+            limit,
+            args.no_chat,
+            with_judgment,
+            with_chat,
+            service,
+        )
+        .await?;
     let _ = (calls, latency_ms);
     let declined = generic_answer
         .gaps
@@ -425,7 +457,9 @@ pub fn answer_generic_without_vector_precondition_blocking(
     args: &ExplainArgs,
     indexer: &IndexFacade,
 ) -> Result<ExplainOutput, String> {
-    common_core::runtime::block_on(answer_generic_with_vector_check(args, indexer, false))
+    common_core::runtime::block_on(answer_generic_without_vector_precondition(
+        args, indexer,
+    ))
 }
 
 /// Render a generic-backed native answer with the native twins + notes.

@@ -27,13 +27,19 @@ pub fn render_plan_twins(plan: &fluent_grounding::grounded::Plan) -> (String, St
 
 /// Map a generic plan onto the native `ExplainPlan` fields.
 #[must_use]
-pub fn native_plan(plan: &fluent_grounding::grounded::Plan) -> crate::cli::commands::explain::plan::ExplainPlan {
+pub fn native_plan(
+    plan: &fluent_grounding::grounded::Plan,
+) -> crate::cli::commands::explain::plan::ExplainPlan {
     crate::cli::commands::explain::plan::ExplainPlan {
         query: plan.query.clone(),
         intent: plan.route.clone(),
         confidence: plan.confidence as f32,
         subject: plan.terms.clone(),
-        planned_searches: plan.lookups.iter().map(|lookup| lookup.name.clone()).collect(),
+        planned_searches: plan
+            .lookups
+            .iter()
+            .map(|lookup| lookup.name.clone())
+            .collect(),
     }
 }
 
@@ -44,8 +50,32 @@ pub fn native_plan(plan: &fluent_grounding::grounded::Plan) -> crate::cli::comma
 #[must_use]
 pub fn render_native_plan_twins(plan: &fluent_grounding::grounded::Plan) -> (String, String) {
     let native = native_plan(plan);
-    let json = crate::cli::commands::explain::plan::render_json(&native).to_string();
-    let text = crate::cli::commands::explain::plan::render_text(&native);
+    render_native_plan_twins_from(&native)
+}
+
+/// Render with explicit presentation searches; the executable generic plan
+/// may carry one composite acquisition lookup while advertised searches stay
+/// presentation facts.
+#[must_use]
+pub fn render_native_plan_twins_with_searches(
+    plan: &fluent_grounding::grounded::Plan,
+    planned_searches: &[String],
+) -> (String, String) {
+    let native = crate::cli::commands::explain::plan::ExplainPlan {
+        query: plan.query.clone(),
+        intent: plan.route.clone(),
+        confidence: plan.confidence as f32,
+        subject: plan.terms.clone(),
+        planned_searches: planned_searches.to_vec(),
+    };
+    render_native_plan_twins_from(&native)
+}
+
+fn render_native_plan_twins_from(
+    native: &crate::cli::commands::explain::plan::ExplainPlan,
+) -> (String, String) {
+    let json = crate::cli::commands::explain::plan::render_json(native).to_string();
+    let text = crate::cli::commands::explain::plan::render_text(native);
     (json, text)
 }
 
