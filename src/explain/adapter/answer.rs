@@ -6,9 +6,9 @@
 //! or retrieval; never dials. Renders through the existing
 //! `render_answer_json`/`render_markdown` twins.
 
-use crate::grounding_adapter::context::RequestContext;
-use crate::grounding_adapter::gaps;
-use crate::grounding_adapter::payload::CodannaPayloadCodec;
+use crate::explain::adapter::context::RequestContext;
+use crate::explain::adapter::gaps;
+use crate::explain::adapter::payload::CodannaPayloadCodec;
 use crate::query::Intent;
 
 /// Reconstruct one native `EvidenceItem` from a generic record.
@@ -18,7 +18,7 @@ use crate::query::Intent;
 #[must_use]
 pub fn evidence_item_from_record(
     record: &fluent_grounding::grounded::EvidenceRecord,
-) -> crate::cli::commands::explain::evidence::EvidenceItem {
+) -> crate::explain::evidence::EvidenceItem {
     // One typed payload owner with the effective judge mark (advisory
     // last-wins, else payload snapshot); row gaps, freshness, standing,
     // and recall rungs ride the generic record. Rows the judgment stage
@@ -26,7 +26,7 @@ pub fn evidence_item_from_record(
     // disabled-gate marks; no verdict is invented.
     let mut item = CodannaPayloadCodec::item_for_rank(record);
     if item.judge.is_none() {
-        item.judge = Some(crate::cli::commands::explain::evidence::JudgeMark {
+        item.judge = Some(crate::explain::evidence::JudgeMark {
             label: "unjudged".to_string(),
             confidence: 0.0,
             rung: "deterministic".to_string(),
@@ -43,9 +43,7 @@ pub fn evidence_item_from_record(
     item.freshness = match record.freshness {
         fluent_grounding::grounded::Freshness::Fresh => crate::query::Freshness::Fresh,
         fluent_grounding::grounded::Freshness::Stale => crate::query::Freshness::Stale,
-        fluent_grounding::grounded::Freshness::Unverified => {
-            crate::query::Freshness::Unverified
-        }
+        fluent_grounding::grounded::Freshness::Unverified => crate::query::Freshness::Unverified,
     };
     item
 }
@@ -54,9 +52,9 @@ pub fn evidence_item_from_record(
 #[must_use]
 pub fn doc_section_from_record(
     doc: &fluent_grounding::grounded::DocRecord,
-) -> crate::cli::commands::explain::docs::DocSection {
+) -> crate::explain::docs::DocSection {
     if let Some(payload) = CodannaPayloadCodec::decode_doc(&doc.payload) {
-        return crate::cli::commands::explain::docs::DocSection {
+        return crate::explain::docs::DocSection {
             file: payload.file,
             heading: payload.heading,
             start_line: payload.start_line,
@@ -70,7 +68,7 @@ pub fn doc_section_from_record(
             store_verified: payload.store_verified,
         };
     }
-    crate::cli::commands::explain::docs::DocSection {
+    crate::explain::docs::DocSection {
         file: String::new(),
         heading: String::new(),
         start_line: 0,
@@ -121,41 +119,39 @@ pub fn final_scope(
 pub fn map_answer(
     answer: &fluent_grounding::grounded::GroundedAnswer,
     context: &RequestContext,
-    planned: &crate::cli::commands::explain::plan::ExplainPlan,
-) -> crate::cli::commands::explain::render::Answer {
-    use crate::cli::commands::explain::render as native_render;
-    let evidence_items: Vec<_> = answer.records.iter().map(evidence_item_from_record).collect();
+    planned: &crate::explain::plan::ExplainPlan,
+) -> crate::explain::render::Answer {
+    use crate::explain::render as native_render;
+    let evidence_items: Vec<_> = answer
+        .records
+        .iter()
+        .map(evidence_item_from_record)
+        .collect();
     let mut docs: Vec<_> = answer.docs.iter().map(doc_section_from_record).collect();
     // Native presentation filters over served docs: doc-led answers and
     // the docs-only path render only task-qualified sections.
-    let doc_terms =
-        crate::cli::commands::explain::docs::required_terms(&planned.query);
+    let doc_terms = crate::explain::docs::required_terms(&planned.query);
     let empty_pool = answer.records.is_empty() && context.card_text.is_none();
     if empty_pool {
         let qualified: Vec<_> = docs
             .iter()
-            .filter(|section| {
-                crate::cli::commands::explain::docs::qualifies(section, &doc_terms)
-            })
+            .filter(|section| crate::explain::docs::qualifies(section, &doc_terms))
             .cloned()
             .collect();
-        if crate::cli::commands::explain::docs::select_answer(&docs, &doc_terms).is_some() {
+        if crate::explain::docs::select_answer(&docs, &doc_terms).is_some() {
             docs = qualified;
         }
     }
     // Doc-led answers render only task-qualified sections, mirroring the
     // native composition filter over the same served state.
-    let doc_leads = crate::cli::commands::explain::docs::select_answer(&docs, &doc_terms)
-        .is_some()
+    let doc_leads = crate::explain::docs::select_answer(&docs, &doc_terms).is_some()
         && !context.list_only
         && context.scope != "file"
         && context.scope != "single-symbol"
         && context.intent != Intent::CallerSeeking
         && context.intent != Intent::Exact;
     if doc_leads {
-        docs.retain(|section| {
-            crate::cli::commands::explain::docs::qualifies(section, &doc_terms)
-        });
+        docs.retain(|section| crate::explain::docs::qualifies(section, &doc_terms));
     }
     let gaps = gaps::to_native_gaps(&answer.gaps);
     // Final serving scope mirrors the native tail, which re-derives scope
@@ -181,15 +177,18 @@ pub fn map_answer(
     } else {
         "steer multi-symbol".to_string()
     };
-    let model = answer.provenance.model.as_ref().map(|audit| {
-        crate::cli::commands::explain::synthesize::ModelAudit {
-            model: audit.model.clone(),
-            host: audit.host.clone(),
-            fingerprint: audit.fingerprint.clone(),
-            sent_chars: audit.sent_chars,
-            redacted: audit.redacted,
-        }
-    });
+    let model =
+        answer
+            .provenance
+            .model
+            .as_ref()
+            .map(|audit| crate::explain::synthesize::ModelAudit {
+                model: audit.model.clone(),
+                host: audit.host.clone(),
+                fingerprint: audit.fingerprint.clone(),
+                sent_chars: audit.sent_chars,
+                redacted: audit.redacted,
+            });
     let mut row_labels = std::collections::BTreeMap::new();
     for (label, count) in &answer.provenance.row_labels {
         row_labels.insert(label.clone(), *count);
@@ -230,18 +229,18 @@ pub fn map_answer(
             }
         }
     };
-    crate::cli::commands::explain::render::Answer {
+    crate::explain::render::Answer {
         query: planned.query.clone(),
         intent: planned.intent.clone(),
         confidence: planned.confidence,
         subject: planned.subject.clone(),
-        terms: crate::cli::commands::explain::evidence::order_terms_original(&planned.query),
+        terms: crate::explain::evidence::order_terms_original(&planned.query),
         domain: context.domain.clone(),
         scope,
         // Advertised searches, not dispatch operations: the native answer
         // renders the intent's serving table (the plan twin keeps the
         // file-scope dispatch label where it belongs).
-        planned_searches: crate::cli::commands::explain::planned_searches(context.intent)
+        planned_searches: crate::explain::planned_searches(context.intent)
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -249,7 +248,7 @@ pub fn map_answer(
         evidence: evidence_items,
         docs,
         gaps,
-        provenance: crate::cli::commands::explain::render::Provenance {
+        provenance: crate::explain::render::Provenance {
             route,
             body_source: answer.provenance.body_source.as_str().to_string(),
             auth,
@@ -260,7 +259,7 @@ pub fn map_answer(
             reranked: answer.provenance.reranked,
             followup: answer.provenance.followup_terms.clone(),
             interpreted: answer.provenance.interpreted,
-            doctrine: crate::cli::commands::explain::render::DoctrineProvenance {
+            doctrine: crate::explain::render::DoctrineProvenance {
                 abstained: answer.provenance.grounding.abstained,
                 reasons: answer.provenance.grounding.reasons.clone(),
             },
@@ -289,7 +288,7 @@ pub fn capability_notes(
         return Vec::new();
     }
     let mut model_faults = Vec::new();
-    let chat_usable = crate::cli::commands::explain::synthesize::chat_usable(config);
+    let chat_usable = crate::explain::synthesize::chat_usable(config);
     let decision = &config.models.decision;
     let decision_usable = decision.enabled
         && decision.validate().is_ok()
@@ -315,8 +314,7 @@ pub fn capability_notes(
     if model_faults.is_empty() {
         return Vec::new();
     }
-    let mut notes =
-        vec!["Note: explain answered without full model capability:".to_string()];
+    let mut notes = vec!["Note: explain answered without full model capability:".to_string()];
     for fault in &model_faults {
         notes.push(format!("  - {fault}"));
     }
@@ -369,7 +367,7 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
         &self,
         input: fluent_grounding::grounded::FallbackBodyInput<'_>,
     ) -> fluent_grounding::grounded::FallbackBody {
-        use crate::cli::commands::explain::{docs, evidence, synthesize};
+        use crate::explain::{docs, evidence, synthesize};
         // Decoded served state with effective judge marks (advisory
         // last-wins, else payload snapshot), so coverage/dismissal read
         // the same verdicts the stages saw.
@@ -475,7 +473,9 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
             .first()
             .is_some_and(|doc| docs::qualifies(doc, &doc_terms))
             || (!doc_sections.is_empty()
-                && !items.iter().any(|item| evidence::coverage_of(item, &terms) > 0));
+                && !items
+                    .iter()
+                    .any(|item| evidence::coverage_of(item, &terms) > 0));
         let unanswered = input.doctrine_abstained
             || input
                 .gaps
@@ -525,8 +525,7 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
             .iter()
             .filter(|item| {
                 structural
-                    || (evidence::worth_serving(item, &terms)
-                        && !evidence::is_dismissed(item))
+                    || (evidence::worth_serving(item, &terms) && !evidence::is_dismissed(item))
             })
             .count();
         let hidden = if doc_leads {

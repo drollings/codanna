@@ -15,8 +15,8 @@
 //! bars are green guardrails calibrated to the measured baseline — they
 //! fail on regression, never on unearned quality.
 
-use codanna::cli::commands::explain::evidence::EvidenceItem;
-use codanna::cli::commands::explain::retrieval::retrieve_candidates;
+use codanna::explain::evidence::EvidenceItem;
+use codanna::explain::retrieval::retrieve_candidates;
 use codanna::indexing::facade::IndexFacade;
 use codanna::config::Settings;
 use codanna::query::{Intent, classify};

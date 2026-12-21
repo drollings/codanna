@@ -11,18 +11,15 @@
 //! Packing, digest, transport, citation audit, and reply guards stay with
 //! the shared kernels; this module owns wording only.
 
-use crate::cli::commands::explain::docs::DocSection;
-use crate::cli::commands::explain::evidence::EvidenceItem;
-use crate::cli::commands::explain::synthesize::{
-    EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS,
-};
+use crate::explain::docs::DocSection;
+use crate::explain::evidence::EvidenceItem;
+use crate::explain::synthesize::{EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS};
 
 /// System prompt for synthesis: evidence-only cited prose.
 pub const SYNTHESIS_SYSTEM: &str = "You explain code from the shown evidence only. Reply in Markdown only: the direct answer in one or two sentences, then at most three bullets that add facts the lead did not. Never restate the lead in a bullet. Omit rows that do not answer the question. Every claim ends with the bracketed evidence key it rests on, exactly as shown in the evidence (for example `[src/foo.rs :: bar]` or `[README.md :: Heading]`); a reply with no such key is discarded. Never add a line about what the evidence lacks — the caller reports gaps itself. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.";
 
 /// System prompt for keep-all rerank: positions only.
-pub const RERANK_SYSTEM: &str =
-    "You rank code search results. Reply with ONLY a comma-separated list of the given numbers, most relevant first. No other text.";
+pub const RERANK_SYSTEM: &str = "You rank code search results. Reply with ONLY a comma-separated list of the given numbers, most relevant first. No other text.";
 
 /// System prompt for interpretation rescue: two labeled verbatim sections.
 pub const INTERPRET_SYSTEM: &str = "You expand a failed code search. Reply with EXACTLY two labeled sections and no other text. Section IDENTIFIERS: a comma-separated list of single code identifiers drawn VERBATIM from the Code context below. Section PHRASES: a comma-separated list of short phrases drawn VERBATIM from the Project context below. Ledger lines orient the choice and must never be emitted as terms. Example:\nIDENTIFIERS: foo_bar, BazQux\nPHRASES: hot reload, index watcher";
@@ -104,7 +101,9 @@ pub fn rerank_listing(items: &[EvidenceItem]) -> String {
 #[must_use]
 pub fn rerank_user_message(query: &str, intent_label: &str, listing: &str) -> String {
     crate::decision::truncate_excerpt(
-        &format!("Question: {query}\nIntent: {intent_label}\nResults:\n{listing}\nRank all numbers by relevance to the intent."),
+        &format!(
+            "Question: {query}\nIntent: {intent_label}\nResults:\n{listing}\nRank all numbers by relevance to the intent."
+        ),
         EXPLAIN_EVIDENCE_BUDGET_CHARS,
     )
 }
@@ -128,13 +127,8 @@ pub fn synthesis_user_message(
     evidence_text: &str,
     docs_text: &str,
 ) -> String {
-    let mut body = crate::cli::commands::explain::synthesize::user_message(
-        query,
-        intent_label,
-        scope,
-        domain,
-        evidence_text,
-    );
+    let mut body =
+        crate::explain::synthesize::user_message(query, intent_label, scope, domain, evidence_text);
     if !docs_text.is_empty() {
         body.push_str(&format!("\n\nDocs:\n{docs_text}"));
     }
@@ -201,14 +195,11 @@ impl fluent_grounding::grounded::ChatPromptProjection for CodannaPromptProjectio
         )
     }
 
-    fn rerank_prompt(
-        &self,
-        records: &[fluent_grounding::grounded::EvidenceRecord],
-    ) -> String {
+    fn rerank_prompt(&self, records: &[fluent_grounding::grounded::EvidenceRecord]) -> String {
         let items: Vec<EvidenceItem> = records
             .iter()
             .map(|record| {
-                crate::grounding_adapter::payload::CodannaPayloadCodec::item_for_rank(record)
+                crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record)
             })
             .collect();
         format!(
@@ -217,38 +208,29 @@ impl fluent_grounding::grounded::ChatPromptProjection for CodannaPromptProjectio
         )
     }
 
-    fn parse_rerank_reply(
-        &self,
-        reply: &str,
-        len: usize,
-    ) -> Option<Vec<usize>> {
+    fn parse_rerank_reply(&self, reply: &str, len: usize) -> Option<Vec<usize>> {
         // Codanna listings are 1-based and the native parsers define
         // the reply dialect (full permutation, then shape-pure partial
         // with tail extension) — the same code the native rerank path
         // uses, so generic-served replies parse exactly like native.
-        crate::cli::commands::explain::synthesize::parse_ranking(reply, len).or_else(|| {
-            crate::cli::commands::explain::synthesize::parse_ranking_partial(reply, len)
-        })
+        crate::explain::synthesize::parse_ranking(reply, len)
+            .or_else(|| crate::explain::synthesize::parse_ranking_partial(reply, len))
     }
 
     fn evidence_view(
         &self,
         record: &fluent_grounding::grounded::EvidenceRecord,
     ) -> (String, String, String) {
-        let item = crate::grounding_adapter::payload::CodannaPayloadCodec::item_for_rank(record);
+        let item = crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record);
         (
             record.id.0.clone(),
             record.citation.key.clone(),
-            crate::cli::commands::explain::synthesize::item_prompt_text(&item),
+            crate::explain::synthesize::item_prompt_text(&item),
         )
     }
 
     fn doc_view(&self, doc: &fluent_grounding::grounded::DocRecord) -> (String, String, String) {
-        (
-            doc.id.0.clone(),
-            doc.citation.key.clone(),
-            doc.text.clone(),
-        )
+        (doc.id.0.clone(), doc.citation.key.clone(), doc.text.clone())
     }
 
     fn synthesis_prompt(&self, evidence_text: &str, docs_text: &str) -> String {
@@ -271,7 +253,7 @@ impl fluent_grounding::grounded::ChatPromptProjection for CodannaPromptProjectio
 /// read the same sections.
 #[must_use]
 pub fn split_reply_sections(reply: &str) -> (String, String) {
-    crate::cli::commands::explain::synthesize::split_sections(reply)
+    crate::explain::synthesize::split_sections(reply)
 }
 
 /// Ground identifier terms verbatim against a code corpus.
@@ -279,21 +261,21 @@ pub fn split_reply_sections(reply: &str) -> (String, String) {
 /// through this one helper.
 #[must_use]
 pub fn ground_identifiers(reply_section: &str, code_context: &str) -> Vec<String> {
-    crate::cli::commands::explain::interpret::ground_terms(reply_section, code_context)
+    crate::explain::interpret::ground_terms(reply_section, code_context)
 }
 
 /// Ground phrase terms verbatim against a docs corpus. Shared with native
 /// rescue; same helper, same cap.
 #[must_use]
 pub fn ground_doc_phrases(reply_section: &str, docs_context: &str) -> Vec<String> {
-    crate::cli::commands::explain::interpret::ground_phrases(reply_section, docs_context)
+    crate::explain::interpret::ground_phrases(reply_section, docs_context)
 }
 
 /// Render one evidence row for the prompt. Shared with native packing so
 /// the adapter can never describe a row the native path would not show.
 #[must_use]
 pub fn render_evidence_row(item: &EvidenceItem) -> String {
-    crate::cli::commands::explain::synthesize::item_prompt_text(item)
+    crate::explain::synthesize::item_prompt_text(item)
 }
 
 /// Render one doc section for the prompt (citation identity first).

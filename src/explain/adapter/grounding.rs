@@ -165,7 +165,7 @@ impl GroundingPolicy for CodannaGroundingPolicy {
             .iter()
             .map(|record| {
                 let Some(payload) =
-                    crate::grounding_adapter::payload::CodannaPayloadCodec::decode_item(
+                    crate::explain::adapter::payload::CodannaPayloadCodec::decode_item(
                         &record.payload,
                     )
                 else {

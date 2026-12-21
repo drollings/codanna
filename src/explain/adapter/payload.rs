@@ -4,9 +4,9 @@
 //! grounding, docs, source, and live conversions. Payloads stay opaque to
 //! `fluent-grounding`; only this codec constructs and reads them.
 
-use crate::cli::commands::explain::docs::DocSection;
-use crate::cli::commands::explain::evidence::{EvidenceItem, JudgeMark};
-use crate::cli::commands::explain::snippet::{CallSite, SourceSnippet};
+use crate::explain::docs::DocSection;
+use crate::explain::evidence::{EvidenceItem, JudgeMark};
+use crate::explain::snippet::{CallSite, SourceSnippet};
 use crate::query::Rung;
 
 /// Payload schema version carried in every encoded payload.
@@ -228,7 +228,9 @@ impl CodannaPayloadCodec {
     /// advisory wins (mirroring native overwrite-on-rejudge); otherwise the
     /// payload snapshot mark. Returns `None` when unjudged.
     #[must_use]
-    pub fn effective_judge_label(record: &fluent_grounding::grounded::EvidenceRecord) -> Option<String> {
+    pub fn effective_judge_label(
+        record: &fluent_grounding::grounded::EvidenceRecord,
+    ) -> Option<String> {
         if let Some(mark) = record
             .advisories
             .iter()
@@ -238,9 +240,10 @@ impl CodannaPayloadCodec {
             return Some(mark.label.clone());
         }
         Self::decode_item(&record.payload).and_then(|payload| {
-            payload.judge.map(|mark| mark.label.clone()).filter(|label| {
-                matches!(label.as_str(), "relevant" | "partial" | "irrelevant")
-            })
+            payload
+                .judge
+                .map(|mark| mark.label.clone())
+                .filter(|label| matches!(label.as_str(), "relevant" | "partial" | "irrelevant"))
         })
     }
     /// Canonical content key for one payload (mirrors native identity).
@@ -329,10 +332,7 @@ impl CodannaPayloadCodec {
 
     /// Rebuild the native row a policy needs from a payload.
     #[must_use]
-    pub fn item_for_policy(
-        payload: &EvidencePayload,
-        record_text: &str,
-    ) -> EvidenceItem {
+    pub fn item_for_policy(payload: &EvidencePayload, record_text: &str) -> EvidenceItem {
         EvidenceItem {
             file: payload.file.clone(),
             symbol: payload.symbol.clone(),

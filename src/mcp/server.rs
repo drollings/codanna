@@ -87,7 +87,7 @@ pub struct CodeIntelligenceServer {
     /// constructor sets it false.
     allow_index_writes: bool,
     /// Shared admission for blocking explain work across MCP requests.
-    pub explain_service: Arc<crate::cli::commands::explain::ExplainService>,
+    pub explain_service: Arc<crate::explain::ExplainService>,
 }
 
 impl CodeIntelligenceServer {
@@ -99,7 +99,7 @@ impl CodeIntelligenceServer {
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
             allow_index_writes: true,
-            explain_service: Arc::new(crate::cli::commands::explain::ExplainService::default()),
+            explain_service: Arc::new(crate::explain::ExplainService::default()),
         }
     }
 
@@ -112,7 +112,7 @@ impl CodeIntelligenceServer {
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
             allow_index_writes: true,
-            explain_service: Arc::new(crate::cli::commands::explain::ExplainService::default()),
+            explain_service: Arc::new(crate::explain::ExplainService::default()),
         }
     }
 
@@ -125,7 +125,7 @@ impl CodeIntelligenceServer {
             peer: Arc::new(Mutex::new(None)),
             broadcaster: None,
             allow_index_writes: false,
-            explain_service: Arc::new(crate::cli::commands::explain::ExplainService::default()),
+            explain_service: Arc::new(crate::explain::ExplainService::default()),
         }
     }
 
@@ -142,7 +142,7 @@ impl CodeIntelligenceServer {
     #[must_use]
     pub fn with_explain_service(
         mut self,
-        service: Arc<crate::cli::commands::explain::ExplainService>,
+        service: Arc<crate::explain::ExplainService>,
     ) -> Self {
         self.explain_service = service;
         self

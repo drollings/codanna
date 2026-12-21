@@ -430,7 +430,7 @@ fn frozen_ask_subject_cases_pin_original_behavior() {
     );
     // Exact access: symbol_id, path, qualified names route Exact.
     assert_eq!(classify("symbol_id:42").intent, Intent::Exact);
-    assert!(is_path_query("src/cli/commands/explain/mod.rs"));
+    assert!(is_path_query("src/explain/mod.rs"));
     assert!(is_path_query("simple.rs"));
     assert_eq!(classify("IndexFacade::search").intent, Intent::Definition);
     // Incidental identifiers do not confer subject (one of two terms is not enough alone).
@@ -514,11 +514,7 @@ fn structured_operation_and_subject_stay_separate() {
     assert_eq!(literal.operation, Operation::Lookup);
     assert!(matches!(literal.subject, Subject::Exact(_)));
     // Exact addresses win regardless of verbs.
-    for query in [
-        "symbol_id:42",
-        "src/cli/commands/explain/mod.rs",
-        "authenticate_user",
-    ] {
+    for query in ["symbol_id:42", "src/explain/mod.rs", "authenticate_user"] {
         let parsed = interpret_structure(query);
         assert!(
             matches!(parsed.subject, Subject::Exact(_)),
@@ -718,9 +714,7 @@ fn procedure_frame_shape_has_one_shared_owner() {
         "how does indexing work end to end?"
     ));
     // The docs owner re-exports the same predicate, no duplicate table.
-    assert!(codanna::cli::commands::explain::docs::is_procedure_frame(
-        "steps"
-    ));
+    assert!(codanna::explain::docs::is_procedure_frame("steps"));
 }
 
 #[test]

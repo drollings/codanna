@@ -14,7 +14,7 @@ impl RecordProjection for CodannaProjection {
         // Mirrors native `TaskValueFeatures::contentful`: signature or doc
         // text. The excerpt alone never counts; bare rows stay bare.
         let Some(payload) =
-            crate::grounding_adapter::payload::CodannaPayloadCodec::decode_item(&record.payload)
+            crate::explain::adapter::payload::CodannaPayloadCodec::decode_item(&record.payload)
         else {
             return false;
         };
@@ -30,7 +30,7 @@ impl RecordProjection for CodannaProjection {
         // fields, so including it would double-count; the three structured
         // fields are the grounding atoms.
         let Some(payload) =
-            crate::grounding_adapter::payload::CodannaPayloadCodec::decode_item(&record.payload)
+            crate::explain::adapter::payload::CodannaPayloadCodec::decode_item(&record.payload)
         else {
             return std::borrow::Cow::Borrowed(record.text.as_str());
         };
@@ -48,7 +48,7 @@ impl RecordProjection for CodannaProjection {
         // edge names plus doc. Edges let a mechanism row name its subject
         // through its neighbours.
         let Some(payload) =
-            crate::grounding_adapter::payload::CodannaPayloadCodec::decode_item(&record.payload)
+            crate::explain::adapter::payload::CodannaPayloadCodec::decode_item(&record.payload)
         else {
             return std::borrow::Cow::Borrowed(record.text.as_str());
         };

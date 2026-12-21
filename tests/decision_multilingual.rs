@@ -1,6 +1,6 @@
 //! Script-aware CJK vocabulary path with English/German/Ukrainian controls.
 
-use codanna::cli::commands::explain::docs::grep as docs_grep;
+use codanna::explain::docs::grep as docs_grep;
 use codanna::query::{
     GroundedHit, TERM_CAP, classify, is_cjk_char, is_filler, row_names_subject, significant_terms,
     tokens_with_camel_subtokens, word_grounded_atoms,

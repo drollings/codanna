@@ -36,8 +36,8 @@ use fluent_grounding::grounded::{
     SourceFuture,
 };
 
-use crate::cli::commands::explain::retrieval::RetrievalBundle;
-use crate::grounding_adapter::context::RequestContext;
+use crate::explain::adapter::context::RequestContext;
+use crate::explain::retrieval::RetrievalBundle;
 
 /// Maximum new rescue lookups in the single bounded round, mirroring the
 /// native follow-up term cap.
@@ -100,20 +100,20 @@ impl EvidenceSource for RetrievalSource {
             .bundle
             .rows
             .iter()
-            .map(|(item, _)| crate::grounding_adapter::source::to_generic_record(item))
+            .map(|(item, _)| crate::explain::adapter::source::to_generic_record(item))
             .collect::<Vec<_>>();
         let docs = self
             .bundle
             .docs
             .iter()
-            .map(crate::grounding_adapter::source::to_generic_doc)
+            .map(crate::explain::adapter::source::to_generic_doc)
             .collect::<Vec<_>>();
         let gaps = self
             .bundle
             .gaps
             .iter()
             .chain(self.bundle.doc_gaps.iter())
-            .map(crate::grounding_adapter::source::to_generic_gap)
+            .map(crate::explain::adapter::source::to_generic_gap)
             .collect::<Vec<_>>();
         Box::pin(async move {
             Ok(SourceBatch {
@@ -181,12 +181,11 @@ impl EvidenceSource for RescueRecallSource {
                 });
             }
             let excerpt_cap = settings.models.decision.max_excerpt_chars.max(1);
-            let mut evidence =
-                crate::cli::commands::explain::evidence::new_evidence(&request.query);
+            let mut evidence = crate::explain::evidence::new_evidence(&request.query);
             // Native rescue shape: path terms list the file, everything
             // else recalls over the joined follow-up terms.
             if let Some(path) = terms.iter().find(|term| crate::query::is_path_query(term)) {
-                crate::cli::commands::explain::evidence::collect_file(
+                crate::explain::evidence::collect_file(
                     &facade,
                     &settings,
                     path,
@@ -195,7 +194,7 @@ impl EvidenceSource for RescueRecallSource {
                     &mut evidence,
                 );
             } else {
-                crate::cli::commands::explain::evidence::collect_recall(
+                crate::explain::evidence::collect_recall(
                     &facade,
                     &terms.join(" "),
                     limit,
@@ -208,13 +207,13 @@ impl EvidenceSource for RescueRecallSource {
                 records: evidence
                     .items
                     .iter()
-                    .map(crate::grounding_adapter::source::to_generic_record)
+                    .map(crate::explain::adapter::source::to_generic_record)
                     .collect(),
                 docs: Vec::new(),
                 gaps: evidence
                     .gaps
                     .iter()
-                    .map(crate::grounding_adapter::source::to_generic_gap)
+                    .map(crate::explain::adapter::source::to_generic_gap)
                     .collect(),
             })
         })
@@ -226,7 +225,7 @@ impl EvidenceSource for RescueRecallSource {
 /// resulting generic batch. The bundle is stored once for the request
 /// context/policy projection; the engine consumes the prepared token.
 pub struct CodannaRetrievalSource {
-    service: Arc<crate::cli::commands::explain::ExplainService>,
+    service: Arc<crate::explain::ExplainService>,
     facade: Arc<crate::indexing::IndexFacade>,
     settings: Arc<crate::config::Settings>,
     intent: crate::query::Intent,
@@ -240,7 +239,7 @@ impl CodannaRetrievalSource {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
-        service: Arc<crate::cli::commands::explain::ExplainService>,
+        service: Arc<crate::explain::ExplainService>,
         facade: Arc<crate::indexing::IndexFacade>,
         settings: Arc<crate::config::Settings>,
         intent: crate::query::Intent,
@@ -290,7 +289,7 @@ impl CodannaRetrievalSource {
                 .deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
             let work = move || {
-                let bundle = crate::cli::commands::explain::retrieval::retrieve_candidates(
+                let bundle = crate::explain::retrieval::retrieve_candidates(
                     &facade, &settings, intent, &query, limit,
                 );
                 let batch = bundle_to_source_batch(&bundle);
@@ -324,7 +323,7 @@ impl CodannaRetrievalSource {
 
 impl EvidenceSource for CodannaRetrievalSource {
     fn name(&self) -> &str {
-        crate::grounding_adapter::planner::RETRIEVAL_LOOKUP
+        crate::explain::adapter::planner::RETRIEVAL_LOOKUP
     }
 
     fn lookup(&self, request: LookupRequest) -> SourceFuture<'_> {
@@ -361,18 +360,18 @@ fn bundle_to_source_batch(bundle: &RetrievalBundle) -> SourceBatch {
     let records = bundle
         .rows
         .iter()
-        .map(|(item, _)| crate::grounding_adapter::source::to_generic_record(item))
+        .map(|(item, _)| crate::explain::adapter::source::to_generic_record(item))
         .collect();
     let docs = bundle
         .docs
         .iter()
-        .map(crate::grounding_adapter::source::to_generic_doc)
+        .map(crate::explain::adapter::source::to_generic_doc)
         .collect();
     let gaps = bundle
         .gaps
         .iter()
         .chain(bundle.doc_gaps.iter())
-        .map(crate::grounding_adapter::source::to_generic_gap)
+        .map(crate::explain::adapter::source::to_generic_gap)
         .collect();
     SourceBatch {
         records,
@@ -410,20 +409,20 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
 
     fn planner(&self) -> Option<Arc<dyn fluent_grounding::grounded::Planner>> {
         Some(
-            Arc::new(crate::grounding_adapter::planner::CodannaPlanner::new())
+            Arc::new(crate::explain::adapter::planner::CodannaPlanner::new())
                 as Arc<dyn fluent_grounding::grounded::Planner>,
         )
     }
 
     fn projection(&self) -> Option<Arc<dyn fluent_grounding::grounded::RecordProjection>> {
         Some(
-            Arc::new(crate::grounding_adapter::projection::CodannaProjection)
+            Arc::new(crate::explain::adapter::projection::CodannaProjection)
                 as Arc<dyn fluent_grounding::grounded::RecordProjection>,
         )
     }
 
     fn rank_policy(&self) -> Option<Arc<dyn fluent_grounding::grounded::RankPolicy>> {
-        Some(Arc::new(crate::grounding_adapter::rank::CodannaRank)
+        Some(Arc::new(crate::explain::adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
     }
 
@@ -438,7 +437,7 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
         // synthesis dial on pools native withheld). The measuring
         // policy stays for calibration/unit paths.
         Some(Arc::new(
-            crate::grounding_adapter::grounding::CodannaGroundingPolicy::pass_through_with_doctrine(
+            crate::explain::adapter::grounding::CodannaGroundingPolicy::pass_through_with_doctrine(
                 self.doctrine_abstained,
                 self.doctrine_reasons.clone(),
             ),
@@ -448,7 +447,7 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
 
     fn docs_admission(&self) -> Option<Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>> {
         Some(
-            Arc::new(crate::grounding_adapter::docs::CodannaDocsAdmission::new(
+            Arc::new(crate::explain::adapter::docs::CodannaDocsAdmission::new(
                 self.terms.clone(),
             )) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>,
         )
@@ -458,7 +457,7 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
         &self,
     ) -> Option<Arc<dyn fluent_grounding::grounded::DocsArbitrationPolicy>> {
         Some(
-            Arc::new(crate::grounding_adapter::docs_arbitration::CodannaDocsArbitrationPolicy)
+            Arc::new(crate::explain::adapter::docs_arbitration::CodannaDocsArbitrationPolicy)
                 as Arc<dyn fluent_grounding::grounded::DocsArbitrationPolicy>,
         )
     }
@@ -473,7 +472,7 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
 
     fn substantiation(&self) -> Option<Arc<dyn fluent_grounding::grounded::SubstantiationPolicy>> {
         Some(
-            Arc::new(crate::grounding_adapter::substantiation::CodannaSubstantiationPolicy)
+            Arc::new(crate::explain::adapter::substantiation::CodannaSubstantiationPolicy)
                 as Arc<dyn fluent_grounding::grounded::SubstantiationPolicy>,
         )
     }
@@ -522,7 +521,7 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
 pub async fn answer_live_generic(
     query: &str,
     intent: crate::query::Intent,
-    planned: &crate::cli::commands::explain::plan::ExplainPlan,
+    planned: &crate::explain::plan::ExplainPlan,
     facade: Arc<crate::indexing::IndexFacade>,
     settings: Arc<crate::config::Settings>,
     limit: usize,
@@ -531,7 +530,7 @@ pub async fn answer_live_generic(
     with_chat: bool,
 ) -> Result<
     (
-        crate::cli::commands::explain::render::Answer,
+        crate::explain::render::Answer,
         fluent_grounding::grounded::GroundedAnswer,
         usize,
         u128,
@@ -548,7 +547,7 @@ pub async fn answer_live_generic(
         no_chat,
         with_judgment,
         with_chat,
-        Arc::new(crate::cli::commands::explain::ExplainService::default()),
+        Arc::new(crate::explain::ExplainService::default()),
     )
     .await
 }
@@ -558,17 +557,17 @@ pub async fn answer_live_generic(
 pub async fn answer_live_generic_with_service(
     query: &str,
     intent: crate::query::Intent,
-    planned: &crate::cli::commands::explain::plan::ExplainPlan,
+    planned: &crate::explain::plan::ExplainPlan,
     facade: Arc<crate::indexing::IndexFacade>,
     settings: Arc<crate::config::Settings>,
     limit: usize,
     no_chat: bool,
     with_judgment: bool,
     with_chat: bool,
-    service: Arc<crate::cli::commands::explain::ExplainService>,
+    service: Arc<crate::explain::ExplainService>,
 ) -> Result<
     (
-        crate::cli::commands::explain::render::Answer,
+        crate::explain::render::Answer,
         fluent_grounding::grounded::GroundedAnswer,
         usize,
         u128,
@@ -577,13 +576,10 @@ pub async fn answer_live_generic_with_service(
 > {
     let terms = planned.subject.clone();
     let mut config = GroundedConfig::default();
-    config.max_records = limit.clamp(
-        1,
-        crate::cli::commands::explain::evidence::EXPLAIN_MAX_ITEMS,
-    );
+    config.max_records = limit.clamp(1, crate::explain::evidence::EXPLAIN_MAX_ITEMS);
     let generic_query = Query::new(query.to_string()).with_terms(terms.clone());
-    let generic_plan = <crate::grounding_adapter::planner::CodannaPlanner as fluent_grounding::grounded::Planner>::plan(
-        &crate::grounding_adapter::planner::CodannaPlanner::new(),
+    let generic_plan = <crate::explain::adapter::planner::CodannaPlanner as fluent_grounding::grounded::Planner>::plan(
+        &crate::explain::adapter::planner::CodannaPlanner::new(),
         &generic_query,
     )
     .map_err(|error| error.to_string())?;
@@ -612,7 +608,7 @@ pub async fn answer_live_generic_with_service(
     };
     let prepared = fluent_grounding::grounded::prepare_evidence(
         &generic_plan,
-        crate::grounding_adapter::planner::RETRIEVAL_LOOKUP,
+        crate::explain::adapter::planner::RETRIEVAL_LOOKUP,
         Arc::clone(&retrieval_source) as Arc<dyn EvidenceSource>,
         fluent_grounding::grounded::EvidenceLimits::from_config(&config, None),
         lookup_control,
@@ -633,7 +629,7 @@ pub async fn answer_live_generic_with_service(
         && intent != crate::query::Intent::Orientation
         && !bundle.head_complete;
     let judgment_stage = if judgeable {
-        crate::grounding_adapter::decision::codanna_judgment_stage(&settings)
+        crate::explain::adapter::decision::codanna_judgment_stage(&settings)
     } else {
         None
     };
@@ -641,7 +637,7 @@ pub async fn answer_live_generic_with_service(
         && (bundle.facts.recall_rung.is_some() || bundle.facts.list_only)
         && bundle.rows.len() > 1;
     let choice_stage = if choiceable {
-        crate::grounding_adapter::decision::codanna_choice_stage(&settings, bundle.facts.list_only)
+        crate::explain::adapter::decision::codanna_choice_stage(&settings, bundle.facts.list_only)
     } else {
         None
     };
@@ -657,7 +653,7 @@ pub async fn answer_live_generic_with_service(
             &context.card_files,
             context.card_text.is_some(),
         );
-        let gate = Arc::new(crate::grounding_adapter::chat::CodannaRerankGate::new(
+        let gate = Arc::new(crate::explain::adapter::chat::CodannaRerankGate::new(
             no_chat,
             context.recall_rung.clone(),
             context.list_only,
@@ -666,11 +662,11 @@ pub async fn answer_live_generic_with_service(
     } else {
         (None, None)
     };
-    let chat_usable = crate::cli::commands::explain::synthesize::chat_usable(&settings);
+    let chat_usable = crate::explain::synthesize::chat_usable(&settings);
     let rescue_enabled =
         with_judgment && !no_chat && with_chat && chat_usable && !bundle.head_complete;
     let mut sources: Vec<(String, Arc<dyn EvidenceSource>)> = vec![(
-        crate::grounding_adapter::planner::RETRIEVAL_LOOKUP.to_string(),
+        crate::explain::adapter::planner::RETRIEVAL_LOOKUP.to_string(),
         Arc::clone(&retrieval_source) as Arc<dyn EvidenceSource>,
     )];
     let (rescue, rescue_context, post_rescue_judgment) = if rescue_enabled {
@@ -685,12 +681,12 @@ pub async fn answer_live_generic_with_service(
         ));
         (
             Some(fluent_grounding::grounded::RescueConfig::new(
-                Arc::new(crate::grounding_adapter::rescue::CodannaRescueTrigger),
-                Arc::new(crate::grounding_adapter::rescue::CodannaRescueMapper),
+                Arc::new(crate::explain::adapter::rescue::CodannaRescueTrigger),
+                Arc::new(crate::explain::adapter::rescue::CodannaRescueMapper),
                 MAX_RESCUE_NEW,
             )),
             Some(
-                Arc::new(crate::grounding_adapter::rescue::CodannaRescueContext)
+                Arc::new(crate::explain::adapter::rescue::CodannaRescueContext)
                     as Arc<dyn fluent_grounding::grounded::RescueContext>,
             ),
             true,
@@ -698,9 +694,9 @@ pub async fn answer_live_generic_with_service(
     } else {
         (None, None, false)
     };
-    let refiner_terms = crate::cli::commands::explain::evidence::order_terms(query);
+    let refiner_terms = crate::explain::evidence::order_terms(query);
     let refiner_impl = Arc::new(
-        crate::grounding_adapter::refine::CodannaRefiner::new(
+        crate::explain::adapter::refine::CodannaRefiner::new(
             Arc::clone(&facade),
             Arc::clone(&settings),
             refiner_terms,
@@ -714,7 +710,7 @@ pub async fn answer_live_generic_with_service(
         refiner: Arc::clone(&refiner_impl) as Arc<dyn fluent_grounding::grounded::EvidenceRefiner>,
         enricher: refiner_impl as Arc<dyn fluent_grounding::grounded::EvidenceEnricher>,
         fallback: Arc::new(
-            crate::grounding_adapter::answer::CodannaFallbackBodyPolicy::from_context(&context),
+            crate::explain::adapter::answer::CodannaFallbackBodyPolicy::from_context(&context),
         ) as Arc<dyn fluent_grounding::grounded::FallbackBodyPolicy>,
         judgment: judgment_stage,
         choice: choice_stage,
@@ -744,7 +740,7 @@ pub async fn answer_live_generic_with_service(
         .map_err(|error| error.to_string())?;
     let latency_ms = started.elapsed().as_millis();
     let calls_n = calls.load(Ordering::SeqCst);
-    let native = crate::grounding_adapter::answer::map_answer(&generic, &context, planned);
+    let native = crate::explain::adapter::answer::map_answer(&generic, &context, planned);
     Ok((native, generic, calls_n, latency_ms))
 }
 
@@ -819,18 +815,18 @@ pub fn live_chat_stage_with_card(
     let transport =
         fluent_llm::chat_transport::ChatTransport::with_config(config).with_allow_remote(true);
     let projection = Arc::new(
-        crate::grounding_adapter::prompts::CodannaPromptProjection::new(
+        crate::explain::adapter::prompts::CodannaPromptProjection::new(
             query.to_string(),
             intent_label.to_string(),
             scope.to_string(),
             domain.to_string(),
         ),
     );
-    let stage = crate::grounding_adapter::chat::CodannaGovernedChatStage::new(
+    let stage = crate::explain::adapter::chat::CodannaGovernedChatStage::new(
         transport,
         projection,
-        crate::cli::commands::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
-        crate::cli::commands::explain::synthesize::EXPLAIN_DOC_BUDGET_CHARS,
+        crate::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+        crate::explain::synthesize::EXPLAIN_DOC_BUDGET_CHARS,
     )
     .ok()?
     .with_list_only(list_only)

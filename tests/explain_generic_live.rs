@@ -12,7 +12,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use codanna::cli::commands::explain::ExplainArgs;
+use codanna::explain::ExplainArgs;
 
 fn args_for(question: &str) -> ExplainArgs {
     ExplainArgs {
@@ -37,7 +37,7 @@ async fn blocking_wrapper_runs_inside_async_runtime() {
     // fixture, which still proves the wrapper drove the future — but a
     // completed answer is the stronger pin.
     args.plan_only = true;
-    let out = codanna::cli::commands::explain::answer_generic_blocking(&args, &live.facade)
+    let out = codanna::explain::answer_generic_blocking(&args, &live.facade)
         .expect("blocking wrapper answers inside a runtime");
     let value = answer_json(&out);
     assert_eq!(value["query"], "what is multiply");
@@ -63,19 +63,19 @@ async fn generic_engine_live_deterministic_parity() {
     for question in queries {
         let label = format!("live-generic:{question}");
         let args = args_for(question);
-        let generic = codanna::cli::commands::explain::answer_generic_without_vector_precondition(
+        let generic = codanna::explain::answer_generic_without_vector_precondition(
             &args,
             &live.facade,
         )
         .await
         .unwrap_or_else(|error| panic!("generic answer failed for {label}: {error}"));
         let generic_body = match &generic.body {
-            codanna::cli::commands::explain::ExplainBody::Json(body) => body.clone(),
-            codanna::cli::commands::explain::ExplainBody::Markdown(body) => body.clone(),
+            codanna::explain::ExplainBody::Json(body) => body.clone(),
+            codanna::explain::ExplainBody::Markdown(body) => body.clone(),
         };
         let generic_value: serde_json::Value =
             serde_json::from_str(&generic_body).expect("generic JSON parses");
-        let planned = codanna::cli::commands::explain::plan::plan(&args.query)
+        let planned = codanna::explain::plan::plan(&args.query)
             .unwrap_or_else(|error| panic!("plan failed for {label}: {error}"));
         assert_eq!(generic_value["intent"], planned.intent, "intent {label}");
         assert_eq!(generic_value["subject"], serde_json::to_value(&planned.subject).expect("subject serializes"), "subject {label}");
@@ -123,7 +123,7 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
     use std::sync::atomic::AtomicUsize;
     let live = common::live_workspace();
     let question = "what is multiply";
-    let planned = codanna::cli::commands::explain::plan::plan(
+    let planned = codanna::explain::plan::plan(
         &question.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
     )
     .expect("plan builds");
@@ -131,7 +131,7 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
     // One shared retrieval per query; every planned lookup serves the same
     // candidates through its own provider (one counted call per lookup).
     let bundle = Arc::new(
-        codanna::cli::commands::explain::retrieval::retrieve_candidates(
+        codanna::explain::retrieval::retrieve_candidates(
             &live.facade,
             &live.settings,
             codanna::query::Intent::Definition,
@@ -142,7 +142,7 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
     let mut builder = fluent_grounding::grounded::GroundedEngine::builder();
     for name in &planned.planned_searches {
         let source = Arc::new(
-            codanna::grounding_adapter::live::RetrievalSource::new(
+            codanna::explain::adapter::live::RetrievalSource::new(
                 name.clone(),
                 Arc::clone(&bundle),
                 Arc::clone(&calls),
@@ -156,17 +156,17 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
     let terms = planned.subject.clone();
     builder = builder
         .projection(Arc::new(
-            codanna::grounding_adapter::projection::CodannaProjection,
+            codanna::explain::adapter::projection::CodannaProjection,
         ) as Arc<dyn fluent_grounding::grounded::RecordProjection>)
-        .rank_policy(Arc::new(codanna::grounding_adapter::rank::CodannaRank)
+        .rank_policy(Arc::new(codanna::explain::adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
-            codanna::grounding_adapter::grounding::CodannaGroundingPolicy::from_settings(
+            codanna::explain::adapter::grounding::CodannaGroundingPolicy::from_settings(
                 &live.settings,
             ),
         ) as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .docs_admission_policy(Arc::new(
-            codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
         ) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>);
     // Rank applies on every route, including file scope, so ordering twins
     // the native task-value sort.
@@ -274,10 +274,10 @@ fn workspace_snapshot_limited(dir: &std::path::Path) -> std::collections::BTreeM
     out
 }
 
-fn answer_json(out: &codanna::cli::commands::explain::ExplainOutput) -> serde_json::Value {
+fn answer_json(out: &codanna::explain::ExplainOutput) -> serde_json::Value {
     let body = match &out.body {
-        codanna::cli::commands::explain::ExplainBody::Json(body) => body.clone(),
-        codanna::cli::commands::explain::ExplainBody::Markdown(body) => body.clone(),
+        codanna::explain::ExplainBody::Json(body) => body.clone(),
+        codanna::explain::ExplainBody::Markdown(body) => body.clone(),
     };
     serde_json::from_str(&body).expect("answer JSON parses")
 }
@@ -312,13 +312,13 @@ async fn full_generic_battery_e2e() {
                 trace: true,
             };
             let generic =
-                codanna::cli::commands::explain::answer_generic_without_vector_precondition(
+                codanna::explain::answer_generic_without_vector_precondition(
                     &args, &live.facade,
                 )
                 .await
                 .unwrap_or_else(|error| panic!("generic answer failed for {label}: {error}"));
             let generic_value = answer_json(&generic);
-            let planned = codanna::cli::commands::explain::plan::plan(&args.query)
+            let planned = codanna::explain::plan::plan(&args.query)
                 .unwrap_or_else(|error| panic!("plan failed for {label}: {error}"));
             assert_eq!(generic_value["intent"], planned.intent, "intent {label}");
             assert_eq!(generic_value["subject"], serde_json::to_value(&planned.subject).expect("subject serializes"), "subject {label}");
@@ -390,7 +390,7 @@ fn no_hidden_snapshot_or_oracle_collect_in_generic_path() {
     // query; a second `collect` (snapshot/oracle) inside the adapter or
     // renderer would double retrieval and reintroduce hidden model/cache
     // side effects behind the engine.
-    for file in ["src/grounding_adapter/live.rs", "src/grounding_adapter/answer.rs"] {
+    for file in ["src/explain/adapter/live.rs", "src/explain/adapter/answer.rs"] {
         let text = std::fs::read_to_string(file).expect("adapter file reads");
         for forbidden in [
             "evidence::collect(",
@@ -425,7 +425,7 @@ fn mandatory_freshness_gaps_stay_visible() {
         None,
         false,
     );
-    let record = codanna::grounding_adapter::source::to_generic_record(&item);
+    let record = codanna::explain::adapter::source::to_generic_record(&item);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -458,7 +458,7 @@ fn mandatory_freshness_gaps_stay_visible() {
     let mapped: Vec<_> = answer
         .records
         .iter()
-        .map(codanna::grounding_adapter::answer::evidence_item_from_record)
+        .map(codanna::explain::adapter::answer::evidence_item_from_record)
         .collect();
     assert!(
         mapped

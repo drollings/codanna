@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::grounding_adapter::payload::{CallSitePayload, CodannaPayloadCodec, SnippetPayload};
+use crate::explain::adapter::payload::{CallSitePayload, CodannaPayloadCodec, SnippetPayload};
 
 /// Bounded hydration of served top rows over the live index.
 ///
@@ -14,7 +14,7 @@ pub struct CodannaRefiner {
     settings: Arc<crate::config::Settings>,
     terms: Vec<String>,
     enrich: bool,
-    service: Option<Arc<crate::cli::commands::explain::ExplainService>>,
+    service: Option<Arc<crate::explain::ExplainService>>,
 }
 
 impl CodannaRefiner {
@@ -37,10 +37,7 @@ impl CodannaRefiner {
 
     /// Route blocking hydration through the shared explain admission.
     #[must_use]
-    pub fn with_service(
-        mut self,
-        service: Arc<crate::cli::commands::explain::ExplainService>,
-    ) -> Self {
+    pub fn with_service(mut self, service: Arc<crate::explain::ExplainService>) -> Self {
         self.service = Some(service);
         self
     }
@@ -52,7 +49,7 @@ fn hydrate_payloads(
     terms: &[String],
     records: &[fluent_grounding::grounded::EvidenceRecord],
 ) -> Vec<fluent_grounding::grounded::EnrichmentPatch> {
-    let mut decoded: Vec<(usize, crate::grounding_adapter::payload::EvidencePayload)> =
+    let mut decoded: Vec<(usize, crate::explain::adapter::payload::EvidencePayload)> =
         Vec::with_capacity(records.len());
     let mut items = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
@@ -63,8 +60,8 @@ fn hydrate_payloads(
         decoded.push((index, payload));
         items.push(item);
     }
-    crate::cli::commands::explain::evidence::enrich_top_edges(facade, &mut items);
-    crate::cli::commands::explain::evidence::enrich_sources(facade, settings, &mut items, terms);
+    crate::explain::evidence::enrich_top_edges(facade, &mut items);
+    crate::explain::evidence::enrich_sources(facade, settings, &mut items, terms);
     let mut patches = Vec::with_capacity(decoded.len());
     for ((index, mut payload), item) in decoded.into_iter().zip(items) {
         payload.callers = item.callers.clone();

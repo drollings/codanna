@@ -25,13 +25,11 @@ impl RankPolicy for CodannaRank {
         // ordering terms of the question text. Reuses the native feature
         // projection so the staged order twins `sort_by_rank` without a
         // second ranking vocabulary.
-        let item =
-            crate::grounding_adapter::payload::CodannaPayloadCodec::item_for_rank(record);
-        let shape = crate::cli::commands::explain::rank::QueryShape::legacy(
-            &crate::cli::commands::explain::evidence::order_terms(&plan.query),
+        let item = crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record);
+        let shape = crate::explain::rank::QueryShape::legacy(
+            &crate::explain::evidence::order_terms(&plan.query),
         );
-        let features =
-            crate::cli::commands::explain::rank::task_value_features(&item, &shape);
+        let features = crate::explain::rank::task_value_features(&item, &shape);
         // Staged order matches `TaskValueKey::cmp_stages`: contentful,
         // implements, grounded, subject, path, edge, operation, production.
         // Retrieval standing never ranks (audit only); confidence never ranks.
@@ -49,8 +47,7 @@ impl RankPolicy for CodannaRank {
 
     fn advisory_tier(&self, record: &fluent_grounding::grounded::EvidenceRecord) -> i64 {
         // Reuses the native judge-tier rule: relevant=2, partial=1, else 0.
-        let item =
-            crate::grounding_adapter::payload::CodannaPayloadCodec::item_for_rank(record);
-        i64::from(crate::cli::commands::explain::rank::judge_tier(&item))
+        let item = crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record);
+        i64::from(crate::explain::rank::judge_tier(&item))
     }
 }

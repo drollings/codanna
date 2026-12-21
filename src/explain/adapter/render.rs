@@ -27,10 +27,8 @@ pub fn render_plan_twins(plan: &fluent_grounding::grounded::Plan) -> (String, St
 
 /// Map a generic plan onto the native `ExplainPlan` fields.
 #[must_use]
-pub fn native_plan(
-    plan: &fluent_grounding::grounded::Plan,
-) -> crate::cli::commands::explain::plan::ExplainPlan {
-    crate::cli::commands::explain::plan::ExplainPlan {
+pub fn native_plan(plan: &fluent_grounding::grounded::Plan) -> crate::explain::plan::ExplainPlan {
+    crate::explain::plan::ExplainPlan {
         query: plan.query.clone(),
         intent: plan.route.clone(),
         confidence: plan.confidence as f32,
@@ -61,7 +59,7 @@ pub fn render_native_plan_twins_with_searches(
     plan: &fluent_grounding::grounded::Plan,
     planned_searches: &[String],
 ) -> (String, String) {
-    let native = crate::cli::commands::explain::plan::ExplainPlan {
+    let native = crate::explain::plan::ExplainPlan {
         query: plan.query.clone(),
         intent: plan.route.clone(),
         confidence: plan.confidence as f32,
@@ -71,11 +69,9 @@ pub fn render_native_plan_twins_with_searches(
     render_native_plan_twins_from(&native)
 }
 
-fn render_native_plan_twins_from(
-    native: &crate::cli::commands::explain::plan::ExplainPlan,
-) -> (String, String) {
-    let json = crate::cli::commands::explain::plan::render_json(native).to_string();
-    let text = crate::cli::commands::explain::plan::render_text(native);
+fn render_native_plan_twins_from(native: &crate::explain::plan::ExplainPlan) -> (String, String) {
+    let json = crate::explain::plan::render_json(native).to_string();
+    let text = crate::explain::plan::render_text(native);
     (json, text)
 }
 

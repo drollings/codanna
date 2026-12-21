@@ -1,0 +1,426 @@
+//! Documentation-store fallback and doc-candidate collection.
+
+use super::*;
+
+/// Serve the documentation sections that ground the question, and let the
+/// composed prose cite them: a doc citation is evidence like any other.
+///
+/// Docs earn the answer when the code pool does not have one — nothing
+/// judged relevant or partial — or when a section is maximally on-topic
+/// (heading hit plus every query term). Beside code rows that already
+/// answer, a section sharing two words of a three-word question is
+/// commentary at best, and concision is the point.
+/// Shadow indexed fallback probe: one bounded read-only lookup for
+/// calibration only. Never mutates evidence, never syncs, never creates a
+/// store, never warms providers. Records trigger opportunity (live miss vs
+/// store hit) and selection (verified sections) via `debug_emit` so a
+/// later receipt can measure opportunity precision/recall separately from
+/// served-answer precision/recall while shadow bytes stay identical.
+fn shadow_store_probe(config: &Settings, query: &str) {
+    if !config.recall.debug_flow {
+        return;
+    }
+    // Explicit budgets pinned before any A/B: one lookup, bounded
+    // candidates/files/bytes/time, stable identity, no refresh.
+    const SHADOW_LIMIT: usize = 5;
+    const SHADOW_TIME_MS: u128 = 500;
+    if !config.documents.enabled || config.documents.collections.is_empty() {
+        debug_emit(
+            true,
+            "evidence.store_shadow",
+            query,
+            &[
+                ("eligible", "false".to_string()),
+                ("reason", "no configured collections".to_string()),
+            ],
+        );
+        return;
+    }
+    let store_path = config.index_path.join("documents");
+    let started = std::time::Instant::now();
+    let store = match crate::documents::DocumentStore::open_existing(&store_path) {
+        Ok(store) => store,
+        Err(detail) => {
+            debug_emit(
+                true,
+                "evidence.store_shadow",
+                query,
+                &[
+                    ("eligible", "false".to_string()),
+                    ("reason", format!("absent store: {detail}")),
+                ],
+            );
+            return;
+        }
+    };
+    let terms = doc_required_terms(query);
+    // Allowed roots: configured collection paths (existing dirs/files only).
+    // Reads never widen outside these roots; the adapter enforces containment.
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut collections: Vec<String> = Vec::new();
+    for (name, collection) in &config.documents.collections {
+        collections.push(name.clone());
+        for path in &collection.paths {
+            if path.exists() {
+                roots.push(path.clone());
+            }
+        }
+    }
+    if let Some(workspace) = config.workspace_root.as_deref() {
+        if workspace.exists() {
+            roots.push(workspace.to_path_buf());
+        }
+    }
+    if roots.is_empty() {
+        debug_emit(
+            true,
+            "evidence.store_shadow",
+            query,
+            &[
+                ("eligible", "false".to_string()),
+                ("reason", "no existing allowed roots".to_string()),
+            ],
+        );
+        return;
+    }
+    let mut verified = 0usize;
+    let mut checked = 0usize;
+    // One lookup per eligible request: try collections in sorted order,
+    // stop at the first verified section to bound work.
+    let mut sorted = collections.clone();
+    sorted.sort();
+    for collection in sorted.iter().take(2) {
+        if started.elapsed().as_millis() > SHADOW_TIME_MS {
+            break;
+        }
+        let found = match store.search_lexical(&crate::documents::SearchQuery {
+            text: query.to_string(),
+            collection: Some(collection.clone()),
+            limit: SHADOW_LIMIT,
+            ..Default::default()
+        }) {
+            Ok(found) => found,
+            Err(detail) => {
+                debug_emit(
+                    true,
+                    "evidence.store_shadow",
+                    query,
+                    &[
+                        ("eligible", "true".to_string()),
+                        ("collection", collection.clone()),
+                        ("fault", format!("{detail}")),
+                    ],
+                );
+                continue;
+            }
+        };
+        for hit in found.iter().take(SHADOW_LIMIT) {
+            checked += 1;
+            if crate::explain::docs::from_store_hit(hit, &roots, &terms).is_some() {
+                verified += 1;
+                break;
+            }
+        }
+        if verified > 0 {
+            break;
+        }
+    }
+    debug_emit(
+        true,
+        "evidence.store_shadow",
+        query,
+        &[
+            ("eligible", "true".to_string()),
+            ("checked", checked.to_string()),
+            ("verified", verified.to_string()),
+            ("limit", SHADOW_LIMIT.to_string()),
+            ("elapsed_ms", started.elapsed().as_millis().to_string()),
+        ],
+    );
+}
+
+/// Existing allowed paths for live documentation reads. Configured
+/// collection paths are the knowledge-base scope; when no collection
+/// carries paths, fall back to the workspace root (the legacy behavior
+/// for unconfigured checkouts and tests). Missing configured paths are
+/// skipped, never silently widened back to the whole workspace.
+fn configured_doc_paths(
+    config: &Settings,
+    root: &std::path::Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    let mut configured = false;
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut names: Vec<&String> = config.documents.collections.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(collection) = config.documents.collections.get(name) else {
+            continue;
+        };
+        for path in &collection.paths {
+            configured = true;
+            let absolute = if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(path)
+            };
+            if absolute.exists() {
+                paths.push(absolute.canonicalize().unwrap_or(absolute));
+            }
+        }
+    }
+    if !configured {
+        return None;
+    }
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
+/// Budgets for the bounded read-only indexed-document fallback.
+const STORE_FALLBACK_HITS: usize = 5;
+const STORE_FALLBACK_TIME_MS: u128 = 500;
+const STORE_FALLBACK_COLLECTIONS: usize = 2;
+const STORE_FALLBACK_CANDIDATES: usize = 5;
+
+/// True when a fresh code row covers every required base term; such a
+/// confirmed code answer keeps precedence over indexed documentation.
+/// Task-value evidence only: judge labels/confidence never enter.
+#[must_use]
+pub fn has_healthy_code_answer(evidence: &Evidence, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let need = terms.len();
+    evidence
+        .items
+        .iter()
+        .any(|item| item.freshness == Freshness::Fresh && coverage_of(item, terms) >= need)
+}
+
+/// Eligibility for the bounded read-only document fallback: how-to
+/// procedure-frame asks with no healthy code answer witness. Task-value
+/// evidence only (judge labels/confidence never enter); structural routes
+/// stay off the store path.
+#[must_use]
+pub fn store_fallback_eligible(
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    evidence: &Evidence,
+    terms: &[String],
+) -> bool {
+    if !config.documents.store_fallback || !config.documents.enabled {
+        return false;
+    }
+    if !matches!(intent, Intent::Conceptual | Intent::Unknown) {
+        return false;
+    }
+    if evidence.list_only || evidence.card_text.is_some() || evidence.scope == "file" {
+        return false;
+    }
+    if terms.is_empty() {
+        return false;
+    }
+    let structure = interpret_structure(query);
+    if !matches!(structure.operation, Operation::Explain | Operation::Unknown) {
+        return false;
+    }
+    if !is_procedure_frame_query(query) {
+        return false;
+    }
+    !has_healthy_code_answer(evidence, terms)
+}
+
+/// One bounded read-only lexical lookup over an existing document store,
+/// verified against live bytes inside configured collection roots. Never
+/// creates or syncs a store and never dials a provider. Returns at most one
+/// directly answering section, or empty when none qualifies.
+fn store_fallback_sections(
+    config: &Settings,
+    root: &std::path::Path,
+    allowed: &[std::path::PathBuf],
+    terms: &[String],
+) -> Vec<DocSection> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let store_path = config.index_path.join("documents");
+    let Ok(store) = crate::documents::DocumentStore::open_existing(&store_path) else {
+        return Vec::new();
+    };
+    let mut collections: Vec<String> = config
+        .documents
+        .collections
+        .iter()
+        .filter(|(_, collection)| {
+            collection.paths.iter().any(|path| {
+                let absolute = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    root.join(path)
+                };
+                absolute.exists()
+            })
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    collections.sort();
+    // Query the lookup with content terms only: generic how-to frame nouns
+    // and question fillers would otherwise dominate the literal-term match
+    // with chunks that merely repeat them.
+    let search_text = terms
+        .iter()
+        .filter(|term| !is_procedure_frame(term))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if search_text.is_empty() {
+        return Vec::new();
+    }
+    let started = std::time::Instant::now();
+    let mut checked = 0usize;
+    for collection in collections.iter().take(STORE_FALLBACK_COLLECTIONS) {
+        if started.elapsed().as_millis() > STORE_FALLBACK_TIME_MS {
+            break;
+        }
+        let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
+            text: search_text.clone(),
+            collection: Some(collection.clone()),
+            limit: STORE_FALLBACK_HITS,
+            ..Default::default()
+        }) else {
+            continue;
+        };
+        for hit in found.iter().take(STORE_FALLBACK_HITS) {
+            if checked >= STORE_FALLBACK_CANDIDATES {
+                return Vec::new();
+            }
+            checked += 1;
+            let Some(mut section) = crate::explain::docs::from_store_hit_with_workspace(
+                hit,
+                allowed,
+                Some(root),
+                terms,
+            ) else {
+                continue;
+            };
+            if !admits_store_direct(&section, terms) {
+                continue;
+            }
+            section.store_verified = true;
+            return vec![section];
+        }
+    }
+    Vec::new()
+}
+
+/// Shared doc-candidate gathering: live grep plus store fallback, no
+/// clearing and no answer-key mutation. The retrieval owner and the
+/// native tail share this; post-judgment clearing lives in the tail and
+/// in the adapter arbitration policy, never here.
+pub(crate) fn collect_doc_candidates(
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    evidence: &Evidence,
+) -> (Vec<DocSection>, Vec<Gap>) {
+    if !wants_docs(intent) || evidence.list_only {
+        return (Vec::new(), Vec::new());
+    }
+    // Query text is used as-is; no preamble focus transform.
+    // Shadow indexed fallback (no serving effect): one bounded read-only
+    // lookup whose trigger/selection is recorded for calibration while the
+    // served docs still come from the live grep below. Keeps the
+    // previous bytes identical by construction — no mutation here.
+    shadow_store_probe(config, query);
+    let root = workspace_dir(config.workspace_root.as_deref());
+    let allowed = configured_doc_paths(config, &root);
+    let doc_terms = doc_required_terms(query);
+    let mut gaps = Vec::new();
+    let mut docs = grep_docs_scoped(&root, allowed.as_deref(), query, EXPLAIN_DOC_ROWS);
+    if docs.len() >= EXPLAIN_DOC_ROWS {
+        gaps.push(Gap {
+            kind: "docs-capped".to_string(),
+            detail: format!(
+                "documentation grep reached {EXPLAIN_DOC_ROWS} sections; served lower bound, remainder unknown"
+            ),
+        });
+    }
+    // The card already rendered its own sources; a section from the same
+    // file would repeat the answer the card just gave.
+    docs.retain(|doc| !evidence.card_files.contains(&doc.file));
+    let live_qualified = docs.iter().any(|doc| qualifies(doc, &doc_terms));
+    if !live_qualified
+        && store_fallback_eligible(config, intent, query, evidence, &doc_terms)
+        && let Some(allowed_paths) = allowed.as_deref()
+    {
+        let fallback = store_fallback_sections(config, &root, allowed_paths, &doc_terms);
+        if !fallback.is_empty() {
+            let mut merged = fallback;
+            for doc in docs {
+                if merged.len() >= EXPLAIN_DOC_ROWS {
+                    break;
+                }
+                if !merged
+                    .iter()
+                    .any(|m| m.file == doc.file && m.heading == doc.heading)
+                {
+                    merged.push(doc);
+                }
+            }
+            docs = merged;
+        }
+    }
+    (docs, gaps)
+}
+
+/// Post-judgment docs clearing rule, shared by serving and calibration:
+/// a healthy code answer (a row grounding a code term that the judge
+/// found relevant or partial) keeps precedence over documentation that is
+/// not maximally on-topic, so non-maximal docs withhold. Docs already
+/// maximally on-topic (first section store-verified or fully covering)
+/// stay, as do docs beside pools with no healthy code answer.
+#[must_use]
+pub fn docs_should_clear(
+    items: &[EvidenceItem],
+    docs: &[DocSection],
+    code_terms: &[String],
+    doc_terms: &[String],
+) -> bool {
+    let code_answers = items.iter().any(|item| {
+        coverage_of(item, code_terms) > 0
+            && matches!(judge_label(item), Some("relevant" | "partial"))
+    });
+    let maximally_on_topic = docs.first().is_some_and(|doc| qualifies(doc, doc_terms));
+    code_answers && !maximally_on_topic
+}
+
+pub(crate) fn collect_docs(
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    evidence: &mut Evidence,
+) {
+    if !wants_docs(intent) || evidence.list_only {
+        return;
+    }
+    let code_terms = order_terms(query);
+    let doc_terms = doc_required_terms(query);
+    let (docs, gaps) = collect_doc_candidates(config, intent, query, evidence);
+    evidence.docs = docs;
+    evidence.gaps.extend(gaps);
+    // Deterministic admission: docs earn the answer when the code pool
+    // lacks grounding — never on a judge verdict alone, but a code pool
+    // that merely mentions a term must not evict documentation that
+    // answers. A section sharing query terms beside code rows that ground
+    // the question is commentary at best, and concision is the point. A
+    // code row clears docs only when it both grounds a term and was
+    // judged relevant or partial: lexical coincidence is not an answer.
+    if docs_should_clear(&evidence.items, &evidence.docs, &code_terms, &doc_terms) {
+        evidence.docs.clear();
+        return;
+    }
+    evidence
+        .answer_keys
+        .extend(evidence.docs.iter().map(DocSection::citation));
+}

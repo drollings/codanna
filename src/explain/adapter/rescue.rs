@@ -14,7 +14,7 @@ use fluent_grounding::grounded::{
 };
 use serde_json::json;
 
-use crate::grounding_adapter::payload::CodannaPayloadCodec;
+use crate::explain::adapter::payload::CodannaPayloadCodec;
 
 /// Native thin-pool rule over the generic answer.
 ///
@@ -42,9 +42,10 @@ impl RescueTrigger for CodannaRescueTrigger {
             .iter()
             .map(CodannaPayloadCodec::effective_judge_label)
             .collect();
-        let usable = labels.iter().flatten().any(|label| {
-            matches!(label.as_str(), "relevant" | "partial")
-        });
+        let usable = labels
+            .iter()
+            .flatten()
+            .any(|label| matches!(label.as_str(), "relevant" | "partial"));
         if usable {
             return false;
         }
@@ -58,7 +59,7 @@ impl RescueTrigger for CodannaRescueTrigger {
                     return true;
                 };
                 let bare = payload.signature.trim().is_empty() && payload.doc.trim().is_empty();
-                bare || crate::cli::commands::explain::evidence::is_fixture_path(&payload.file)
+                bare || crate::explain::evidence::is_fixture_path(&payload.file)
             }
             None => true,
         }
@@ -97,15 +98,15 @@ pub struct CodannaRescueContext;
 
 impl RescueContext for CodannaRescueContext {
     fn context(&self, input: RescueContextInput<'_>) -> RescueContextOutcome {
-        let items: Vec<crate::cli::commands::explain::evidence::EvidenceItem> = input
+        let items: Vec<crate::explain::evidence::EvidenceItem> = input
             .records
             .iter()
-            .map(crate::grounding_adapter::answer::evidence_item_from_record)
+            .map(crate::explain::adapter::answer::evidence_item_from_record)
             .collect();
-        let docs: Vec<crate::cli::commands::explain::docs::DocSection> = input
+        let docs: Vec<crate::explain::docs::DocSection> = input
             .docs
             .iter()
-            .map(crate::grounding_adapter::answer::doc_section_from_record)
+            .map(crate::explain::adapter::answer::doc_section_from_record)
             .collect();
         let intent = match input.plan.route.as_str() {
             "exact" => crate::query::Intent::Exact,
@@ -134,7 +135,7 @@ impl RescueContext for CodannaRescueContext {
         let ledger = format!(
             "Ledger (orientation only, never emit as terms):\nintent: {}\nplanned: {}\nrecall: {}\njudged: {} of {} [{}]\nscope: multi-symbol domain: general\n",
             input.plan.route,
-            crate::cli::commands::explain::plan::planned_searches(intent).join(","),
+            crate::explain::plan::planned_searches(intent).join(","),
             "rescue",
             items.len(),
             items.len(),
@@ -150,7 +151,7 @@ impl RescueContext for CodannaRescueContext {
         code.push_str(&card);
         code.push_str("\nWeak results:\n");
         let weak: Vec<_> = items.iter().take(8).cloned().collect();
-        code.push_str(&crate::grounding_adapter::prompts::weak_rows_listing(&weak));
+        code.push_str(&crate::explain::adapter::prompts::weak_rows_listing(&weak));
         code.push_str("Known gaps:\n");
         for gap in input.gaps.iter().take(5) {
             code.push_str(&crate::query::gap_line(&crate::query::Gap {
@@ -161,12 +162,12 @@ impl RescueContext for CodannaRescueContext {
         }
         let code = crate::decision::truncate_excerpt(
             &code,
-            crate::cli::commands::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            crate::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
         );
         let full = format!("{ledger}\nCode context (emit terms verbatim from here only):\n{code}");
         let full = crate::decision::truncate_excerpt(
             &full,
-            crate::cli::commands::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            crate::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
         );
         RescueContextOutcome {
             context: full,

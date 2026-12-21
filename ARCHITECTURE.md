@@ -1,0 +1,160 @@
+# ARCHITECTURE — codanna + fluent-llm branch
+
+Index and inventory for new agents. Companion to `1_OVERVIEW.md`
+(codebase map) and `2_SEARCH.md` (search architecture + measured
+findings). Paths are `file :: item` searchable; line numbers drift,
+names do not. Rule of the tree: one of everything — one taxonomy,
+one prompt renderer, one sync/async bridge (`semantic::remote ::
+run_async`), one threshold validator, one redaction hook. A second
+implementation of any of these is a defect, not a shortcut.
+
+## 1. Branch map: what `main` has and what this branch adds
+
+`main` (verified via `git show main:`): commands Init/Index/AddDir/
+RemoveDir/ListDirs/Retrieve/Dump/Config/Serve/McpTest/Mcp/Benchmark/
+Parse/Plugin/Documents/Profile; `src/` has no `decision/`, no
+`query/`, no `maintain/`, no `config/models.rs`, no `fluent-llm`
+dependency. Search on main is one query shape per call (tantivy
+*or* vectors), no intent routing, no ladder, no gate, no judge.
+
+This branch (`fluent-llm`, on top of decision + lodestar-parity
+work) adds:
+
+| Area | New surface | Purpose |
+|---|---|---|
+| `src/decision/` (17 files) | Judge, ladder, cache, breaker, registry, prompts, chat, calibration, twin harness | Relevance verdicts + governed generation, shadow-first |
+| `src/query/` (18 files) | Intent, vocabulary, recall ladder, gate, capability, cards, citations, eval/scorecard | Intent-routed deterministic recall with grounding |
+| `src/cli/commands/check.rs`, `fix.rs` | `check` (read-only), `fix` (gated wave loop) | Findings without writes; journaled mechanical fixes |
+| `src/explain/` + `src/cli/commands/explain.rs` | Shared explain feature + thin CLI adapter | Locally orchestrated Q&A over the recall machinery, shared by CLI and MCP |
+| `src/maintain/` (8 files) | Wave loop, triage, journal, gates | Fix execution; triage is the only enforcing judge caller |
+| `src/config/models.rs` | `[models]` table | One endpoint record per role (`chat`, `decision`, `embedding`) + per-point thresholds |
+| `Cargo.toml` + `scripts/check-decision-deps.sh` | `fluent-llm = { path = "../monorepo/src/llm" }` | Shared decision/chat/cache/breaker/registry/anonymize; hermetic dep audit |
+| `tests/decision_*.rs` (30+ suites) + frozen goldens | `prompt_goldens.json`, `src/decision/goldens.json`, `src/query/{goldens,capabilities,scorecard_baseline}.json`, `tests/fixtures/explain_corpus.json` | Byte-pinned prompts, routing, calibration, citations, explain plans |
+| `ROADMAP_2026*.md` + checklists | Decision, parity, fluent-llm roadmaps with build logs | What was tried, measured, carried, or reverted — and why |
+
+## 2. Serving paths (follow a query end to end)
+
+**CLI dispatch.** `src/main.rs` parses `src/cli/args.rs ::Commands`
+and dispatches to `src/cli/commands/*::run`. `explain` borrows
+`&IndexFacade` (read-only by type); `fix` takes `&mut` (the only
+writer besides `index`). `--no-intent/--no-ladder/--no-gate`
+off-switches flip recall controls; `--debug` emits JSONL
+`intent.route` / `recall.*` stages to stderr.
+
+**Retrieve (unchanged surfaces).** `src/cli/commands/retrieve.rs`
+and `src/mcp/tools/{search,symbols,explain}.rs` call
+`src/mcp/service.rs ::resolve_symbol_or_id` (id-first,
+refuse-and-list on ambiguity) and `src/indexing/facade.rs` search
+companions (`search`, `search_gated`, `semantic_search_docs*`,
+`get_calling_functions`, `get_called_functions`, `get_symbol`,
+`find_symbols_by_name`, `get_dependencies`, `get_file_id_for_path`,
+`get_symbols_by_file`). Symbol-targeting tools accept every name
+spelling (`name`/`symbol_name`/`function_name`, `query`/`question` on
+`explain`) via serde aliases plus `service.rs ::normalize_tool_args`
+for the one-shot path; both spellings at once fails closed.
+
+**Explain pipeline** (`src/explain/mod.rs ::answer_generic`,
+`src/cli/commands/explain.rs ::run` is the print-and-exit shell):
+classify (`query::classify`) → `evidence.rs ::collect` (resolve:
+`symbol_id` direct, name with original-case retry, file-scope via
+path detection; else recall pool at depth, name-component
+supplement, graph expansion) → advisory judge (ladder over a
+`DecideBackend`) → content/coverage `order_and_trim` → bulk
+`choice` winner floats first → chat rerank (verified permutation)
+→ synthesis or digest → `render.rs` Markdown + JSON twin from the
+same rows. Stages and the flags that skip them: `--plan` (plan
+only), `--no-chat` (skip chat model; closed verdicts still judge),
+`--limit` (default 8, hard cap 32), `--trace` (provenance).
+Recall fuses lexical and vector pools (`evidence.rs
+::collect_recall` / `fuse_pools`, rung `fused` when both fire).
+Answering requires a usable embedding backend: `vectors_gate`
+refuses otherwise (plan-only exempt) on both the CLI and the MCP
+`explain` tool (`src/mcp/tools/explain.rs`, read-only over
+`&IndexFacade`); `Index` / `Serve` / `Explain` full-load vectors
+while other commands lite-load (`codanna mcp explain` joins the
+full-load set).
+
+Two legs run beside code recall. `docs.rs ::grep` reads workspace
+markdown/text through the shared walker and serves heading-anchored
+sections cited `file :: heading`, admitted only when the heading is
+about the question (`heading_focus` ≥ 0.5) and coverage clears the
+floor; it serves when the code pool has no usable verdict or a
+section grounds every term. `snippet.rs ::source_snippet` serves the
+declaration plus the window grounding the most query terms when a
+body is longer than twice the cap, marking the elided span in place.
+Model prose passes `synthesize.rs ::tidy_prose` (reasoning tags,
+filler, repeats) and `audit_citations`, which expands short paths,
+collapses a heading invented on a card file, and refuses the reply
+when a citation names nothing that was served.
+
+## 3. Module inventory: decision plane
+
+| File | Owns | Key items |
+|---|---|---|
+| `src/decision/mod.rs` | Public contract | Re-exports; the file to read first |
+| `src/decision/endpoints.rs` | One backend factory | `ModelRole::{Chat,Decision,Embedding}`, `JudgeBackend::{Local,Remote}`, `backend_for`, `decision_selection` (explicit wins, else local-first `auto` over `[models.decision]`; no legacy table), `judge_choice_best` (remote-only choice, `None` otherwise), `twin_agreement` |
+| `src/decision/client.rs` | Remote judge over HTTP | `DecideBackend` trait (`judge`, `backend_name`), `DecideClient::{new,with_template,with_point,judge_batch,judge_choice,probe}`, `ScoreVerdict{label,confidence,distribution}`, `ScoreDecodeError`, `batch_body` (frozen legacy), `batch_body_with_instructions` (spec-driven), `choice_wire_body`, `score_from_answer`, `choice_from_answer`, `truncate_excerpt` (the single cap), `model_fingerprint`, `ProbeOutcome` |
+| `src/decision/points.rs` | Pinned QuestionSpecs | `DecisionPoint::{RecallRelevance,TriageClass,SteerDisambiguate,RecallRerank}` with frozen `id/version/kind/template/options/rotation`; `spec()` borrows thresholds + timeout from live settings |
+| `src/decision/prompts.rs` | Single renderer + compat shim | `render_question` (delegates to shared `Question::render`), `recall_batch_body` + `choice_batch_body` (spec → wire, golden-pinned) |
+| `src/decision/filter.rs` | Serving verdict partition | `RowKind::{Keep,Demote,Drop,Unjudged}`, `FilterDecision`, `classify_verdict`, `decision_filter`, `build_excerpt` (shared excerpt choke), `should_gate_query` (exact bypass), `tally_line` debug choke |
+| `src/decision/ladder.rs` | Rule → cache → judge → fallback | `Ladder::new/judge_rows`, `LadderCtx{point,model,endpoint,bypass}`, `LadderOutcome{verdicts,rungs,degraded}`, `LadderBackend` serving seam, `recall_pair/recall_ctx` helpers, strict bounds (cache 256, 3-trip breaker, 30s cooldown) |
+| `src/decision/cache.rs` | Never-cache-degraded wrapper | `VerdictCache`, `cache_key`, `should_store`, `to_decision/from_decision` over shared `DecisionCache`/`DecisionBreaker` |
+| `src/decision/registry.rs` | Promotion mechanics | `registry_path` (beside the index), `promote_entry` (fail-closed), `load_registry`, `authorize_point` (pinned triple-key → `Authorized`/`Shadow`), `effective_config`, `probe_canary`, `goldens_hash` |
+| `src/decision/fluent.rs` | Adapter over shared backend | `FluentBackend` over `SystemOneBackend` + `DecisionTransport` (redact-on-every-send); the twin's second leg |
+| `src/decision/chat.rs` | Governed chat transport | `ChatClient::{new,for_settings,send}` (capped, redacted, audited, timeout-propagated, retry-once on timeout), `ChatAudit` (metadata only), `ChatFault::{Unavailable,Rejected,Timeout}`; serving allowlist names `explain/synthesize.rs` only |
+| `src/decision/local.rs` | ONNX stub backend | `LocalDecideBackend` (degrades open until the tokenizer pin lands), `pack_rows` (≤16 questions/row) |
+| `src/decision/calibration.rs` | Sweep + bars + postmortem | `run_report`, `bars_hold`, `ThresholdPair`, golden battery with must-not-fire controls; report drives `--decision-report [--by-spec] [--promote]` |
+| `src/decision/*.json` | Frozen corpora | `goldens.json` (17 judge pairs), `prompt_goldens.json` (rendered prompts + compat wire), `point_baseline.json` (scorecard ratchet), `calibration_report_golden.json` |
+
+## 4. Module inventory: query plane + explain + config
+
+| File(s) | Owns | Key items |
+|---|---|---|
+| `src/query/intent.rs` | Closed routing table | `Intent::{Exact,Definition,CallerSeeking,Conceptual,Orientation,Unknown}`, `classify`, `steering_target`, `is_path_query`, `STEER_THRESHOLD` |
+| `src/query/vocabulary.rs` | One term rule | `significant_terms`, `tokens_with_camel_subtokens`, `is_filler`, `is_exact_id_query`, `TERM_CAP` |
+| `src/query/recall.rs` | Ordered ladder | `Rung::{Precise,Phrase,Vector}`, `recall_with` (first-non-empty-wins), `rrf_fuse` (`RRF_K=60`, precise rung only), `apply_rank_floor` |
+| `src/query/gate.rs` | Deterministic grounding | `apply_gate`, `term_floor`, `grounded_atoms`, `subject_coverage`, `GateDecision`, `GatePolicy{fail_open,strict}` |
+| `src/query/capability.rs` + `capabilities.json` | Domain routing | 18-domain table, `capability_of_query`, `classify_symbol`, `boost_by_capability` |
+| `src/query/cards.rs` | Project cards | `ProjectCard`, `build_card`, `render_card`, `budget_for/apply_budget`, `finalize_output`, `should_serve_card` |
+| `src/query/cite.rs` | Verified citations | `verify_excerpt`, `cite_row/cite_symbol/cite_live`, `rollup`, `ambiguity_gap`, `collision_entries`, `citation_line/gap_line`, gap-kind constants |
+| `src/query/{eval,recall_report,scorecard_baseline}.json` + `eval.rs` | Frozen NL goldens + scorecard | Per-class precision/recall/FPR/control-silence with MDE rule; ratchet test replays them |
+| `src/query/{enforce,debug}.rs` | Enforce composition + trace | `enforce_ranking` (firm/demoted/unjudged, suppression off), `debug_emit/debug_format` |
+| `src/explain/` | Shared domain and orchestration | `plan.rs` (routing table, `--plan` renders), `evidence/` (`mod.rs` types/predicates/term-ordering, `collect.rs` (`collect_file`/`collect_resolved`/`collect_single`/`collect_ambiguous`, `supplement_names`, probe targets), `recall.rs` (`collect_recall` / `fuse_pools`, `collect_card`), `docs_store.rs` (store fallback probe, `collect_docs`, `docs_should_clear`), `collapse.rs` (`RowIdentity`, `collapse_rows`); `Evidence{items,citations,gaps,scope,domain,rungs,auth,docs,card_files}`), `docs.rs` (`DocSection`, `sections`, `grep`, heading-focus admission), `snippet.rs` (`source_snippet` with focus window + `spans`, `call_sites`, `fence_language`), `interpret.rs` (docs-grounded terms + cache), `synthesize.rs` (`synthesize`, `rerank` + `parse_ranking`, `tidy_prose`, `audit_citations` / `CitationAudit`, `prompt_docs`, `deterministic_digest`, budgets 2500/1200), `render.rs` (`Answer`, `Provenance`, Markdown + JSON twins), `retrieval.rs` (shared read-only candidate assembly), `project.rs` (live manifest and workspace facts; crate-private), `admission.rs` (`ExplainService`, bounded shared admission), `vectors_gate.rs` (fail-closed embeddings gate; distinct from `query::gate`), `adapter/` (Codanna vocabulary over the generic `fluent-grounding` spine: `live.rs` engine wiring, `payload.rs` typed codec, `planner`/`projection`/`grounding`/`rank`/`decision`/`chat`/`prompts` policy adapters, `answer`/`gaps` projection back to native twins), `mod.rs` (shared request/answer contract and generic-engine composition) |
+| `src/cli/commands/explain.rs` | CLI adapter | `run` prints the shared response; the CLI shell does not own explain retrieval or policy |
+| `src/cli/commands/check.rs`, `fix.rs` | Siblings | `CheckArgs/resolve_scope` (dirty set from freshness receipts), `FixArgs` (waves/journal/revert); `fix` builds its judge via `backend_for_selection` + `FluentBackend` twin |
+| `src/dead_code/` + `src/cli/commands/prune.rs` | `prune --deadcode` (read-only dead-code report) | `Severity/Candidate/Report` over `&IndexFacade` (facade verbs only); canonical-identity join over sidecar rows + live-scan fallback, A-side alias map; text + JSON twins from one list, `check`-mirrored exit; config `[dead-code]` (`dependents`, `crate-name` override) |
+| `src/maintain/` | Fix execution | `waves.rs ::run_fix_waves`, `triage.rs ::triage_residual/triage_hold` (authorize-gated; unregistered triples hold without dialing), `journal.rs` reverts, `gates.rs`, `suggest.rs`, `breaker.rs`, `toolchain.rs` |
+| `src/config/models.rs` | `[models]` table | `DecisionModelConfig{enabled,backend,base_url,local_model,model,timeout_ms,mode,threshold_act,threshold_review,max_candidates,max_excerpt_chars}` (the single decision home — no `[decision]` table), `ModelEndpoint{...}` for chat/embedding, `ModelsConfig{chat,decision,embedding,points}`, `PointThresholds`, shared loopback-or-https validator, warn-once legacy aliases (embedding remote keys only), `CI_MODELS__*` env nesting |
+| `src/indexing/freshness.rs` | Receipts + dirty set | Five-bucket diff, triple-hash receipts, generation guard, 2s settle quantum; backs `check`/`fix` scope and `explain --plan`-adjacent flows |
+| `tests/decision_*.rs` (32 suites) | Per-area gates | Twin agreement, ladder/cache/breaker, registry authorize/promote/canary, points/prompts goldens, wire bodies + decode faults, endpoints/selection, chat redaction/timeout/cap/no-serving-caller pin (allowlist: `explain/synthesize.rs` serves; `src/main.rs` only probes configurability), budgets, calibration + recall batteries, parity + ratchet, cite/cards/freshness/debug, doctrine single-home pin, `explain_pipeline` (routing corpus, evidence, synthesis, rerank, file-scope) |
+| `tests/fixtures/explain_corpus.json` | Explain routing corpus | `{id,question,intent,searches}` goldens; extend per new intent route |
+| `tests/fixtures/agent_corpus.json` + `tests/decision_battery.rs` | Agent-natural battery (ignored live) | 60 questions (30 newcomer + 30 Rust-verifiable, 23 blind) with paraphrases; runs each through `collect` vs deterministic arms (`search`/`symbol`/`callers`/`implementations`/`semantic`), reports hit-rate comparison + per-leg/oracle/adaptive columns + blind-slice bootstrap widths + paraphrase stability; green guardrail bars |
+
+## 5. Shared monorepo seam (`../monorepo/src/llm`, path dep)
+
+| Reused (do not reimplement) | Codanna touchpoint |
+|---|---|
+| `decision::{DecisionCache, DecisionBreaker, CacheKeyInput}` | `decision/cache.rs`, `decision/ladder.rs` |
+| `decision::{CalibrationRegistry, authorize*, canary_suite, verify_canary}` | `decision/registry.rs`, benchmark `--decision-report/--promote` |
+| `decision::{SystemOneBackend, DecisionTransport, anonymize_hook}` | `decision/fluent.rs`, `decision/chat.rs` (redact hook), `decision/endpoints.rs` |
+| `decision::{QuestionSpec, Question::render}` | `decision/points.rs`, `decision/prompts.rs::render_question` |
+| `decision::{DecideBackend, DecideRequest, DecisionKind, DecisionOption}` | `decision/registry.rs` canary probe (own prompt shape per JEV) |
+| `client::{LlmClient, ChatMessage, LlmConfig}`, `ChatClient::chat_complete_async` | `decision/chat.rs` (timeout-propagated config, retry-once transport) |
+| `tokens::estimate_tokens` (script-density heuristic) | `decision/client.rs` re-export for local row packing |
+| `run_async` bridge, `truncate_excerpt` choke, threshold-validate shape | Stays codanna-side by doctrine (single home each) |
+
+Deliberately *not* reused (documented with reasons): `flow::{rerank_items, sort_positions, match_arm, switch}` and raw `LlmClient` judging — they bypass the audit triple and registry authorization; `decode_*` logprob decoders — codanna decodes server-assembled systemone answers, opposite layer; `sort` before verify — codanna orders evidence itself with citations permuted in lockstep.
+
+## 6. How to find anything (search recipes)
+
+- Serving path for a subcommand: `grep -n "Commands::Explain" src/main.rs`, then the command's `run(` in `src/cli/commands/<name>.rs`.
+- Dead-code report: `grep -n "Commands::Prune" src/main.rs`, then the command's `run(` in `src/cli/commands/prune.rs`; core verbs in `src/dead_code/ ::collect_report/collect_report_with_crate` (facade verbs only, canonical-identity join, alias map); sidecar beside the index (`external-uses.jsonl`); config in `[dead-code]` (`dependents`, `crate-name` override).
+- Who judges what: `grep -rn "judge_choice_best\|judge_batch\|backend_for(" src/ | grep -v tests`.
+- Where a threshold lives: `grep -rn "steer_threshold\|vector_margin\|max_candidates" src/config/ src/query/ | head`; per-point values under `[models.points.*]` in settings.
+- Why an answer ranked so: rerun with `--trace` (routing + judge provenance) or `--debug` (JSONL `intent.route` / `recall.*` / `decision` stages on stderr); evidence rungs in `--json` output (`deterministic|cache|judged|fallback|graph|name|choice`).
+- Why a documentation section served (or not): `--json` carries `docs[].coverage` and `heading_focus`; admission is `coverage ≥ min(2, terms)` with `heading_focus ≥ 0.5`, and docs serve only when no code row is judged relevant/partial or a section grounds every term.
+- Why prose was refused: `--debug` prints `chat.synthesize.reply`; gaps name `synthesis-uncited`, `synthesis-invented-citation`, `synthesis-toolcall`, `synthesis-withheld`.
+- Why `explain` refused or served without vectors: stderr names the cause (incompatible stamp → re-index; nothing loaded → enable a backend plus index); the embedding gate beside `needs_semantic_search` in `src/main.rs` is the single home of the refusal.
+- Prompt bytes served: `prompt_goldens.json` + `render_question` callers; wire bytes: `recall_batch_body` / `choice_wire_body` + `tests/decision_prompts.rs` + `tests/decision_wire.rs`.
+- Calibration state: `benchmark --decision-report --by-spec`; registry file beside the index (`.codanna/decision-registry.json`); canary via `--promote` dry path.
+- Adding a decision point: `points.rs` (id/version/kind/template/options/rotation) → `models.rs` defaults → golden case in `prompt_goldens.json` → point export in `tests/decision_prompts.rs ::point_for` → authorize call site → new tests in `tests/decision_<area>.rs` (never inline `mod tests`).

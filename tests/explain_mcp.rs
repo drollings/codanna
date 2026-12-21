@@ -358,8 +358,8 @@ fn explain_answer_notes_fire_on_cli_shape_for_unusable_chat() {
     // CLI transport shares `answer()`: the same notes vector `run()` prints
     // to stderr is present for a full markdown answer when chat is unusable.
     let (_dir, facade) = vectors_setup();
-    let out = codanna::cli::commands::explain::answer(
-        &codanna::cli::commands::explain::ExplainArgs {
+    let out = codanna::explain::answer(
+        &codanna::explain::ExplainArgs {
             query: vec!["what does orchestrator do".to_string()],
             json: false,
             plan_only: false,
@@ -370,7 +370,7 @@ fn explain_answer_notes_fire_on_cli_shape_for_unusable_chat() {
         &facade,
     )
     .expect("answer serves the digest");
-    use codanna::cli::commands::explain::ExplainBody;
+    use codanna::explain::ExplainBody;
     assert!(
         matches!(out.body, ExplainBody::Markdown(_)),
         "markdown body for the CLI shape"
@@ -390,8 +390,8 @@ async fn explain_cli_and_mcp_share_identical_json_twin() {
     use rmcp::handler::server::wrapper::Parameters;
     let (_dir, facade) = vectors_setup();
     let question = "what does orchestrator do";
-    let cli = codanna::cli::commands::explain::answer(
-        &codanna::cli::commands::explain::ExplainArgs {
+    let cli = codanna::explain::answer(
+        &codanna::explain::ExplainArgs {
             query: vec![question.to_string()],
             json: true,
             plan_only: false,
@@ -403,7 +403,7 @@ async fn explain_cli_and_mcp_share_identical_json_twin() {
     )
     .expect("cli answers");
     let body = match cli.body {
-        codanna::cli::commands::explain::ExplainBody::Json(text) => text,
+        codanna::explain::ExplainBody::Json(text) => text,
         _ => panic!("json twin"),
     };
     let server = CodeIntelligenceServer::new(facade);
@@ -464,8 +464,8 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
         .index_directory(dir.path(), true)
         .expect("index fixture with stub vectors");
     let question = "compute value";
-    let cli = codanna::cli::commands::explain::answer(
-        &codanna::cli::commands::explain::ExplainArgs {
+    let cli = codanna::explain::answer(
+        &codanna::explain::ExplainArgs {
             query: vec![question.to_string()],
             json: true,
             plan_only: false,
@@ -477,7 +477,7 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
     )
     .expect("cli answers");
     let body = match cli.body {
-        codanna::cli::commands::explain::ExplainBody::Json(text) => text,
+        codanna::explain::ExplainBody::Json(text) => text,
         _ => panic!("json twin"),
     };
     let server = CodeIntelligenceServer::new(facade);

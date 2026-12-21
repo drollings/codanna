@@ -1,19 +1,17 @@
-use codanna::cli::commands::explain::docs::grep as docs_grep;
-use codanna::cli::commands::explain::evidence::{
+use codanna::cli::commands::explain::{run, run_without_vector_precondition};
+use codanna::config::{RecallConfig, Settings};
+use codanna::explain::docs::grep as docs_grep;
+use codanna::explain::evidence::{
     Evidence, EvidenceItem, JudgeMark, domain_of, is_thin, scope_of, supplement_names,
 };
-use codanna::cli::commands::explain::interpret::{ground_phrases, ground_terms};
-use codanna::cli::commands::explain::render::{
-    Answer, Provenance, render_answer_json, render_markdown,
-};
-use codanna::cli::commands::explain::synthesize::{
+use codanna::explain::interpret::{ground_phrases, ground_terms};
+use codanna::explain::render::{Answer, Provenance, render_answer_json, render_markdown};
+use codanna::explain::synthesize::{
     deterministic_digest, prompt_evidence, reply_cites_evidence, split_sections,
 };
-use codanna::cli::commands::explain::{
-    ExplainArgs, intent_label, plan, planned_searches, render_json, render_text, run,
-    run_without_vector_precondition,
+use codanna::explain::{
+    ExplainArgs, intent_label, plan, planned_searches, render_json, render_text,
 };
-use codanna::config::{RecallConfig, Settings};
 use codanna::io::ExitCode;
 use codanna::query::{Freshness, Intent};
 use std::sync::{Arc, Mutex};
@@ -100,7 +98,7 @@ fn workspace_fixture() -> (std::path::PathBuf, codanna::indexing::facade::IndexF
 }
 
 #[test]
-fn decision_explain_plans_route_each_intent() {
+fn explain_plans_route_each_intent() {
     let cases: &[(&str, Intent, &[&str])] = &[
         ("symbol_id:42", Intent::Exact, &["find_symbol"]),
         (
@@ -148,7 +146,7 @@ fn decision_explain_plans_route_each_intent() {
 }
 
 #[test]
-fn decision_explain_corpus_routes_frozen_questions() {
+fn explain_corpus_routes_frozen_questions() {
     #[derive(serde::Deserialize)]
     struct Case {
         id: String,
@@ -177,7 +175,7 @@ fn decision_explain_corpus_routes_frozen_questions() {
 }
 
 #[test]
-fn decision_explain_blank_question_is_a_usage_error() {
+fn explain_blank_question_is_a_usage_error() {
     for empty in [vec![], words(""), words("   ")] {
         let err = plan(&empty).expect_err("blank must not plan");
         assert!(err.contains("question"), "names the fix: {err}");
@@ -200,7 +198,7 @@ fn decision_explain_blank_question_is_a_usage_error() {
 }
 
 #[test]
-fn decision_explain_renders_are_twins() {
+fn explain_renders_are_twins() {
     let planned = plan(&words("who calls process_file")).expect("plans");
     let text = render_text(&planned);
     assert!(
@@ -226,7 +224,7 @@ fn decision_explain_renders_are_twins() {
 }
 
 #[test]
-fn decision_explain_run_succeeds_without_dialing() {
+fn explain_run_succeeds_without_dialing() {
     // No endpoint is configured here; planning must still succeed.
     let settings = Settings::default();
     assert!(codanna::decision::ChatClient::for_settings(&settings).is_none());
@@ -248,7 +246,7 @@ fn decision_explain_run_succeeds_without_dialing() {
 }
 
 #[test]
-fn decision_explain_flag_parses() {
+fn explain_flag_parses() {
     use clap::Parser;
     use codanna::cli::args::Commands;
     #[derive(clap::Parser)]
@@ -288,7 +286,7 @@ fn decision_explain_flag_parses() {
 }
 
 #[test]
-fn decision_explain_scope_and_domain_rank_deterministically() {
+fn explain_scope_and_domain_rank_deterministically() {
     assert_eq!(scope_of(Intent::Orientation, 0, false), "project");
     assert_eq!(scope_of(Intent::Exact, 0, false), "none");
     assert_eq!(scope_of(Intent::Exact, 1, true), "single-symbol");
@@ -302,7 +300,7 @@ fn decision_explain_scope_and_domain_rank_deterministically() {
 }
 
 #[test]
-fn decision_explain_evidence_bar_binds_claims() {
+fn explain_evidence_bar_binds_claims() {
     assert!(reply_cites_evidence(
         "See `process_file` for details.",
         &["process_file".to_string()]
@@ -320,7 +318,7 @@ fn decision_explain_evidence_bar_binds_claims() {
 }
 
 #[test]
-fn decision_explain_prompt_budget_labels_overflow() {
+fn explain_prompt_budget_labels_overflow() {
     let items: Vec<EvidenceItem> = (0..60)
         .map(|i| synthetic_item(&format!("symbol_{i}")))
         .collect();
@@ -336,8 +334,8 @@ fn decision_explain_prompt_budget_labels_overflow() {
 }
 
 #[test]
-fn decision_explain_name_supplement_selects_and_dedups() {
-    use codanna::cli::commands::explain::evidence::supplement_names;
+fn explain_name_supplement_selects_and_dedups() {
+    use codanna::explain::evidence::supplement_names;
     use std::collections::HashSet;
     let (_root, indexer) = workspace_fixture();
     let config = Settings {
@@ -385,7 +383,7 @@ fn decision_explain_name_supplement_selects_and_dedups() {
 }
 
 #[test]
-fn decision_explain_choice_floats_winner() {
+fn explain_choice_floats_winner() {
     use codanna::decision::{DecideClient, JudgeBackend, judge_choice_best};
     use std::io::{Read, Write};
     // Scripted choice endpoint: always picks the second candidate.
@@ -431,7 +429,7 @@ fn decision_explain_choice_floats_winner() {
 }
 
 #[test]
-fn decision_explain_grounding_keeps_only_cited_terms() {
+fn explain_grounding_keeps_only_cited_terms() {
     let context =
         "Project: calc\ncalculator arithmetic tools\ncalc.py :: calculator — calculate numbers";
     // Verbatim terms survive, in sorted order; the rest is dropped.
@@ -451,7 +449,7 @@ fn decision_explain_grounding_keeps_only_cited_terms() {
 }
 
 #[test]
-fn decision_explain_digest_serves_citations_without_dialing() {
+fn explain_digest_serves_citations_without_dialing() {
     let items = vec![synthetic_item("multiply")];
     let digest = deterministic_digest(&items);
     assert!(
@@ -466,8 +464,8 @@ fn decision_explain_digest_serves_citations_without_dialing() {
 }
 
 #[test]
-fn decision_explain_ranking_reply_parses_positions_only() {
-    use codanna::cli::commands::explain::synthesize::parse_ranking;
+fn explain_ranking_reply_parses_positions_only() {
+    use codanna::explain::synthesize::parse_ranking;
     assert_eq!(parse_ranking("3, 1, 2", 3), Some(vec![2, 0, 1]));
     assert_eq!(parse_ranking("2,1", 2), Some(vec![1, 0]));
     // Anything else declines: prose, gaps, dupes, out-of-range, empties.
@@ -480,8 +478,8 @@ fn decision_explain_ranking_reply_parses_positions_only() {
 }
 
 #[test]
-fn decision_explain_rerank_applies_valid_permutations() {
-    use codanna::cli::commands::explain::evidence::apply_permutation;
+fn explain_rerank_applies_valid_permutations() {
+    use codanna::explain::evidence::apply_permutation;
     let mut items = vec![synthetic_item("a"), synthetic_item("b")];
     let mut cites = vec![citation_for("a"), citation_for("b")];
     apply_permutation(&mut items, &mut cites, &[1, 0]);
@@ -530,7 +528,7 @@ fn stub_server(reply: &'static str) -> Stub {
 }
 
 #[test]
-fn decision_explain_abstention_never_dials() {
+fn explain_abstention_never_dials() {
     let stub = stub_server("`multiply` does things.");
     // Empty temp index: recall runs dry, so the stub must see nothing.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -563,7 +561,7 @@ fn decision_explain_abstention_never_dials() {
 }
 
 #[test]
-fn decision_explain_abstention_allows_one_rescue_dial() {
+fn explain_abstention_allows_one_rescue_dial() {
     let stub = stub_server("calculator, arithmetic");
     // Empty temp index with chat on: at most the single interpretation
     // call dials; the second recall still runs dry, so abstention stands.
@@ -600,7 +598,7 @@ fn decision_explain_abstention_allows_one_rescue_dial() {
 }
 
 #[test]
-fn decision_explain_fusion_is_deterministic_with_id_tiebreak() {
+fn explain_fusion_is_deterministic_with_id_tiebreak() {
     use codanna::query::rrf_fuse;
     // Same inputs always fuse to the same order; ids break score ties.
     let lists = vec![
@@ -620,7 +618,7 @@ fn decision_explain_fusion_is_deterministic_with_id_tiebreak() {
 }
 
 #[test]
-fn decision_explain_tiebreak_variant_stays_candidate_only() {
+fn explain_tiebreak_variant_stays_candidate_only() {
     use codanna::query::{RRF_K, rrf_fuse}; // Candidate: exact-name matches float above id-asc on fused ties.
     // Lives in the test only — the default stays the frozen kernel.
     fn exact_first(ids: &[(String, f32)], exact: &str) -> Vec<String> {
@@ -665,8 +663,8 @@ fn floor_cite(id: u32, symbol: &str) -> codanna::query::Citation {
 }
 
 #[test]
-fn decision_explain_supplement_prefers_type_kinds() {
-    use codanna::cli::commands::explain::evidence::supplement_kind_rank;
+fn explain_supplement_prefers_type_kinds() {
+    use codanna::explain::evidence::supplement_kind_rank;
     // Rank shape: type-defining kinds first, params/fields/variables last.
     for kind in ["Struct", "Enum", "Trait", "Function"] {
         assert_eq!(supplement_kind_rank(kind), 0, "type-defining: {kind}");
@@ -703,7 +701,7 @@ fn decision_explain_supplement_prefers_type_kinds() {
     };
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
-    let added = codanna::cli::commands::explain::evidence::supplement_names(
+    let added = codanna::explain::evidence::supplement_names(
         &indexer,
         &config,
         "rust parser",
@@ -722,7 +720,7 @@ fn decision_explain_supplement_prefers_type_kinds() {
 }
 
 #[test]
-fn decision_explain_test_penalty_still_dominates_kind() {
+fn explain_test_penalty_still_dominates_kind() {
     // Control for M4 calibration: kind-weight must never promote a
     // test-file row above a src row. Penalty outranks kind by
     // construction; this pins it.
@@ -766,7 +764,7 @@ fn decision_explain_test_penalty_still_dominates_kind() {
     };
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
-    let added = codanna::cli::commands::explain::evidence::supplement_names(
+    let added = codanna::explain::evidence::supplement_names(
         &indexer,
         &config,
         "target shape",
@@ -786,8 +784,8 @@ fn decision_explain_test_penalty_still_dominates_kind() {
 }
 
 #[test]
-fn decision_explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
-    use codanna::cli::commands::explain::evidence::fuse_pools;
+fn explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
+    use codanna::explain::evidence::fuse_pools;
     // Lexical backing for ids 1..=3.
     let lexical: Vec<(EvidenceItem, codanna::query::Citation)> = (1..=3)
         .map(|id| {
@@ -868,8 +866,8 @@ fn decision_explain_fusion_floor_drops_deep_backed_keeps_lone_deep() {
 }
 
 #[test]
-fn decision_explain_fallback_drops_ungrounded_appends() {
-    use codanna::cli::commands::explain::evidence::retain_grounded_appends;
+fn explain_fallback_drops_ungrounded_appends() {
+    use codanna::explain::evidence::retain_grounded_appends;
     let mut unrelated = synthetic_item("unrelated");
     unrelated.callers.clear();
     let items = vec![synthetic_item("multiply"), unrelated, bare_item("bare")];
@@ -1015,7 +1013,7 @@ fn coverage_gated(evidence: &Evidence, terms: &[String]) -> bool {
 }
 
 #[test]
-fn decision_explain_trigger_twin_vs_emptiness_only() {
+fn explain_trigger_twin_vs_emptiness_only() {
     // Five pool states; old and new agree on four, differ exactly on
     // the contentful weak-top pool the milestone adds.
     let mut weak = synthetic_item("calculator");
@@ -1069,7 +1067,7 @@ fn decision_explain_trigger_twin_vs_emptiness_only() {
 }
 
 #[test]
-fn decision_explain_split_sections_parses_labeled_replies() {
+fn explain_split_sections_parses_labeled_replies() {
     // Two labeled sections split; unlabeled replies stay identifiers
     // (pre-section stubs keep working); unknown labels never surface.
     let (ident, phrases) = split_sections("IDENTIFIERS: foo_bar, Baz\nPHRASES: hot reload, x");
@@ -1091,7 +1089,7 @@ fn decision_explain_split_sections_parses_labeled_replies() {
 }
 
 #[test]
-fn decision_explain_phrase_grounding_is_corpus_specific() {
+fn explain_phrase_grounding_is_corpus_specific() {
     // Phrases ground whole-phrase against docs; a code-only term never
     // grounds in the docs corpus and vice versa.
     let docs = "Project: calc\ncalculator arithmetic tools\nhot reload watcher\n";
@@ -1110,7 +1108,7 @@ fn decision_explain_phrase_grounding_is_corpus_specific() {
 }
 
 #[test]
-fn decision_explain_ground_terms_keep_verbatim_paths() {
+fn explain_ground_terms_keep_verbatim_paths() {
     // `/` survives the split so file identities stay whole; verbatim
     // containment still gates, and atoms still serve recall alongside.
     let context = "tests/t_calc.py :: calculator — def calculator(x):\nProject: calc\n";
@@ -1183,7 +1181,7 @@ fn stub_choice_capture(choice: &'static str) -> ChoiceStub {
 }
 
 #[test]
-fn decision_explain_disambiguate_twin_records_not_asserts() {
+fn explain_disambiguate_twin_records_not_asserts() {
     use codanna::decision::{DecideClient, JudgeBackend, disambiguate_best, judge_choice_best};
     // Same pool through both specs: rerank floats by served order,
     // disambiguate rotates it first. Top-1s recorded here, not
@@ -1263,25 +1261,25 @@ fn answer_with(body: String, items: Vec<EvidenceItem>, gaps: Vec<codanna::query:
             reranked: false,
             followup: vec!["followup_term".to_string()],
             interpreted: false,
-            doctrine: codanna::cli::commands::explain::render::DoctrineProvenance {
+            doctrine: codanna::explain::render::DoctrineProvenance {
                 abstained: false,
                 reasons: Vec::new(),
             },
             row_labels,
             substantiation: if items.is_empty() {
-                codanna::cli::commands::explain::render::Substantiation::Ungrounded {
+                codanna::explain::render::Substantiation::Ungrounded {
                     reasons: vec!["no evidence".to_string()],
                 }
             } else {
-                codanna::cli::commands::explain::render::Substantiation::Grounded
+                codanna::explain::render::Substantiation::Grounded
             },
         },
     }
 }
 
 #[test]
-fn decision_explain_digest_tiers_primary_and_tail() {
-    use codanna::cli::commands::explain::synthesize::file_digest;
+fn explain_digest_tiers_primary_and_tail() {
+    use codanna::explain::synthesize::file_digest;
     let mut primary = synthetic_item("primary_fn");
     primary.signature = "fn primary_fn(\n    deep: Arg,\n) -> Out".to_string();
     primary.doc = "Primary doc first line.\nPrimary doc tail line.".to_string();
@@ -1329,7 +1327,7 @@ fn decision_explain_digest_tiers_primary_and_tail() {
 }
 
 #[test]
-fn decision_explain_markdown_skips_cited_evidence_and_internal_gaps() {
+fn explain_markdown_skips_cited_evidence_and_internal_gaps() {
     let items = vec![synthetic_item("multiply")];
     let body = deterministic_digest(&items);
     let gaps = vec![
@@ -1389,7 +1387,7 @@ fn decision_explain_markdown_skips_cited_evidence_and_internal_gaps() {
 }
 
 #[test]
-fn decision_explain_markdown_lists_only_uncited_evidence() {
+fn explain_markdown_lists_only_uncited_evidence() {
     let cited = synthetic_item("alpha_cited");
     let uncited = synthetic_item("beta_uncited");
     let body = format!("`src/demo.rs :: {}` does the cited work.\n", cited.symbol);
@@ -1407,7 +1405,7 @@ fn decision_explain_markdown_lists_only_uncited_evidence() {
 }
 
 #[test]
-fn decision_explain_trace_attributes_source_once() {
+fn explain_trace_attributes_source_once() {
     let answer = answer_with("body".to_string(), Vec::new(), Vec::new());
     let text = render_markdown(&answer, true);
     assert_eq!(
@@ -1430,8 +1428,8 @@ fn decision_explain_trace_attributes_source_once() {
 }
 
 #[test]
-fn decision_explain_provenance_additions_leave_existing_keys_untouched() {
-    use codanna::cli::commands::explain::render::{DoctrineProvenance, Substantiation};
+fn explain_provenance_additions_leave_existing_keys_untouched() {
+    use codanna::explain::render::{DoctrineProvenance, Substantiation};
     let mut first = synthetic_item("alpha");
     first.judge = Some(JudgeMark {
         label: "relevant".to_string(),
@@ -1512,8 +1510,8 @@ fn decision_explain_provenance_additions_leave_existing_keys_untouched() {
 }
 
 #[test]
-fn decision_explain_markdown_ignores_new_provenance_keys() {
-    use codanna::cli::commands::explain::render::{DoctrineProvenance, Substantiation};
+fn explain_markdown_ignores_new_provenance_keys() {
+    use codanna::explain::render::{DoctrineProvenance, Substantiation};
     let base = answer_with(
         "body text".to_string(),
         vec![synthetic_item("alpha")],
@@ -1543,7 +1541,7 @@ fn decision_explain_markdown_ignores_new_provenance_keys() {
 }
 
 #[test]
-fn decision_explain_orientation_covers_this_project() {
+fn explain_orientation_covers_this_project() {
     let current = plan(&words("what is this project about")).expect("plan");
     assert_eq!(current.intent, "orientation");
     let other = plan(&words("describe this codebase")).expect("plan");
@@ -1551,8 +1549,8 @@ fn decision_explain_orientation_covers_this_project() {
 }
 
 #[test]
-fn decision_explain_partial_ranking_accepts_pure_subsets_only() {
-    use codanna::cli::commands::explain::synthesize::parse_ranking_partial;
+fn explain_partial_ranking_accepts_pure_subsets_only() {
+    use codanna::explain::synthesize::parse_ranking_partial;
     // Model omits rows it judges irrelevant: mentioned order leads,
     // unmentioned tail keeps deterministic relative order.
     assert_eq!(
@@ -1586,7 +1584,7 @@ fn judged_item(symbol: &str, label: &str) -> EvidenceItem {
 }
 
 #[test]
-fn decision_explain_inline_caveats_fire_only_when_confident() {
+fn explain_inline_caveats_fire_only_when_confident() {
     // Ambiguity over two distinct locations inlines, simplified wording.
     let mut a = synthetic_item("collect");
     a.file = "src/a.rs".to_string();
@@ -1679,7 +1677,7 @@ fn decision_explain_inline_caveats_fire_only_when_confident() {
 }
 
 #[test]
-fn decision_explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
+fn explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
     // Same file/symbol/kind/signature/doc, distinct ids: merged into
     // one representative row — edges union, count annotated, nothing
     // silently vanishes.
@@ -1761,8 +1759,8 @@ fn decision_explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
 // --- source snippets, call sites, and section gating -----------------------
 
 #[test]
-fn decision_explain_snippet_reads_live_source_and_bounds_the_block() {
-    use codanna::cli::commands::explain::snippet::source_snippet;
+fn explain_snippet_reads_live_source_and_bounds_the_block() {
+    use codanna::explain::snippet::source_snippet;
     use codanna::types::Range;
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("demo.rs");
@@ -1829,8 +1827,8 @@ fn decision_explain_snippet_reads_live_source_and_bounds_the_block() {
 }
 
 #[test]
-fn decision_explain_snippet_labels_truncation() {
-    use codanna::cli::commands::explain::snippet::source_snippet;
+fn explain_snippet_labels_truncation() {
+    use codanna::explain::snippet::source_snippet;
     use codanna::types::Range;
     let dir = tempfile::tempdir().expect("tempdir");
     let mut body = String::from("pub fn long() {\n");
@@ -1858,8 +1856,8 @@ fn decision_explain_snippet_labels_truncation() {
 }
 
 #[test]
-fn decision_explain_call_sites_carry_the_calling_line() {
-    use codanna::cli::commands::explain::snippet::call_sites;
+fn explain_call_sites_carry_the_calling_line() {
+    use codanna::explain::snippet::call_sites;
     let (root, indexer) = workspace_fixture();
     let target = indexer
         .find_symbols_by_name("multiply", None)
@@ -1886,7 +1884,7 @@ fn decision_explain_call_sites_carry_the_calling_line() {
 }
 
 #[test]
-fn decision_explain_related_lists_only_rows_that_earn_it() {
+fn explain_related_lists_only_rows_that_earn_it() {
     let mut on_topic = synthetic_item("parser_worker");
     on_topic.doc = "Runs the parser worker.".to_string();
     let mut off_topic = synthetic_item("unrelated_thing");
@@ -1937,8 +1935,8 @@ fn decision_explain_related_lists_only_rows_that_earn_it() {
 }
 
 #[test]
-fn decision_explain_code_section_shows_source_and_usage() {
-    use codanna::cli::commands::explain::snippet::{CallSite, SourceSnippet};
+fn explain_code_section_shows_source_and_usage() {
+    use codanna::explain::snippet::{CallSite, SourceSnippet};
     let mut item = synthetic_item("primary_fn");
     item.snippet = Some(SourceSnippet {
         text: "pub fn primary_fn() {\n    let a = 1;\n    let b = 2;\n    a + b\n}".to_string(),
@@ -1996,8 +1994,8 @@ fn decision_explain_code_section_shows_source_and_usage() {
 }
 
 #[test]
-fn decision_explain_duplicate_rows_collapse_before_anything_counts_them() {
-    use codanna::cli::commands::explain::evidence::collapse_rows;
+fn explain_duplicate_rows_collapse_before_anything_counts_them() {
+    use codanna::explain::evidence::collapse_rows;
     let first = synthetic_item("worker");
     let mut dup = synthetic_item("worker");
     dup.symbol_id = 4242;
@@ -2022,7 +2020,7 @@ fn decision_explain_duplicate_rows_collapse_before_anything_counts_them() {
 }
 
 #[test]
-fn decision_explain_model_faults_degrade_instead_of_refusing() {
+fn explain_model_faults_degrade_instead_of_refusing() {
     // A chat endpoint that is configured but dead must not cost the answer:
     // the deterministic path serves and the fault is named on stderr.
     let (root, _indexer) = workspace_fixture();
@@ -2071,7 +2069,7 @@ fn docs_workspace(files: &[(&str, &str)]) -> std::path::PathBuf {
 }
 
 #[test]
-fn decision_explain_docs_serve_sections_that_name_the_question() {
+fn explain_docs_serve_sections_that_name_the_question() {
     let root = docs_workspace(&[(
         "README.md",
         "# Demo\n\n## Model endpoints and calibration\n\nEvery endpoint is a record with `base_url` and `model`.\n\n## Unrelated section\n\nNothing here mentions endpoints.\n",
@@ -2088,7 +2086,7 @@ fn decision_explain_docs_serve_sections_that_name_the_question() {
 }
 
 #[test]
-fn decision_explain_docs_drop_sections_that_merely_mention_the_words() {
+fn explain_docs_drop_sections_that_merely_mention_the_words() {
     // A body that lists the words under an unrelated heading is a
     // coincidence, not an answer; a fenced `#` comment is not a heading.
     let root = docs_workspace(&[(
@@ -2100,8 +2098,8 @@ fn decision_explain_docs_drop_sections_that_merely_mention_the_words() {
 }
 
 #[test]
-fn decision_explain_dense_path_admits_short_and_category_sections_only() {
-    use codanna::cli::commands::explain::docs::{DocSection, admits_dense};
+fn explain_dense_path_admits_short_and_category_sections_only() {
+    use codanna::explain::docs::{DocSection, admits_dense};
     fn section(coverage: usize, heading_hit: bool, heading_focus: f32) -> DocSection {
         DocSection {
             file: "README.md".to_string(),
@@ -2152,7 +2150,7 @@ fn decision_explain_dense_path_admits_short_and_category_sections_only() {
 }
 
 #[test]
-fn decision_explain_docs_admit_install_commands() {
+fn explain_docs_admit_install_commands() {
     let root = docs_workspace(&[(
         "README.md",
         "# Demo\n\n## Install (macOS, Linux, WSL)\n\n```bash\ncurl -fsSL --proto '=https' --tlsv1.2 https://install.codanna.sh | sh\n```\n",
@@ -2165,7 +2163,7 @@ fn decision_explain_docs_admit_install_commands() {
 }
 
 #[test]
-fn decision_explain_docs_admit_category_heading_with_full_body() {
+fn explain_docs_admit_category_heading_with_full_body() {
     let root = docs_workspace(&[(
         "README.md",
         "# Demo\n\n## Integration\n\nAdd codanna to any MCP-compatible client. Project-scoped `.mcp.json` (Claude Code, Cursor, Windsurf).\n",
@@ -2178,8 +2176,8 @@ fn decision_explain_docs_admit_category_heading_with_full_body() {
 }
 
 #[test]
-fn decision_explain_docs_required_atoms_keep_alias_matching() {
-    use codanna::cli::commands::explain::docs::{required_terms, select_answer};
+fn explain_docs_required_atoms_keep_alias_matching() {
+    use codanna::explain::docs::{required_terms, select_answer};
     let terms = required_terms("reranking");
     assert_eq!(terms, vec!["reranking".to_string()]);
     assert!(
@@ -2197,9 +2195,9 @@ fn decision_explain_docs_required_atoms_keep_alias_matching() {
 }
 
 #[test]
-fn decision_explain_json_names_measured_doubt_on_docs_prose() {
-    use codanna::cli::commands::explain::docs::DocSection;
-    use codanna::cli::commands::explain::render::DoctrineProvenance;
+fn explain_json_names_measured_doubt_on_docs_prose() {
+    use codanna::explain::docs::DocSection;
+    use codanna::explain::render::DoctrineProvenance;
     fn docs_answer(doctrine_abstained: bool, body_source: &str) -> Answer {
         let mut answer = answer_with(
             "Some prose.".to_string(),
@@ -2246,7 +2244,7 @@ fn decision_explain_json_names_measured_doubt_on_docs_prose() {
 }
 
 #[test]
-fn decision_explain_docs_keep_one_runner_up_only_when_it_is_on_topic() {
+fn explain_docs_keep_one_runner_up_only_when_it_is_on_topic() {
     let root = docs_workspace(&[(
         "GUIDE.md",
         "# Guide\n\n## Guarantees\n\nThe service guarantees read-only answers.\n\n## Why regex copying would degrade guarantees\n\nA long note that mentions guarantees once in passing.\n",
@@ -2259,8 +2257,8 @@ fn decision_explain_docs_keep_one_runner_up_only_when_it_is_on_topic() {
 // --- citation audit, prose tidying, focused snippets -----------------------
 
 #[test]
-fn decision_explain_prose_tidying_drops_boilerplate_and_repetition() {
-    use codanna::cli::commands::explain::synthesize::tidy_prose;
+fn explain_prose_tidying_drops_boilerplate_and_repetition() {
+    use codanna::explain::synthesize::tidy_prose;
     let raw = "<think>weigh the rows</think>\n`collect` gathers rows [src/a.rs :: collect].\n\n\
                Missing evidence: nothing else was shown.\n\n\
                `collect` gathers rows [src/a.rs :: collect].\n\n[src/a.rs :: collect]";
@@ -2282,10 +2280,10 @@ fn decision_explain_prose_tidying_drops_boilerplate_and_repetition() {
 }
 
 #[test]
-fn decision_explain_citations_must_name_something_served() {
-    use codanna::cli::commands::explain::synthesize::audit_citations;
+fn explain_citations_must_name_something_served() {
+    use codanna::explain::synthesize::audit_citations;
     let row = synthetic_item("collect");
-    let docs = vec![codanna::cli::commands::explain::docs::DocSection {
+    let docs = vec![codanna::explain::docs::DocSection {
         file: "VISION.md".to_string(),
         heading: "Guarantees".to_string(),
         start_line: 1,
@@ -2331,8 +2329,8 @@ fn decision_explain_citations_must_name_something_served() {
 }
 
 #[test]
-fn decision_explain_snippet_serves_the_window_that_answers() {
-    use codanna::cli::commands::explain::snippet::source_snippet;
+fn explain_snippet_serves_the_window_that_answers() {
+    use codanna::explain::snippet::source_snippet;
     use codanna::types::Range;
     let dir = tempfile::tempdir().expect("tempdir");
     let mut body = String::from("pub fn long() {\n");
@@ -2390,7 +2388,7 @@ fn decision_explain_snippet_serves_the_window_that_answers() {
 }
 
 #[test]
-fn decision_explain_supplement_ranks_question_terms_above_interpreted_terms() {
+fn explain_supplement_ranks_question_terms_above_interpreted_terms() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
     std::fs::write(
@@ -2461,8 +2459,8 @@ fn vision_guarantees_names_benchmark_non_serving_exception() {
     );
 }
 #[test]
-fn decision_explain_floor_boundary_keeps_rank_50_removes_vote_at_51() {
-    use codanna::cli::commands::explain::evidence::fuse_pools;
+fn explain_floor_boundary_keeps_rank_50_removes_vote_at_51() {
+    use codanna::explain::evidence::fuse_pools;
     use codanna::query::Rung;
     // Lexical backing for one id; semantic rank positions decide the vote.
     let lexical: Vec<(EvidenceItem, codanna::query::Citation)> =
@@ -2516,8 +2514,8 @@ fn decision_explain_floor_boundary_keeps_rank_50_removes_vote_at_51() {
 }
 
 #[test]
-fn decision_explain_fusion_duplicate_ids_serve_once_with_union_votes() {
-    use codanna::cli::commands::explain::evidence::fuse_pools;
+fn explain_fusion_duplicate_ids_serve_once_with_union_votes() {
+    use codanna::explain::evidence::fuse_pools;
     use codanna::query::Rung;
     // Same id in both pools at shallow ranks: one row, both votes, lexical payload.
     let lexical = vec![(floor_item(11, "lex11"), floor_cite(11, "lex11"))];
@@ -2557,8 +2555,8 @@ fn decision_explain_fusion_duplicate_ids_serve_once_with_union_votes() {
 }
 
 #[test]
-fn decision_explain_permutation_rejects_wrong_length_and_out_of_range() {
-    use codanna::cli::commands::explain::evidence::apply_permutation;
+fn explain_permutation_rejects_wrong_length_and_out_of_range() {
+    use codanna::explain::evidence::apply_permutation;
     // Wrong length never moves rows or citations.
     let mut items = vec![synthetic_item("a"), synthetic_item("b")];
     let mut cites = vec![citation_for("a"), citation_for("b")];
@@ -2580,7 +2578,7 @@ fn decision_explain_permutation_rejects_wrong_length_and_out_of_range() {
 }
 
 #[test]
-fn decision_explain_stale_signature_elsewhere_stays_stale() {
+fn explain_stale_signature_elsewhere_stays_stale() {
     use codanna::query::{Freshness, cite_row_anchored, live_bytes_for};
     // Live file moved the definition but the old signature text survives
     // elsewhere (a comment far above): whole-file matching would say
@@ -2628,7 +2626,7 @@ fn decision_explain_stale_signature_elsewhere_stays_stale() {
 }
 
 #[test]
-fn decision_explain_missing_live_bytes_are_unverified_without_cwd_fallback() {
+fn explain_missing_live_bytes_are_unverified_without_cwd_fallback() {
     use codanna::query::{Freshness, cite_row_anchored, live_bytes_for};
     // No workspace root and no such relative file: no bytes, no fallback
     // to whatever the process directory happens to hold.
@@ -2658,10 +2656,8 @@ fn decision_explain_missing_live_bytes_are_unverified_without_cwd_fallback() {
     );
 }
 #[test]
-fn decision_explain_pack_first_row_oversized_keeps_reference() {
-    use codanna::cli::commands::explain::synthesize::{
-        EXPLAIN_EVIDENCE_BUDGET_CHARS, pack_evidence,
-    };
+fn explain_pack_first_row_oversized_keeps_reference() {
+    use codanna::explain::synthesize::{EXPLAIN_EVIDENCE_BUDGET_CHARS, pack_evidence};
     // One record larger than the whole budget: the excerpt policy keeps
     // the leading `[file :: symbol]` reference, the rest omits whole.
     let mut big = synthetic_item("bigrow");
@@ -2685,8 +2681,8 @@ fn decision_explain_pack_first_row_oversized_keeps_reference() {
 }
 
 #[test]
-fn decision_explain_pack_exact_fit_and_separators() {
-    use codanna::cli::commands::explain::synthesize::pack_evidence;
+fn explain_pack_exact_fit_and_separators() {
+    use codanna::explain::synthesize::pack_evidence;
     // Two small rows whose joined text plus one separator exactly fits
     // must both serve; one char more omits the tail whole.
     let a = synthetic_item("alpha");
@@ -2698,8 +2694,8 @@ fn decision_explain_pack_exact_fit_and_separators() {
 }
 
 #[test]
-fn decision_explain_pack_utf8_never_splits_a_char() {
-    use codanna::cli::commands::explain::synthesize::pack_evidence;
+fn explain_pack_utf8_never_splits_a_char() {
+    use codanna::explain::synthesize::pack_evidence;
     let mut emoji = synthetic_item("emoj");
     emoji.doc = "h\u{e9}llo \u{1f600}".repeat(200);
     let (text, _, _) = pack_evidence(&[emoji]);
@@ -2715,8 +2711,8 @@ fn decision_explain_pack_utf8_never_splits_a_char() {
 }
 
 #[test]
-fn decision_explain_pack_redacts_before_the_cut() {
-    use codanna::cli::commands::explain::synthesize::pack_evidence;
+fn explain_pack_redacts_before_the_cut() {
+    use codanna::explain::synthesize::pack_evidence;
     let mut leak = synthetic_item("leakrow");
     leak.doc = "contact admin@example.com for access".to_string();
     let (text, _, retained) = pack_evidence(&[leak]);
@@ -2732,8 +2728,8 @@ fn decision_explain_pack_redacts_before_the_cut() {
 }
 
 #[test]
-fn decision_explain_pack_reports_sent_ids_for_the_bar() {
-    use codanna::cli::commands::explain::synthesize::{pack_docs, pack_evidence};
+fn explain_pack_reports_sent_ids_for_the_bar() {
+    use codanna::explain::synthesize::{pack_docs, pack_evidence};
     let items: Vec<EvidenceItem> = (0..60)
         .map(|i| synthetic_item(&format!("symbol_{i}")))
         .collect();
@@ -2743,7 +2739,7 @@ fn decision_explain_pack_reports_sent_ids_for_the_bar() {
     for id in &retained {
         assert!(text.contains(id.as_str()), "every sent ID is model-visible");
     }
-    let docs = vec![codanna::cli::commands::explain::docs::DocSection {
+    let docs = vec![codanna::explain::docs::DocSection {
         file: "README.md".to_string(),
         heading: "Heading".to_string(),
         text: "body text here".to_string(),
@@ -2761,8 +2757,8 @@ fn decision_explain_pack_reports_sent_ids_for_the_bar() {
 }
 
 #[test]
-fn decision_explain_permutation_is_exact_bijection_or_nothing() {
-    use codanna::cli::commands::explain::evidence::apply_permutation;
+fn explain_permutation_is_exact_bijection_or_nothing() {
+    use codanna::explain::evidence::apply_permutation;
     // Wrong length: no-op.
     let mut items = vec![
         synthetic_item("a"),
@@ -2795,9 +2791,9 @@ fn decision_explain_permutation_is_exact_bijection_or_nothing() {
 }
 
 #[test]
-fn decision_explain_pack_docs_keep_whole_sections() {
-    use codanna::cli::commands::explain::docs::DocSection;
-    use codanna::cli::commands::explain::synthesize::pack_docs;
+fn explain_pack_docs_keep_whole_sections() {
+    use codanna::explain::docs::DocSection;
+    use codanna::explain::synthesize::pack_docs;
     let section = |heading: &str| DocSection {
         file: "README.md".to_string(),
         heading: heading.to_string(),
@@ -2829,8 +2825,8 @@ fn decision_explain_pack_docs_keep_whole_sections() {
 }
 
 #[test]
-fn decision_explain_user_message_carries_envelope_whole() {
-    use codanna::cli::commands::explain::synthesize::user_message;
+fn explain_user_message_carries_envelope_whole() {
+    use codanna::explain::synthesize::user_message;
     let body = user_message("q", "definition", "single-symbol", "general", "EV");
     for part in [
         "Question: q",
@@ -2845,7 +2841,7 @@ fn decision_explain_user_message_carries_envelope_whole() {
 
 #[test]
 fn doc_only_capability_selects_qualified_section() {
-    use codanna::cli::commands::explain::docs::{DocSection, digest_excerpt, select_answer};
+    use codanna::explain::docs::{DocSection, digest_excerpt, select_answer};
     let qualified = DocSection {
         file: "README.md".to_string(),
         heading: "Install".to_string(),
@@ -2890,7 +2886,7 @@ fn doc_only_capability_selects_qualified_section() {
 
 #[test]
 fn doc_only_duplicate_headings_keep_first_qualified() {
-    use codanna::cli::commands::explain::docs::{DocSection, select_answer};
+    use codanna::explain::docs::{DocSection, select_answer};
     let first = DocSection {
         file: "README.md".to_string(),
         heading: "Install".to_string(),
@@ -2928,9 +2924,9 @@ fn doc_only_duplicate_headings_keep_first_qualified() {
 
 #[test]
 fn store_adapter_verifies_live_sections_only() {
-    use codanna::cli::commands::explain::docs::{from_store_hit, sections};
     use codanna::documents::store::SearchResult;
     use codanna::documents::types::ChunkId;
+    use codanna::explain::docs::{from_store_hit, sections};
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("guide.md"),
@@ -2994,8 +2990,8 @@ fn store_adapter_verifies_live_sections_only() {
 
 #[test]
 fn subject_probe_resolves_exact_only_without_graph_walk() {
-    use codanna::cli::commands::explain::evidence::probe_subject_target;
     use codanna::config::Settings;
+    use codanna::explain::evidence::probe_subject_target;
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("mechanism.rs"),
@@ -3030,7 +3026,7 @@ fn subject_probe_resolves_exact_only_without_graph_walk() {
 
 #[test]
 fn duplicate_identity_collapse_picks_a_deterministic_survivor() {
-    use codanna::cli::commands::explain::evidence::collapse_rows;
+    use codanna::explain::evidence::collapse_rows;
     let make = |id: u32, caller: &str| {
         let mut item = synthetic_item("worker");
         item.symbol_id = id;
@@ -3069,7 +3065,7 @@ fn duplicate_identity_collapse_picks_a_deterministic_survivor() {
 
 #[test]
 fn supplement_names_orders_same_named_file_ties_by_content_identity() {
-    use codanna::cli::commands::explain::evidence::supplement_names;
+    use codanna::explain::evidence::supplement_names;
     // Index b.rs first so b's symbol id is lower than a's; the content
     // identity (file path) still orders a.rs first.
     let dir = tempfile::tempdir().expect("tempdir");

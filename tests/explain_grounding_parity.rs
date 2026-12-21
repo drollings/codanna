@@ -9,8 +9,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use codanna::cli::commands::explain::plan::{ExplainPlan, plan as explain_plan};
-use codanna::grounding_adapter::{docs, planner, source};
+use codanna::explain::plan::{ExplainPlan, plan as explain_plan};
+use codanna::explain::adapter::{docs, planner, source};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -88,7 +88,7 @@ fn plan_corpus_routes_terms_lookups_and_twins_match() {
             case.id
         );
         // Plan JSON/text twins name the same facts (route, terms, lookups).
-        let (json, text) = codanna::grounding_adapter::render::render_plan_twins(&generic);
+        let (json, text) = codanna::explain::adapter::render::render_plan_twins(&generic);
         for fact in [generic.route.as_str()]
             .into_iter()
             .chain(generic.terms.iter().map(String::as_str))
@@ -101,8 +101,8 @@ fn plan_corpus_routes_terms_lookups_and_twins_match() {
             assert!(text.contains(fact), "text names {fact:?} for {}", case.id);
         }
         // Native JSON/text twins agree on the same facts.
-        let native_json = codanna::cli::commands::explain::plan::render_json(&planned);
-        let native_text = codanna::cli::commands::explain::plan::render_text(&planned);
+        let native_json = codanna::explain::plan::render_json(&planned);
+        let native_text = codanna::explain::plan::render_text(&planned);
         assert_eq!(
             native_json["intent"].as_str(),
             Some(planned.intent.as_str())
@@ -133,7 +133,7 @@ fn plan_corpus_routes_terms_lookups_and_twins_match() {
 
 #[test]
 fn evidence_identity_citation_and_freshness_match() {
-    let item = codanna::cli::commands::explain::evidence::EvidenceItem {
+    let item = codanna::explain::evidence::EvidenceItem {
         file: "src/lib.rs".to_string(),
         symbol: "foo".to_string(),
         symbol_id: 42,
@@ -172,7 +172,7 @@ fn evidence_identity_citation_and_freshness_match() {
 
 #[test]
 fn docs_citation_and_truncation_match() {
-    let section = codanna::cli::commands::explain::docs::DocSection {
+    let section = codanna::explain::docs::DocSection {
         file: "README.md".to_string(),
         heading: "Intro".to_string(),
         start_line: 1,
@@ -194,7 +194,7 @@ fn docs_citation_and_truncation_match() {
 #[test]
 fn docs_admission_twins_native_qualifies() {
     // Qualified: heading hit + full coverage, or store-verified.
-    let qualified = codanna::cli::commands::explain::docs::DocSection {
+    let qualified = codanna::explain::docs::DocSection {
         file: "README.md".to_string(),
         heading: "Foo".to_string(),
         start_line: 1,
@@ -208,16 +208,16 @@ fn docs_admission_twins_native_qualifies() {
         store_verified: false,
     };
     let terms = vec!["foo".to_string()];
-    assert!(codanna::cli::commands::explain::docs::qualifies(
+    assert!(codanna::explain::docs::qualifies(
         &qualified, &terms
     ));
     assert!(docs::admits_doc(&qualified, &terms));
     let generic = source::to_generic_doc(&qualified);
-    let admission = codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone());
+    let admission = codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone());
     use fluent_grounding::grounded::DocsAdmissionPolicy;
     assert!(admission.qualifies(&generic));
     // Unqualified: no hit, no coverage, unverified.
-    let unqualified = codanna::cli::commands::explain::docs::DocSection {
+    let unqualified = codanna::explain::docs::DocSection {
         file: "NOTES.md".to_string(),
         heading: "Misc".to_string(),
         start_line: 1,
@@ -230,7 +230,7 @@ fn docs_admission_twins_native_qualifies() {
         heading_focus: 0.0,
         store_verified: false,
     };
-    assert!(!codanna::cli::commands::explain::docs::qualifies(
+    assert!(!codanna::explain::docs::qualifies(
         &unqualified,
         &terms
     ));
@@ -252,20 +252,20 @@ fn decision_spec_validates_and_zero_dials_when_disabled() {
 fn render_twins_agree_on_facts_with_zero_dials() {
     let plan =
         fluent_grounding::grounded::Plan::new("q", "definition").with_terms(["foo".to_string()]);
-    let (json, markdown) = codanna::grounding_adapter::render::render_plan_twins(&plan);
+    let (json, markdown) = codanna::explain::adapter::render::render_plan_twins(&plan);
     assert!(json.contains('q'));
     assert!(markdown.contains('q'));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn engine_pipeline_membership_order_identity_and_cost_twins() {
-    use codanna::grounding_adapter::{planner as padapter, projection, rank, source as sadapter};
+    use codanna::explain::adapter::{planner as padapter, projection, rank, source as sadapter};
     use fluent_grounding::grounded::{GroundedConfig, GroundedEngine, Query};
 
     // Shared snapshot: foo grounds the term, bar does not, so task-value
     // order (foo first) twins native `sort_by_rank` and standing order.
     let items = [
-        codanna::cli::commands::explain::evidence::EvidenceItem {
+        codanna::explain::evidence::EvidenceItem {
             file: "src/lib.rs".to_string(),
             symbol: "foo".to_string(),
             symbol_id: 1,
@@ -286,7 +286,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
             snippet: None,
             usage: vec![],
         },
-        codanna::cli::commands::explain::evidence::EvidenceItem {
+        codanna::explain::evidence::EvidenceItem {
             file: "src/lib.rs".to_string(),
             symbol: "bar".to_string(),
             symbol_id: 2,
@@ -311,7 +311,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
     // Stable identity is the shared RowIdentity (file/symbol/kind/line/
     // signature/doc), never the mutable index id.
     {
-        use codanna::cli::commands::explain::evidence::row_identity_key;
+        use codanna::explain::evidence::row_identity_key;
         assert_ne!(row_identity_key(&items[0]), row_identity_key(&items[1]));
     }
     let records: Vec<fluent_grounding::grounded::EvidenceRecord> =
@@ -348,7 +348,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
             as Arc<dyn fluent_grounding::grounded::RecordProjection>)
         .rank_policy(Arc::new(rank::CodannaRank) as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
-            codanna::grounding_adapter::grounding::CodannaGroundingPolicy::default(),
+            codanna::explain::adapter::grounding::CodannaGroundingPolicy::default(),
         )
             as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .config(GroundedConfig::default())
@@ -383,7 +383,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
             .any(|r| r.gaps.iter().any(|g| g.kind.as_str() == "stale-excerpt"))
     );
     // CLI/MCP twin equality: JSON and Markdown name the same facts.
-    let (json, markdown) = codanna::grounding_adapter::render::render_twins(&answer);
+    let (json, markdown) = codanna::explain::adapter::render::render_twins(&answer);
     assert!(json.contains("src/lib.rs :: foo"));
     assert!(markdown.contains("src/lib.rs :: foo"));
     // Measured cost twin line (assert, not just log).
@@ -425,7 +425,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn resolved_answer_structure_twins_native_and_generic() {
-    use codanna::grounding_adapter::{projection, rank, source as sadapter};
+    use codanna::explain::adapter::{projection, rank, source as sadapter};
     use fluent_grounding::grounded::{GroundedConfig, GroundedEngine, Query};
 
     // Shared snapshot from tests/common.
@@ -453,11 +453,11 @@ async fn resolved_answer_structure_twins_native_and_generic() {
             as Arc<dyn fluent_grounding::grounded::RecordProjection>)
         .rank_policy(Arc::new(rank::CodannaRank) as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
-            codanna::grounding_adapter::grounding::CodannaGroundingPolicy::default(),
+            codanna::explain::adapter::grounding::CodannaGroundingPolicy::default(),
         )
             as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .docs_admission_policy(Arc::new(
-            codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
         )
             as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
@@ -535,7 +535,7 @@ async fn resolved_answer_structure_twins_native_and_generic() {
             only_source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
         )
         .docs_admission_policy(Arc::new(
-            codanna::grounding_adapter::docs::CodannaDocsAdmission::new(vec!["foo".to_string()]),
+            codanna::explain::adapter::docs::CodannaDocsAdmission::new(vec!["foo".to_string()]),
         )
             as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
@@ -558,7 +558,7 @@ async fn resolved_answer_structure_twins_native_and_generic() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
-    use codanna::grounding_adapter::{projection, rank, source as sadapter};
+    use codanna::explain::adapter::{projection, rank, source as sadapter};
     use fluent_grounding::grounded::{GroundedConfig, GroundedEngine, Query};
 
     // Ambiguity: same symbol in two files stays two rows (no winner picked).
@@ -646,7 +646,7 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
         None,
         false,
     )];
-    let thin_evidence = codanna::cli::commands::explain::evidence::Evidence {
+    let thin_evidence = codanna::explain::evidence::Evidence {
         items: thin_items.clone(),
         citations: thin_items
             .iter()
@@ -678,7 +678,7 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
         docs: Vec::new(),
         card_files: Vec::new(),
     };
-    assert!(codanna::cli::commands::explain::evidence::is_thin(
+    assert!(codanna::explain::evidence::is_thin(
         &thin_evidence
     ));
 
@@ -792,7 +792,7 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn edge_source_fault_and_missing_lookup_name_gaps_without_query_leaks() {
-    use codanna::grounding_adapter::{projection, rank};
+    use codanna::explain::adapter::{projection, rank};
     use fluent_grounding::grounded::{GroundedConfig, GroundedEngine};
 
     let query_text = "what is foo";
@@ -858,7 +858,7 @@ fn edge_missing_vector_refusal_names_cause_with_zero_calls() {
     };
     let indexer = codanna::indexing::IndexFacade::new(Arc::new(settings)).expect("facade builds");
     assert!(!indexer.has_usable_vectors());
-    let err = codanna::cli::commands::explain::vectors_gate(&indexer)
+    let err = codanna::explain::vectors_gate(&indexer)
         .expect_err("missing vectors refuse");
     assert!(err.contains("embeddings"), "refusal names cause: {err}");
     // Harness snapshot path runs zero source calls when refused.
@@ -1262,11 +1262,11 @@ async fn chat_rerank_keep_all_full_partial_invalid() {
     assert_eq!(fluent_llm::pack::parse_permutation("prose reply", 3), None);
     // Native parser twins the same discipline (1-based positions).
     assert_eq!(
-        codanna::cli::commands::explain::synthesize::parse_ranking("3, 1, 2", 3),
+        codanna::explain::synthesize::parse_ranking("3, 1, 2", 3),
         Some(vec![2, 0, 1])
     );
     assert_eq!(
-        codanna::cli::commands::explain::synthesize::parse_ranking("the first one", 2),
+        codanna::explain::synthesize::parse_ranking("the first one", 2),
         None
     );
     // Keep-all rerank via engine chat stage with a stub reply.
@@ -1457,13 +1457,13 @@ async fn twins_generic_json_markdown_name_same_facts() {
             source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
         )
         .projection(
-            Arc::new(codanna::grounding_adapter::projection::CodannaProjection)
+            Arc::new(codanna::explain::adapter::projection::CodannaProjection)
                 as Arc<dyn fluent_grounding::grounded::RecordProjection>,
         )
-        .rank_policy(Arc::new(codanna::grounding_adapter::rank::CodannaRank)
+        .rank_policy(Arc::new(codanna::explain::adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .docs_admission_policy(Arc::new(
-            codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
         )
             as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
@@ -1473,7 +1473,7 @@ async fn twins_generic_json_markdown_name_same_facts() {
         .answer(Query::new(common::fixture_query()).with_terms(terms))
         .await
         .expect("twin answer");
-    let (json, markdown) = codanna::grounding_adapter::render::render_twins(&answer);
+    let (json, markdown) = codanna::explain::adapter::render::render_twins(&answer);
     let value: serde_json::Value = serde_json::from_str(&json).expect("json parses");
     // Same facts in both twins (route, body source, substantiation kind).
     for fact in [
@@ -1517,9 +1517,9 @@ fn twins_cli_mcp_plan_twins_stay_equal() {
     let question = "who calls foo";
     let planned = explain_plan(&words(question)).expect("plans");
     let generic = planner::to_generic_plan(&planned);
-    let (json, text) = codanna::grounding_adapter::render::render_plan_twins(&generic);
-    let native_json = codanna::cli::commands::explain::plan::render_json(&planned);
-    let native_text = codanna::cli::commands::explain::plan::render_text(&planned);
+    let (json, text) = codanna::explain::adapter::render::render_plan_twins(&generic);
+    let native_json = codanna::explain::plan::render_json(&planned);
+    let native_text = codanna::explain::plan::render_text(&planned);
     assert_eq!(native_json["query"].as_str(), Some(question));
     assert!(native_text.contains(question));
     assert!(json.contains(question));
@@ -1637,7 +1637,7 @@ async fn generic_end_to_end_full_batch_report() {
             assert_eq!(calls, lookups.len(), "one call per lookup {label}");
             assert!(answer.provenance.judgments.is_empty(), "zero dials {label}");
             assert!(answer.provenance.model.is_none(), "zero dials {label}");
-            let (ajson, amarkdown) = codanna::grounding_adapter::render::render_twins(&answer);
+            let (ajson, amarkdown) = codanna::explain::adapter::render::render_twins(&answer);
             assert!(ajson.contains(&answer.provenance.route), "twin {label}");
             assert!(amarkdown.contains(&answer.provenance.route), "twin {label}");
             total_calls += calls;
@@ -1669,7 +1669,7 @@ async fn generic_end_to_end_full_batch_report() {
 #[test]
 fn invariants_reuse_shared_kernels_and_no_codanna_nouns() {
     // No second packer/digest/citation-audit/transport/registry in the adapter.
-    let adapter_dir = std::path::Path::new("src/grounding_adapter");
+    let adapter_dir = std::path::Path::new("src/explain/adapter");
     let mut adapter_text = String::new();
     for entry in std::fs::read_dir(adapter_dir).expect("adapter dir reads") {
         let entry = entry.expect("entry reads");
@@ -1758,11 +1758,11 @@ fn invariants_reuse_shared_kernels_and_no_codanna_nouns() {
     // integration targets, never inline in production modules.
     let manifest = std::fs::read_to_string("Cargo.toml").expect("manifest reads");
     for target in [
-        "name = \"grounding_parity\"",
+        "name = \"explain_grounding_parity\"",
         "name = \"explain_contract\"",
-        "name = \"decision_explain\"",
-        "name = \"mcp_explain\"",
-        "name = \"generic_live\"",
+        "name = \"explain_pipeline\"",
+        "name = \"explain_mcp\"",
+        "name = \"explain_generic_live\"",
     ] {
         assert!(
             manifest.contains(target),

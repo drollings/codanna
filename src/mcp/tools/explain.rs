@@ -34,33 +34,21 @@ impl CodeIntelligenceServer {
                 let deadline = std::time::Duration::from_millis(
                     indexer.settings().indexing.index_activity_wait_ms,
                 );
-                match crate::cli::commands::explain::gate_decision(&indexer) {
-                    crate::cli::commands::explain::GateDecision::Ready => (None, deadline),
-                    crate::cli::commands::explain::GateDecision::Incompatible => {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(
-                            "explain requires working embeddings, but the persisted semantic index is incompatible with the configured embedding backend.\nRe-index embeddings with: codanna index <path> --force".to_string(),
-                        )]));
-                    }
-                    crate::cli::commands::explain::GateDecision::NoVectors { count } => {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                            "explain requires working embeddings, but the semantic index holds {count} vectors.\nEnable semantic search ([semantic_search].enabled = true with a configured embedding backend), then run 'codanna index' to build vectors."
-                        ))]));
-                    }
-                    crate::cli::commands::explain::GateDecision::Io { error } => {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                            "explain cannot check whether an index operation is running: {error}.\nInspect the index directory permissions and retry; no degraded answer was served."
-                        ))]));
-                    }
-                    crate::cli::commands::explain::GateDecision::Wait => (
-                        Some(crate::cli::commands::explain::activity_lock_path(
-                            indexer.settings(),
-                        )),
+                match crate::explain::gate_decision(&indexer) {
+                    crate::explain::GateDecision::Ready => (None, deadline),
+                    crate::explain::GateDecision::Wait => (
+                        Some(crate::explain::activity_lock_path(indexer.settings())),
                         deadline,
                     ),
+                    other => {
+                        let detail = crate::explain::refusal_for_gate(other)
+                            .expect("settled gate outcomes have a refusal");
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                    }
                 }
             };
             if let Some(path) = lock_path {
-                let waited = tokio::task::spawn_blocking(move || {
+                let _waited = tokio::task::spawn_blocking(move || {
                     matches!(
                         crate::io::file_lock::FileLock::wait_shared(&path, deadline),
                         crate::io::file_lock::SharedWaitOutcome::Free
@@ -71,32 +59,24 @@ impl CodeIntelligenceServer {
                 // Recheck without waiting while the read guard is held:
                 // the wait above already ran guard-free.
                 let indexer = self.facade.read().await;
-                match crate::cli::commands::explain::gate_decision(&indexer) {
-                    crate::cli::commands::explain::GateDecision::Ready => {}
-                    crate::cli::commands::explain::GateDecision::Wait => {
-                        // The guard-free wait already ran (or failed to
-                        // acquire): name the outcome without waiting again
-                        // under the read guard. `waited` only records
-                        // whether the shared acquisition succeeded.
-                        let _ = waited;
-                        let detail = format!(
-                            "explain paused for an in-progress index operation (waited {}s) that is still running.\nWait for indexing to finish and retry, or investigate a stuck indexer; no degraded answer was served.",
-                            deadline.as_secs()
-                        );
+                match crate::explain::gate_decision(&indexer) {
+                    crate::explain::GateDecision::Ready => {}
+                    crate::explain::GateDecision::Wait => {
+                        // The guard-free wait already ran; this recheck is
+                        // authoritative whether lock acquisition succeeded.
+                        let detail = crate::explain::activity_wait_refusal(deadline);
                         return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
                     }
                     other => {
-                        if let Some(detail) =
-                            crate::cli::commands::explain::refusal_for_gate(&indexer, other)
-                        {
-                            return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
-                        }
+                        let detail = crate::explain::refusal_for_gate(other)
+                            .expect("settled gate outcomes have a refusal");
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
                     }
                 }
             }
         }
         let indexer = self.facade.read().await;
-        let args = crate::cli::commands::explain::ExplainArgs {
+        let args = crate::explain::ExplainArgs {
             query: vec![req.question],
             json: matches!(req.format, ExplainFormat::Json),
             plan_only: req.plan,
@@ -106,7 +86,7 @@ impl CodeIntelligenceServer {
         };
         // Same serving path as the CLI; this async context awaits the
         // generic engine directly instead of blocking.
-        let outcome = crate::cli::commands::explain::answer_generic_with_service(
+        let outcome = crate::explain::answer_generic_with_service(
             &args,
             &indexer,
             Arc::clone(&self.explain_service),
@@ -120,7 +100,7 @@ impl CodeIntelligenceServer {
                 // Body and notes travel as separate content blocks: the JSON
                 // twin must stay parseable, never concatenated with prose.
                 // Plan-only carries no notes by construction: one block.
-                use crate::cli::commands::explain::ExplainBody;
+                use crate::explain::ExplainBody;
                 let body = match out.body {
                     ExplainBody::Markdown(text) => text,
                     ExplainBody::Json(text) => text,

@@ -60,9 +60,9 @@ pub fn to_native_gap(gap: &fluent_grounding::grounded::Gap) -> crate::query::Gap
     let kind = gap.kind.as_str();
     let detail = if kind == GapKind::JUDGMENT_CAPPED {
         match detail_numbers(&gap.detail).as_slice() {
-            [cap, beyond] => format!(
-                "judge budget {cap}; {beyond} row(s) served deterministically beyond it"
-            ),
+            [cap, beyond] => {
+                format!("judge budget {cap}; {beyond} row(s) served deterministically beyond it")
+            }
             _ => gap.detail.clone(),
         }
     } else if kind == GapKind::EXCERPT_CAPPED {
@@ -90,5 +90,5 @@ pub fn to_native_gaps(gaps: &[fluent_grounding::grounded::Gap]) -> Vec<crate::qu
 /// Map one native gap onto a generic gap (snapshot sharing).
 #[must_use]
 pub fn to_generic_gap(gap: &crate::query::Gap) -> fluent_grounding::grounded::Gap {
-    crate::grounding_adapter::source::to_generic_gap(gap)
+    crate::explain::adapter::source::to_generic_gap(gap)
 }

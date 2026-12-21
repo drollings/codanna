@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codanna::cli::commands::explain::docs::{
+use codanna::explain::docs::{
     DocSection, admits_store_direct, required_terms,
 };
-use codanna::cli::commands::explain::retrieval::retrieve_candidates;
+use codanna::explain::retrieval::retrieve_candidates;
 use codanna::config::Settings;
 use codanna::documents::DocumentStore;
 use codanna::documents::config::{ChunkingConfig, CollectionConfig, DocumentsConfig};
@@ -85,7 +85,7 @@ fn doc_evidence(
     settings: &Settings,
     indexer: &IndexFacade,
     query: &str,
-) -> Vec<codanna::cli::commands::explain::docs::DocSection> {
+) -> Vec<codanna::explain::docs::DocSection> {
     let verdict = classify(query);
     retrieve_candidates(indexer, settings, verdict.intent, query, 8).docs
 }

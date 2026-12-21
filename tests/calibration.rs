@@ -78,11 +78,11 @@ impl Row {
 // ---------------------------------------------------------------------------
 
 fn native_evidence(
-    items: Vec<codanna::cli::commands::explain::evidence::EvidenceItem>,
-    docs: Vec<codanna::cli::commands::explain::docs::DocSection>,
+    items: Vec<codanna::explain::evidence::EvidenceItem>,
+    docs: Vec<codanna::explain::docs::DocSection>,
     abstained: bool,
-) -> codanna::cli::commands::explain::evidence::Evidence {
-    codanna::cli::commands::explain::evidence::Evidence {
+) -> codanna::explain::evidence::Evidence {
+    codanna::explain::evidence::Evidence {
         items,
         citations: Vec::new(),
         gaps: Vec::new(),
@@ -111,9 +111,9 @@ fn native_evidence(
     }
 }
 
-fn judged_item(label: &str) -> codanna::cli::commands::explain::evidence::EvidenceItem {
+fn judged_item(label: &str) -> codanna::explain::evidence::EvidenceItem {
     let mut item = common::fixture_items()[0].clone();
-    item.judge = Some(codanna::cli::commands::explain::evidence::JudgeMark {
+    item.judge = Some(codanna::explain::evidence::JudgeMark {
         label: label.to_string(),
         confidence: 0.9,
         rung: "judged".to_string(),
@@ -127,7 +127,7 @@ fn judged_item(label: &str) -> codanna::cli::commands::explain::evidence::Eviden
 
 #[test]
 fn calibrate_rescue_trigger() {
-    use codanna::grounding_adapter::rescue::CodannaRescueTrigger;
+    use codanna::explain::adapter::rescue::CodannaRescueTrigger;
     use fluent_grounding::grounded::RescueTrigger;
     let trigger = CodannaRescueTrigger;
     // (name, items, route, native-scope-note)
@@ -139,7 +139,7 @@ fn calibrate_rescue_trigger() {
     };
     let mut fixture_path = common::fixture_items()[0].clone();
     fixture_path.file = "tests/fixtures/x.rs".to_string();
-    let cases: Vec<(&str, Vec<codanna::cli::commands::explain::evidence::EvidenceItem>, &str, bool)> =
+    let cases: Vec<(&str, Vec<codanna::explain::evidence::EvidenceItem>, &str, bool)> =
         vec![
             // Controls: healthy pools never fire.
             ("resolved-single", vec![common::fixture_items()[0].clone()], "definition", false),
@@ -162,14 +162,14 @@ fn calibrate_rescue_trigger() {
         positive_hits: 0,
     };
     for (name, items, route, expect_fire) in &cases {
-        let native = codanna::cli::commands::explain::evidence::is_thin(&native_evidence(
+        let native = codanna::explain::evidence::is_thin(&native_evidence(
             items.clone(),
             Vec::new(),
             false,
         ));
         let records: Vec<_> = items
             .iter()
-            .map(codanna::grounding_adapter::source::to_generic_record)
+            .map(codanna::explain::adapter::source::to_generic_record)
             .collect();
         let plan = fluent_grounding::grounded::Plan::new("q", *route);
         let query = fluent_grounding::grounded::Query::new("q");
@@ -239,7 +239,7 @@ fn trigger_answer(
 
 #[test]
 fn calibrate_docs_clearing() {
-    use codanna::grounding_adapter::docs_arbitration::CodannaDocsArbitrationPolicy;
+    use codanna::explain::adapter::docs_arbitration::CodannaDocsArbitrationPolicy;
     use fluent_grounding::grounded::DocsArbitrationPolicy;
     let policy = CodannaDocsArbitrationPolicy;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -250,12 +250,12 @@ fn calibrate_docs_clearing() {
     let plan = fluent_grounding::grounded::Plan::new(question, "definition")
         .with_terms(vec!["foo".to_string()]);
     let query = fluent_grounding::grounded::Query::new(question);
-    let projection = codanna::grounding_adapter::projection::CodannaProjection;
-    let code_terms = codanna::cli::commands::explain::evidence::order_terms(question);
-    let doc_terms = codanna::cli::commands::explain::docs::required_terms(question);
+    let projection = codanna::explain::adapter::projection::CodannaProjection;
+    let code_terms = codanna::explain::evidence::order_terms(question);
+    let doc_terms = codanna::explain::docs::required_terms(question);
     // (name, items, docs, expect_withheld, is_control)
     let mut judged_relevant = common::fixture_items()[0].clone();
-    judged_relevant.judge = Some(codanna::cli::commands::explain::evidence::JudgeMark {
+    judged_relevant.judge = Some(codanna::explain::evidence::JudgeMark {
         label: "relevant".to_string(),
         confidence: 0.9,
         rung: "judged".to_string(),
@@ -272,8 +272,8 @@ fn calibrate_docs_clearing() {
     weak.store_verified = false;
     let cases: Vec<(
         &str,
-        Vec<codanna::cli::commands::explain::evidence::EvidenceItem>,
-        Vec<codanna::cli::commands::explain::docs::DocSection>,
+        Vec<codanna::explain::evidence::EvidenceItem>,
+        Vec<codanna::explain::docs::DocSection>,
         bool,
     )> = vec![
         ("docs-maximal-retained", vec![judged_relevant.clone()], vec![qualified.clone()], false),
@@ -296,7 +296,7 @@ fn calibrate_docs_clearing() {
     };
     for (name, items, docs, expect_withheld) in &cases {
         // Native oracle: the shared clearing rule both paths implement.
-        let native = codanna::cli::commands::explain::evidence::docs_should_clear(
+        let native = codanna::explain::evidence::docs_should_clear(
             items,
             docs,
             &code_terms,
@@ -305,11 +305,11 @@ fn calibrate_docs_clearing() {
         assert_eq!(native, *expect_withheld, "oracle pins fixture intent: {name}");
         let records: Vec<_> = items
             .iter()
-            .map(codanna::grounding_adapter::source::to_generic_record)
+            .map(codanna::explain::adapter::source::to_generic_record)
             .collect();
         let doc_records: Vec<_> = docs
             .iter()
-            .map(codanna::grounding_adapter::source::to_generic_doc)
+            .map(codanna::explain::adapter::source::to_generic_doc)
             .collect();
         let outcome = runtime
             .block_on(policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
@@ -429,14 +429,14 @@ async fn calibrate_rerank_eligibility() {
         // Native condition mirrored from `finish_prepared`.
         let native = !no_chat && (recall || list_only) && len > 1;
         assert_eq!(native, expect_dial, "matrix pins native intent: {name}");
-        let gate = codanna::grounding_adapter::chat::CodannaRerankGate::new(
+        let gate = codanna::explain::adapter::chat::CodannaRerankGate::new(
             no_chat,
             recall.then_some("lexical".to_string()),
             list_only,
         );
         let records: Vec<_> = (0..len)
             .map(|i| {
-                codanna::grounding_adapter::source::to_generic_record(
+                codanna::explain::adapter::source::to_generic_record(
                     &common::make_item(
                         "src/lib.rs",
                         &format!("s{i}"),
@@ -470,7 +470,7 @@ async fn calibrate_rerank_eligibility() {
             })
                 as Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
             .rerank_gate(Arc::new(
-                codanna::grounding_adapter::chat::CodannaRerankGate::new(
+                codanna::explain::adapter::chat::CodannaRerankGate::new(
                     no_chat,
                     recall.then_some("lexical".to_string()),
                     list_only,
@@ -541,13 +541,13 @@ async fn calibrate_judgment_caps() {
         .with_candidate_limit(max_candidates)
         .with_excerpt_chars(max_excerpts)
         .with_projection(Arc::new(
-            codanna::grounding_adapter::decision::CodannaJudgmentProjection::new(max_excerpts),
+            codanna::explain::adapter::decision::CodannaJudgmentProjection::new(max_excerpts),
         ))
     };
     // At-cap pool: every row attempted, no cap gap.
     let records: Vec<_> = (0..2)
         .map(|i| {
-            codanna::grounding_adapter::source::to_generic_record(&common::make_item(
+            codanna::explain::adapter::source::to_generic_record(&common::make_item(
                 "src/lib.rs",
                 &format!("s{i}"),
                 i as u32,
@@ -581,7 +581,7 @@ async fn calibrate_judgment_caps() {
     // rest unjudged and counted; nothing silent, nothing dropped.
     let wide: Vec<_> = (0..5)
         .map(|i| {
-            codanna::grounding_adapter::source::to_generic_record(&common::make_item(
+            codanna::explain::adapter::source::to_generic_record(&common::make_item(
                 "src/lib.rs",
                 &format!("s{i}"),
                 i as u32,
@@ -618,7 +618,7 @@ async fn calibrate_judgment_caps() {
         .iter()
         .find(|g| g.kind.as_str() == "judgment-capped")
         .expect("cap gap present");
-    let native_cap = codanna::grounding_adapter::gaps::to_native_gap(generic_cap);
+    let native_cap = codanna::explain::adapter::gaps::to_native_gap(generic_cap);
     assert_eq!(native_cap.kind, "judge-capped");
     assert_eq!(
         native_cap.detail,
@@ -629,7 +629,7 @@ async fn calibrate_judgment_caps() {
     let mut long = common::fixture_items()[0].clone();
     long.doc = "word ".repeat(200);
     long.excerpt = format!("fn foo() {{}}\n{}", long.doc);
-    let long_record = codanna::grounding_adapter::source::to_generic_record(&long);
+    let long_record = codanna::explain::adapter::source::to_generic_record(&long);
     let outcome = build(4, 50)
         .judge(JudgmentInput {
             query: &query,
@@ -650,7 +650,7 @@ async fn calibrate_judgment_caps() {
         .iter()
         .find(|g| g.kind.as_str() == "excerpt-capped")
         .expect("excerpt gap present");
-    let native_excerpt = codanna::grounding_adapter::gaps::to_native_gap(generic_excerpt);
+    let native_excerpt = codanna::explain::adapter::gaps::to_native_gap(generic_excerpt);
     assert_eq!(native_excerpt.kind, "excerpt-capped");
     assert_eq!(
         native_excerpt.detail,
@@ -676,9 +676,9 @@ async fn calibrate_producer_confidence_separation() {
     // authorized; nothing persists.
     let records: Vec<_> = common::fixture_items()
         .iter()
-        .map(codanna::grounding_adapter::source::to_generic_record)
+        .map(codanna::explain::adapter::source::to_generic_record)
         .collect();
-    let rank = codanna::grounding_adapter::rank::CodannaRank;
+    let rank = codanna::explain::adapter::rank::CodannaRank;
     use fluent_grounding::grounded::RankPolicy;
     let low = fluent_grounding::grounded::Plan::new("what is foo", "definition")
         .with_terms(vec!["foo".to_string()]);
@@ -766,14 +766,14 @@ async fn calibrate_no_cache_writes_with_all_legs() {
     let settings = std::sync::Arc::new(settings);
     let before = workspace_snapshot_for_calibration(live._dir.path());
     for question in ["what is multiply", "who calls worker_step"] {
-        let planned = codanna::cli::commands::explain::plan(&words(question)).expect("plans");
+        let planned = codanna::explain::plan(&words(question)).expect("plans");
         let intent = codanna::query::classify(question).intent;
         let facade = std::sync::Arc::new(
             codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
                 .expect("facade re-opens"),
         );
         let (_, generic, _, _) =
-            codanna::grounding_adapter::live::answer_live_generic(
+            codanna::explain::adapter::live::answer_live_generic(
                 question,
                 intent,
                 &planned,
@@ -840,11 +840,11 @@ fn workspace_snapshot_for_calibration(
 #[test]
 fn calibrate_grounding_and_substantiation() {
     use fluent_grounding::grounded::{GroundingInput, GroundingPolicy, RecordProjection};
-    let projection = codanna::grounding_adapter::projection::CodannaProjection;
+    let projection = codanna::explain::adapter::projection::CodannaProjection;
     let mut settings = codanna::config::Settings::default();
     settings.recall.vector_margin = 0.2;
     let policy =
-        codanna::grounding_adapter::grounding::CodannaGroundingPolicy::from_settings(&settings);
+        codanna::explain::adapter::grounding::CodannaGroundingPolicy::from_settings(&settings);
     // Matrix over (terms, vector scores): adapter must equal native
     // `apply_gate` kept/dropped/abstain decisions exactly.
     let terms_sets = vec![
@@ -880,12 +880,12 @@ fn calibrate_grounding_and_substantiation() {
                 .zip(scores.iter())
                 .map(|(item, score)| {
                     let mut value =
-                        codanna::grounding_adapter::payload::CodannaPayloadCodec::encode_item(item);
+                        codanna::explain::adapter::payload::CodannaPayloadCodec::encode_item(item);
                     if let Some(score) = score {
                         value["vector_score"] = serde_json::json!(score);
                     }
                     let mut record =
-                        codanna::grounding_adapter::source::to_generic_record(item);
+                        codanna::explain::adapter::source::to_generic_record(item);
                     record.payload = value;
                     record
                 })
@@ -932,7 +932,7 @@ fn calibrate_grounding_and_substantiation() {
     assert_eq!(matched, total, "exact grounding equivalence");
     // Substantiation precedence re-measured on the shared helper the
     // serving policy runs: an abstained judged pool stays Ungrounded.
-    let facts = codanna::grounding_adapter::substantiation::PoolFacts {
+    let facts = codanna::explain::adapter::substantiation::PoolFacts {
         docs_present: false,
         judged_ran: true,
         has_usable: false,
@@ -942,10 +942,10 @@ fn calibrate_grounding_and_substantiation() {
         top_contentful: true,
     };
     let (kind, reasons) =
-        codanna::grounding_adapter::substantiation::decide_pool(&facts);
+        codanna::explain::adapter::substantiation::decide_pool(&facts);
     assert_eq!(
         kind,
-        codanna::grounding_adapter::substantiation::PoolKind::Ungrounded
+        codanna::explain::adapter::substantiation::PoolKind::Ungrounded
     );
     assert_eq!(reasons, vec!["grounding abstained".to_string()]);
 }

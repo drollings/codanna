@@ -58,10 +58,10 @@ pub fn deterministic_auth_label(
     has_card: bool,
 ) -> String {
     if scope == "file" {
-        return crate::cli::commands::explain::evidence::FILE_SCOPE_AUTH.to_string();
+        return crate::explain::evidence::FILE_SCOPE_AUTH.to_string();
     }
     if has_card || scope == "project" {
-        return crate::cli::commands::explain::evidence::DEFAULT_AUTH.to_string();
+        return crate::explain::evidence::DEFAULT_AUTH.to_string();
     }
     let decision = &settings.models.decision;
     if !decision.enabled || decision.validate().is_err() {
@@ -69,7 +69,7 @@ pub fn deterministic_auth_label(
     }
     let spec = crate::decision::DecisionPoint::RecallRelevance.spec(settings);
     if crate::decision::backend_for_relevance_spec(settings, &spec).is_none() {
-        return crate::cli::commands::explain::evidence::DEFAULT_AUTH.to_string();
+        return crate::explain::evidence::DEFAULT_AUTH.to_string();
     }
     "unjudged: judgment stage not wired".to_string()
 }
@@ -81,8 +81,8 @@ impl RequestContext {
     /// the context so fallback wording matches native gating exactly.
     #[must_use]
     pub fn from_plan_and_bundle(
-        planned: &crate::cli::commands::explain::plan::ExplainPlan,
-        bundle: &crate::cli::commands::explain::retrieval::RetrievalBundle,
+        planned: &crate::explain::plan::ExplainPlan,
+        bundle: &crate::explain::retrieval::RetrievalBundle,
         settings: &crate::config::Settings,
         no_chat: bool,
     ) -> Self {
@@ -106,12 +106,12 @@ impl RequestContext {
             recall_audit: bundle.facts.recall_audit.clone(),
             answer_keys: bundle.facts.answer_keys.clone(),
             no_chat,
-            chat_usable: crate::cli::commands::explain::synthesize::chat_usable(settings),
+            chat_usable: crate::explain::synthesize::chat_usable(settings),
             auth: deterministic_auth_label(
-            settings,
-            &bundle.facts.scope,
-            bundle.card_text.is_some() || bundle.facts.card_text.is_some(),
-        ),
+                settings,
+                &bundle.facts.scope,
+                bundle.card_text.is_some() || bundle.facts.card_text.is_some(),
+            ),
         }
     }
 }

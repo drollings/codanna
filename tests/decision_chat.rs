@@ -236,10 +236,10 @@ fn no_serving_caller_depends_on_chat() {
         "src/decision/chat.rs",
         "src/decision/mod.rs",
         "src/cli/commands/benchmark.rs",
-        "src/cli/commands/explain/synthesize.rs",
+        "src/explain/synthesize.rs",
         // Bounded cross-lingual bridge expansion calls the same governed
         // chat transport send path (never a second HTTP client).
-        "src/cli/commands/explain/interpret.rs",
+        "src/explain/interpret.rs",
         // main.rs gate-keeps `explain` on chat configurability only
         // (`for_settings` presence check, never a send): a serving
         // caller here would still fail this test on purpose.

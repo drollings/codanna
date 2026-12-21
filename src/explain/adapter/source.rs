@@ -27,10 +27,10 @@ pub fn to_generic_gap(gap: &crate::query::Gap) -> GenericGap {
 /// signature/doc (mirrors native `RowIdentity` so stale duplicates collapse
 /// the same way and overloads stay distinct).
 #[must_use]
-pub fn content_key_for(item: &crate::cli::commands::explain::evidence::EvidenceItem) -> String {
+pub fn content_key_for(item: &crate::explain::evidence::EvidenceItem) -> String {
     // Use the shared native identity projection so tie ordering, duplicate
     // collapse, and fusion agree byte-for-byte with serving code.
-    let key = crate::cli::commands::explain::evidence::row_identity_key(item);
+    let key = crate::explain::evidence::row_identity_key(item);
     format!(
         "{}::{}::{}::{}::{}::{}",
         key.file, key.symbol, key.kind, key.start_line, key.signature, key.doc
@@ -41,7 +41,7 @@ pub fn content_key_for(item: &crate::cli::commands::explain::evidence::EvidenceI
 /// generic reconcile survivor matches native collapse (lowest numeric id).
 #[must_use]
 pub fn canonical_evidence_id(file: &str, symbol_id: u32) -> String {
-    crate::grounding_adapter::payload::CodannaPayloadCodec::evidence_id(file, symbol_id)
+    crate::explain::adapter::payload::CodannaPayloadCodec::evidence_id(file, symbol_id)
 }
 
 /// Map one evidence row onto a generic record.
@@ -50,16 +50,16 @@ pub fn canonical_evidence_id(file: &str, symbol_id: u32) -> String {
 /// the full structured fields for projection/rank adapters; freshness and
 /// row gaps travel with the row.
 #[must_use]
-pub fn to_generic_record(
-    item: &crate::cli::commands::explain::evidence::EvidenceItem,
-) -> EvidenceRecord {
+pub fn to_generic_record(item: &crate::explain::evidence::EvidenceItem) -> EvidenceRecord {
     let key = format!("{} :: {}", item.file, item.symbol);
     let citation = Citation::new(key, "file", item.file.clone());
     let mut record = EvidenceRecord::new(
-        EvidenceId::new(crate::grounding_adapter::payload::CodannaPayloadCodec::evidence_id(
-            &item.file,
-            item.symbol_id,
-        )),
+        EvidenceId::new(
+            crate::explain::adapter::payload::CodannaPayloadCodec::evidence_id(
+                &item.file,
+                item.symbol_id,
+            ),
+        ),
         citation,
         item.excerpt.clone(),
     );
@@ -77,12 +77,9 @@ pub fn to_generic_record(
     // Only the rung rides here (the engine reads `provenance.rungs`
     // from the first mark); empty source/lookup are filled by the
     // engine with the dispatching source and lookup at ingestion.
-    record.provenance = vec![fluent_grounding::grounded::Provenance::new(
-        "", "", rung,
-    )];
+    record.provenance = vec![fluent_grounding::grounded::Provenance::new("", "", rung)];
     // One typed payload owner: no ad-hoc JSON field readers elsewhere.
-    record.payload =
-        crate::grounding_adapter::payload::CodannaPayloadCodec::encode_item(item);
+    record.payload = crate::explain::adapter::payload::CodannaPayloadCodec::encode_item(item);
     // Carry the excerpt pointer the codec stores redundantly for parity
     // with the previous shape; vector scores ride under `vector_score`
     // when a recall leg supplies them.
@@ -91,7 +88,7 @@ pub fn to_generic_record(
 
 /// Map one doc section onto a generic doc record.
 #[must_use]
-pub fn to_generic_doc(section: &crate::cli::commands::explain::docs::DocSection) -> DocRecord {
+pub fn to_generic_doc(section: &crate::explain::docs::DocSection) -> DocRecord {
     let citation = Citation::new(section.citation(), "file", section.file.clone());
     let mut doc = DocRecord::new(
         EvidenceId::new(format!("{}::{}", section.file, section.heading)),
@@ -100,6 +97,6 @@ pub fn to_generic_doc(section: &crate::cli::commands::explain::docs::DocSection)
     );
     doc.truncated = section.truncated;
     doc.freshness = GenericFreshness::Fresh;
-    doc.payload = crate::grounding_adapter::payload::CodannaPayloadCodec::encode_doc(section);
+    doc.payload = crate::explain::adapter::payload::CodannaPayloadCodec::encode_doc(section);
     doc
 }

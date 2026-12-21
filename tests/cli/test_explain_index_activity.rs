@@ -24,7 +24,7 @@ fn empty_facade(dir: &std::path::Path) -> codanna::indexing::facade::IndexFacade
 fn guard_held_blocks_then_rechecks_instead_of_refusing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
-    let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
+    let lock_path = codanna::explain::activity_lock_path(facade.settings());
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
@@ -38,7 +38,7 @@ fn guard_held_blocks_then_rechecks_instead_of_refusing() {
     });
 
     let start = Instant::now();
-    let err = codanna::cli::commands::explain::vectors_gate_with_deadline(
+    let err = codanna::explain::vectors_gate_with_deadline(
         &facade,
         Duration::from_secs(5),
     )
@@ -64,11 +64,11 @@ fn no_guard_refuses_immediately_without_penalty() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
     assert!(
-        !codanna::cli::commands::explain::activity_present(facade.settings()),
+        !codanna::explain::activity_present(facade.settings()),
         "no operation running"
     );
     let start = Instant::now();
-    let err = codanna::cli::commands::explain::vectors_gate_with_deadline(
+    let err = codanna::explain::vectors_gate_with_deadline(
         &facade,
         Duration::from_secs(5),
     )
@@ -88,11 +88,11 @@ fn no_guard_refuses_immediately_without_penalty() {
 fn held_guard_past_deadline_refuses_as_still_running() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
-    let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
+    let lock_path = codanna::explain::activity_lock_path(facade.settings());
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let _guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
-    let err = codanna::cli::commands::explain::vectors_gate_with_deadline(
+    let err = codanna::explain::vectors_gate_with_deadline(
         &facade,
         Duration::from_millis(200),
     )
@@ -115,7 +115,7 @@ async fn facade_write_succeeds_while_gate_waits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dir: &'static tempfile::TempDir = Box::leak(Box::new(dir));
     let facade = empty_facade(dir.path());
-    let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
+    let lock_path = codanna::explain::activity_lock_path(facade.settings());
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let _guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
@@ -128,15 +128,15 @@ async fn facade_write_succeeds_while_gate_waits() {
         // it, then wait without it.
         let path = {
             let indexer = reader.read().await;
-            let decision = codanna::cli::commands::explain::gate_decision(&indexer);
+            let decision = codanna::explain::gate_decision(&indexer);
             assert!(
                 matches!(
                     decision,
-                    codanna::cli::commands::explain::GateDecision::Wait
+                    codanna::explain::GateDecision::Wait
                 ),
                 "activity held means Wait"
             );
-            codanna::cli::commands::explain::activity_lock_path(indexer.settings())
+            codanna::explain::activity_lock_path(indexer.settings())
         };
         tokio::task::spawn_blocking(move || {
             codanna::io::file_lock::FileLock::try_acquire_shared(&path, Duration::from_secs(5))
@@ -163,7 +163,7 @@ fn pause_gate_calibration_control_never_waits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
     let start = Instant::now();
-    let err = codanna::cli::commands::explain::vectors_gate_with_deadline(
+    let err = codanna::explain::vectors_gate_with_deadline(
         &facade,
         Duration::from_secs(30),
     )
@@ -178,16 +178,16 @@ fn pause_gate_calibration_control_never_waits() {
     // Control 2: stale marker file with no live holder → no activity.
     let stale = tempfile::tempdir().expect("tempdir");
     let stale_settings = empty_settings(stale.path());
-    let stale_path = codanna::cli::commands::explain::activity_lock_path(&stale_settings);
+    let stale_path = codanna::explain::activity_lock_path(&stale_settings);
     std::fs::create_dir_all(stale_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(&stale_path, b"stale").expect("stale marker");
     assert!(
-        !codanna::cli::commands::explain::activity_present(&stale_settings),
+        !codanna::explain::activity_present(&stale_settings),
         "stale marker with no live holder is not activity"
     );
     let stale_facade = empty_facade(stale.path());
     let start = Instant::now();
-    let _ = codanna::cli::commands::explain::vectors_gate_with_deadline(
+    let _ = codanna::explain::vectors_gate_with_deadline(
         &stale_facade,
         Duration::from_secs(30),
     )
@@ -201,10 +201,10 @@ fn pause_gate_calibration_control_never_waits() {
     // Control 3: gate classification itself never blocks — `gate_decision`
     // on an idle facade returns without touching the deadline.
     let start = Instant::now();
-    let decision = codanna::cli::commands::explain::gate_decision(&facade);
+    let decision = codanna::explain::gate_decision(&facade);
     assert!(matches!(
         decision,
-        codanna::cli::commands::explain::GateDecision::NoVectors { .. }
+        codanna::explain::GateDecision::NoVectors { .. }
     ));
     assert!(
         start.elapsed() < Duration::from_millis(500),
@@ -221,7 +221,7 @@ fn pause_gate_calibration_true_positive_waits_for_release() {
     for _ in 0..5 {
         let dir = tempfile::tempdir().expect("tempdir");
         let facade = empty_facade(dir.path());
-        let lock_path = codanna::cli::commands::explain::activity_lock_path(facade.settings());
+        let lock_path = codanna::explain::activity_lock_path(facade.settings());
         std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
         let guard = codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold");
         let releaser = std::thread::spawn(move || {
@@ -229,7 +229,7 @@ fn pause_gate_calibration_true_positive_waits_for_release() {
             std::thread::sleep(Duration::from_millis(200));
         });
         let start = Instant::now();
-        let err = codanna::cli::commands::explain::vectors_gate_with_deadline(
+        let err = codanna::explain::vectors_gate_with_deadline(
             &facade,
             Duration::from_secs(30),
         )

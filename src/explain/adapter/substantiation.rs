@@ -95,19 +95,17 @@ impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationP
         &self,
         input: fluent_grounding::grounded::SubstantiationInput<'_>,
     ) -> fluent_grounding::grounded::Substantiation {
-        use crate::grounding_adapter::payload::CodannaPayloadCodec;
+        use crate::explain::adapter::payload::CodannaPayloadCodec;
         let labels: Vec<Option<String>> = input
             .records
             .iter()
             .map(CodannaPayloadCodec::effective_judge_label)
             .collect();
-        let judged_ran = labels
+        let judged_ran = labels.iter().flatten().any(|label| is_verdict(label));
+        let has_usable = labels
             .iter()
             .flatten()
-            .any(|label| is_verdict(label));
-        let has_usable = labels.iter().flatten().any(|label| {
-            matches!(label.as_str(), "relevant" | "partial")
-        });
+            .any(|label| matches!(label.as_str(), "relevant" | "partial"));
         let top_contentful = input
             .records
             .first()

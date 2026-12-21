@@ -7,7 +7,7 @@
 //! maximally on-topic. No second qualification formula and no second
 //! clearing rule live here.
 
-use crate::grounding_adapter::payload::CodannaPayloadCodec;
+use crate::explain::adapter::payload::CodannaPayloadCodec;
 
 /// Adapter docs arbitration over the judged pool and candidate docs.
 pub struct CodannaDocsArbitrationPolicy;
@@ -21,7 +21,7 @@ impl fluent_grounding::grounded::DocsArbitrationPolicy for CodannaDocsArbitratio
         // Effective judge marks (last relevance advisory, else payload
         // snapshot) mirror native overwrite-on-rejudge, so coverage and
         // labels read what the stages saw.
-        let items: Vec<crate::cli::commands::explain::evidence::EvidenceItem> = input
+        let items: Vec<crate::explain::evidence::EvidenceItem> = input
             .records
             .iter()
             .map(CodannaPayloadCodec::item_for_rank)
@@ -33,7 +33,7 @@ impl fluent_grounding::grounded::DocsArbitrationPolicy for CodannaDocsArbitratio
                 continue;
             };
             ids.push(doc.id.clone());
-            sections.push(crate::cli::commands::explain::docs::DocSection {
+            sections.push(crate::explain::docs::DocSection {
                 file: payload.file,
                 heading: payload.heading,
                 start_line: payload.start_line,
@@ -47,15 +47,18 @@ impl fluent_grounding::grounded::DocsArbitrationPolicy for CodannaDocsArbitratio
                 store_verified: payload.store_verified,
             });
         }
-        let code_terms =
-            crate::cli::commands::explain::evidence::order_terms(&input.plan.query);
-        let doc_terms = crate::cli::commands::explain::docs::required_terms(&input.plan.query);
-        let withheld =
-            if crate::cli::commands::explain::evidence::docs_should_clear(&items, &sections, &code_terms, &doc_terms) {
-                ids
-            } else {
-                Vec::new()
-            };
+        let code_terms = crate::explain::evidence::order_terms(&input.plan.query);
+        let doc_terms = crate::explain::docs::required_terms(&input.plan.query);
+        let withheld = if crate::explain::evidence::docs_should_clear(
+            &items,
+            &sections,
+            &code_terms,
+            &doc_terms,
+        ) {
+            ids
+        } else {
+            Vec::new()
+        };
         Box::pin(async move {
             Ok(fluent_grounding::grounded::DocsArbitrationOutcome {
                 withheld,

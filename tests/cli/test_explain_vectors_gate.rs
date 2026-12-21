@@ -53,7 +53,7 @@ fn zero_vector_index_refuses_naming_the_count() {
         "hermetic facade holds no vectors"
     );
     assert_eq!(facade.semantic_search_embedding_count(), 0);
-    let err = codanna::cli::commands::explain::vectors_gate(&facade)
+    let err = codanna::explain::vectors_gate(&facade)
         .expect_err("zero vectors must refuse");
     assert!(
         err.contains("holds 0 vectors"),
@@ -68,7 +68,7 @@ fn zero_vector_index_refuses_naming_the_count() {
 #[tokio::test(flavor = "current_thread")]
 async fn mcp_explain_refuses_with_the_same_body() {
     let facade = empty_facade();
-    let expected = codanna::cli::commands::explain::vectors_gate(&facade).expect_err("must refuse");
+    let expected = codanna::explain::vectors_gate(&facade).expect_err("must refuse");
     let server = CodeIntelligenceServer::new(facade);
     let out = server
         .explain(Parameters(explain_request(
@@ -118,7 +118,7 @@ fn incompatible_stamp_keeps_its_own_message() {
         !facade.is_semantic_incompatible(),
         "hermetic facade carries no stamp"
     );
-    let err = codanna::cli::commands::explain::vectors_gate(&facade).expect_err("must refuse");
+    let err = codanna::explain::vectors_gate(&facade).expect_err("must refuse");
     assert!(
         !err.to_lowercase().contains("incompatible"),
         "empty-index refusal is a different fault from an incompatible stamp, got: {err}"
@@ -152,7 +152,7 @@ fn lexical_answer_without_semantics_carries_no_vector_leg_gap() {
     indexer
         .index_file(dir.path().join("mechanism.rs").to_str().expect("utf8"))
         .expect("index fixture");
-    let bundle = codanna::cli::commands::explain::retrieval::retrieve_candidates(
+    let bundle = codanna::explain::retrieval::retrieve_candidates(
         &indexer,
         &settings,
         codanna::query::Intent::Conceptual,

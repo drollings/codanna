@@ -29,7 +29,7 @@ fn map_verdict(
 /// Thin compatibility over the same mapping the production planner uses;
 /// tests prefer the pure `CodannaPlanner` path below.
 #[must_use]
-pub fn to_generic_plan(plan: &crate::cli::commands::explain::plan::ExplainPlan) -> Plan {
+pub fn to_generic_plan(plan: &crate::explain::plan::ExplainPlan) -> Plan {
     map_verdict(
         &plan.query,
         &plan.intent,

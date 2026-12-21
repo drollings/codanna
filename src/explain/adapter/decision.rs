@@ -66,9 +66,7 @@ impl JudgeBackendBridge {
                 crate::decision::DecisionFault::Unavailable(detail) => {
                     DecisionError::Unavailable(detail)
                 }
-                crate::decision::DecisionFault::Rejected(detail) => {
-                    DecisionError::Rejected(detail)
-                }
+                crate::decision::DecisionFault::Rejected(detail) => DecisionError::Rejected(detail),
                 crate::decision::DecisionFault::Decode(detail) => DecisionError::Decode(detail),
             })?;
         let Some(verdict) = output.verdicts.into_iter().next() else {
@@ -104,8 +102,9 @@ impl DecideBackend for JudgeBackendBridge {
     fn decide(
         &self,
         request: DecideRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Decision, DecisionError>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Decision, DecisionError>> + Send + '_>,
+    > {
         let result = self.decide_one(&request);
         Box::pin(async move { result })
     }
@@ -128,9 +127,13 @@ impl DecideBackend for JudgeBackendBridge {
             let mut outcomes: Vec<Option<Result<Decision, DecisionError>>> =
                 requests.iter().map(|_| None).collect();
             for (state, indices) in &groups {
-                let excerpts: Vec<String> =
-                    indices.iter().map(|&i| requests[i].question.clone()).collect();
-                let batch = self.backend.judge(state, &excerpts)
+                let excerpts: Vec<String> = indices
+                    .iter()
+                    .map(|&i| requests[i].question.clone())
+                    .collect();
+                let batch = self
+                    .backend
+                    .judge(state, &excerpts)
                     .map(|output| output.verdicts)
                     .map_err(|fault| match fault {
                         crate::decision::DecisionFault::Unavailable(detail) => {
@@ -178,9 +181,7 @@ impl DecideBackend for JudgeBackendBridge {
                         for slot in indices {
                             let detail = error.to_string();
                             outcomes[*slot] = Some(Err(match &error {
-                                DecisionError::Unavailable(_) => {
-                                    DecisionError::Unavailable(detail)
-                                }
+                                DecisionError::Unavailable(_) => DecisionError::Unavailable(detail),
                                 DecisionError::Rejected(_) => DecisionError::Rejected(detail),
                                 DecisionError::Decode(_) => DecisionError::Decode(detail),
                             }));
@@ -299,11 +300,7 @@ pub enum ChoiceAction {
 
 /// Map one choice proposal onto its serving action.
 #[must_use]
-pub fn resolve_choice_position(
-    position: Option<usize>,
-    len: usize,
-    remote: bool,
-) -> ChoiceAction {
+pub fn resolve_choice_position(position: Option<usize>, len: usize, remote: bool) -> ChoiceAction {
     match position {
         Some(position) if position > 0 && position < len => ChoiceAction::Float { position },
         Some(position) => ChoiceAction::Shadow { position },
@@ -341,9 +338,8 @@ impl CodannaChoiceStage {
         &self,
         record: &fluent_grounding::grounded::EvidenceRecord,
     ) -> Option<(EvidenceId, AdvisoryMark)> {
-        let label = crate::grounding_adapter::payload::CodannaPayloadCodec::effective_judge_label(
-            record,
-        )?;
+        let label =
+            crate::explain::adapter::payload::CodannaPayloadCodec::effective_judge_label(record)?;
         let confidence = record
             .advisories
             .iter()
@@ -392,9 +388,7 @@ impl ChoiceStage for CodannaChoiceStage {
                 outcome.position = Some(position);
                 outcome.gaps.push(Gap::new(
                     GapKind::new("choice-floated"),
-                    format!(
-                        "choice proposed position {position}; winner floats first, keep-all"
-                    ),
+                    format!("choice proposed position {position}; winner floats first, keep-all"),
                 ));
             }
             ChoiceAction::Shadow { position } => {
@@ -422,10 +416,7 @@ impl ChoiceStage for CodannaChoiceStage {
 /// order preserved). The caller owns the route gate (recall/list
 /// multi-row pools), mirroring the native choice gate.
 #[must_use]
-pub fn codanna_choice_stage(
-    settings: &Settings,
-    list_only: bool,
-) -> Option<Arc<dyn ChoiceStage>> {
+pub fn codanna_choice_stage(settings: &Settings, list_only: bool) -> Option<Arc<dyn ChoiceStage>> {
     if !settings.models.decision.is_active() {
         return None;
     }

@@ -311,7 +311,7 @@ async fn main() {
     } = &cli.command
     {
         if *plan {
-            use codanna::cli::commands::explain::{plan as plan_route, render_json, render_text};
+            use codanna::explain::{plan as plan_route, render_json, render_text};
             match plan_route(query) {
                 Err(detail) => {
                     eprintln!("Error: {detail}");
@@ -691,7 +691,7 @@ async fn main() {
         // Fail closed: without a usable embedding backend `explain` would
         // silently answer from a lexical-only pool, so refuse instead.
         if explain_needs_vectors {
-            if let Err(detail) = codanna::cli::commands::explain::vectors_gate(idx) {
+            if let Err(detail) = codanna::explain::vectors_gate(idx) {
                 eprintln!("Error: {detail}");
                 std::process::exit(codanna::io::ExitCode::BlockingError as i32);
             }
@@ -1127,7 +1127,7 @@ async fn main() {
             trace,
         } => {
             let code = codanna::cli::commands::explain::run(
-                codanna::cli::commands::explain::ExplainArgs {
+                codanna::explain::ExplainArgs {
                     query,
                     json,
                     plan_only: plan,

@@ -4,11 +4,8 @@
 /// or a heading hit grounding every required atom. Reuses the native
 /// `qualifies` rule so live grep and the generic admission agree.
 #[must_use]
-pub fn admits_doc(
-    section: &crate::cli::commands::explain::docs::DocSection,
-    terms: &[String],
-) -> bool {
-    crate::cli::commands::explain::docs::qualifies(section, terms)
+pub fn admits_doc(section: &crate::explain::docs::DocSection, terms: &[String]) -> bool {
+    crate::explain::docs::qualifies(section, terms)
 }
 
 /// Docs admission adapter: store-verified or term-naming sections qualify.
@@ -29,7 +26,7 @@ impl fluent_grounding::grounded::DocsAdmissionPolicy for CodannaDocsAdmission {
         // Reuses the native qualification over scored fields carried in the
         // typed payload so docs-only substantiation twins serving bytes.
         let Some(payload) =
-            crate::grounding_adapter::payload::CodannaPayloadCodec::decode_doc(&doc.payload)
+            crate::explain::adapter::payload::CodannaPayloadCodec::decode_doc(&doc.payload)
         else {
             return false;
         };

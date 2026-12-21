@@ -188,20 +188,20 @@ harness = false
 dunce = "1.0.5"
 
 [[test]]
-name = "grounding_parity"
-path = "tests/grounding_parity.rs"
+name = "explain_grounding_parity"
+path = "tests/explain_grounding_parity.rs"
 
 [[test]]
-name = "decision_explain"
-path = "tests/decision_explain.rs"
+name = "explain_pipeline"
+path = "tests/explain_pipeline.rs"
 
 [[test]]
-name = "mcp_explain"
-path = "tests/mcp_explain.rs"
+name = "explain_mcp"
+path = "tests/explain_mcp.rs"
 
 [[test]]
-name = "generic_live"
-path = "tests/generic_live.rs"
+name = "explain_generic_live"
+path = "tests/explain_generic_live.rs"
 
 [[test]]
 name = "explain_contract"

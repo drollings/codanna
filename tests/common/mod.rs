@@ -5,8 +5,8 @@
 
 #![allow(dead_code)]
 
-use codanna::cli::commands::explain::docs::DocSection;
-use codanna::cli::commands::explain::evidence::EvidenceItem;
+use codanna::explain::docs::DocSection;
+use codanna::explain::evidence::EvidenceItem;
 use codanna::query::Freshness;
 use fluent_grounding::grounded::{DocRecord, EvidenceRecord};
 use std::sync::Arc;
@@ -52,7 +52,7 @@ pub fn make_item(
         gaps: Vec::new(),
         freshness,
         judge: judge.map(|(label, confidence, rung)| {
-            codanna::cli::commands::explain::evidence::JudgeMark {
+            codanna::explain::evidence::JudgeMark {
                 label: label.to_string(),
                 confidence,
                 rung: rung.to_string(),
@@ -175,7 +175,7 @@ pub fn qualified_doc() -> DocSection {
 pub fn fixture_records() -> Vec<fluent_grounding::grounded::EvidenceRecord> {
     fixture_items()
         .iter()
-        .map(codanna::grounding_adapter::source::to_generic_record)
+        .map(codanna::explain::adapter::source::to_generic_record)
         .collect()
 }
 
@@ -183,7 +183,7 @@ pub fn fixture_records() -> Vec<fluent_grounding::grounded::EvidenceRecord> {
 pub fn fixture_doc_records() -> Vec<fluent_grounding::grounded::DocRecord> {
     fixture_docs()
         .iter()
-        .map(codanna::grounding_adapter::source::to_generic_doc)
+        .map(codanna::explain::adapter::source::to_generic_doc)
         .collect()
 }
 
@@ -466,13 +466,13 @@ pub fn passing_gate() -> fluent_decision::decision::CalibratedGate {
 /// `Plan`. Production code uses the pure `CodannaPlanner` above; this
 /// helper exists so deterministic harness fixtures keep one explicit plan.
 pub struct FixedPlanPlanner {
-    plan: codanna::cli::commands::explain::plan::ExplainPlan,
+    plan: codanna::explain::plan::ExplainPlan,
 }
 
 impl FixedPlanPlanner {
     /// Wrap a fixed explain plan for deterministic harness runs.
     #[must_use]
-    pub fn new(plan: codanna::cli::commands::explain::plan::ExplainPlan) -> Self {
+    pub fn new(plan: codanna::explain::plan::ExplainPlan) -> Self {
         Self { plan }
     }
 }
@@ -482,7 +482,7 @@ impl fluent_grounding::grounded::Planner for FixedPlanPlanner {
         &self,
         _query: &fluent_grounding::grounded::Query,
     ) -> Result<fluent_grounding::grounded::Plan, fluent_grounding::grounded::PlanError> {
-        Ok(codanna::grounding_adapter::planner::to_generic_plan(
+        Ok(codanna::explain::adapter::planner::to_generic_plan(
             &self.plan,
         ))
     }
@@ -490,8 +490,8 @@ impl fluent_grounding::grounded::Planner for FixedPlanPlanner {
 
 /// Build a fixed native plan for one question (harness oracle).
 #[must_use]
-pub fn fixed_plan(question_words: &[String]) -> codanna::cli::commands::explain::plan::ExplainPlan {
-    codanna::cli::commands::explain::plan::plan(question_words).expect("fixture plan builds")
+pub fn fixed_plan(question_words: &[String]) -> codanna::explain::plan::ExplainPlan {
+    codanna::explain::plan::plan(question_words).expect("fixture plan builds")
 }
 
 /// Relevance question spec shared by shadow and enforce paths (harness).
@@ -956,17 +956,17 @@ pub async fn run_generic_end_to_end(
     }
     let engine = builder
         .projection(
-            Arc::new(codanna::grounding_adapter::projection::CodannaProjection)
+            Arc::new(codanna::explain::adapter::projection::CodannaProjection)
                 as Arc<dyn fluent_grounding::grounded::RecordProjection>,
         )
-        .rank_policy(Arc::new(codanna::grounding_adapter::rank::CodannaRank)
+        .rank_policy(Arc::new(codanna::explain::adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
-            codanna::grounding_adapter::grounding::CodannaGroundingPolicy::default(),
+            codanna::explain::adapter::grounding::CodannaGroundingPolicy::default(),
         )
             as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
         .docs_admission_policy(Arc::new(
-            codanna::grounding_adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
         )
             as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
