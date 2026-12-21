@@ -404,7 +404,7 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
     for path in [
         "/opt/src/rust/monorepo/src/llm/src/pack.rs",
         "/opt/src/rust/monorepo/src/decision/src/decision/question.rs",
-        "/opt/src/rust/monorepo/src/grounding/src/grounded/engine.rs",
+        "/opt/src/rust/monorepo/src/grounding/src/grounded/engine/mod.rs",
     ] {
         let text = std::fs::read_to_string(path).expect("monorepo source readable");
         assert!(

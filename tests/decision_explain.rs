@@ -2547,6 +2547,13 @@ fn decision_explain_fusion_duplicate_ids_serve_once_with_union_votes() {
     let order1: Vec<u32> = first.iter().map(|(i, _)| i.symbol_id).collect();
     let order2: Vec<u32> = second.iter().map(|(i, _)| i.symbol_id).collect();
     assert_eq!(order1, order2, "equal-score loads fuse deterministically");
+
+    let tied = fuse_pools(
+        vec![(floor_item(2, "same"), floor_cite(2, "same"))],
+        vec![(floor_item(10, "same"), floor_cite(10, "same"))],
+    );
+    let tied_ids: Vec<_> = tied.iter().map(|(item, _)| item.symbol_id).collect();
+    assert_eq!(tied_ids, [10, 2], "content ties use decimal text order");
 }
 
 #[test]

@@ -6,15 +6,19 @@
 //! withheld on an uncalibrated signal — drops need a calibration this
 //! command does not claim.
 
+use std::collections::{HashMap, HashSet};
+
+use crate::SymbolId;
 use crate::config::Settings;
 use crate::decision::{build_excerpt, truncate_excerpt};
 use crate::indexing::IndexFacade;
 use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
+use crate::query::recall::{rank_floor_ids, rrf_fuse_by};
 use crate::query::{
-    Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung, ambiguity_gap,
-    apply_rank_floor, build_card, capability_of_query, capability_table, cite_row_anchored,
-    classify_symbol, debug_emit, interpret_structure, is_path_query, live_bytes_for, render_card,
-    rrf_fuse_with_tie_key, significant_terms, steer_is_subject, steering_target, workspace_dir,
+    Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung, ambiguity_gap, build_card,
+    capability_of_query, capability_table, cite_row_anchored, classify_symbol, debug_emit,
+    interpret_structure, is_path_query, live_bytes_for, render_card, significant_terms,
+    steer_is_subject, steering_target, workspace_dir,
 };
 
 use super::docs::{
@@ -1954,115 +1958,56 @@ pub fn fuse_pools(
     semantic_pooled: Vec<(EvidenceItem, Citation)>,
 ) -> Vec<(EvidenceItem, Citation)> {
     type Row = (EvidenceItem, Citation);
-    let lexical_ids: Vec<String> = lexical_pooled
+    let lexical_ids: Vec<SymbolId> = lexical_pooled
         .iter()
-        .map(|(item, _)| item.symbol_id.to_string())
+        .map(|(item, _)| SymbolId(item.symbol_id))
         .collect();
-    let semantic_ids: Vec<String> = semantic_pooled
+    let mut semantic_ids: Vec<SymbolId> = semantic_pooled
         .iter()
-        .map(|(item, _)| item.symbol_id.to_string())
+        .map(|(item, _)| SymbolId(item.symbol_id))
         .collect();
-    let lexical_set: std::collections::HashSet<String> = lexical_ids.iter().cloned().collect();
-    let semantic_set: std::collections::HashSet<String> = semantic_ids.iter().cloned().collect();
-    // Relative admission first: the rank floor drops deep vector votes
-    // that already matched lexically. The absolute cosine cutoff stays
-    // a backstop downstream; margins travel, cutoffs do not. Only
-    // eligible postings reach the kernel, at their original rank basis:
-    // the floor suppresses the vector posting alone, never the lexical
-    // payload, and lone deep ids stay (redundancy leaves, coverage stays).
-    let dropped: std::collections::HashSet<String> =
-        apply_rank_floor(&semantic_ids, &lexical_set, DEFAULT_VECTOR_RANK_FLOOR)
-            .into_iter()
+    let lexical_set: HashSet<_> = lexical_ids.iter().copied().collect();
+    // The floor uses the original vector positions. Fusion ranks only surviving votes.
+    let dropped: HashSet<_> =
+        rank_floor_ids(&semantic_ids, &lexical_set, DEFAULT_VECTOR_RANK_FLOOR)
+            .copied()
             .collect();
-    // Eligible inputs only: dropped vector postings never enter the
-    // kernel, so a removed vote cannot steal rank mass from the
-    // survivors. Lexical postings always enter: the floor removes the
-    // redundant vector vote, never the lexical payload that earned it.
-    let eligible_lexical: Vec<String> = lexical_ids.clone();
-    let eligible_semantic: Vec<String> = semantic_ids
-        .iter()
-        .filter(|id| !dropped.contains(id.as_str()))
-        .cloned()
-        .collect();
-    let mut by_id: std::collections::HashMap<u32, Row> = std::collections::HashMap::new();
+    semantic_ids.retain(|id| !dropped.contains(id));
+    let semantic_set: HashSet<_> = semantic_ids.iter().copied().collect();
+    let mut by_id: HashMap<SymbolId, Row> = HashMap::new();
     for (item, citation) in lexical_pooled {
-        by_id.insert(item.symbol_id, (item, citation));
+        by_id.insert(SymbolId(item.symbol_id), (item, citation));
     }
     for (item, citation) in semantic_pooled {
-        by_id.entry(item.symbol_id).or_insert((item, citation));
+        by_id
+            .entry(SymbolId(item.symbol_id))
+            .or_insert((item, citation));
     }
-    let identities: std::collections::HashMap<u32, RowIdentity> = by_id
+    let identities: HashMap<_, _> = by_id
         .iter()
         .map(|(id, (item, _))| (*id, row_identity_key(item)))
         .collect();
-    let identity_for = |id_text: &str| -> RowIdentity {
-        id_text
-            .parse::<u32>()
-            .ok()
-            .and_then(|id| identities.get(&id).cloned())
-            .unwrap_or(RowIdentity {
-                file: String::new(),
-                symbol: String::new(),
-                kind: String::new(),
-                start_line: u32::MAX,
-                signature: String::new(),
-                doc: id_text.to_string(),
-            })
-    };
-    let mut fused_rows: Vec<Row> = Vec::new();
-    for (id_text, _) in rrf_fuse_with_tie_key(&[eligible_lexical, eligible_semantic], identity_for)
-    {
-        let Ok(id) = id_text.parse::<u32>() else {
-            continue;
-        };
-        if let Some((mut item, citation)) = by_id.remove(&id) {
-            // A dropped vector vote leaves the lexical payload with its
-            // single surviving vote: the row stays, the redundant leg tag
-            // goes.
-            let mut voted = Vec::new();
-            if lexical_set.contains(&id_text) {
-                voted.push(Rung::Precise);
-            }
-            if semantic_set.contains(&id_text) && !dropped.contains(&id_text) {
-                voted.push(Rung::Vector);
-            }
-            item.recall_rungs = voted;
-            fused_rows.push((item, citation));
-        }
-    }
-    // Any id the kernel drops (never: every input id scores) and every
-    // surviving id still serves — keep-all means a union, never a cut.
-    // Leftovers drain in stable id order: HashMap iteration is not a
-    // ranking input. Dropped vector-only postings never resurface, but a
-    // dropped id with lexical backing still serves its lexical payload
-    // with the single surviving vote.
-    let mut leftover: Vec<(u32, Row)> = by_id.into_iter().collect();
-    leftover.sort_by(|(a_id, a_row), (b_id, b_row)| {
-        row_identity_key(&a_row.0)
-            .cmp(&row_identity_key(&b_row.0))
-            .then_with(|| a_id.cmp(b_id))
+    let fused = rrf_fuse_by(&[lexical_ids, semantic_ids], |a, b| {
+        identities[a]
+            .cmp(&identities[b])
+            // Identical content retains the historical decimal-text tie order.
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
     });
-    for (id, (mut item, citation)) in leftover {
-        let id_text = id.to_string();
-        if dropped.contains(&id_text) && !lexical_set.contains(&id_text) {
-            continue;
+    let mut fused_rows = Vec::with_capacity(fused.len());
+    // Every payload has at least one vote: only vector votes with lexical backing can drop.
+    for (id, _) in fused {
+        let (mut item, citation) = by_id.remove(&id).expect("fused id has a payload");
+        let mut voted = Vec::new();
+        if lexical_set.contains(&id) {
+            voted.push(Rung::Precise);
         }
-        if item.recall_rungs.is_empty() {
-            let mut voted = Vec::new();
-            if lexical_set.contains(&id_text) {
-                voted.push(Rung::Precise);
-            }
-            if semantic_set.contains(&id_text) && !dropped.contains(&id_text) {
-                voted.push(Rung::Vector);
-            }
-            item.recall_rungs = voted;
+        if semantic_set.contains(&id) {
+            voted.push(Rung::Vector);
         }
+        item.recall_rungs = voted;
         fused_rows.push((item, citation));
     }
-    // Retrieval standing travels with the row, in fused RRF order with
-    // leftovers after: the deterministic rank below respects what the
-    // legs measured instead of re-sorting purely by structure. Positions
-    // fit u16 by construction (pools are depth-capped far below 65k).
+    // Preserve fused retrieval standing for the downstream deterministic ranker.
     for (position, (item, _)) in fused_rows.iter_mut().enumerate() {
         item.fused_standing = u16::MAX - (position.min(u16::MAX as usize) as u16);
     }

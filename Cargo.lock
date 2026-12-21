@@ -786,6 +786,7 @@ dependencies = [
  "tree-sitter-swift",
  "tree-sitter-typescript",
  "vector-math",
+ "vector-search",
  "walkdir",
  "webpki-root-certs",
 ]

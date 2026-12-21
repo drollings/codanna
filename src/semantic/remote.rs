@@ -8,7 +8,8 @@
 
 use std::future::Future;
 
-use fluent_llm::{EmbeddingProvider, embeddings::OpenAiEmbedding};
+use fluent_llm::embeddings::OpenAiEmbedding;
+use vector_search::embed::EmbeddingProvider;
 
 /// Run an async future from a sync context.
 /// Delegates to the shared workspace bridge; never builds a per-call runtime.

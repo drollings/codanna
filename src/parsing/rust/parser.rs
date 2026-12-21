@@ -140,15 +140,6 @@ impl RustParser {
         })
     }
 
-    /// Deprecated: use new() instead. Debug output now uses tracing.
-    #[deprecated(
-        since = "0.9.0",
-        note = "Use new() instead. Debug output uses tracing."
-    )]
-    pub fn with_debug(_debug: bool) -> Result<Self, String> {
-        Self::new()
-    }
-
     /// Extract import statements from the code
     pub fn extract_imports(&mut self, code: &str, file_id: FileId) -> Vec<Import> {
         let tree = match self.parser.parse(code, None) {

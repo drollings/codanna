@@ -2,7 +2,9 @@
 //!
 //! First non-empty rung wins; later rungs never execute once one fires.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// RRF rank constant shared by every fusion call site.
 pub use vector_math::DEFAULT_RRF_K as RRF_K;
@@ -56,37 +58,26 @@ impl RecallAudit {
 /// ties behave exactly as before.
 #[must_use]
 pub fn rrf_fuse(lists: &[Vec<String>]) -> Vec<(String, f32)> {
-    rrf_fuse_with_tie_key(lists, |id| id.to_string())
+    rrf_fuse_by(lists, String::cmp)
 }
 
-/// RRF fuse with a caller-supplied stable tie key. The rank math and
-/// rounding are identical to [`rrf_fuse`]; only equal-score ordering
-/// projects through `tie_key` before the final id fallback for byte-equal
-/// identities. One kernel serves both legacy id-tie callers and content-
-/// identity callers.
-#[must_use]
-pub fn rrf_fuse_with_tie_key<K, F>(lists: &[Vec<String>], tie_key: F) -> Vec<(String, f32)>
-where
-    K: Ord,
-    F: Fn(&str) -> K,
-{
+pub(crate) fn rrf_fuse_by<Id: Clone + Eq + Hash>(
+    lists: &[Vec<Id>],
+    compare_ids: impl Fn(&Id, &Id) -> Ordering,
+) -> Vec<(Id, f32)> {
     use vector_math::{RankBasis, rrf_term};
-    let mut scores: HashMap<&str, f64> = HashMap::new();
+    let mut scores: HashMap<&Id, f64> = HashMap::new();
     for list in lists {
         for (position, id) in list.iter().enumerate() {
             let rank = RankBasis::OneBased.rank(position);
-            *scores.entry(id.as_str()).or_insert(0.0) += rrf_term(RRF_K, rank);
+            *scores.entry(id).or_insert(0.0) += rrf_term(RRF_K, rank);
         }
     }
-    let mut fused: Vec<(String, f32)> = scores
+    let mut fused: Vec<(Id, f32)> = scores
         .into_iter()
-        .map(|(id, score)| (id.to_string(), score as f32))
+        .map(|(id, score)| (id.clone(), score as f32))
         .collect();
-    fused.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| tie_key(&a.0).cmp(&tie_key(&b.0)))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| compare_ids(&a.0, &b.0)));
     fused
 }
 
@@ -94,18 +85,17 @@ where
 ///
 /// Deep vector votes that already matched lexically are redundant; the
 /// same vote alone stays decisive.
-#[must_use]
-pub fn apply_rank_floor(
-    vector_ids_in_rank_order: &[String],
-    lexical_ids: &HashSet<String>,
+pub(crate) fn rank_floor_ids<'a, Id: Eq + Hash>(
+    vector_ids_in_rank_order: &'a [Id],
+    lexical_ids: &'a HashSet<Id>,
     floor: usize,
-) -> Vec<String> {
+) -> impl Iterator<Item = &'a Id> {
     vector_ids_in_rank_order
         .iter()
         .enumerate()
-        .filter(|(index, id)| index + 1 > floor && lexical_ids.contains(id.as_str()))
-        .map(|(_, id)| id.clone())
-        .collect()
+        .filter_map(move |(index, id)| {
+            (index + 1 > floor && lexical_ids.contains(id)).then_some(id)
+        })
 }
 
 /// First-non-empty-wins; later rungs never execute once one fires.
@@ -293,10 +283,14 @@ mod characterization {
         let vector_ids: Vec<String> = (1..=60).map(|i| format!("v{i}")).collect();
         let mut with_backing = vector_ids.clone();
         with_backing.push("a".to_string());
-        let dropped = apply_rank_floor(&with_backing, &lexical, 50);
+        let dropped: Vec<String> = rank_floor_ids(&with_backing, &lexical, 50)
+            .cloned()
+            .collect();
         assert_eq!(dropped, vec!["a".to_string()]);
         let lone: Vec<String> = vec!["solo".to_string()];
-        let kept = apply_rank_floor(&lone, &HashSet::new(), 50);
+        let kept: Vec<String> = rank_floor_ids(&lone, &HashSet::new(), 50)
+            .cloned()
+            .collect();
         assert!(kept.is_empty(), "lone deep votes are never floor-dropped");
     }
 }

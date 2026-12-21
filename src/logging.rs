@@ -90,18 +90,6 @@ pub fn init_with_config(config: &LoggingConfig) {
     });
 }
 
-/// Initialize logging to stderr (for MCP stdio mode).
-///
-/// Deprecated: All logging now goes to stderr by default.
-/// Use `init_with_config()` instead.
-#[deprecated(
-    since = "0.9.12",
-    note = "Use init_with_config() instead - all logging now goes to stderr"
-)]
-pub fn init_with_config_stderr(config: &LoggingConfig) {
-    init_with_config(config);
-}
-
 /// Initialize logging with default configuration.
 ///
 /// Uses `LoggingConfig::default()` which sets `default = "warn"` for quiet operation.

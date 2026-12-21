@@ -48,8 +48,7 @@ pub use intent::{
     task_shape, task_shape_with,
 };
 pub use recall::{
-    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, apply_rank_floor, recall_with,
-    rrf_fuse, rrf_fuse_with_tie_key,
+    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, recall_with, rrf_fuse,
 };
 pub use vocabulary::{
     TERM_CAP, contains_cjk, is_cjk_char, is_exact_id_query, is_filler, is_procedure_frame,

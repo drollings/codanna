@@ -304,10 +304,3 @@ pub fn rank_key(item: &EvidenceItem, shape: &QueryShape) -> RankKey {
         judge_tier: judge_tier(item),
     }
 }
-
-/// Compatibility ranking wrapper over the shared projection: the legacy
-/// profile preserves prior feature order for structural/non-recall paths.
-#[must_use]
-pub fn legacy_rank_key(item: &EvidenceItem, terms: &[String]) -> RankKey {
-    rank_key(item, &QueryShape::legacy(terms))
-}

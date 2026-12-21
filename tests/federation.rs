@@ -4,7 +4,7 @@
 //! orchestrator, no product code in shared crates.
 
 use fluent_mcp::fanout::{FanoutBudgets, fan_out};
-use fluent_mcp::merge::merge_rich;
+use fluent_mcp::merge::merge_rich_owned;
 use fluent_mcp::registry::SourceRegistry;
 use fluent_mcp::source::{InMemorySource, KnowledgeSource, RankedHit, SourceError};
 use fluent_mcp::taxonomy::{Scope, SourceDescriptor, SourceNodeId};
@@ -155,7 +155,7 @@ async fn two_sources_share_one_wave_with_per_source_outcomes() {
         "unseen rows stay unknown, never zero"
     );
     let current = SourceNodeId::new("code");
-    let rich = merge_rich(&outcomes, &current, &[]);
+    let rich = merge_rich_owned(outcomes, &current, &[]);
     assert_eq!(rich.outcomes.len(), 2, "same wave travels with the merge");
     assert!(!rich.hits.is_empty());
 }
@@ -186,7 +186,7 @@ async fn overlapping_ids_keep_node_provenance_without_masquerade() {
         .await
         .expect("fan-out");
     let current = SourceNodeId::new("code");
-    let rich = merge_rich(&outcomes, &current, &[]);
+    let rich = merge_rich_owned(outcomes, &current, &[]);
     // Rank position decides, never raw magnitude: the docs row's 1e9
     // must not swallow the code row's ordinary score.
     assert!(rich.hits.len() >= 2);
