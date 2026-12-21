@@ -195,6 +195,7 @@ impl EvidenceSource for RescueRecallSource {
                     let intent = crate::query::classify(&query).intent;
                     let excerpt_cap = settings.models.decision.max_excerpt_chars.max(1);
                     let mut evidence = crate::explain::evidence::new_evidence(&request.query);
+                    let mut omitted_symbols = Vec::new();
                     if matches!(
                         intent,
                         crate::query::Intent::Exact
@@ -209,6 +210,7 @@ impl EvidenceSource for RescueRecallSource {
                             limit,
                             excerpt_cap,
                             &mut evidence,
+                            &mut omitted_symbols,
                         );
                     } else {
                         crate::explain::evidence::collect_recall(
@@ -255,6 +257,8 @@ fn remember_candidates<'a>(
                 symbol_id: item.symbol_id,
                 kind: item.kind.clone(),
                 freshness: item.freshness.as_str(),
+                phase: "rank-trim",
+                reason: "serving-limit",
             }
         });
     }
@@ -889,13 +893,30 @@ pub async fn answer_live_generic_with_service(
     native.investigation.judgments = generic.provenance.judgments.clone();
     native.investigation.analyst = common_core::sync::lock(&analysis).clone();
     let candidates = common_core::sync::lock(&ranked_candidates);
-    native.investigation.omitted_candidates = generic
-        .provenance
-        .selection
-        .trimmed_record_ids
+    let served_ids: std::collections::HashSet<String> = generic
+        .records
         .iter()
-        .filter_map(|id| candidates.get(id.as_str()).cloned())
+        .map(|record| record.id.as_str().to_string())
         .collect();
+    native
+        .investigation
+        .omitted_candidates
+        .retain(|candidate| !served_ids.contains(&candidate.evidence_id));
+    let mut omitted_ids: std::collections::HashSet<String> = native
+        .investigation
+        .omitted_candidates
+        .iter()
+        .map(|candidate| candidate.evidence_id.clone())
+        .collect();
+    native.investigation.omitted_candidates.extend(
+        generic
+            .provenance
+            .selection
+            .trimmed_record_ids
+            .iter()
+            .filter_map(|id| candidates.get(id.as_str()).cloned())
+            .filter(|candidate| omitted_ids.insert(candidate.evidence_id.clone())),
+    );
     Ok((native, generic, calls_n, latency_ms))
 }
 

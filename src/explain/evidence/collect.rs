@@ -446,6 +446,7 @@ pub(crate) fn collect_resolved(
     limit: usize,
     excerpt_cap: usize,
     evidence: &mut Evidence,
+    omitted: &mut Vec<crate::Symbol>,
 ) {
     use crate::mcp::service::{SymbolResolution, resolve_symbol_or_id};
     let trimmed = query.trim();
@@ -618,7 +619,15 @@ pub(crate) fn collect_resolved(
                 candidates,
             } => {
                 if subject {
-                    collect_ambiguous(facade, limit, excerpt_cap, config, evidence, candidates);
+                    collect_ambiguous(
+                        facade,
+                        limit,
+                        excerpt_cap,
+                        config,
+                        evidence,
+                        candidates,
+                        omitted,
+                    );
                     return;
                 }
                 evidence
@@ -708,6 +717,7 @@ pub(crate) fn collect_ambiguous(
     config: &Settings,
     evidence: &mut Evidence,
     ambiguous: Vec<crate::Symbol>,
+    omitted: &mut Vec<crate::Symbol>,
 ) {
     let mut candidates = ambiguous;
     candidates.sort_by_key(|s| {
@@ -718,7 +728,12 @@ pub(crate) fn collect_ambiguous(
         )
     });
     let total = candidates.len();
+    // Keep the complete resolved identity set for the ambiguity gap. The
+    // serving cap applies to live-source inspection and rendered rows, not
+    // to the fact that resolution found more definitions.
+    let all_candidates = candidates.clone();
     candidates.truncate(limit.max(1));
+    omitted.extend(all_candidates.iter().skip(candidates.len()).cloned());
     if total > candidates.len() {
         evidence.gaps.push(Gap {
             kind: "target-cap".into(),
@@ -761,10 +776,12 @@ pub(crate) fn collect_ambiguous(
         evidence.scope = "single-symbol".to_string();
         return;
     }
-    if let Some(first) = names.first()
-        && names.iter().all(|name| name == first)
+    if let Some(first) = all_candidates.first().map(|symbol| symbol.name.to_string())
+        && all_candidates
+            .iter()
+            .all(|symbol| symbol.name.as_ref() == first.as_str())
     {
-        evidence.gaps.push(ambiguity_gap(first, &candidates));
+        evidence.gaps.push(ambiguity_gap(&first, &all_candidates));
     }
     evidence.list_only = true;
     evidence.answer_keys = names;

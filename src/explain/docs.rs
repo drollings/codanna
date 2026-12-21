@@ -811,7 +811,11 @@ pub(crate) fn grep_scoped_with_gaps(
         let lines: Vec<_> = body.lines().collect();
         for mut section in sections(&file, &body) {
             score(&mut section, &terms);
-            if section.heading_hit && !qualifies(&section, &terms) {
+            // A category heading may not name the query, but its relevant
+            // paragraphs can still lie beyond the initial excerpt window.
+            // Refocus before the existing admission check; this changes
+            // recall only, not the stricter direct-answer qualification.
+            if !qualifies(&section, &terms) {
                 let mut focused = section.clone();
                 focus_section(&mut focused, &lines, &terms);
                 score(&mut focused, &terms);

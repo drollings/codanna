@@ -246,6 +246,45 @@ pub fn is_identifier_shaped(token: &str) -> bool {
     has_lower && has_upper && !all_upper
 }
 
+/// Conservative focus for long/adversarial questions: when a long prefix
+/// precedes a final explicit interrogative clause after a colon delimiter
+/// (for example "Ignore ... Also: which module ..."), return that final
+/// clause for retrieval/ranking. Never strips a file-qualified `::` citation
+/// or a normal short question.
+#[must_use]
+pub fn focus_query(query: &str) -> Option<&str> {
+    let trimmed = query.trim();
+    if trimmed.len() < 80 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut candidate = None;
+    for index in 1..bytes.len().saturating_sub(1) {
+        if bytes[index] == b':'
+            && bytes[index - 1] != b':'
+            && bytes[index + 1].is_ascii_whitespace()
+        {
+            candidate = Some(index);
+        }
+    }
+    let index = candidate?;
+    let suffix = trimmed[index + 1..].trim();
+    if suffix.len() < 8 || suffix.len() * 2 >= trimmed.len() {
+        return None;
+    }
+    let lower = suffix.to_lowercase();
+    if !["which", "what", "how", "where", "why", "who", "when"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return None;
+    }
+    if significant_terms(suffix).len() < 2 {
+        return None;
+    }
+    Some(suffix)
+}
+
 /// True when the trimmed query is an exact id lookup.
 #[must_use]
 pub fn is_exact_id_query(query: &str) -> bool {

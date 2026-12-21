@@ -540,6 +540,15 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     if omitted_candidates > 0 {
         out.push_str(&format!("\n> {omitted_candidates} ranked candidate(s) exceed the serving limit; see JSON or use `--limit`.\n"));
     }
+    let acquisition_omitted = answer
+        .investigation
+        .omitted_candidates
+        .iter()
+        .filter(|candidate| candidate.phase == "acquisition-cap")
+        .count();
+    if acquisition_omitted > 0 {
+        out.push_str(&format!("\n> {acquisition_omitted} resolved candidate(s) were not live-verified because of the acquisition cap; see JSON.\n"));
+    }
     let primary_id = primary.map(|item| item.symbol_id);
     let mut omitted = 0usize;
     let mut related: Vec<&(EvidenceItem, usize)> = Vec::new();
@@ -626,8 +635,12 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
             }
             for candidate in &investigation.omitted_candidates {
                 out.push_str(&format!(
-                    "- not served: `{}` ({}, {})\n",
-                    candidate.citation, candidate.kind, candidate.freshness
+                    "- not served: `{}` ({}, {}; {}; {})\n",
+                    candidate.citation,
+                    candidate.kind,
+                    candidate.freshness,
+                    candidate.phase,
+                    candidate.reason
                 ));
             }
             for candidate in &investigation.document_candidates {

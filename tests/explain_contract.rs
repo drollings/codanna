@@ -769,6 +769,205 @@ fn adapter_rank_advisory_tier_reads_effective_marks() {
 }
 
 #[test]
+fn adapter_rank_task_value_order_prefers_structural_witnesses() {
+    use codanna::explain::rank::{QueryShape, task_value_features};
+    let query = "where is the settings file parsed?";
+    let shape = QueryShape::from_query(query, &codanna::explain::evidence::order_terms(query));
+    assert_eq!(
+        shape.domains.first().map(String::as_str),
+        Some("config"),
+        "specific query terms select the config domain: {:?}",
+        shape.domains
+    );
+    let item = common::make_item(
+        "src/config/mod.rs",
+        "load_from",
+        1,
+        1,
+        "Method",
+        "pub fn load_from(path: PathBuf) -> Settings",
+        "Load configuration from a file",
+        codanna::query::Freshness::Fresh,
+        0,
+        None,
+        false,
+    );
+    let features = task_value_features(&item, &shape);
+    assert!(
+        features.domain_witness >= 2,
+        "config path/name/doc attachment"
+    );
+    assert!(features.grounded_atoms > 0, "query terms ground");
+}
+
+#[test]
+fn rank_grouped_coverage_does_not_inflate_stem_aliases() {
+    use codanna::explain::rank::{QueryShape, task_value_features};
+    let query = "settings";
+    let shape = QueryShape::from_query(query, &codanna::explain::evidence::order_terms(query));
+    let item = common::make_item(
+        "src/lib.rs",
+        "settings_loader",
+        1,
+        1,
+        "Function",
+        "pub fn settings_loader()",
+        "settings",
+        codanna::query::Freshness::Fresh,
+        0,
+        None,
+        false,
+    );
+    let features = task_value_features(&item, &shape);
+    assert_eq!(
+        features.grounded_atoms, 1,
+        "one base query term counts once across its stem aliases"
+    );
+}
+
+#[test]
+fn rank_subject_witness_is_whole_word_not_substring() {
+    use codanna::explain::rank::{QueryShape, task_value_features};
+    let shape_for = |term: &str| {
+        QueryShape::explicit(
+            codanna::query::Intent::Unknown,
+            codanna::query::Operation::Unknown,
+            vec![term.to_string()],
+            Vec::new(),
+        )
+    };
+    let make = |symbol: &str, doc: &str| {
+        common::make_item(
+            "src/lib.rs",
+            symbol,
+            1,
+            1,
+            "Function",
+            &format!("pub fn {symbol}()"),
+            doc,
+            codanna::query::Freshness::Fresh,
+            0,
+            None,
+            false,
+        )
+    };
+    let bound = shape_for("bound");
+    assert_eq!(
+        task_value_features(&make("inbound", ""), &bound).subject_matches,
+        0,
+        "bound must not match inbound"
+    );
+    assert_eq!(
+        task_value_features(&make("bound", ""), &bound).subject_matches,
+        1
+    );
+    let changing = shape_for("changing");
+    assert_eq!(
+        task_value_features(&make("changed", ""), &changing).subject_matches,
+        0,
+        "changing must not match changed"
+    );
+    let file_term = shape_for("file");
+    assert_eq!(
+        task_value_features(&make("files", ""), &file_term).subject_matches,
+        1,
+        "stemmed row tokens still match a root query term"
+    );
+}
+
+#[test]
+fn capability_query_matching_is_token_safe_and_specific() {
+    use codanna::query::{capability_of_query, capability_table, significant_terms};
+    let table = capability_table();
+    let top = |query: &str| {
+        capability_of_query(table, &significant_terms(query))
+            .first()
+            .map(|(id, _)| id.clone())
+    };
+    assert_eq!(top("contrast"), None, "contrast must not match parsing ast");
+    assert_eq!(top("client"), None, "client must not match cli");
+    assert_eq!(
+        top("how is the blast radius of a change computed?"),
+        Some("relationships".to_string())
+    );
+    assert_eq!(
+        top("where is the settings file parsed?"),
+        Some("config".to_string()),
+        "specific terms outweigh shorter generic ones"
+    );
+    assert_eq!(
+        top("which module reads the toml configuration?"),
+        Some("config".to_string())
+    );
+}
+
+#[test]
+fn rank_domain_witness_grades_attachment_and_never_uses_general() {
+    use codanna::explain::rank::{QueryShape, task_value_features};
+    let query = "where is the settings file parsed?";
+    let shape = QueryShape::from_query(query, &codanna::explain::evidence::order_terms(query));
+    let with_domain = |file: &str, symbol: &str, doc: &str, domain: Option<&str>| {
+        let mut item = common::make_item(
+            file,
+            symbol,
+            1,
+            1,
+            "Function",
+            &format!("pub fn {symbol}()"),
+            doc,
+            codanna::query::Freshness::Fresh,
+            0,
+            None,
+            false,
+        );
+        item.domain = domain.map(str::to_string);
+        task_value_features(&item, &shape).domain_witness
+    };
+    let strong = with_domain(
+        "src/config/mod.rs",
+        "settings_loader",
+        "Load settings",
+        Some("config"),
+    );
+    let weak = with_domain("src/misc.rs", "other", "mentions configuration", None);
+    let faint = with_domain("src/misc.rs", "other", "mentions setting", None);
+    let none = with_domain("src/misc.rs", "other", "unrelated", None);
+    assert_eq!(
+        strong, 3,
+        "module + name/doc attachment tops the domain witness"
+    );
+    assert_eq!(
+        weak, 2,
+        "a doc-only broad mention stays below strong attachment"
+    );
+    assert_eq!(faint, 1, "one passing mention earns the low witness tier");
+    assert_eq!(none, 0);
+    let general = QueryShape::from_query(
+        "flibbertigibbet omegaverse",
+        &codanna::explain::evidence::order_terms("flibbertigibbet omegaverse"),
+    );
+    let mut item = common::make_item(
+        "src/misc.rs",
+        "other",
+        1,
+        1,
+        "Function",
+        "pub fn other()",
+        "",
+        codanna::query::Freshness::Fresh,
+        0,
+        None,
+        false,
+    );
+    item.domain = Some("general".to_string());
+    assert_eq!(
+        task_value_features(&item, &general).domain_witness,
+        0,
+        "general domains never witness"
+    );
+}
+
+#[test]
 fn grounding_policy_uses_configured_margin() {
     use fluent_grounding::grounded::{GroundingInput, GroundingPolicy, RecordProjection};
     let projection = codanna::explain::adapter::projection::CodannaProjection;
@@ -2708,8 +2907,15 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
         "one bounded rescue round: {rescue_calls} calls for {first_pass_lookups} lookups"
     );
     // Follow-up provenance is metadata-only hashes, never raw terms.
-    assert_eq!(generic.provenance.followup_terms.len(), 1, "only the evidence-backed probe survives");
-    assert!(native.investigation.analyst.is_some(), "validated analyst hypothesis surfaced");
+    assert_eq!(
+        generic.provenance.followup_terms.len(),
+        1,
+        "only the evidence-backed probe survives"
+    );
+    assert!(
+        native.investigation.analyst.is_some(),
+        "validated analyst hypothesis surfaced"
+    );
     for term in &generic.provenance.followup_terms {
         assert_eq!(term.len(), 64, "blake3 hex hashes");
         assert!(term.chars().all(|c| c.is_ascii_hexdigit()));

@@ -80,14 +80,57 @@ pub fn load_capabilities() -> Result<CapabilityTable, String> {
     Ok(CapabilityTable { domains })
 }
 
+/// Whole-word morphological matching between one token and one domain term.
+///
+/// Exact tokens, plural/inflection stems, and derivational prefixes only:
+/// substring containment would let `blast` match the parser tag `ast` and
+/// `client` match the CLI tag `cli`. Short roots require an exact stem match
+/// so their prefixes cannot fire on unrelated words.
+fn token_matches_term(token: &str, term: &str) -> bool {
+    let token = token.to_lowercase();
+    let term = term.to_lowercase();
+    if token == term {
+        return true;
+    }
+    let term_stems = super::vocabulary::stem_variants(&term);
+    if term_stems.iter().any(|stem| stem == &token) {
+        return true;
+    }
+    let token_stems = super::vocabulary::stem_variants(&token);
+    if token_stems.iter().any(|stem| stem == &term) {
+        return true;
+    }
+    const MIN_PREFIX: usize = 4;
+    if term.chars().count() >= MIN_PREFIX && token.starts_with(&term) {
+        return true;
+    }
+    if token.chars().count() >= MIN_PREFIX && term.starts_with(&token) {
+        return true;
+    }
+    for token_form in std::iter::once(&token).chain(token_stems.iter()) {
+        for term_form in std::iter::once(&term).chain(term_stems.iter()) {
+            if token_form == term_form {
+                return true;
+            }
+            let token_len = token_form.chars().count();
+            let term_len = term_form.chars().count();
+            if token_len >= MIN_PREFIX
+                && term_len >= MIN_PREFIX
+                && (token_form.starts_with(term_form.as_str())
+                    || term_form.starts_with(token_form.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Score one text field against a domain term set.
 fn field_score(tokens: &[String], terms: &[String], weight: f32) -> f32 {
     let mut hits = 0u32;
     for term in terms {
-        if tokens
-            .iter()
-            .any(|token| token == term || token.contains(term.as_str()))
-        {
+        if tokens.iter().any(|token| token_matches_term(token, term)) {
             hits += 1;
         }
     }
@@ -124,24 +167,42 @@ pub fn classify_symbol(
 }
 
 /// Rank domains for a query from its significant terms.
+///
+/// Each matching query term votes with its own specificity (character
+/// length, split across every domain it can name). A longer, more specific
+/// term such as `configuration` outweighs a short generic noun, while a
+/// term shared by several domains is diluted instead of routing the whole
+/// query to one of them.
 #[must_use]
 pub fn capability_of_query(table: &CapabilityTable, terms: &[String]) -> Vec<(String, f32)> {
-    let mut scored: Vec<(String, f32)> = Vec::new();
-    for domain in &table.domains {
-        let mut hits = 0u32;
-        for term in terms {
-            if domain
-                .terms
-                .iter()
-                .any(|t| t == term || term.contains(t.as_str()))
-            {
-                hits += 1;
-            }
+    let mut scores = vec![0.0f32; table.domains.len()];
+    for term in terms {
+        let matched: Vec<usize> = table
+            .domains
+            .iter()
+            .enumerate()
+            .filter(|(_, domain)| {
+                domain
+                    .terms
+                    .iter()
+                    .any(|domain_term| token_matches_term(term, domain_term))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if matched.is_empty() {
+            continue;
         }
-        if hits > 0 {
-            scored.push((domain.id.clone(), hits as f32));
+        let weight = (term.chars().count().max(1) as f32) / (matched.len() as f32);
+        for index in matched {
+            scores[index] += weight;
         }
     }
+    let mut scored: Vec<(String, f32)> = scores
+        .into_iter()
+        .enumerate()
+        .filter(|(_, score)| *score > 0.0)
+        .map(|(index, score)| (table.domains[index].id.clone(), score))
+        .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     scored
 }

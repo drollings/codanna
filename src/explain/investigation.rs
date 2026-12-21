@@ -11,7 +11,7 @@ use crate::mcp::service::{SymbolResolution, SymbolTarget, resolve_symbol_or_id};
 use crate::query::{Freshness, Gap, Intent, is_path_query};
 use crate::relationship::RelationKind;
 
-use super::docs::{DocSection, qualifies, required_terms};
+use super::docs::{DocSection, admits_dense, qualifies, required_terms};
 use super::evidence::{
     Evidence, collect_ambiguous, collect_file, collect_single, item_from_symbol,
 };
@@ -45,6 +45,32 @@ pub struct Candidate {
     pub symbol_id: u32,
     pub kind: String,
     pub freshness: &'static str,
+    /// Pipeline phase that withheld this candidate.
+    pub phase: &'static str,
+    /// Deterministic reason it was not served.
+    pub reason: &'static str,
+}
+
+impl Candidate {
+    /// Identity for a resolved symbol that was not live-source inspected.
+    pub(crate) fn from_symbol(
+        symbol: &crate::Symbol,
+        phase: &'static str,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            evidence_id: super::adapter::source::canonical_evidence_id(
+                &symbol.file_path,
+                symbol.id.value(),
+            ),
+            citation: format!("{} :: {}", symbol.file_path, symbol.name),
+            symbol_id: symbol.id.value(),
+            kind: format!("{:?}", symbol.kind),
+            freshness: "unverified",
+            phase,
+            reason,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,19 +105,44 @@ pub struct DocumentLink {
     pub citation: String,
 }
 
+#[derive(Clone, Copy)]
+struct DocumentReference<'a> {
+    file: Option<&'a str>,
+    name: &'a str,
+}
+
+enum DocumentReferenceResolution {
+    Resolved(crate::Symbol),
+    Ambiguous(Vec<crate::Symbol>),
+    NotFound,
+}
+
+#[derive(Clone, Copy)]
+enum MentionedReference<'a> {
+    Name(&'a str),
+    Document(DocumentReference<'a>),
+}
+
+fn reference_char(c: char) -> bool {
+    c.is_alphanumeric() || "_:./-".contains(c)
+}
+
 fn identifier(token: &str) -> bool {
     token.len() <= 256
         && token.chars().any(|c| c.is_alphabetic())
-        && token
-            .chars()
-            .all(|c| c.is_alphanumeric() || "_:./-".contains(c))
+        && token.chars().all(reference_char)
 }
 
 fn code_spelling(token: &str) -> bool {
+    let has_interior_upper = token.chars().skip(1).any(|c| c.is_uppercase());
+    let all_upper = token
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase());
     token.contains('_')
         || token.contains("::")
         || token.contains('.')
-        || token.chars().skip(1).any(|c| c.is_uppercase())
+        || (has_interior_upper && !all_upper)
         || is_path_query(token)
 }
 
@@ -125,6 +176,64 @@ fn mechanism_subject(query: &str) -> Option<&str> {
     None
 }
 
+fn has_mechanism_target(candidates: &[crate::Symbol]) -> bool {
+    candidates.iter().any(|symbol| {
+        let kind = format!("{:?}", symbol.kind);
+        kind != "Module" && super::evidence::is_definition_kind(&kind)
+    })
+}
+
+/// Resolve a single exact structured subject (for example `what does walk
+/// do?`) without turning generic module-only ambiguity into an answer.
+pub(crate) fn collect_exact_subject(
+    facade: &IndexFacade,
+    settings: &Settings,
+    intent: Intent,
+    name: &str,
+    limit: usize,
+    excerpt_cap: usize,
+    evidence: &mut Evidence,
+    investigation: &mut Investigation,
+    omitted: &mut Vec<crate::Symbol>,
+) -> bool {
+    investigation.references.push(name.to_owned());
+    investigation.rounds.push("resolve-subject");
+    match resolve(facade, name) {
+        SymbolResolution::Resolved { symbol, .. } => {
+            if !super::evidence::is_definition_kind(&format!("{:?}", symbol.kind)) {
+                return false;
+            }
+            collect_single(
+                facade,
+                settings,
+                intent,
+                limit,
+                excerpt_cap,
+                evidence,
+                &symbol,
+            );
+            true
+        }
+        SymbolResolution::Ambiguous { candidates, .. } => {
+            if has_mechanism_target(&candidates) {
+                collect_ambiguous(
+                    facade,
+                    limit,
+                    excerpt_cap,
+                    settings,
+                    evidence,
+                    candidates,
+                    omitted,
+                );
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn resolve(facade: &IndexFacade, name: &str) -> SymbolResolution {
     resolve_symbol_or_id(
         facade,
@@ -134,6 +243,111 @@ fn resolve(facade: &IndexFacade, name: &str) -> SymbolResolution {
         },
         None,
     )
+}
+
+fn parse_file_reference(
+    query: &str,
+    separator: usize,
+) -> Option<(std::ops::Range<usize>, DocumentReference<'_>)> {
+    let mut left_end = separator;
+    while let Some((index, c)) = query[..left_end].char_indices().next_back() {
+        if c.is_whitespace() {
+            left_end = index;
+        } else {
+            break;
+        }
+    }
+    let mut left_start = left_end;
+    while let Some((index, c)) = query[..left_start].char_indices().next_back() {
+        if reference_char(c) {
+            left_start = index;
+        } else {
+            break;
+        }
+    }
+    if left_start == left_end {
+        return None;
+    }
+
+    let mut right_start = separator + 2;
+    while let Some(c) = query[right_start..].chars().next() {
+        if c.is_whitespace() {
+            right_start += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut right_end = right_start;
+    while let Some(c) = query[right_end..].chars().next() {
+        if reference_char(c) {
+            right_end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if right_start == right_end {
+        return None;
+    }
+    let name = query[right_start..right_end].trim_end_matches(|c: char| "?!.,;'\"".contains(c));
+    if name.is_empty() {
+        return None;
+    }
+    right_end = right_start + name.len();
+    // Do not mask half of a qualified member or another adjacent path.
+    if query[right_end..].trim_start().starts_with("::") {
+        return None;
+    }
+
+    let range = left_start..right_end;
+    let reference = document_reference(&query[range.clone()])?;
+    let file = reference.file?;
+    if file.contains("://") {
+        return None;
+    }
+    Some((range, reference))
+}
+
+/// Extract file-qualified references and mask their complete spans so the
+/// ordinary token pass cannot resolve the file and symbol independently.
+/// Both backticked and plain-prose citations use this same bounded scanner.
+fn explicit_file_references(query: &str) -> (Vec<DocumentReference<'_>>, String) {
+    let mut references = Vec::new();
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while let Some(found) = query[cursor..].find("::") {
+        let separator = cursor + found;
+        if let Some((range, reference)) = parse_file_reference(query, separator) {
+            if range.start < cursor || range.end <= cursor {
+                cursor = separator + 2;
+                continue;
+            }
+            cursor = range.end;
+            references.push(reference);
+            spans.push(range);
+        } else {
+            cursor = separator + 2;
+        }
+    }
+    let mut masked = query.to_string();
+    for range in spans.into_iter().rev() {
+        masked.replace_range(range.clone(), &" ".repeat(range.len()));
+    }
+    (references, masked)
+}
+
+fn absorb_symbols(
+    symbols: &mut Vec<crate::Symbol>,
+    ids: &mut HashSet<u32>,
+    incoming: Vec<crate::Symbol>,
+) {
+    let before = symbols.len();
+    symbols.extend(incoming);
+    let unique = symbols.split_off(before);
+    symbols.extend(
+        unique
+            .into_iter()
+            .filter(|symbol| ids.insert(symbol.id.value())),
+    );
 }
 
 /// Resolve deliberate code spellings irrespective of the broad intent route.
@@ -147,38 +361,68 @@ pub(crate) fn collect_mentioned_targets(
     excerpt_cap: usize,
     evidence: &mut Evidence,
     investigation: &mut Investigation,
+    omitted: &mut Vec<crate::Symbol>,
 ) -> bool {
-    let mut seen = HashSet::new();
-    let candidates: Vec<_> = quoted(query)
-        .chain(bare_tokens(query).filter(|token| code_spelling(token)))
-        .filter(|token| identifier(token) && seen.insert(*token))
-        .take(MAX_REFERENCES + 1)
+    let (file_references, masked_query) = explicit_file_references(query);
+    let mut references: Vec<MentionedReference> = file_references
+        .into_iter()
+        .map(MentionedReference::Document)
         .collect();
-    if candidates.is_empty() {
+    let mut seen = HashSet::new();
+    references.extend(
+        quoted(&masked_query)
+            .chain(bare_tokens(&masked_query).filter(|token| code_spelling(token)))
+            .filter(|token| identifier(token) && seen.insert(*token))
+            .map(MentionedReference::Name),
+    );
+    references.truncate(MAX_REFERENCES + 1);
+    if references.is_empty() {
         let Some(name) = mechanism_subject(query) else {
             return false;
         };
         investigation.references.push(name.to_owned());
         investigation.rounds.push("resolve-subject");
-        let SymbolResolution::Resolved { symbol, .. } = resolve(facade, name) else {
-            return false;
+        return match resolve(facade, name) {
+            SymbolResolution::Resolved { symbol, .. } => {
+                if !super::evidence::is_definition_kind(&format!("{:?}", symbol.kind)) {
+                    return false;
+                }
+                collect_single(
+                    facade,
+                    settings,
+                    intent,
+                    limit,
+                    excerpt_cap,
+                    evidence,
+                    &symbol,
+                );
+                true
+            }
+            SymbolResolution::Ambiguous { candidates, .. } => {
+                // A generic module name is a domain lead, not proof of the
+                // mechanism asked about. Recall can find the actual behavior;
+                // callable/type ambiguity still keeps every identity, including
+                // any modules sharing the name.
+                if has_mechanism_target(&candidates) {
+                    collect_ambiguous(
+                        facade,
+                        limit,
+                        excerpt_cap,
+                        settings,
+                        evidence,
+                        candidates,
+                        omitted,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         };
-        if !super::evidence::is_definition_kind(&format!("{:?}", symbol.kind)) {
-            return false;
-        }
-        collect_single(
-            facade,
-            settings,
-            intent,
-            limit,
-            excerpt_cap,
-            evidence,
-            &symbol,
-        );
-        return true;
     }
     investigation.rounds.push("resolve-references");
-    if candidates.len() > MAX_REFERENCES {
+    if references.len() > MAX_REFERENCES {
         evidence.gaps.push(Gap {
             kind: "target-cap".into(),
             detail: format!("examined the first {MAX_REFERENCES} explicit references"),
@@ -187,25 +431,51 @@ pub(crate) fn collect_mentioned_targets(
     let mut symbols = Vec::new();
     let mut paths = Vec::new();
     let mut ids = HashSet::new();
-    for name in candidates.into_iter().take(MAX_REFERENCES) {
-        investigation.references.push(name.to_owned());
-        // Dotted members and dotted paths share syntax. An indexed file
-        // proves the path interpretation; otherwise try symbol resolution.
-        if is_path_query(name) && facade.get_file_id_for_path(name).is_some() {
-            paths.push(name);
-            continue;
+    for reference in references.into_iter().take(MAX_REFERENCES) {
+        match reference {
+            MentionedReference::Name(name) => {
+                investigation.references.push(name.to_owned());
+                // Dotted members and dotted paths share syntax. An indexed file
+                // proves the path interpretation; otherwise try symbol resolution.
+                if is_path_query(name) && facade.get_file_id_for_path(name).is_some() {
+                    paths.push(name);
+                    continue;
+                }
+                let incoming = match resolve(facade, name) {
+                    SymbolResolution::Resolved { symbol, .. } => vec![symbol],
+                    SymbolResolution::Ambiguous { candidates, .. } => candidates,
+                    _ => {
+                        evidence.gaps.push(Gap {
+                            kind: "unresolved-reference".into(),
+                            detail: format!("'{name}' did not resolve in the indexed workspace"),
+                        });
+                        Vec::new()
+                    }
+                };
+                absorb_symbols(&mut symbols, &mut ids, incoming);
+            }
+            MentionedReference::Document(reference) => {
+                let display = reference.file.map_or_else(
+                    || reference.name.to_string(),
+                    |file| format!("{file} :: {}", reference.name),
+                );
+                investigation.references.push(display.clone());
+                let incoming = match resolve_document_reference(facade, reference) {
+                    DocumentReferenceResolution::Resolved(symbol) => vec![symbol],
+                    DocumentReferenceResolution::Ambiguous(candidates) => candidates,
+                    DocumentReferenceResolution::NotFound => {
+                        evidence.gaps.push(Gap {
+                            kind: "unresolved-reference".into(),
+                            detail: format!(
+                                "'{display}' did not resolve to one indexed symbol in the stated file"
+                            ),
+                        });
+                        Vec::new()
+                    }
+                };
+                absorb_symbols(&mut symbols, &mut ids, incoming);
+            }
         }
-        let before = symbols.len();
-        match resolve(facade, name) {
-            SymbolResolution::Resolved { symbol, .. } => symbols.push(symbol),
-            SymbolResolution::Ambiguous { candidates, .. } => symbols.extend(candidates),
-            _ => evidence.gaps.push(Gap {
-                kind: "unresolved-reference".into(),
-                detail: format!("'{name}' did not resolve in the indexed workspace"),
-            }),
-        }
-        let unique = symbols.split_off(before);
-        symbols.extend(unique.into_iter().filter(|symbol| ids.insert(symbol.id)));
     }
     if symbols.is_empty() {
         if let [path] = paths.as_slice() {
@@ -237,7 +507,15 @@ pub(crate) fn collect_mentioned_targets(
             &symbols[0],
         );
     } else {
-        collect_ambiguous(facade, limit, excerpt_cap, settings, evidence, symbols);
+        collect_ambiguous(
+            facade,
+            limit,
+            excerpt_cap,
+            settings,
+            evidence,
+            symbols,
+            omitted,
+        );
     }
     true
 }
@@ -361,6 +639,70 @@ pub(crate) fn neighborhoods(
     targets
 }
 
+/// Parse the deliberate reference forms allowed in documentation. A file
+/// qualification is structural evidence, so it also permits generic names
+/// such as `new`; an unqualified name keeps the ordinary code-spelling bar.
+fn document_reference(token: &str) -> Option<DocumentReference<'_>> {
+    let token = token.trim();
+    if let Some((file, name)) = token.split_once("::") {
+        let file = file.trim();
+        let name = name.trim();
+        let path_like = file.contains('/') || file.contains('.') || file.contains('\\');
+        if path_like && identifier(file) && identifier(name) {
+            return Some(DocumentReference {
+                file: Some(file),
+                name,
+            });
+        }
+    }
+    (identifier(token) && code_spelling(token)).then_some(DocumentReference {
+        file: None,
+        name: token,
+    })
+}
+
+fn normalized_document_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    path.strip_prefix("./").unwrap_or(&path).to_string()
+}
+
+fn document_file_matches(symbol_path: &str, requested: &str) -> bool {
+    let symbol_path = normalized_document_path(symbol_path);
+    let requested = normalized_document_path(requested);
+    symbol_path == requested
+        || (!requested.contains('/') && symbol_path.ends_with(&format!("/{requested}")))
+}
+
+/// Resolve a document reference without allowing a same-named symbol from a
+/// different file to satisfy a file-qualified citation. The shared resolver
+/// remains the only name/qualified-member lookup; this adds only the file
+/// constraint and refuses any remaining ambiguity.
+fn resolve_document_reference(
+    facade: &IndexFacade,
+    reference: DocumentReference<'_>,
+) -> DocumentReferenceResolution {
+    let candidates = match resolve(facade, reference.name) {
+        SymbolResolution::Resolved { symbol, .. } => vec![symbol],
+        SymbolResolution::Ambiguous { candidates, .. } => candidates,
+        _ => return DocumentReferenceResolution::NotFound,
+    };
+    let mut matches: Vec<_> = candidates
+        .into_iter()
+        .filter(|symbol| {
+            reference
+                .file
+                .is_none_or(|file| document_file_matches(&symbol.file_path, file))
+        })
+        .collect();
+    matches.sort_by_key(|symbol| symbol.id.value());
+    matches.dedup_by_key(|symbol| symbol.id.value());
+    match matches.len() {
+        0 => DocumentReferenceResolution::NotFound,
+        1 => DocumentReferenceResolution::Resolved(matches.remove(0)),
+        _ => DocumentReferenceResolution::Ambiguous(matches),
+    }
+}
+
 /// Follow explicit references from relevant, live document sections. A
 /// document can suggest an identity; only the index and live code can prove it.
 pub(crate) fn follow_document_links(
@@ -375,9 +717,22 @@ pub(crate) fn follow_document_links(
     let terms = required_terms(query);
     let mut probed = HashSet::new();
     let mut ids: HashSet<_> = evidence.items.iter().map(|item| item.symbol_id).collect();
-    for doc in docs.iter().filter(|doc| qualifies(doc, &terms)) {
-        for name in quoted(&doc.text).filter(|token| identifier(token) && code_spelling(token)) {
-            if !probed.insert(name) {
+    for doc in docs {
+        let directly_qualified = qualifies(doc, &terms);
+        // Dense category sections are leads, not direct answers. They may
+        // suggest only an explicit file-qualified code identity; partial
+        // heading matches and unqualified bare names cannot acquire rows.
+        let covering_category_lead =
+            !directly_qualified && !doc.heading_hit && admits_dense(doc, &terms);
+        for reference in quoted(&doc.text).filter_map(document_reference) {
+            if !directly_qualified && !(covering_category_lead && reference.file.is_some()) {
+                continue;
+            }
+            let key = match reference.file {
+                Some(file) => format!("{file}::{}", reference.name),
+                None => reference.name.to_string(),
+            };
+            if !probed.insert(key) {
                 continue;
             }
             if probed.len() > MAX_REFERENCES {
@@ -392,8 +747,42 @@ pub(crate) fn follow_document_links(
             if probed.len() == 1 {
                 investigation.rounds.push("follow-document-references");
             }
-            let SymbolResolution::Resolved { symbol, .. } = resolve(facade, name) else {
-                continue;
+            let symbol = match resolve_document_reference(facade, reference) {
+                DocumentReferenceResolution::Resolved(symbol) => symbol,
+                DocumentReferenceResolution::Ambiguous(candidates) => {
+                    if let Some(file) = reference.file {
+                        investigation
+                            .omitted_candidates
+                            .extend(candidates.iter().map(|symbol| {
+                                Candidate::from_symbol(
+                                    symbol,
+                                    "document-link",
+                                    "ambiguous-file-reference",
+                                )
+                            }));
+                        evidence.gaps.push(Gap {
+                            kind: "doc-link-ambiguous".into(),
+                            detail: format!(
+                                "'{}' matches {} indexed symbols in '{file}'; no document link followed",
+                                reference.name,
+                                candidates.len()
+                            ),
+                        });
+                    }
+                    continue;
+                }
+                DocumentReferenceResolution::NotFound => {
+                    if let Some(file) = reference.file {
+                        evidence.gaps.push(Gap {
+                            kind: "doc-link-unresolved".into(),
+                            detail: format!(
+                                "'{}' did not resolve to one indexed symbol in '{file}'; no document link followed",
+                                reference.name
+                            ),
+                        });
+                    }
+                    continue;
+                }
             };
             let (item, citation) =
                 item_from_symbol(settings, &symbol, Vec::new(), Vec::new(), excerpt_cap);

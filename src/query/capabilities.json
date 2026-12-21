@@ -106,7 +106,7 @@
     {
       "id": "relationships",
       "label": "Call graphs and dependencies",
-      "terms": ["call", "caller", "callee", "graph", "edge", "depend", "impact", "relation", "caller"],
+      "terms": ["call", "caller", "callee", "graph", "edge", "depend", "impact", "relation", "caller", "blast", "radius"],
       "modules": ["relationship", "graph", "depend", "impact"]
     }
   ]

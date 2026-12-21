@@ -18,7 +18,7 @@ use super::evidence::{
     enrich_sources, expand_graph, new_evidence, order_terms, probe_subject_target,
     retain_grounded_appends, scope_of, supplement_names, wants_docs,
 };
-use super::investigation::{self, Investigation};
+use super::investigation::{self, Candidate, Investigation};
 use crate::query::{Citation, Gap};
 
 /// Route facts the engine and renderer need without re-collecting.
@@ -102,12 +102,18 @@ pub fn retrieve_candidates(
     let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
     let mut evidence = new_evidence(query);
     let mut investigation = Investigation::default();
+    let mut omitted_symbols = Vec::new();
 
     if super::evidence::collect_document_path(config, query, limit, &mut evidence) {
         let mut bundle = bundle_from_head_complete(&mut evidence);
         bundle.investigation.rounds.push("document-path");
         return bundle;
     }
+    // Long adversarial prefixes can hide a narrow final question. Focus
+    // retrieval and ranking on that final explicit clause while leaving the
+    // caller's original query in the rendered response.
+    let query = crate::query::focus_query(query).unwrap_or(query);
+    let mut evidence = new_evidence(query);
 
     let mentioned = investigation::collect_mentioned_targets(
         facade,
@@ -118,6 +124,7 @@ pub fn retrieve_candidates(
         excerpt_cap,
         &mut evidence,
         &mut investigation,
+        &mut omitted_symbols,
     );
     if !mentioned && wants_docs(intent) {
         let root = crate::query::workspace_dir(config.workspace_root.as_deref());
@@ -165,6 +172,7 @@ pub fn retrieve_candidates(
                     limit,
                     excerpt_cap,
                     &mut evidence,
+                    &mut omitted_symbols,
                 );
                 for item in evidence.items.iter_mut() {
                     item.fused_standing = u16::MAX;
@@ -191,10 +199,9 @@ pub fn retrieve_candidates(
                 if names_code && evidence.items.is_empty() {
                     collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
                     retain_grounded_appends(&mut evidence, &order_terms(query));
-                    if evidence.items.len() > limit {
-                        evidence.items.truncate(limit);
-                        evidence.citations.truncate(limit);
-                    }
+                    // Keep the full recalled pool for the engine's rank/trim
+                    // stage so card fallback rows are ordered by the shared
+                    // rank policy and trimmed rows reach the omission ledger.
                 }
             }
             Intent::Conceptual | Intent::Unknown => {
@@ -255,6 +262,41 @@ pub fn retrieve_candidates(
                             }
                         }
                         Subject::Unresolved => {}
+                    }
+                }
+                if !routed {
+                    let parsed = crate::query::interpret_structure(query);
+                    // A single surviving term is not by itself a target:
+                    // "what capabilities does this give me?" is not asking
+                    // what a `capabilities` function does. Require an
+                    // explicit "what does X ..." target frame before
+                    // resolving a plain lowercase exact subject.
+                    let exact_subject = match parsed.subject {
+                        crate::query::Subject::Exact(name)
+                            if query.to_lowercase().contains("what does")
+                                && matches!(
+                                    parsed.operation,
+                                    crate::query::Operation::Unknown
+                                        | crate::query::Operation::Explain
+                                )
+                                && crate::query::significant_terms(query).len() == 1 =>
+                        {
+                            Some(name)
+                        }
+                        _ => None,
+                    };
+                    if let Some(name) = exact_subject {
+                        routed = investigation::collect_exact_subject(
+                            facade,
+                            config,
+                            intent,
+                            &name,
+                            limit,
+                            excerpt_cap,
+                            &mut evidence,
+                            &mut investigation,
+                            &mut omitted_symbols,
+                        );
                     }
                 }
                 if !routed {
@@ -367,8 +409,28 @@ pub fn retrieve_candidates(
             &mut investigation,
         );
     }
+    let served_ids: std::collections::HashSet<u32> =
+        evidence.items.iter().map(|item| item.symbol_id).collect();
+    let mut seen_omitted = std::collections::HashSet::new();
+    let omitted_candidates = omitted_symbols
+        .into_iter()
+        .filter(|symbol| {
+            !served_ids.contains(&symbol.id.value()) && seen_omitted.insert(symbol.id.value())
+        })
+        .map(|symbol| {
+            Candidate::from_symbol(
+                &symbol,
+                "acquisition-cap",
+                "serving-cap-before-live-verification",
+            )
+        })
+        .collect::<Vec<_>>();
     let mut bundle = bundle_from(&mut evidence, graph_ids, name_ids);
     bundle.investigation = investigation;
+    bundle
+        .investigation
+        .omitted_candidates
+        .extend(omitted_candidates);
     bundle.docs = doc_candidates;
     bundle.doc_gaps = doc_candidate_gaps;
     bundle

@@ -51,7 +51,7 @@ pub use recall::{
     DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, recall_with, rrf_fuse,
 };
 pub use vocabulary::{
-    TERM_CAP, contains_cjk, is_cjk_char, is_exact_id_query, is_filler, is_procedure_frame,
-    is_procedure_frame_query, significant_terms, split_camel_token, stem_variants,
-    tokens_with_camel_subtokens,
+    TERM_CAP, contains_cjk, focus_query, is_cjk_char, is_exact_id_query, is_filler,
+    is_procedure_frame, is_procedure_frame_query, significant_terms, split_camel_token,
+    stem_variants, tokens_with_camel_subtokens,
 };

@@ -358,17 +358,32 @@ pub fn collision_entries(candidates: &[Symbol]) -> Vec<CollisionEntry> {
 
 #[must_use]
 pub fn ambiguity_gap(name: &str, candidates: &[Symbol]) -> Gap {
-    // Lists every candidate; the caller never picks a winner.
+    // Keep the complete count, but bound the prose representation. Explain
+    // carries the full resolved identities in its structured omission ledger;
+    // other callers still get an explicit display remainder rather than a
+    // silently truncated identifier list.
+    const DISPLAY_ID_CAP: usize = 8;
     let mut ids: Vec<u32> = candidates.iter().map(|s| s.id.value()).collect();
     ids.sort_unstable();
+    let total = ids.len();
     let listed = ids
         .iter()
+        .take(DISPLAY_ID_CAP)
         .map(|id| format!("symbol_id:{id}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let remainder = total.saturating_sub(DISPLAY_ID_CAP);
+    let remainder = (remainder > 0)
+        .then(|| {
+            format!(
+                "; {remainder} additional identit{} omitted from this display",
+                if remainder == 1 { "y" } else { "ies" }
+            )
+        })
+        .unwrap_or_default();
     Gap {
         kind: GAP_AMBIGUITY.to_string(),
-        detail: format!("'{name}' matches {} symbol(s): {listed}", ids.len()),
+        detail: format!("'{name}' matches {total} symbol(s): {listed}{remainder}"),
     }
 }
 
