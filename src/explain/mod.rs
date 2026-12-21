@@ -9,6 +9,7 @@ pub mod admission;
 pub mod docs;
 pub mod evidence;
 pub mod interpret;
+mod investigation;
 pub mod plan;
 mod project;
 pub mod rank;
@@ -129,6 +130,12 @@ async fn answer_generic_with_vector_check(
     let query = args.query.join(" ");
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
+    }
+    const MAX_QUESTION_BYTES: usize = 8_192;
+    if query.len() > MAX_QUESTION_BYTES {
+        return Err(format!(
+            "explain question exceeds the {MAX_QUESTION_BYTES}-byte request budget"
+        ));
     }
     if args.plan_only {
         // Plan-only never touches the index or sources: the pure planner

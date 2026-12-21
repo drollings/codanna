@@ -18,6 +18,15 @@ use fluent_grounding::grounded::{
 
 use crate::explain::adapter::prompts::CodannaPromptProjection;
 
+fn transport_fault(fault: &fluent_llm::chat_transport::ChatFault) -> &'static str {
+    use fluent_llm::chat_transport::ChatFault;
+    match fault {
+        ChatFault::Unavailable(_) => "unavailable",
+        ChatFault::Rejected(_) => "rejected the request",
+        ChatFault::Timeout(_) => "timed out",
+    }
+}
+
 /// Codanna presentation dialect: explicit `path :: symbol` citations,
 /// bracket shorthand, and the native tidy/refusal vocabulary. Resolution
 /// consults only exact-sent witness descriptors supplied by the ledger.
@@ -226,6 +235,7 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPre
 
 struct CodannaInterpretPresentation {
     query: String,
+    structured: bool,
 }
 
 impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPresentation {
@@ -245,7 +255,12 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPre
         vec![
             fluent_llm::protocol::ChatMessage {
                 role: "system".to_string(),
-                content: crate::explain::adapter::prompts::INTERPRET_SYSTEM.to_string(),
+                content: if self.structured {
+                    super::analysis::SYSTEM
+                } else {
+                    super::prompts::INTERPRET_SYSTEM
+                }
+                .to_string(),
             },
             fluent_llm::protocol::ChatMessage {
                 role: "user".to_string(),
@@ -304,6 +319,7 @@ pub struct CodannaGovernedChatStage {
     card_files: Vec<String>,
     /// Whether a project card is present on this request.
     card_present: bool,
+    analysis: Option<super::analysis::AnalysisSlot>,
 }
 
 impl CodannaGovernedChatStage {
@@ -336,7 +352,13 @@ impl CodannaGovernedChatStage {
             list_only: false,
             card_files: Vec::new(),
             card_present: false,
+            analysis: None,
         })
+    }
+
+    pub(crate) fn with_analysis(mut self, slot: super::analysis::AnalysisSlot) -> Self {
+        self.analysis = Some(slot);
+        self
     }
 
     /// Set the listing fact for native prompt-row filtering.
@@ -512,6 +534,16 @@ impl CodannaGovernedChatStage {
                         );
                     }
                     if dialect.is_honest_refusal(&reply) {
+                        if self.analysis.is_some() {
+                            return (
+                                SynthesisVerdict::Fallback(vec![gap(
+                                    "synthesis-refused",
+                                    "model declined synthesis; serving the deterministic digest"
+                                        .to_string(),
+                                )]),
+                                None,
+                            );
+                        }
                         let mut gaps = vec![gap(
                             "synthesis-refused",
                             "model declined to answer; serving the refusal as prose".to_string(),
@@ -548,10 +580,13 @@ impl CodannaGovernedChatStage {
                         Some(model_audit),
                     )
                 }
-                Err(_) => (
+                Err(fault) => (
                     SynthesisVerdict::Fallback(vec![gap(
                         GapKind::MODEL_FAULT,
-                        "synthesis transport fault; deterministic fallback".to_string(),
+                        format!(
+                            "synthesis transport {}; deterministic fallback",
+                            transport_fault(&fault)
+                        ),
                     )]),
                     None,
                 ),
@@ -591,6 +626,7 @@ impl CodannaGovernedChatStage {
         }
         let presentation = CodannaInterpretPresentation {
             query: query_text.to_string(),
+            structured: self.analysis.is_some(),
         };
         let prepared = self.transport.prepare_evidence_turn(
             &[fluent_llm::chat_transport::PromptUnit {
@@ -619,18 +655,26 @@ impl CodannaGovernedChatStage {
                     None,
                 );
             };
-            let (reply, _audit, ledger) = match self
+            let (reply, audit, ledger) = match self
                 .transport
                 .send_prepared_evidence_turn_with_abort(turn, abort)
                 .await
             {
                 Ok(result) => result,
-                Err(_) => {
+                Err(fault) => {
                     return (
                         InterpretationOutcome {
                             grounded_terms: Vec::new(),
                             ungrounded_dropped: 0,
-                            gaps: vec![Self::interpret_fault_gap()],
+                            gaps: vec![fluent_grounding::grounded::Gap::new(
+                                fluent_grounding::grounded::GapKind::new(
+                                    fluent_grounding::grounded::GapKind::MODEL_FAULT,
+                                ),
+                                format!(
+                                    "interpretation transport {}; serving first-pass results",
+                                    transport_fault(&fault)
+                                ),
+                            )],
                         },
                         None,
                     );
@@ -638,6 +682,52 @@ impl CodannaGovernedChatStage {
             };
             if reply.trim().is_empty() {
                 return (InterpretationOutcome::default(), None);
+            }
+            if let Some(slot) = &self.analysis {
+                let proposal = super::analysis::parse(reply.trim());
+                *common_core::sync::lock(slot) = Some(super::analysis::AnalysisReport {
+                    hypothesis: proposal.as_ref().map(|(hypothesis, _)| hypothesis.clone()),
+                    audit: fluent_grounding::grounded::ModelAudit {
+                        model: audit.model.clone(),
+                        host: audit.host.clone(),
+                        fingerprint: audit.model_fingerprint.clone(),
+                        sent_chars: audit.sent_chars,
+                        redacted: audit.redacted,
+                    },
+                });
+                let Some((_, probes)) = proposal else {
+                    return (
+                        InterpretationOutcome {
+                            gaps: vec![fluent_grounding::grounded::Gap::new(
+                                fluent_grounding::grounded::GapKind::new("analysis-invalid"),
+                                "analyst response did not match the closed hypothesis schema",
+                            )],
+                            ..InterpretationOutcome::default()
+                        },
+                        Some(audit),
+                    );
+                };
+                let before = probes.len();
+                let mut grounded_terms: Vec<_> = probes
+                    .into_iter()
+                    .filter(|term| {
+                        ledger.retains_term(
+                            term,
+                            &[fluent_llm::chat_transport::WitnessCategory::Context],
+                        )
+                    })
+                    .collect();
+                grounded_terms.sort();
+                grounded_terms.dedup();
+                let ungrounded_dropped = before.saturating_sub(grounded_terms.len());
+                return (
+                    InterpretationOutcome {
+                        grounded_terms,
+                        ungrounded_dropped,
+                        gaps: Vec::new(),
+                    },
+                    Some(audit),
+                );
             }
             use crate::explain::adapter::prompts;
             let (identifiers, phrases) = prompts::split_reply_sections(&reply);

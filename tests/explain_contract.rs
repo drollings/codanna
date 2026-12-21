@@ -744,13 +744,11 @@ fn adapter_rank_advisory_tier_reads_effective_marks() {
     let rank = codanna::explain::adapter::rank::CodannaRank;
     let tier_for = |label: Option<&str>| {
         let mut item = common::fixture_items()[0].clone();
-        item.judge = label.map(
-            |label| codanna::explain::evidence::JudgeMark {
-                label: label.to_string(),
-                confidence: 0.5,
-                rung: "judged".to_string(),
-            },
-        );
+        item.judge = label.map(|label| codanna::explain::evidence::JudgeMark {
+            label: label.to_string(),
+            confidence: 0.5,
+            rung: "judged".to_string(),
+        });
         let mut record = codanna::explain::adapter::source::to_generic_record(&item);
         if label == Some("post-judged") {
             record
@@ -983,15 +981,13 @@ fn request_context_shares_one_retrieval() {
     use std::sync::Arc;
     let live = common::live_workspace();
     let planned = codanna::explain::plan(&words("what is multiply")).expect("plans");
-    let bundle = Arc::new(
-        codanna::explain::retrieval::retrieve_candidates(
-            &live.facade,
-            &live.settings,
-            codanna::query::Intent::Definition,
-            "what is multiply",
-            8,
-        ),
-    );
+    let bundle = Arc::new(codanna::explain::retrieval::retrieve_candidates(
+        &live.facade,
+        &live.settings,
+        codanna::query::Intent::Definition,
+        "what is multiply",
+        8,
+    ));
     // Every planned lookup shares the one bundle: single retrieval, one
     // counted call per lookup. Strong-count proves the sharing.
     let before = Arc::strong_count(&bundle);
@@ -1041,13 +1037,12 @@ async fn answer_mapping_replays_native_twins() {
         let native_out =
             answer_without_vector_precondition(&args_for(question, true, false), &live.facade)
                 .expect("native answers");
-        let generic_out =
-            codanna::explain::answer_generic_without_vector_precondition(
-                &args_for(question, true, false),
-                &live.facade,
-            )
-            .await
-            .expect("generic answers");
+        let generic_out = codanna::explain::answer_generic_without_vector_precondition(
+            &args_for(question, true, false),
+            &live.facade,
+        )
+        .await
+        .expect("generic answers");
         let native_body = body_text(&native_out);
         let generic_body = body_text(&generic_out);
         let native_value: serde_json::Value =
@@ -2240,14 +2235,12 @@ async fn ungrounded_pool_skips_synthesis_without_dials() {
         false,
     );
     let expected = format!(
-        "No code row was judged relevant; treat the rows below as best-effort candidates.\n\n{}",
-        codanna::explain::synthesize::deterministic_digest(std::slice::from_ref(
-            &bare
-        ))
+        "Grounding did not substantiate the question; the indexed rows below are leads.\n\n{}",
+        codanna::explain::synthesize::deterministic_digest(std::slice::from_ref(&bare))
     );
     assert_eq!(
         answer.body, expected,
-        "fallback body twins the native digest"
+        "grounding abstention names the grounding gate, preserving the deterministic digest"
     );
     assert!(
         answer
@@ -2644,8 +2637,9 @@ async fn serving_writes_nothing_with_model_legs_enabled() {
 async fn rescue_round_bounded_cost_and_hashed_provenance() {
     // Thin pool (judge-dismissed) with model legs: exactly one rescue
     // round, bounded new lookups, hashed (never raw) follow-up terms.
-    let chat_stub =
-        common::ChatStub::canned("IDENTIFIERS: multiply\nPHRASES: nothing matches this");
+    let chat_stub = common::ChatStub::canned(
+        r#"{"nature":"callable","operation":"mechanism","question":"disambiguation","probes":["multiply","invented_target"]}"#,
+    );
     let decision_stub = common::DecisionStub::canned("1", "irrelevant");
     let live = common::live_workspace();
     let mut settings = (*live.settings).clone();
@@ -2657,7 +2651,7 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
     settings.models.decision.base_url = decision_stub.url.clone();
     settings.models.decision.model = "test-model".to_string();
     let settings = std::sync::Arc::new(settings);
-    let question = "how does multiply work";
+    let question = "how does floating point multiply work";
     let planned = codanna::explain::plan(&words(question)).expect("plans");
     let intent = codanna::query::classify(question).intent;
     let facade = std::sync::Arc::new(
@@ -2665,13 +2659,11 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
             .expect("facade re-opens"),
     );
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let bundle = std::sync::Arc::new(
-        codanna::explain::retrieval::retrieve_candidates(
-            &facade, &settings, intent, question, 8,
-        ),
-    );
+    let bundle = std::sync::Arc::new(codanna::explain::retrieval::retrieve_candidates(
+        &facade, &settings, intent, question, 8,
+    ));
     let first_pass_lookups = planned.planned_searches.len();
-    let (_, generic, rescue_calls, _) = codanna::explain::adapter::live::answer_live_generic(
+    let (native, generic, rescue_calls, _) = codanna::explain::adapter::live::answer_live_generic(
         question,
         intent,
         &planned,
@@ -2702,7 +2694,7 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
     assert_eq!(
         bodies
             .iter()
-            .filter(|b| b.contains("List search terms"))
+            .filter(|b| b.contains("closed hypothesis") || b.contains("Return one JSON object"))
             .count(),
         1,
         "exactly one interpretation dial for the single rescue round"
@@ -2716,10 +2708,8 @@ async fn rescue_round_bounded_cost_and_hashed_provenance() {
         "one bounded rescue round: {rescue_calls} calls for {first_pass_lookups} lookups"
     );
     // Follow-up provenance is metadata-only hashes, never raw terms.
-    assert!(
-        !generic.provenance.followup_terms.is_empty(),
-        "rescue produced follow-up terms"
-    );
+    assert_eq!(generic.provenance.followup_terms.len(), 1, "only the evidence-backed probe survives");
+    assert!(native.investigation.analyst.is_some(), "validated analyst hypothesis surfaced");
     for term in &generic.provenance.followup_terms {
         assert_eq!(term.len(), 64, "blake3 hex hashes");
         assert!(term.chars().all(|c| c.is_ascii_hexdigit()));

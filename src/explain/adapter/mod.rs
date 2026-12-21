@@ -9,6 +9,7 @@
 //! the rollback path. No second packer/digest/audit/transport/registry
 //! lives here; shared kernels only.
 
+pub(crate) mod analysis;
 pub mod answer;
 pub mod chat;
 pub mod context;

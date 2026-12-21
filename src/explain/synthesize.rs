@@ -979,7 +979,7 @@ pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
         if item.signature.is_empty() && item.doc.is_empty() {
             out.push_str("(no signature or docstring indexed)\n");
         } else {
-            if !item.signature.is_empty() && item.snippet.is_none() {
+            if !item.signature.is_empty() && !super::render::shows_code(item) {
                 let sig: Vec<&str> = item.signature.lines().take(8).collect();
                 let sig = crate::decision::truncate_excerpt(&sig.join("\n"), 400);
                 out.push_str(&format!("```\n{sig}\n```\n"));

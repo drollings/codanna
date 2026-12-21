@@ -38,9 +38,10 @@ use crate::decision::{
 /// decisions (top-1 mass stays the confidence) and faults across
 /// unchanged. No threshold, prompt, registry, or transport of its own.
 pub struct JudgeBackendBridge {
-    backend: Box<dyn crate::decision::client::DecideBackend>,
+    backend: Arc<dyn crate::decision::client::DecideBackend>,
     model: String,
     version: u64,
+    service: Arc<crate::explain::ExplainService>,
 }
 
 impl JudgeBackendBridge {
@@ -52,28 +53,17 @@ impl JudgeBackendBridge {
         version: u64,
     ) -> Self {
         Self {
-            backend,
+            backend: backend.into(),
             model,
             version,
+            service: Arc::new(crate::explain::ExplainService::default()),
         }
     }
 
-    fn decide_one(&self, request: &DecideRequest) -> Result<Decision, DecisionError> {
-        let output = self
-            .backend
-            .judge(&request.state, std::slice::from_ref(&request.question))
-            .map_err(|fault| match fault {
-                crate::decision::DecisionFault::Unavailable(detail) => {
-                    DecisionError::Unavailable(detail)
-                }
-                crate::decision::DecisionFault::Rejected(detail) => DecisionError::Rejected(detail),
-                crate::decision::DecisionFault::Decode(detail) => DecisionError::Decode(detail),
-            })?;
-        let Some(verdict) = output.verdicts.into_iter().next() else {
-            return Err(DecisionError::Unavailable(
-                "judge returned no verdict".to_string(),
-            ));
-        };
+    fn decision(
+        &self,
+        verdict: crate::decision::client::ScoreVerdict,
+    ) -> Result<Decision, DecisionError> {
         if verdict.distribution.is_empty() {
             return Err(DecisionError::Decode("empty distribution".to_string()));
         }
@@ -105,8 +95,17 @@ impl DecideBackend for JudgeBackendBridge {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Decision, DecisionError>> + Send + '_>,
     > {
-        let result = self.decide_one(&request);
-        Box::pin(async move { result })
+        Box::pin(async move {
+            self.decide_batch(vec![request])
+                .await
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| {
+                    Err(DecisionError::Unavailable(
+                        "judge returned no verdict".into(),
+                    ))
+                })
+        })
     }
 
     fn decide_batch(
@@ -131,43 +130,35 @@ impl DecideBackend for JudgeBackendBridge {
                     .iter()
                     .map(|&i| requests[i].question.clone())
                     .collect();
-                let batch = self
-                    .backend
-                    .judge(state, &excerpts)
-                    .map(|output| output.verdicts)
-                    .map_err(|fault| match fault {
-                        crate::decision::DecisionFault::Unavailable(detail) => {
-                            DecisionError::Unavailable(detail)
-                        }
-                        crate::decision::DecisionFault::Rejected(detail) => {
-                            DecisionError::Rejected(detail)
-                        }
-                        crate::decision::DecisionFault::Decode(detail) => {
-                            DecisionError::Decode(detail)
-                        }
+                let backend = Arc::clone(&self.backend);
+                let state = state.clone();
+                let answer = self
+                    .service
+                    .run_blocking(move || backend.judge(&state, &excerpts))
+                    .await;
+                let batch = answer
+                    .map_err(|error| {
+                        DecisionError::Unavailable(format!("judge task failed: {error}"))
+                    })
+                    .and_then(|answer| {
+                        answer
+                            .map(|output| output.verdicts)
+                            .map_err(|fault| match fault {
+                                crate::decision::DecisionFault::Unavailable(detail) => {
+                                    DecisionError::Unavailable(detail)
+                                }
+                                crate::decision::DecisionFault::Rejected(detail) => {
+                                    DecisionError::Rejected(detail)
+                                }
+                                crate::decision::DecisionFault::Decode(detail) => {
+                                    DecisionError::Decode(detail)
+                                }
+                            })
                     });
                 match batch {
                     Ok(verdicts) => {
                         for (slot, verdict) in indices.iter().zip(verdicts) {
-                            let decision = if verdict.distribution.is_empty() {
-                                Err(DecisionError::Decode("empty distribution".to_string()))
-                            } else {
-                                let pairs: Vec<(String, f64)> = verdict
-                                    .distribution
-                                    .iter()
-                                    .map(|(label, mass)| (label.clone(), f64::from(*mass)))
-                                    .collect();
-                                Decision::from_distribution(
-                                    &verdict.label,
-                                    pairs,
-                                    self.model.clone(),
-                                    self.version,
-                                    0,
-                                    false,
-                                )
-                                .map_err(|error| DecisionError::Decode(error.to_string()))
-                            };
-                            outcomes[*slot] = Some(decision);
+                            outcomes[*slot] = Some(self.decision(verdict));
                         }
                         for slot in indices {
                             if outcomes[*slot].is_none() {
@@ -242,6 +233,16 @@ impl JudgmentProjection for CodannaJudgmentProjection {
 /// Capacity/excerpt limits come from settings; no hidden defaults.
 #[must_use]
 pub fn codanna_judgment_stage(settings: &Settings) -> Option<Arc<dyn JudgmentStage>> {
+    judgment_stage(
+        settings,
+        Arc::new(crate::explain::ExplainService::default()),
+    )
+}
+
+pub(crate) fn judgment_stage(
+    settings: &Settings,
+    service: Arc<crate::explain::ExplainService>,
+) -> Option<Arc<dyn JudgmentStage>> {
     use fluent_grounding::grounded::JudgmentMode;
     let decision = &settings.models.decision;
     if !decision.enabled || decision.validate().is_err() {
@@ -255,7 +256,8 @@ pub fn codanna_judgment_stage(settings: &Settings) -> Option<Arc<dyn JudgmentSta
         DecisionBreaker::new(LADDER_BREAKER_THRESHOLD, LADDER_BREAKER_COOLDOWN_MS).ok()?;
     let model = decision.model.clone();
     let fingerprint = fluent_llm::chat_transport::model_fingerprint(&model);
-    let bridge = JudgeBackendBridge::new(backend.into_boxed(), model.clone(), spec.version);
+    let mut bridge = JudgeBackendBridge::new(backend.into_boxed(), model.clone(), spec.version);
+    bridge.service = service;
     let stage = LlmJudgmentStage::new(
         spec,
         transport,
@@ -317,9 +319,11 @@ pub fn resolve_choice_position(position: Option<usize>, len: usize, remote: bool
 /// remote decline is named `choice-declined` for the notes channel. Never
 /// drops rows, never changes membership, never invents positions.
 pub struct CodannaChoiceStage {
-    backend: JudgeBackend,
+    backend: Arc<JudgeBackend>,
     settings: Arc<Settings>,
     list_only: bool,
+    analysis: Option<super::analysis::AnalysisSlot>,
+    service: Arc<crate::explain::ExplainService>,
 }
 
 impl CodannaChoiceStage {
@@ -328,9 +332,11 @@ impl CodannaChoiceStage {
     #[must_use]
     pub fn new(backend: JudgeBackend, settings: Arc<Settings>, list_only: bool) -> Self {
         Self {
-            backend,
+            backend: Arc::new(backend),
             settings,
             list_only,
+            analysis: None,
+            service: Arc::new(crate::explain::ExplainService::default()),
         }
     }
 
@@ -363,50 +369,107 @@ impl ChoiceStage for CodannaChoiceStage {
         }
         let excerpt_cap = self.settings.models.decision.max_excerpt_chars.max(1);
         let state = truncate_excerpt(&input.query.text, excerpt_cap);
-        let pool: Vec<String> = input
+        let pool: Vec<_> = input
             .records
             .iter()
+            .enumerate()
+            .filter(|(_, record)| self.analysis.is_none() || record.freshness.is_fresh())
             .take(6)
-            .map(|record| record.text.clone())
             .collect();
-        let position = if self.list_only {
-            crate::decision::disambiguate_best(&self.backend, &self.settings, &state, &pool)
-        } else {
-            crate::decision::judge_choice_best(&self.backend, &self.settings, &state, &pool)
-        };
-        let remote = self.backend.kind() == "remote";
-        let action = resolve_choice_position(position, input.records.len(), remote);
-        let mut outcome = ChoiceOutcome::default();
-        match action {
-            ChoiceAction::Float { position } => {
-                if let Some(record) = input.records.get(position)
-                    && let Some(mark) = self.winner_mark(record)
-                {
-                    outcome.marks.push(mark);
-                }
-                outcome.permutation = None;
-                outcome.position = Some(position);
-                outcome.gaps.push(Gap::new(
-                    GapKind::new("choice-floated"),
-                    format!("choice proposed position {position}; winner floats first, keep-all"),
-                ));
-            }
-            ChoiceAction::Shadow { position } => {
-                outcome.gaps.push(Gap::new(
-                    GapKind::new("choice-shadow"),
-                    format!("choice proposed position {position}; already first, order unchanged"),
-                ));
-            }
-            ChoiceAction::Declined => {
+        if pool.len() < 2 {
+            return Box::pin(async { ChoiceOutcome::default() });
+        }
+        let excerpts: Vec<_> = pool.iter().map(|(_, record)| record.text.clone()).collect();
+        let disambiguate = self.list_only
+            || self.analysis.as_ref().is_some_and(|slot| {
+                common_core::sync::lock(slot)
+                    .as_ref()
+                    .and_then(|report| report.hypothesis.as_ref())
+                    .is_some_and(|hypothesis| {
+                        matches!(
+                            hypothesis.question,
+                            super::analysis::ClosedQuestion::Disambiguation
+                        )
+                    })
+            });
+        let backend = Arc::clone(&self.backend);
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let position = self
+                .service
+                .run_blocking(move || {
+                    if disambiguate {
+                        crate::decision::disambiguate_best(&backend, &settings, &state, &excerpts)
+                    } else {
+                        crate::decision::judge_choice_best(&backend, &settings, &state, &excerpts)
+                    }
+                })
+                .await;
+            let Ok(position) = position else {
+                let mut outcome = ChoiceOutcome::default();
                 outcome.degraded = true;
                 outcome.gaps.push(Gap::new(
                     GapKind::new("choice-declined"),
-                    "remote choice declined to choose; deterministic order kept".to_string(),
+                    "decision task failed; deterministic order kept",
                 ));
+                return outcome;
+            };
+            let remote = self.backend.kind() == "remote";
+            let mapped = position.and_then(|position| pool.get(position).map(|(index, _)| *index));
+            let action = resolve_choice_position(mapped, input.records.len(), remote);
+            let mut outcome = ChoiceOutcome::default();
+            match action {
+                ChoiceAction::Float { position } | ChoiceAction::Shadow { position }
+                    if self.analysis.is_some() =>
+                {
+                    outcome.gaps.push(Gap::new(
+                        GapKind::new("choice-shadow"),
+                        format!(
+                            "advisory {} selected {} ({}); deterministic order kept",
+                            if disambiguate {
+                                "disambiguation"
+                            } else {
+                                "relevance choice"
+                            },
+                            input.records[position].id.as_str(),
+                            input.records[position].citation.key
+                        ),
+                    ));
+                }
+                ChoiceAction::Float { position } => {
+                    if let Some(record) = input.records.get(position)
+                        && let Some(mark) = self.winner_mark(record)
+                    {
+                        outcome.marks.push(mark);
+                    }
+                    outcome.permutation = None;
+                    outcome.position = Some(position);
+                    outcome.gaps.push(Gap::new(
+                        GapKind::new("choice-floated"),
+                        format!(
+                            "choice proposed position {position}; winner floats first, keep-all"
+                        ),
+                    ));
+                }
+                ChoiceAction::Shadow { position } => {
+                    outcome.gaps.push(Gap::new(
+                        GapKind::new("choice-shadow"),
+                        format!(
+                            "choice proposed position {position}; already first, order unchanged"
+                        ),
+                    ));
+                }
+                ChoiceAction::Declined => {
+                    outcome.degraded = true;
+                    outcome.gaps.push(Gap::new(
+                        GapKind::new("choice-declined"),
+                        "remote choice declined to choose; deterministic order kept".to_string(),
+                    ));
+                }
+                ChoiceAction::Silent => {}
             }
-            ChoiceAction::Silent => {}
-        }
-        Box::pin(async move { outcome })
+            outcome
+        })
     }
 }
 
@@ -417,13 +480,26 @@ impl ChoiceStage for CodannaChoiceStage {
 /// multi-row pools), mirroring the native choice gate.
 #[must_use]
 pub fn codanna_choice_stage(settings: &Settings, list_only: bool) -> Option<Arc<dyn ChoiceStage>> {
+    choice_stage(
+        settings,
+        list_only,
+        None,
+        Arc::new(crate::explain::ExplainService::default()),
+    )
+}
+
+pub(crate) fn choice_stage(
+    settings: &Settings,
+    list_only: bool,
+    analysis: Option<super::analysis::AnalysisSlot>,
+    service: Arc<crate::explain::ExplainService>,
+) -> Option<Arc<dyn ChoiceStage>> {
     if !settings.models.decision.is_active() {
         return None;
     }
     let backend = backend_for(ModelRole::Decision, settings)?;
-    Some(Arc::new(CodannaChoiceStage::new(
-        backend,
-        Arc::new(settings.clone()),
-        list_only,
-    )) as Arc<dyn ChoiceStage>)
+    let mut stage = CodannaChoiceStage::new(backend, Arc::new(settings.clone()), list_only);
+    stage.analysis = analysis;
+    stage.service = service;
+    Some(Arc::new(stage))
 }

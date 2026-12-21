@@ -11,13 +11,22 @@ pub fn admits_doc(section: &crate::explain::docs::DocSection, terms: &[String]) 
 /// Docs admission adapter: store-verified or term-naming sections qualify.
 pub struct CodannaDocsAdmission {
     terms: Vec<String>,
+    document_path: bool,
 }
 
 impl CodannaDocsAdmission {
     /// Build with caller-declared subject terms.
     #[must_use]
     pub fn new(terms: Vec<String>) -> Self {
-        Self { terms }
+        Self {
+            terms,
+            document_path: false,
+        }
+    }
+
+    pub(crate) fn for_document_path(mut self, document_path: bool) -> Self {
+        self.document_path = document_path;
+        self
     }
 }
 
@@ -30,7 +39,7 @@ impl fluent_grounding::grounded::DocsAdmissionPolicy for CodannaDocsAdmission {
         else {
             return false;
         };
-        if payload.store_verified {
+        if self.document_path || payload.store_verified {
             return true;
         }
         let need = self.terms.len().max(1);

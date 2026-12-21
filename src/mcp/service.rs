@@ -173,6 +173,23 @@ pub fn resolve_symbol_or_id(
             if symbols.is_empty() {
                 symbols = find_dotted_members(name, |n| facade.find_symbols_by_name(n, lang));
             }
+            if symbols.is_empty()
+                && let Some((owner, member)) = name.rsplit_once("::")
+            {
+                symbols = facade
+                    .find_symbols_by_name(member, lang)
+                    .into_iter()
+                    .filter(|symbol| {
+                        is_member_of(symbol, owner)
+                            || symbol.module_path.as_deref().is_some_and(|path| {
+                                path == owner
+                                    || path
+                                        .strip_suffix(owner)
+                                        .is_some_and(|prefix| prefix.ends_with("::"))
+                            })
+                    })
+                    .collect();
+            }
             match symbols.len() {
                 0 => SymbolResolution::NotFoundByName(name.to_string()),
                 1 => SymbolResolution::Resolved {

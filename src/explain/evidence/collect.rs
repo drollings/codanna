@@ -618,15 +618,7 @@ pub(crate) fn collect_resolved(
                 candidates,
             } => {
                 if subject {
-                    collect_ambiguous(
-                        facade,
-                        intent,
-                        limit,
-                        excerpt_cap,
-                        config,
-                        evidence,
-                        candidates,
-                    );
+                    collect_ambiguous(facade, limit, excerpt_cap, config, evidence, candidates);
                     return;
                 }
                 evidence
@@ -657,21 +649,43 @@ pub(crate) fn collect_single(
     symbol: &crate::Symbol,
 ) {
     let id = symbol.id;
-    let callers = edge_names(facade.get_calling_functions(id));
-    let callees = edge_names(facade.get_called_functions(id));
+    let mut indexed_callers = facade.get_calling_functions(id);
+    let callers = edge_names(&indexed_callers);
+    let callees = edge_names(&facade.get_called_functions(id));
     let (item, citation) = item_from_symbol(config, symbol, callers, callees, excerpt_cap);
     evidence.citations.push(citation);
     evidence.items.push(item);
     evidence.scope = "single-symbol".to_string();
     if intent == Intent::CallerSeeking {
         // Callers are the answer; the target rides first for context.
-        for caller in facade.get_calling_functions(id) {
-            if evidence.items.len() >= limit.max(1) {
-                break;
-            }
-            if caller.id == symbol.id {
-                continue;
-            }
+        if indexed_callers.is_empty() {
+            evidence.gaps.push(Gap {
+                kind: "no-indexed-callers".into(),
+                detail: format!(
+                    "No indexed callers of '{}'; calls outside the indexed graph were not assessed",
+                    symbol.name
+                ),
+            });
+        }
+        indexed_callers.retain(|caller| caller.id != id);
+        indexed_callers.sort_by_key(|caller| {
+            (
+                caller.is_test == Some(true),
+                path_penalty(&caller.file_path, &caller.name),
+                caller.id.value(),
+            )
+        });
+        let available = limit.saturating_sub(evidence.items.len());
+        if indexed_callers.len() > available {
+            evidence.gaps.push(Gap {
+                kind: "callers-capped".into(),
+                detail: format!(
+                    "collecting {available} of {} indexed callers",
+                    indexed_callers.len()
+                ),
+            });
+        }
+        for caller in indexed_callers.into_iter().take(available) {
             let (item, citation) =
                 item_from_symbol(config, &caller, Vec::new(), Vec::new(), excerpt_cap);
             evidence.citations.push(citation);
@@ -689,7 +703,6 @@ pub(crate) fn collect_single(
 /// would cost the answer its prose and its snippet.
 pub(crate) fn collect_ambiguous(
     facade: &IndexFacade,
-    intent: Intent,
     limit: usize,
     excerpt_cap: usize,
     config: &Settings,
@@ -697,20 +710,30 @@ pub(crate) fn collect_ambiguous(
     ambiguous: Vec<crate::Symbol>,
 ) {
     let mut candidates = ambiguous;
-    candidates.sort_by_key(|s| s.id.value());
+    candidates.sort_by_key(|s| {
+        (
+            s.is_test == Some(true),
+            path_penalty(&s.file_path, &s.name),
+            s.id.value(),
+        )
+    });
+    let total = candidates.len();
     candidates.truncate(limit.max(1));
+    if total > candidates.len() {
+        evidence.gaps.push(Gap {
+            kind: "target-cap".into(),
+            detail: format!("{} of {total} candidate definitions inspected; refine with a symbol_id or qualified name", candidates.len()),
+        });
+    }
     let mut rows = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
-        let callers = if intent == Intent::CallerSeeking {
-            edge_names(facade.get_calling_functions(candidate.id))
-        } else {
-            Vec::new()
-        };
+        let callers = edge_names(&facade.get_calling_functions(candidate.id));
+        let callees = edge_names(&facade.get_called_functions(candidate.id));
         rows.push(item_from_symbol(
             config,
             candidate,
             callers,
-            Vec::new(),
+            callees,
             excerpt_cap,
         ));
     }
@@ -732,13 +755,15 @@ pub(crate) fn collect_ambiguous(
         .iter()
         .map(|item| item.symbol.clone())
         .collect();
-    if evidence.items.len() == 1 {
+    if evidence.items.len() == 1 && total <= limit.max(1) {
         // One definition after folding: this is a resolution, not a list.
         evidence.answer_keys = names;
         evidence.scope = "single-symbol".to_string();
         return;
     }
-    if let Some(first) = names.first() {
+    if let Some(first) = names.first()
+        && names.iter().all(|name| name == first)
+    {
         evidence.gaps.push(ambiguity_gap(first, &candidates));
     }
     evidence.list_only = true;

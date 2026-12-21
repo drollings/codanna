@@ -1,7 +1,6 @@
 //! Live project facts outside the symbol index.
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 
 use crate::indexing::IndexFacade;
@@ -9,7 +8,7 @@ use crate::indexing::walker::FileWalker;
 use crate::query::{live_bytes_for, significant_terms, tokens_with_camel_subtokens};
 use crate::{Symbol, SymbolKind};
 
-use super::docs::EXPLAIN_DOC_FILE_BYTES;
+use super::docs::read_bounded_text;
 
 pub(super) const CARGO_MANIFEST: &str = "Cargo.toml";
 
@@ -18,20 +17,8 @@ pub(super) struct CargoFeatureFacts {
     pub source: Option<Symbol>,
 }
 
-fn read_project_file(path: &Path) -> Option<String> {
-    if !path.symlink_metadata().ok()?.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
-    file.take(EXPLAIN_DOC_FILE_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() as u64 <= EXPLAIN_DOC_FILE_BYTES).then_some(text)
-}
-
 fn read_manifest(root: &Path) -> Option<toml::Value> {
-    toml::from_str(&read_project_file(&root.join(CARGO_MANIFEST))?).ok()
+    toml::from_str(&read_bounded_text(&root.join(CARGO_MANIFEST))?).ok()
 }
 
 /// Match explicit feature/default-build questions against declarations in the
@@ -280,7 +267,7 @@ fn append_build_requirements(summary: &mut String, root: &Path, manifest: &toml:
             6,
         );
     }
-    if let Some(readme) = read_project_file(&root.join("README.md")) {
+    if let Some(readme) = read_bounded_text(&root.join("README.md")) {
         for section in super::docs::sections("README.md", &readme) {
             if section.heading.eq_ignore_ascii_case("requirements")
                 && let Some(line) = section

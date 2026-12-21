@@ -25,6 +25,107 @@ fn args_for(question: &str) -> ExplainArgs {
     }
 }
 
+#[tokio::test]
+async fn embedded_mentions_anchor_the_same_live_definition() {
+    let live = common::live_workspace();
+    let mut expected = None;
+    for question in [
+        "worker_step",
+        "`worker_step`",
+        "How does worker_step run a request?",
+        "How does `worker_step` run a request?",
+        "Who calls `worker_step`?",
+    ] {
+        let mut args = args_for(question);
+        args.limit = Some(1);
+        let answer =
+            codanna::explain::answer_generic_without_vector_precondition(&args, &live.facade)
+                .await
+                .expect("answers");
+        let value = answer_json(&answer);
+        let row = &value["evidence"][0];
+        assert_eq!(row["citation"], "mechanism.rs :: worker_step", "{question}");
+        assert_eq!(row["freshness"], "fresh", "{question}");
+        assert_eq!(
+            expected.get_or_insert_with(|| row["symbol_id"].clone()),
+            &row["symbol_id"]
+        );
+        let neighbor = &value["investigation"]["targets"][0]["neighbors"][0];
+        assert_eq!(neighbor["relation"], "CalledBy");
+        assert_eq!(neighbor["citation"], "mechanism.rs :: orchestrator");
+    }
+}
+
+#[tokio::test]
+async fn live_document_section_leads_to_verified_code() {
+    let live = common::live_workspace();
+    std::fs::write(
+        live._dir.path().join("README.md"),
+        "# Scheduling contract\nThe scheduling contract runs `worker_step` once per request.\n",
+    )
+    .unwrap();
+    let answer = codanna::explain::answer_generic_without_vector_precondition(
+        &args_for("Explain the scheduling contract"),
+        &live.facade,
+    )
+    .await
+    .expect("answers");
+    let value = answer_json(&answer);
+    assert_eq!(
+        value["docs"][0]["citation"],
+        "README.md :: Scheduling contract"
+    );
+    assert_eq!(
+        value["investigation"]["document_links"][0]["citation"],
+        "mechanism.rs :: worker_step"
+    );
+    assert_eq!(value["evidence"][0]["freshness"], "fresh");
+    let out = codanna::explain::answer_generic_without_vector_precondition(
+        &args_for("README.md"),
+        &live.facade,
+    )
+    .await
+    .expect("answers a document that has no code symbols");
+    let value = answer_json(&out);
+    assert_eq!(value["scope"], "document");
+    assert_eq!(
+        value["docs"][0]["citation"],
+        "README.md :: Scheduling contract"
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_embedded_name_keeps_distinct_candidates() {
+    let mut live = common::live_workspace();
+    let path = live._dir.path().join("other.rs");
+    std::fs::write(&path, "pub fn worker_step() {}\n").expect("fixture writes");
+    live.facade
+        .index_file(path.to_str().expect("path is UTF-8"))
+        .expect("fixture indexes");
+    let args = args_for("How does `worker_step` process a request?");
+    let out = codanna::explain::answer_generic_without_vector_precondition(&args, &live.facade)
+        .await
+        .expect("answers");
+    let value = answer_json(&out);
+    assert_eq!(value["provenance"]["route"], "ambiguity-list");
+    let targets = value["investigation"]["targets"]
+        .as_array()
+        .expect("targets");
+    assert_eq!(targets.len(), 2);
+    assert_ne!(targets[0]["symbol_id"], targets[1]["symbol_id"]);
+    assert!(
+        targets
+            .iter()
+            .any(|target| target["citation"] == "mechanism.rs :: worker_step"
+                && target["call_sites"][0]["citation"] == "mechanism.rs :: orchestrator")
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|target| target["citation"] == "other.rs :: worker_step")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocking_wrapper_runs_inside_async_runtime() {
     // The CLI entry is async; the sync serving wrapper must not
@@ -41,9 +142,11 @@ async fn blocking_wrapper_runs_inside_async_runtime() {
         .expect("blocking wrapper answers inside a runtime");
     let value = answer_json(&out);
     assert_eq!(value["query"], "what is multiply");
-    assert!(!value["planned_searches"]
-        .as_array()
-        .is_none_or(|rows| rows.is_empty()));
+    assert!(
+        !value["planned_searches"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty())
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -63,12 +166,10 @@ async fn generic_engine_live_deterministic_parity() {
     for question in queries {
         let label = format!("live-generic:{question}");
         let args = args_for(question);
-        let generic = codanna::explain::answer_generic_without_vector_precondition(
-            &args,
-            &live.facade,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("generic answer failed for {label}: {error}"));
+        let generic =
+            codanna::explain::answer_generic_without_vector_precondition(&args, &live.facade)
+                .await
+                .unwrap_or_else(|error| panic!("generic answer failed for {label}: {error}"));
         let generic_body = match &generic.body {
             codanna::explain::ExplainBody::Json(body) => body.clone(),
             codanna::explain::ExplainBody::Markdown(body) => body.clone(),
@@ -78,7 +179,11 @@ async fn generic_engine_live_deterministic_parity() {
         let planned = codanna::explain::plan::plan(&args.query)
             .unwrap_or_else(|error| panic!("plan failed for {label}: {error}"));
         assert_eq!(generic_value["intent"], planned.intent, "intent {label}");
-        assert_eq!(generic_value["subject"], serde_json::to_value(&planned.subject).expect("subject serializes"), "subject {label}");
+        assert_eq!(
+            generic_value["subject"],
+            serde_json::to_value(&planned.subject).expect("subject serializes"),
+            "subject {label}"
+        );
         assert!(
             !generic_value["planned_searches"]
                 .as_array()
@@ -113,7 +218,10 @@ async fn generic_engine_live_deterministic_parity() {
         total_calls += 1;
         eprintln!("{label}: generic_chars={}", generic_body.len());
     }
-    eprintln!("generic-live-batch: queries={} chars={total_chars}", queries.len());
+    eprintln!(
+        "generic-live-batch: queries={} chars={total_chars}",
+        queries.len()
+    );
     assert_eq!(total_calls, queries.len());
 }
 
@@ -124,30 +232,29 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
     let live = common::live_workspace();
     let question = "what is multiply";
     let planned = codanna::explain::plan::plan(
-        &question.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
+        &question
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
     )
     .expect("plan builds");
     let calls = Arc::new(AtomicUsize::new(0));
     // One shared retrieval per query; every planned lookup serves the same
     // candidates through its own provider (one counted call per lookup).
-    let bundle = Arc::new(
-        codanna::explain::retrieval::retrieve_candidates(
-            &live.facade,
-            &live.settings,
-            codanna::query::Intent::Definition,
-            question,
-            8,
-        ),
-    );
+    let bundle = Arc::new(codanna::explain::retrieval::retrieve_candidates(
+        &live.facade,
+        &live.settings,
+        codanna::query::Intent::Definition,
+        question,
+        8,
+    ));
     let mut builder = fluent_grounding::grounded::GroundedEngine::builder();
     for name in &planned.planned_searches {
-        let source = Arc::new(
-            codanna::explain::adapter::live::RetrievalSource::new(
-                name.clone(),
-                Arc::clone(&bundle),
-                Arc::clone(&calls),
-            ),
-        );
+        let source = Arc::new(codanna::explain::adapter::live::RetrievalSource::new(
+            name.clone(),
+            Arc::clone(&bundle),
+            Arc::clone(&calls),
+        ));
         builder = builder.source(
             name.clone(),
             source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
@@ -155,28 +262,28 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
     }
     let terms = planned.subject.clone();
     builder = builder
-        .projection(Arc::new(
-            codanna::explain::adapter::projection::CodannaProjection,
-        ) as Arc<dyn fluent_grounding::grounded::RecordProjection>)
+        .projection(
+            Arc::new(codanna::explain::adapter::projection::CodannaProjection)
+                as Arc<dyn fluent_grounding::grounded::RecordProjection>,
+        )
         .rank_policy(Arc::new(codanna::explain::adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
         .grounding_policy(Arc::new(
             codanna::explain::adapter::grounding::CodannaGroundingPolicy::from_settings(
                 &live.settings,
             ),
-        ) as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
-        .docs_admission_policy(Arc::new(
-            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
-        ) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>);
+        )
+            as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
+        .docs_admission_policy(
+            Arc::new(codanna::explain::adapter::docs::CodannaDocsAdmission::new(
+                terms.clone(),
+            )) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>,
+        );
     // Rank applies on every route, including file scope, so ordering twins
     // the native task-value sort.
-    let engine = builder
-        .build()
-        .expect("live engine builds");
+    let engine = builder.build().expect("live engine builds");
     let answer = engine
-        .answer(
-            fluent_grounding::grounded::Query::new(question.to_string()).with_terms(terms),
-        )
+        .answer(fluent_grounding::grounded::Query::new(question.to_string()).with_terms(terms))
         .await
         .expect("live answer");
     assert_eq!(
@@ -214,7 +321,11 @@ fn rich_workspace() -> RichWorkspace {
         "/// Multiplies two numbers.\nfn multiply(x: f64, y: f64) -> f64 {\n    x * y\n}\n/// Adds two numbers.\nfn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
     )
     .expect("write lib.rs");
-    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").expect("write Cargo.toml");
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write Cargo.toml");
     std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
     std::fs::write(
         dir.path().join("src").join("lib.rs"),
@@ -239,13 +350,12 @@ fn rich_workspace() -> RichWorkspace {
             .index_file(dir.path().join(file).to_str().expect("utf8"))
             .expect("index file");
     }
-    RichWorkspace {
-        _dir: dir,
-        facade,
-    }
+    RichWorkspace { _dir: dir, facade }
 }
 
-fn workspace_snapshot_limited(dir: &std::path::Path) -> std::collections::BTreeMap<String, (u64, std::time::SystemTime)> {
+fn workspace_snapshot_limited(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, (u64, std::time::SystemTime)> {
     let mut out = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(top) = stack.pop() {
@@ -259,7 +369,11 @@ fn workspace_snapshot_limited(dir: &std::path::Path) -> std::collections::BTreeM
                 }
                 stack.push(path);
             } else if path.is_file() {
-                let rel = path.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
                 let meta = std::fs::metadata(&path).unwrap();
                 out.insert(
                     rel,
@@ -312,23 +426,28 @@ async fn full_generic_battery_e2e() {
                 trace: true,
             };
             let generic =
-                codanna::explain::answer_generic_without_vector_precondition(
-                    &args, &live.facade,
-                )
-                .await
-                .unwrap_or_else(|error| panic!("generic answer failed for {label}: {error}"));
+                codanna::explain::answer_generic_without_vector_precondition(&args, &live.facade)
+                    .await
+                    .unwrap_or_else(|error| panic!("generic answer failed for {label}: {error}"));
             let generic_value = answer_json(&generic);
             let planned = codanna::explain::plan::plan(&args.query)
                 .unwrap_or_else(|error| panic!("plan failed for {label}: {error}"));
             assert_eq!(generic_value["intent"], planned.intent, "intent {label}");
-            assert_eq!(generic_value["subject"], serde_json::to_value(&planned.subject).expect("subject serializes"), "subject {label}");
+            assert_eq!(
+                generic_value["subject"],
+                serde_json::to_value(&planned.subject).expect("subject serializes"),
+                "subject {label}"
+            );
             assert!(
                 !generic_value["planned_searches"]
                     .as_array()
                     .is_none_or(|rows| rows.is_empty()),
                 "planned searches {label}"
             );
-            let rows = generic_value["evidence"].as_array().cloned().unwrap_or_default();
+            let rows = generic_value["evidence"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let rungs = generic_value["provenance"]["rungs"]
                 .as_array()
                 .cloned()
@@ -381,7 +500,10 @@ async fn full_generic_battery_e2e() {
     }
     let after = workspace_snapshot_limited(live._dir.path());
     assert_eq!(before, after, "battery writes nothing to the workspace");
-    eprintln!("generic battery: hermetic questions={} variants=2 all end-to-end green", questions.len());
+    eprintln!(
+        "generic battery: hermetic questions={} variants=2 all end-to-end green",
+        questions.len()
+    );
 }
 
 #[test]
@@ -390,7 +512,10 @@ fn no_hidden_snapshot_or_oracle_collect_in_generic_path() {
     // query; a second `collect` (snapshot/oracle) inside the adapter or
     // renderer would double retrieval and reintroduce hidden model/cache
     // side effects behind the engine.
-    for file in ["src/explain/adapter/live.rs", "src/explain/adapter/answer.rs"] {
+    for file in [
+        "src/explain/adapter/live.rs",
+        "src/explain/adapter/answer.rs",
+    ] {
         let text = std::fs::read_to_string(file).expect("adapter file reads");
         for forbidden in [
             "evidence::collect(",
@@ -430,21 +555,23 @@ fn mandatory_freshness_gaps_stay_visible() {
         .enable_all()
         .build()
         .expect("runtime builds");
-    let answer = runtime.block_on(
-        fluent_grounding::grounded::GroundedEngine::builder()
-            .source(
-                "a".to_string(),
-                common::counting_source("a", vec![record], vec![]).0
-                    as std::sync::Arc<dyn fluent_grounding::grounded::EvidenceSource>,
-            )
-            .build()
-            .expect("engine builds")
-            .answer_plan(
-                fluent_grounding::grounded::Plan::new("q", "definition")
-                    .with_terms(vec!["bare".to_string()])
-                    .with_lookups(vec![fluent_grounding::grounded::PlannedLookup::new("a")]),
-            ),
-    ).expect("answers");
+    let answer = runtime
+        .block_on(
+            fluent_grounding::grounded::GroundedEngine::builder()
+                .source(
+                    "a".to_string(),
+                    common::counting_source("a", vec![record], vec![]).0
+                        as std::sync::Arc<dyn fluent_grounding::grounded::EvidenceSource>,
+                )
+                .build()
+                .expect("engine builds")
+                .answer_plan(
+                    fluent_grounding::grounded::Plan::new("q", "definition")
+                        .with_terms(vec!["bare".to_string()])
+                        .with_lookups(vec![fluent_grounding::grounded::PlannedLookup::new("a")]),
+                ),
+        )
+        .expect("answers");
     let row_gaps: Vec<&str> = answer
         .records
         .iter()

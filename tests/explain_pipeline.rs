@@ -1238,6 +1238,7 @@ fn answer_with(body: String, items: Vec<EvidenceItem>, gaps: Vec<codanna::query:
         *row_labels.entry(label.to_string()).or_insert(0) += 1;
     }
     Answer {
+        investigation: Default::default(),
         query: "what is multiply".to_string(),
         intent: "definition".to_string(),
         confidence: 0.85,

@@ -90,7 +90,14 @@ pub(crate) fn collect_recall(
             ],
         );
     }
-    let depth = config.recall.max_candidates.max(limit).max(1);
+    let requested_depth = config.recall.max_candidates.max(limit).max(1);
+    let depth = requested_depth.min(EXPLAIN_RECALL_DEPTH);
+    if depth < requested_depth {
+        evidence.gaps.push(Gap {
+            kind: "recall-depth-cap".into(),
+            detail: format!("explain capped the requested recall depth of {requested_depth} at {depth} per probe"),
+        });
+    }
     // Rows pool at depth; the shared order-and-trim in `collect` aligns
     // citations and cuts to the serving limit after advisory ordering.
     type Row = (EvidenceItem, Citation);
@@ -102,100 +109,115 @@ pub(crate) fn collect_recall(
             evidence.citations.push(citation);
         }
     };
-    let lexical_start = std::time::Instant::now();
-    let mut lexical_pooled: Vec<Row> = Vec::new();
-    let mut lexical_doctrine: Option<(bool, Vec<String>)> = None;
-    let mut lexical_err: Option<String> = None;
-    match facade.search_gated(retrieval, depth, None, None, None) {
-        Ok(rows) => {
-            lexical_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
-            let mut seen = std::collections::HashSet::new();
-            for hit in rows
-                .kept
-                .into_iter()
-                .chain(rows.demoted)
-                .chain(rows.unjudged)
-            {
-                if !seen.insert(hit.symbol_id.value()) {
-                    continue;
+    let lexical = || {
+        let lexical_start = std::time::Instant::now();
+        let mut lexical_pooled: Vec<Row> = Vec::new();
+        let mut lexical_doctrine: Option<(bool, Vec<String>)> = None;
+        let mut lexical_err: Option<String> = None;
+        match facade.search_gated(retrieval, depth, None, None, None) {
+            Ok(rows) => {
+                lexical_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
+                let mut seen = std::collections::HashSet::new();
+                for hit in rows
+                    .kept
+                    .into_iter()
+                    .chain(rows.demoted)
+                    .chain(rows.unjudged)
+                {
+                    if !seen.insert(hit.symbol_id.value()) {
+                        continue;
+                    }
+                    lexical_pooled.push(item_from_search(config, &hit, excerpt_cap));
                 }
-                lexical_pooled.push(item_from_search(config, &hit, excerpt_cap));
             }
+            Err(detail) => lexical_err = Some(detail.to_string()),
         }
-        Err(detail) => lexical_err = Some(detail.to_string()),
-    }
-    // Root probe: the question's inflected words ("reranking") never match
-    // the roots code is named in ("rerank"), so the lexical leg misses the
-    // very row the question is about. A second gated search over the stems
-    // joins the same lexical pool, ranked behind the literal hits. One
-    // extra indexed read, no new rung, no new kernel.
-    let stems: Vec<String> = significant_terms(retrieval)
-        .iter()
-        .flat_map(|term| crate::query::stem_variants(term))
-        .filter(|stem| stem.len() >= 4)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if !stems.is_empty() {
-        let mut seen: std::collections::HashSet<u32> = lexical_pooled
+        // Root probe: the question's inflected words ("reranking") never match
+        // the roots code is named in ("rerank"), so the lexical leg misses the
+        // very row the question is about. A second gated search over the stems
+        // joins the same lexical pool, ranked behind the literal hits. One
+        // extra indexed read, no new rung, no new kernel.
+        let stems: Vec<String> = significant_terms(retrieval)
             .iter()
-            .map(|(item, _)| item.symbol_id)
+            .flat_map(|term| crate::query::stem_variants(term))
+            .filter(|stem| stem.len() >= 4)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
-        if let Ok(rows) = facade.search_gated(&stems.join(" "), depth, None, None, None) {
-            for hit in rows
-                .kept
-                .into_iter()
-                .chain(rows.demoted)
-                .chain(rows.unjudged)
-            {
-                if !seen.insert(hit.symbol_id.value()) {
-                    continue;
+        if !stems.is_empty() {
+            let mut seen: std::collections::HashSet<u32> = lexical_pooled
+                .iter()
+                .map(|(item, _)| item.symbol_id)
+                .collect();
+            if let Ok(rows) = facade.search_gated(&stems.join(" "), depth, None, None, None) {
+                for hit in rows
+                    .kept
+                    .into_iter()
+                    .chain(rows.demoted)
+                    .chain(rows.unjudged)
+                {
+                    if !seen.insert(hit.symbol_id.value()) {
+                        continue;
+                    }
+                    lexical_pooled.push(item_from_search(config, &hit, excerpt_cap));
                 }
-                lexical_pooled.push(item_from_search(config, &hit, excerpt_cap));
             }
         }
-    }
-    let lexical_ms = lexical_start.elapsed().as_millis();
+        let lexical_ms = lexical_start.elapsed().as_millis();
+        (lexical_pooled, lexical_doctrine, lexical_err, lexical_ms)
+    };
+    let semantic = || {
+        let semantic_start = std::time::Instant::now();
+        let mut semantic_pooled: Vec<Row> = Vec::new();
+        let mut semantic_doctrine: Option<(bool, Vec<String>)> = None;
+        let mut semantic_err: Option<String> = None;
+        // Admission backstop: the picked absolute cosine cutoff (0.6,
+        // shipped; re-pinned by the live sweep) filters the vector leg
+        // before fusion. Relative admission (margin + rank floor) decides
+        // entry first; this only removes what the margin already passed
+        // but the cutoff refuses. No new constants, no new config keys.
+        match facade.semantic_search_docs_gated(
+            retrieval,
+            depth,
+            Some(config.semantic_search.threshold),
+            None,
+        ) {
+            Ok(rows) => {
+                semantic_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
+                let mut seen = std::collections::HashSet::new();
+                for (symbol, _score) in rows
+                    .kept
+                    .into_iter()
+                    .chain(rows.demoted)
+                    .chain(rows.unjudged)
+                {
+                    if !seen.insert(symbol.id.value()) {
+                        continue;
+                    }
+                    semantic_pooled.push(item_from_symbol(
+                        config,
+                        &symbol,
+                        Vec::new(),
+                        Vec::new(),
+                        excerpt_cap,
+                    ));
+                }
+            }
+            Err(detail) => semantic_err = Some(detail.to_string()),
+        }
+        let semantic_ms = semantic_start.elapsed().as_millis();
+        (
+            semantic_pooled,
+            semantic_doctrine,
+            semantic_err,
+            semantic_ms,
+        )
+    };
+    let (
+        (lexical_pooled, lexical_doctrine, lexical_err, lexical_ms),
+        (semantic_pooled, semantic_doctrine, semantic_err, semantic_ms),
+    ) = rayon::join(lexical, semantic);
     let lexical_fired = !lexical_pooled.is_empty();
-    let semantic_start = std::time::Instant::now();
-    let mut semantic_pooled: Vec<Row> = Vec::new();
-    let mut semantic_doctrine: Option<(bool, Vec<String>)> = None;
-    let mut semantic_err: Option<String> = None;
-    // Admission backstop: the picked absolute cosine cutoff (0.6,
-    // shipped; re-pinned by the live sweep) filters the vector leg
-    // before fusion. Relative admission (margin + rank floor) decides
-    // entry first; this only removes what the margin already passed
-    // but the cutoff refuses. No new constants, no new config keys.
-    match facade.semantic_search_docs_gated(
-        retrieval,
-        depth,
-        Some(config.semantic_search.threshold),
-        None,
-    ) {
-        Ok(rows) => {
-            semantic_doctrine = Some((rows.doctrine_abstained, rows.doctrine_reasons.clone()));
-            let mut seen = std::collections::HashSet::new();
-            for (symbol, _score) in rows
-                .kept
-                .into_iter()
-                .chain(rows.demoted)
-                .chain(rows.unjudged)
-            {
-                if !seen.insert(symbol.id.value()) {
-                    continue;
-                }
-                semantic_pooled.push(item_from_symbol(
-                    config,
-                    &symbol,
-                    Vec::new(),
-                    Vec::new(),
-                    excerpt_cap,
-                ));
-            }
-        }
-        Err(detail) => semantic_err = Some(detail.to_string()),
-    }
-    let semantic_ms = semantic_start.elapsed().as_millis();
     let semantic_fired = !semantic_pooled.is_empty();
     // Per-leg outcomes, one per attempted leg: empty, capped, faulted,
     // contributed, or skipped — never overwritten, accumulated as gaps.

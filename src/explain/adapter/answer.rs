@@ -100,10 +100,10 @@ pub fn final_scope(
     card_present: bool,
     served: usize,
 ) -> String {
-    if head_scope == "file" {
-        return "file".to_string();
+    if matches!(head_scope, "file" | "document") {
+        return head_scope.to_string();
     }
-    if card_present || intent == crate::query::Intent::Orientation {
+    if card_present || (intent == crate::query::Intent::Orientation && head_scope == "project") {
         return "project".to_string();
     }
     if served == 0 {
@@ -131,7 +131,8 @@ pub fn map_answer(
     // Native presentation filters over served docs: doc-led answers and
     // the docs-only path render only task-qualified sections.
     let doc_terms = crate::explain::docs::required_terms(&planned.query);
-    let empty_pool = answer.records.is_empty() && context.card_text.is_none();
+    let empty_pool =
+        answer.records.is_empty() && context.card_text.is_none() && context.scope != "document";
     if empty_pool {
         let qualified: Vec<_> = docs
             .iter()
@@ -146,6 +147,7 @@ pub fn map_answer(
     // native composition filter over the same served state.
     let doc_leads = crate::explain::docs::select_answer(&docs, &doc_terms).is_some()
         && !context.list_only
+        && context.scope != "document"
         && context.scope != "file"
         && context.scope != "single-symbol"
         && context.intent != Intent::CallerSeeking
@@ -162,9 +164,11 @@ pub fn map_answer(
         context.card_text.is_some(),
         answer.records.len(),
     );
-    let route = if scope == "file" {
+    let route = if scope == "document" {
+        "document path".to_string()
+    } else if scope == "file" {
         "file scope".to_string()
-    } else if context.intent == Intent::Orientation || context.card_text.is_some() {
+    } else if scope == "project" || context.card_text.is_some() {
         "card".to_string()
     } else if answer.records.is_empty() {
         "abstain".to_string()
@@ -230,6 +234,7 @@ pub fn map_answer(
         }
     };
     crate::explain::render::Answer {
+        investigation: Default::default(),
         query: planned.query.clone(),
         intent: planned.intent.clone(),
         confidence: planned.confidence,
@@ -395,6 +400,16 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
         } else {
             None
         };
+        if scope == "document" && !doc_sections.is_empty() {
+            return fallback(
+                format!(
+                    "Showing {} live documentation section(s) from `{}`.",
+                    doc_sections.len(),
+                    doc_sections[0].file
+                ),
+                fluent_grounding::grounded::BodySource::deterministic_digest(),
+            );
+        }
         // Empty pool without a card: doc-only excerpt or abstention.
         if items.is_empty() && self.card_text.is_none() {
             match qualified_doc.as_ref() {
@@ -476,11 +491,21 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
                 && !items
                     .iter()
                     .any(|item| evidence::coverage_of(item, &terms) > 0));
-        let unanswered = input.doctrine_abstained
-            || input
-                .gaps
-                .iter()
-                .any(|gap| gap.kind.as_str() == "no-relevant-hit");
+        let unanswered = match input.substantiation {
+            fluent_grounding::grounded::Substantiation::Ungrounded { reasons } => {
+                Some(if input.doctrine_abstained {
+                    "Grounding did not substantiate the question; the indexed rows below are leads."
+                } else if reasons
+                    .iter()
+                    .any(|reason| reason == "no served row was judged relevant")
+                {
+                    "No served row was judged relevant; the indexed rows below are leads."
+                } else {
+                    "The available evidence is insufficient to confirm an answer."
+                })
+            }
+            _ => None,
+        };
         let body_and_source = match self.card_text.clone() {
             Some(card) => (
                 card,
@@ -502,9 +527,10 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
                     .to_string(),
                 fluent_grounding::grounded::BodySource::deterministic_digest(),
             ),
-            None if unanswered => (
+            None if unanswered.is_some() => (
                 format!(
-                    "No code row was judged relevant; treat the rows below as best-effort candidates.\n\n{}",
+                    "{}\n\n{}",
+                    unanswered.unwrap_or_default(),
                     synthesize::deterministic_digest(&digest_rows)
                 ),
                 fluent_grounding::grounded::BodySource::deterministic_digest(),

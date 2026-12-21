@@ -46,7 +46,9 @@ pub fn plan(query_words: &[String]) -> Result<ExplainPlan, String> {
     }
     let verdict = classify(&query);
     // File-shaped questions list members; the search table never serves them.
-    let planned = if crate::query::is_path_query(&query) {
+    let planned = if super::docs::document_path(&query).is_some() {
+        vec!["document-path".to_string()]
+    } else if crate::query::is_path_query(&query) {
         vec!["file-scope".to_string()]
     } else {
         planned_searches(verdict.intent)

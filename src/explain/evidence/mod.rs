@@ -22,7 +22,7 @@ use crate::query::{
 };
 
 use super::docs::{
-    DocSection, EXPLAIN_DOC_ROWS, admits_store_direct, grep_scoped as grep_docs_scoped, qualifies,
+    DocSection, EXPLAIN_DOC_ROWS, admits_store_direct, qualifies,
     required_terms as doc_required_terms,
 };
 use super::snippet::{CallSite, SourceSnippet, call_sites, source_snippet};
@@ -39,6 +39,8 @@ pub const EXPLAIN_EDGE_NAMES: usize = 5;
 /// One-hop graph neighbors for recall rows: a mechanism answer needs a
 /// method's callees, a type answer its members. Capped and keep-all.
 pub const EXPLAIN_GRAPH_ROWS: usize = 4;
+/// Maximum candidates acquired per lexical or vector probe, before fusion.
+pub(crate) const EXPLAIN_RECALL_DEPTH: usize = 64;
 /// Seeds expanded per recall answer; near rows first.
 pub const EXPLAIN_GRAPH_SEEDS: usize = 3;
 /// Name-component supplement rows: whole-word query terms never match
@@ -195,9 +197,16 @@ pub(crate) fn is_fixture_path(file: &str) -> bool {
     file.starts_with("tests/")
         || file.starts_with("examples/")
         || file.starts_with("benches/")
-        || file.contains("/tests/")
-        || file.contains("/fixtures/")
-        || file.contains("test_")
+        || file.split('/').any(|part| {
+            matches!(
+                part,
+                "tests" | "fixtures" | "examples" | "benches" | "generated"
+            )
+        })
+        || file
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("test_") || name.contains("_test."))
 }
 
 /// True when the pool substantiates nothing: empty, zero usable verdicts
@@ -292,17 +301,17 @@ pub(crate) fn enrich_top_edges(facade: &IndexFacade, items: &mut [EvidenceItem])
             continue;
         };
         if item.callers.is_empty() {
-            item.callers = edge_names(facade.get_calling_functions(id));
+            item.callers = edge_names(&facade.get_calling_functions(id));
         }
         if item.callees.is_empty() {
-            item.callees = edge_names(facade.get_called_functions(id));
+            item.callees = edge_names(&facade.get_called_functions(id));
         }
     }
 }
 
 /// Names of related symbols, capped for the prompt.
-pub(crate) fn edge_names(symbols: Vec<crate::Symbol>) -> Vec<String> {
-    let mut names: Vec<String> = symbols.into_iter().map(|s| s.name.to_string()).collect();
+pub(crate) fn edge_names(symbols: &[crate::Symbol]) -> Vec<String> {
+    let mut names: Vec<String> = symbols.iter().map(|s| s.name.to_string()).collect();
     names.sort();
     names.dedup();
     names.truncate(EXPLAIN_EDGE_NAMES);

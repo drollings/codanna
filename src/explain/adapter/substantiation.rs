@@ -129,3 +129,33 @@ impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationP
         }
     }
 }
+
+/// Serving requires a verified witness for narrative. The legacy policy
+/// remains available to calibration fixtures with synthetic records.
+pub(crate) struct VerifiedSubstantiation;
+
+impl fluent_grounding::grounded::SubstantiationPolicy for VerifiedSubstantiation {
+    fn substantiate(
+        &self,
+        input: fluent_grounding::grounded::SubstantiationInput<'_>,
+    ) -> fluent_grounding::grounded::Substantiation {
+        use fluent_grounding::grounded::Substantiation;
+        if input.docs.is_empty()
+            && !input.records.is_empty()
+            && !input
+                .records
+                .iter()
+                .any(|record| record.freshness.is_fresh())
+        {
+            return Substantiation::Ungrounded {
+                reasons: vec!["no served code citation verified against live bytes".into()],
+            };
+        }
+        if input.docs.is_empty() && input.grounding.abstained {
+            return Substantiation::Ungrounded {
+                reasons: input.grounding.reasons.clone(),
+            };
+        }
+        CodannaSubstantiationPolicy.substantiate(input)
+    }
+}

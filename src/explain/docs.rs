@@ -14,6 +14,7 @@
 //! `file :: symbol` — never line numbers.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::indexing::walker::walk_files;
@@ -23,6 +24,17 @@ use crate::query::{GroundedHit, significant_terms, subject_coverage, tokens_with
 /// Extensions the docs leg reads; markdown first, plain text as the
 /// common fallback for `docs/` trees.
 const DOC_EXTENSIONS: &[&str] = &["md", "markdown", "mdx", "txt", "rst"];
+
+pub(super) fn document_path(query: &str) -> Option<&Path> {
+    let raw = query.trim().trim_matches('`');
+    let path = Path::new(raw);
+    (!raw.contains(char::is_whitespace)
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| DOC_EXTENSIONS.contains(&extension)))
+    .then_some(path)
+}
 /// Files scanned per question. The walk is sorted, so the cut is stable.
 pub const EXPLAIN_DOC_FILES: usize = 200;
 /// Bytes read per doc file; a larger file is skipped, never half-read.
@@ -34,8 +46,20 @@ pub const EXPLAIN_DOC_SECTION_LINES: usize = 12;
 /// Chars kept per served section; truncation is labelled, never silent.
 pub const EXPLAIN_DOC_SECTION_CHARS: usize = 600;
 
+pub(super) fn read_bounded_text(path: &Path) -> Option<String> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(EXPLAIN_DOC_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= EXPLAIN_DOC_FILE_BYTES).then_some(text)
+}
+
 /// One citable documentation section: a heading plus the prose under it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DocSection {
     /// Workspace-relative file path.
     pub file: String,
@@ -186,7 +210,16 @@ fn build_section(
 /// covers every real query atom fail the bar.
 #[must_use]
 pub fn required_terms(query: &str) -> Vec<String> {
-    significant_terms(query)
+    let mut terms = significant_terms(query);
+    if query
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("explain"))
+        && terms.len() > 1
+    {
+        terms.retain(|term| term != "explain");
+    }
+    terms
 }
 
 /// All matching forms of one required query term: the term itself plus its
@@ -217,6 +250,58 @@ fn score(section: &mut DocSection, terms: &[String]) {
     let forms: Vec<String> = terms.iter().flat_map(|term| term_forms(term)).collect();
     section.heading_focus = heading_focus(&section.heading, &forms);
     section.heading_hit = section.heading_focus > 0.0;
+}
+
+/// Retain the heading plus the most pertinent part of a long section.
+/// Qualification still sees only the bytes we can show, never terms found
+/// in parts of the document outside the excerpt.
+fn focus_section(section: &mut DocSection, lines: &[&str], terms: &[String]) {
+    if !section.truncated || section.text.is_empty() {
+        return;
+    }
+    let start = (section.start_line - 1) as usize;
+    let end = start + section.total_lines as usize;
+    let forms: Vec<_> = terms.iter().map(|term| term_forms(term)).collect();
+    let Some((index, hits)) = lines[start + 1..end]
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let tokens = stemmed_tokens(line);
+            let hits = forms
+                .iter()
+                .filter(|variants| variants.iter().any(|form| tokens.contains(form)))
+                .count();
+            (start + 1 + index, hits)
+        })
+        .max_by_key(|(index, hits)| (*hits, std::cmp::Reverse(*index)))
+    else {
+        return;
+    };
+    if hits == 0 || index < section.end_line as usize {
+        return;
+    }
+    let mut text = format!("{}\n<!-- preceding section lines omitted -->", lines[start]);
+    let remaining = EXPLAIN_DOC_SECTION_CHARS.saturating_sub(text.len() + 1);
+    if remaining < 48 {
+        return;
+    }
+    for (line_index, line) in lines
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(index)
+        .take(EXPLAIN_DOC_SECTION_LINES - 2)
+    {
+        let available = EXPLAIN_DOC_SECTION_CHARS.saturating_sub(text.len() + 1);
+        if available == 0 || (line_index > index && line.len() > available) {
+            break;
+        }
+        text.push('\n');
+        let line_end = line.floor_char_boundary(available.min(line.len()));
+        text.push_str(&line[..line_end]);
+        section.end_line = (line_index + 1) as u32;
+    }
+    section.text = text;
 }
 
 /// Whole-word tokens of one text with their stem aliases, matching
@@ -425,35 +510,37 @@ pub fn from_store_hit_with_workspace(
 ) -> Option<DocSection> {
     // Resolve the candidate without widening reads outside accepted roots.
     let raw = &hit.source_path;
-    let candidate = if raw.is_absolute() {
-        raw.clone()
+    let candidates = if raw.is_absolute() {
+        vec![raw.clone()]
     } else {
-        // Relative indexed paths resolve against the first allowed root that
-        // contains them; absolute paths below already carry their root.
-        let mut resolved: Option<std::path::PathBuf> = None;
-        for root in allowed_roots {
-            let joined = root.join(raw);
-            if joined.exists() {
-                resolved = Some(joined);
-                break;
-            }
-        }
-        match resolved {
-            Some(path) => path,
-            None => allowed_roots.first()?.join(raw),
-        }
+        workspace_root
+            .into_iter()
+            .chain(allowed_roots.iter().map(|root| {
+                if root.is_file() {
+                    root.parent().unwrap_or(root)
+                } else {
+                    root
+                }
+            }))
+            .map(|root| root.join(raw))
+            .collect()
     };
-    let canonical = candidate.canonicalize().ok()?;
-    let containing = allowed_roots.iter().find_map(|root| {
-        let root_canon = root.canonicalize().ok()?;
-        canonical.starts_with(&root_canon).then_some(root_canon)
-    })?;
+    let (canonical, containing) = candidates
+        .into_iter()
+        .filter_map(|candidate| candidate.canonicalize().ok())
+        .find_map(|canonical| {
+            allowed_roots
+                .iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .find(|root| canonical.starts_with(root))
+                .map(|root| (canonical, root))
+        })?;
     // Live bytes only; stale, moved, or unreadable files decline.
     let meta = std::fs::metadata(&canonical).ok()?;
     if !meta.is_file() || meta.len() > EXPLAIN_DOC_FILE_BYTES {
         return None;
     }
-    let body = std::fs::read_to_string(&canonical).ok()?;
+    let body = read_bounded_text(&canonical)?;
     // File label preserves external membership: workspace-relative when
     // inside the workspace root, otherwise relative to the containing
     // configured root (or absolute) so external collections never
@@ -621,7 +708,7 @@ fn doc_files(root: &Path, allowed: Option<&[PathBuf]>, extensions: &[String]) ->
     let Some(paths) = allowed else {
         return walk_files(root, extensions)
             .into_iter()
-            .take(EXPLAIN_DOC_FILES)
+            .take(EXPLAIN_DOC_FILES + 1)
             .collect();
     };
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -652,7 +739,7 @@ fn doc_files(root: &Path, allowed: Option<&[PathBuf]>, extensions: &[String]) ->
         }
     }
     files.sort();
-    files.truncate(EXPLAIN_DOC_FILES);
+    files.truncate(EXPLAIN_DOC_FILES + 1);
     files
 }
 
@@ -669,9 +756,18 @@ pub fn grep_scoped(
     query: &str,
     limit: usize,
 ) -> Vec<DocSection> {
+    grep_scoped_with_gaps(root, allowed, query, limit).0
+}
+
+pub(crate) fn grep_scoped_with_gaps(
+    root: &Path,
+    allowed: Option<&[PathBuf]>,
+    query: &str,
+    limit: usize,
+) -> (Vec<DocSection>, Vec<crate::query::Gap>) {
     let terms = required_terms(query);
     if terms.is_empty() || limit == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let extensions: Vec<String> = DOC_EXTENSIONS
         .iter()
@@ -679,14 +775,27 @@ pub fn grep_scoped(
         .collect();
     let canonical_root = root.canonicalize().ok();
     let mut pool: Vec<DocSection> = Vec::new();
-    for path in doc_files(root, allowed, &extensions) {
+    let files = doc_files(root, allowed, &extensions);
+    let mut gaps = Vec::new();
+    if files.len() > EXPLAIN_DOC_FILES {
+        gaps.push(crate::query::Gap {
+            kind: "docs-file-cap".into(),
+            detail: format!("scanned at most {EXPLAIN_DOC_FILES} documentation files"),
+        });
+    }
+    let mut oversized = 0;
+    let mut unreadable = 0;
+    for path in files.into_iter().take(EXPLAIN_DOC_FILES) {
         let Ok(meta) = std::fs::metadata(&path) else {
+            unreadable += 1;
             continue;
         };
         if meta.len() > EXPLAIN_DOC_FILE_BYTES {
+            oversized += 1;
             continue;
         }
-        let Ok(body) = std::fs::read_to_string(&path) else {
+        let Some(body) = read_bounded_text(&path) else {
+            unreadable += 1;
             continue;
         };
         let relative: &Path = path
@@ -699,8 +808,17 @@ pub fn grep_scoped(
             })
             .unwrap_or(path.as_path());
         let file = relative.to_string_lossy().replace('\\', "/");
+        let lines: Vec<_> = body.lines().collect();
         for mut section in sections(&file, &body) {
             score(&mut section, &terms);
+            if section.heading_hit && !qualifies(&section, &terms) {
+                let mut focused = section.clone();
+                focus_section(&mut focused, &lines, &terms);
+                score(&mut focused, &terms);
+                if focused.coverage > section.coverage {
+                    section = focused;
+                }
+            }
             if admits(&section, &terms) {
                 pool.push(section);
             }
@@ -714,16 +832,21 @@ pub fn grep_scoped(
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
-    // The best section always serves; admission already held every row to
-    // the same heading bar, so the ranking order is the serving order.
-    let mut out: Vec<DocSection> = Vec::new();
-    for section in pool {
-        out.push(section);
-        if out.len() >= limit {
-            break;
-        }
+    if oversized > 0 || unreadable > 0 {
+        gaps.push(crate::query::Gap { kind: "docs-source-limited".into(), detail: format!("{oversized} documentation file(s) exceed {EXPLAIN_DOC_FILE_BYTES} bytes; {unreadable} could not be read") });
     }
-    out
+    if pool.len() > limit {
+        gaps.push(crate::query::Gap {
+            kind: "docs-capped".into(),
+            detail: format!(
+                "{} of {} matching document sections retained",
+                limit,
+                pool.len()
+            ),
+        });
+    }
+    pool.truncate(limit);
+    (pool, gaps)
 }
 
 /// Grep the workspace documentation for the sections that answer `query`.

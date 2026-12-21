@@ -99,6 +99,8 @@ pub struct Provenance {
 /// One fully composed answer.
 #[derive(Debug, Clone)]
 pub struct Answer {
+    /// The request's target probes, neighborhoods, and serving accounting.
+    pub investigation: super::investigation::Investigation,
     /// Question as asked.
     pub query: String,
     /// Routing target label.
@@ -194,6 +196,20 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
                 .to_string(),
         );
     }
+    if let Some(detail) = first("model-deadline") {
+        out.push(sentence(detail));
+    }
+    if answer.investigation.deadline_ms > 0
+        && let Some(detail) = first("model-fault")
+    {
+        out.push(sentence(detail));
+    }
+    if let Some(detail) = first("no-indexed-callers") {
+        out.push(sentence(detail));
+    }
+    if let Some(detail) = first("target-cap") {
+        out.push(sentence(detail));
+    }
     if has("no-relevant-hit")
         && !has_docs
         && deduped
@@ -268,8 +284,7 @@ fn worth_listing(item: &EvidenceItem, terms: &[String]) -> bool {
 /// section and the tokens go to the answer instead.
 fn code_section(item: &EvidenceItem) -> Option<String> {
     let snippet = item.snippet.as_ref()?;
-    let lines = snippet.text.lines().count();
-    if lines < CODE_SECTION_MIN_LINES && item.usage.is_empty() {
+    if !shows_code(item) {
         return None;
     }
     let mut out = String::from("\n## Code\n\n");
@@ -344,12 +359,16 @@ fn docs_section(docs: &[DocSection], terms: &[String]) -> Option<String> {
             doc.end_line
         );
         if doc.truncated {
-            head.push_str(&format!(" of {}", doc.total_lines));
+            head.push_str(&format!(" ({0}-line section; excerpt)", doc.total_lines));
         }
         out.push_str(&head);
         out.push('\n');
-        for line in quote_lines(&doc.text, terms) {
+        let (quotes, omitted) = quote_lines(&doc.text, terms);
+        for line in quotes {
             out.push_str(&format!("> {line}\n"));
+        }
+        if omitted > 0 {
+            out.push_str(&format!("> … {omitted} more excerpt line(s) in JSON.\n"));
         }
         out.push('\n');
     }
@@ -358,6 +377,12 @@ fn docs_section(docs: &[DocSection], terms: &[String]) -> Option<String> {
 
 /// Lines a snippet needs before it earns a `Code` section on its own.
 const CODE_SECTION_MIN_LINES: usize = 6;
+
+pub(crate) fn shows_code(item: &EvidenceItem) -> bool {
+    item.snippet.as_ref().is_some_and(|snippet| {
+        snippet.text.lines().count() >= CODE_SECTION_MIN_LINES || !item.usage.is_empty()
+    })
+}
 /// Quoted lines per doc section; enough to read the answer, not the essay.
 const DOC_QUOTE_LINES: usize = 4;
 /// Chars per quoted line; a wrapped paragraph line is one sentence's worth.
@@ -365,7 +390,7 @@ const DOC_QUOTE_CHARS: usize = 180;
 
 /// The prose lines of one section that carry the question, best first by
 /// term count and then in document order.
-fn quote_lines(text: &str, terms: &[String]) -> Vec<String> {
+fn quote_lines(text: &str, terms: &[String]) -> (Vec<String>, usize) {
     let candidates: Vec<(usize, usize, String)> = text
         .lines()
         .skip(1) // the heading is the citation
@@ -377,7 +402,11 @@ fn quote_lines(text: &str, terms: &[String]) -> Vec<String> {
     best.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     best.truncate(DOC_QUOTE_LINES);
     best.sort_by_key(|(_, index, _)| *index);
-    best.into_iter().map(|(_, _, line)| line.clone()).collect()
+    let omitted = candidates.len() - best.len();
+    (
+        best.into_iter().map(|(_, _, line)| line.clone()).collect(),
+        omitted,
+    )
 }
 
 /// Query terms one line carries, lowercased containment. Presentation
@@ -401,7 +430,8 @@ fn prose_line(line: &str) -> bool {
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
         return true;
     }
-    !trimmed.starts_with(['|', '├', '│', '└', '┌', '>', '#', '=', '-', '*'])
+    !trimmed.starts_with("<!--")
+        && !trimmed.starts_with(['|', '├', '│', '└', '┌', '>', '#', '=', '-', '*'])
 }
 
 /// One quoted line, capped with an ellipsis the reader can see.
@@ -434,7 +464,15 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     }
     out.push_str(answer.body.trim());
     out.push('\n');
-    if let Some(section) = docs_section(&answer.docs, &answer.terms) {
+    let doc_led =
+        !answer.docs.is_empty() && answer.provenance.body_source == "deterministic excerpt";
+    let uncited_docs: Vec<_> = answer
+        .docs
+        .iter()
+        .filter(|doc| !doc_led || !answer.body.starts_with(&doc.citation()))
+        .cloned()
+        .collect();
+    if let Some(section) = docs_section(&uncited_docs, &answer.terms) {
         out.push_str(&section);
     }
     let primary = deduped.first().map(|(item, _)| item);
@@ -444,13 +482,63 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     let primary_dismissed = primary.is_some_and(|item| {
         !answer.docs.is_empty() && matches!(&item.judge, Some(mark) if mark.label == "irrelevant")
     });
-    let code = if primary_dismissed {
+    let code = if primary_dismissed || doc_led {
         None
     } else {
         primary.and_then(code_section)
     };
     if let Some(section) = &code {
         out.push_str(section);
+    }
+    let mut heading = false;
+    let mut shown_neighbors = 0;
+    let neighbors = answer
+        .investigation
+        .targets
+        .iter()
+        .map(|target| target.neighbors.len())
+        .sum::<usize>();
+    for target in &answer.investigation.targets {
+        if target.neighbors.is_empty()
+            || !answer
+                .evidence
+                .iter()
+                .any(|item| item.symbol_id == target.symbol_id)
+        {
+            continue;
+        }
+        if !heading {
+            out.push_str("\n## Indexed relationships\n\n");
+            heading = true;
+        }
+        out.push_str(&format!("- `{}`:\n", target.citation));
+        for neighbor in target
+            .neighbors
+            .iter()
+            .take(if trace { usize::MAX } else { 4 })
+        {
+            out.push_str(&format!(
+                "  - {:?}: `{}`\n",
+                neighbor.relation, neighbor.citation
+            ));
+            shown_neighbors += 1;
+        }
+        for site in &target.call_sites {
+            out.push_str(&format!(
+                "  - Verified call site: `{}` (line {}) — `{}`\n",
+                site.citation, site.line, site.text
+            ));
+        }
+    }
+    if neighbors > shown_neighbors {
+        out.push_str(&format!(
+            "\n> {} neighborhood row(s) omitted; see JSON.\n",
+            neighbors - shown_neighbors
+        ));
+    }
+    let omitted_candidates = answer.investigation.selection.trimmed_record_ids.len();
+    if omitted_candidates > 0 {
+        out.push_str(&format!("\n> {omitted_candidates} ranked candidate(s) exceed the serving limit; see JSON or use `--limit`.\n"));
     }
     let primary_id = primary.map(|item| item.symbol_id);
     let mut omitted = 0usize;
@@ -470,7 +558,11 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         if body_cites(&answer.body, item, unique_symbol) {
             continue;
         }
-        if !worth_listing(item, &answer.terms) {
+        let linked_doc = answer.investigation.document_links.iter().any(|link| {
+            link.symbol_id == item.symbol_id
+                && answer.docs.iter().any(|doc| link.section == doc.citation())
+        });
+        if !linked_doc && (doc_led || !worth_listing(item, &answer.terms)) {
             omitted += 1;
             continue;
         }
@@ -502,6 +594,55 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
             ));
         }
         out.push_str(&format!("- route: {}\n", provenance.route));
+        let investigation = &answer.investigation;
+        if investigation.deadline_ms > 0 {
+            out.push_str(&format!(
+                "- investigation: {} · {} acquisition call(s) · {} ms of {} ms\n",
+                investigation.rounds.join(" → "),
+                investigation.acquisition_calls,
+                investigation.elapsed_ms,
+                investigation.deadline_ms,
+            ));
+            if !investigation.references.is_empty() {
+                out.push_str(&format!(
+                    "- references tried: {}\n",
+                    investigation.references.join(", ")
+                ));
+            }
+            if let Some(analyst) = &investigation.analyst {
+                out.push_str(&format!(
+                    "- analyst: {}@{} (sent {} chars, redacted: {})\n",
+                    analyst.audit.model,
+                    analyst.audit.host,
+                    analyst.audit.sent_chars,
+                    analyst.audit.redacted
+                ));
+                if let Some(hypothesis) = &analyst.hypothesis {
+                    out.push_str(&format!(
+                        "- analyst hypothesis: {:?} · {:?} · {:?}\n",
+                        hypothesis.nature, hypothesis.operation, hypothesis.question
+                    ));
+                }
+            }
+            for candidate in &investigation.omitted_candidates {
+                out.push_str(&format!(
+                    "- not served: `{}` ({}, {})\n",
+                    candidate.citation, candidate.kind, candidate.freshness
+                ));
+            }
+            for candidate in &investigation.document_candidates {
+                if !answer
+                    .docs
+                    .iter()
+                    .any(|doc| doc.file == candidate.file && doc.heading == candidate.heading)
+                {
+                    out.push_str(&format!(
+                        "- document lead not served: `{}`\n",
+                        candidate.citation()
+                    ));
+                }
+            }
+        }
         out.push_str(&format!("- body: {}\n", provenance.body_source));
         out.push_str(&format!("- judge: {}\n", provenance.auth));
         out.push_str(&format!(
@@ -520,6 +661,9 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         }
         if !gap_kinds.is_empty() {
             out.push_str(&format!("- gaps: {}\n", rung_tally(&gap_kinds)));
+        }
+        for gap in &answer.gaps {
+            out.push_str(&format!("  - {}: {}\n", gap.kind, gap.detail));
         }
         if provenance.degraded {
             out.push_str("- degraded: served deterministic order\n");
@@ -550,7 +694,7 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     // else would be advice attached to an answer that already worked.
     if answer.scope == "none" {
         out.push_str("\n---\n");
-        out.push_str("Guidance: no evidence met the question; try a symbol name or run `codanna index` on the tree.\n");
+        out.push_str("Guidance: no verified evidence met the question within the indexed workspace and configured documentation. Try a qualified name or check whether the relevant files are in scope.\n");
     } else if answer.docs.is_empty() && answer.gaps.iter().any(|gap| gap.kind == "no-relevant-hit")
     {
         out.push_str("\n---\n");
@@ -598,6 +742,9 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
                 "symbol": item.symbol,
                 "symbol_id": item.symbol_id,
                 "kind": item.kind,
+                "citation": format!("{} :: {}", item.file, item.symbol),
+                "signature": item.signature,
+                "docstring": item.doc,
                 "freshness": item.freshness.as_str(),
                 "relevance": relevance,
                 "rung": rung,
@@ -643,6 +790,7 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
         "planned_searches": answer.planned_searches,
         "answer": body,
         "evidence": evidence,
+        "investigation": answer.investigation,
         "docs": answer
             .docs
             .iter()

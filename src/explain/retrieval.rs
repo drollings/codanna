@@ -18,6 +18,7 @@ use super::evidence::{
     enrich_sources, expand_graph, new_evidence, order_terms, probe_subject_target,
     retain_grounded_appends, scope_of, supplement_names, wants_docs,
 };
+use super::investigation::{self, Investigation};
 use crate::query::{Citation, Gap};
 
 /// Route facts the engine and renderer need without re-collecting.
@@ -57,6 +58,8 @@ pub struct RouteFacts {
 /// gathering + clearing) and the adapter source (which serves them once)
 /// each handle docs exactly once.
 pub struct RetrievalBundle {
+    /// Deterministic target probes and their independently verified links.
+    pub investigation: Investigation,
     /// Candidate code rows with citations in lockstep.
     pub rows: Vec<(EvidenceItem, Citation)>,
     /// Candidate doc sections (pre-clearing, except head-complete paths).
@@ -98,8 +101,25 @@ pub fn retrieve_candidates(
 ) -> RetrievalBundle {
     let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
     let mut evidence = new_evidence(query);
+    let mut investigation = Investigation::default();
 
-    if wants_docs(intent) {
+    if super::evidence::collect_document_path(config, query, limit, &mut evidence) {
+        let mut bundle = bundle_from_head_complete(&mut evidence);
+        bundle.investigation.rounds.push("document-path");
+        return bundle;
+    }
+
+    let mentioned = investigation::collect_mentioned_targets(
+        facade,
+        config,
+        intent,
+        query,
+        limit,
+        excerpt_cap,
+        &mut evidence,
+        &mut investigation,
+    );
+    if !mentioned && wants_docs(intent) {
         let root = crate::query::workspace_dir(config.workspace_root.as_deref());
         if let Some(facts) = super::project::cargo_features(
             &root,
@@ -134,111 +154,134 @@ pub fn retrieve_candidates(
         }
     }
 
-    match intent {
-        Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
-            collect_resolved(
-                facade,
-                config,
-                query,
-                intent,
-                limit,
-                excerpt_cap,
-                &mut evidence,
-            );
-            for item in evidence.items.iter_mut() {
-                item.fused_standing = u16::MAX;
-            }
-        }
-        Intent::Orientation => {
-            collect_card(config, &mut evidence);
-            let names_code = crate::query::task_shape_with(query, |term| {
-                match crate::mcp::service::resolve_symbol_or_id(
+    if !mentioned {
+        match intent {
+            Intent::Exact | Intent::Definition | Intent::CallerSeeking => {
+                collect_resolved(
                     facade,
-                    &crate::mcp::service::SymbolTarget {
-                        name: Some(term.to_string()),
-                        symbol_id: None,
-                    },
-                    None,
-                ) {
-                    crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
-                    crate::mcp::service::SymbolResolution::Ambiguous { candidates, .. } => {
-                        Some(candidates.len())
-                    }
-                    _ => None,
-                }
-            });
-            if names_code && evidence.items.is_empty() {
-                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
-                retain_grounded_appends(&mut evidence, &order_terms(query));
-                if evidence.items.len() > limit {
-                    evidence.items.truncate(limit);
-                    evidence.citations.truncate(limit);
+                    config,
+                    query,
+                    intent,
+                    limit,
+                    excerpt_cap,
+                    &mut evidence,
+                );
+                for item in evidence.items.iter_mut() {
+                    item.fused_standing = u16::MAX;
                 }
             }
-        }
-        Intent::Conceptual | Intent::Unknown => {
-            let mut routed = false;
-            if intent == Intent::Conceptual
-                && let Some(subject) = crate::query::mechanism_action_target(query)
-            {
-                use crate::query::Subject;
-                match subject {
-                    Subject::Exact(target) if crate::query::is_path_query(&target) => {
-                        collect_file(facade, config, &target, limit, excerpt_cap, &mut evidence);
-                        routed = true;
+            Intent::Orientation => {
+                collect_card(config, &mut evidence);
+                let names_code = crate::query::task_shape_with(query, |term| {
+                    match crate::mcp::service::resolve_symbol_or_id(
+                        facade,
+                        &crate::mcp::service::SymbolTarget {
+                            name: Some(term.to_string()),
+                            symbol_id: None,
+                        },
+                        None,
+                    ) {
+                        crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
+                        crate::mcp::service::SymbolResolution::Ambiguous { candidates, .. } => {
+                            Some(candidates.len())
+                        }
+                        _ => None,
                     }
-                    Subject::Exact(name) => {
-                        if let Some(id) =
-                            probe_subject_target(facade, std::slice::from_ref(&name), limit)
-                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
-                        {
-                            collect_single(
+                });
+                if names_code && evidence.items.is_empty() {
+                    collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+                    retain_grounded_appends(&mut evidence, &order_terms(query));
+                    if evidence.items.len() > limit {
+                        evidence.items.truncate(limit);
+                        evidence.citations.truncate(limit);
+                    }
+                }
+            }
+            Intent::Conceptual | Intent::Unknown => {
+                let mut routed = false;
+                if intent == Intent::Conceptual
+                    && let Some(subject) = crate::query::mechanism_action_target(query)
+                {
+                    use crate::query::Subject;
+                    match subject {
+                        Subject::Exact(target) if crate::query::is_path_query(&target) => {
+                            collect_file(
                                 facade,
                                 config,
-                                intent,
+                                &target,
                                 limit,
                                 excerpt_cap,
                                 &mut evidence,
-                                &symbol,
                             );
-                            for item in evidence.items.iter_mut() {
-                                item.fused_standing = u16::MAX;
-                            }
                             routed = true;
                         }
-                    }
-                    Subject::Descriptive(terms) => {
-                        if let Some(id) = probe_subject_target(facade, &terms, limit)
-                            && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
-                        {
-                            collect_single(
-                                facade,
-                                config,
-                                intent,
-                                limit,
-                                excerpt_cap,
-                                &mut evidence,
-                                &symbol,
-                            );
-                            for item in evidence.items.iter_mut() {
-                                item.fused_standing = u16::MAX;
+                        Subject::Exact(name) => {
+                            if let Some(id) =
+                                probe_subject_target(facade, std::slice::from_ref(&name), limit)
+                                && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                            {
+                                collect_single(
+                                    facade,
+                                    config,
+                                    intent,
+                                    limit,
+                                    excerpt_cap,
+                                    &mut evidence,
+                                    &symbol,
+                                );
+                                for item in evidence.items.iter_mut() {
+                                    item.fused_standing = u16::MAX;
+                                }
+                                routed = true;
                             }
-                            routed = true;
                         }
+                        Subject::Descriptive(terms) => {
+                            if let Some(id) = probe_subject_target(facade, &terms, limit)
+                                && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                            {
+                                collect_single(
+                                    facade,
+                                    config,
+                                    intent,
+                                    limit,
+                                    excerpt_cap,
+                                    &mut evidence,
+                                    &symbol,
+                                );
+                                for item in evidence.items.iter_mut() {
+                                    item.fused_standing = u16::MAX;
+                                }
+                                routed = true;
+                            }
+                        }
+                        Subject::Unresolved => {}
                     }
-                    Subject::Unresolved => {}
                 }
-            }
-            if !routed {
-                collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+                if !routed {
+                    collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+                }
             }
         }
     }
 
-    if intent == Intent::Orientation {
+    if intent == Intent::Orientation && !mentioned {
         collect_docs(config, intent, query, &mut evidence);
         evidence.scope = scope_of(intent, evidence.items.len(), false).to_string();
         return bundle_from_head_complete(&mut evidence);
+    }
+
+    if evidence.recall_rung.is_some() {
+        investigation.rounds.push("lexical-vector-recall");
+    }
+    investigation.targets =
+        investigation::neighborhoods(facade, config, intent, excerpt_cap, &mut evidence);
+    if !investigation.targets.is_empty() {
+        investigation.rounds.push("indexed-neighborhood");
+        if let [target] = investigation.targets.as_slice()
+            && let Some(domain) = &target.domain
+        {
+            evidence.domain.clone_from(domain);
+        }
     }
 
     // Recall rows gain one-hop neighbors plus name-component supplements.
@@ -307,7 +350,25 @@ pub fn retrieve_candidates(
     // runs here.
     let (doc_candidates, doc_candidate_gaps) =
         super::evidence::collect_doc_candidates(config, intent, query, &evidence);
+    if !doc_candidates.is_empty() {
+        investigation.rounds.push("live-document-sections");
+        investigation
+            .document_candidates
+            .clone_from(&doc_candidates);
+    }
+    if investigation.targets.is_empty() && evidence.scope != "file" {
+        investigation::follow_document_links(
+            facade,
+            config,
+            query,
+            &doc_candidates,
+            excerpt_cap,
+            &mut evidence,
+            &mut investigation,
+        );
+    }
     let mut bundle = bundle_from(&mut evidence, graph_ids, name_ids);
+    bundle.investigation = investigation;
     bundle.docs = doc_candidates;
     bundle.doc_gaps = doc_candidate_gaps;
     bundle
@@ -330,6 +391,7 @@ fn bundle_from(
         .collect();
     let single_resolved = evidence.scope == "single-symbol";
     RetrievalBundle {
+        investigation: Investigation::default(),
         rows,
         docs: std::mem::take(&mut evidence.docs),
         doc_gaps: Vec::new(),

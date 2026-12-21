@@ -53,20 +53,26 @@ spelling (`name`/`symbol_name`/`function_name`, `query`/`question` on
 `explain`) via serde aliases plus `service.rs ::normalize_tool_args`
 for the one-shot path; both spellings at once fails closed.
 
-**Explain pipeline** (`src/explain/mod.rs ::answer_generic`,
-`src/cli/commands/explain.rs ::run` is the print-and-exit shell):
-classify (`query::classify`) → `evidence.rs ::collect` (resolve:
-`symbol_id` direct, name with original-case retry, file-scope via
-path detection; else recall pool at depth, name-component
-supplement, graph expansion) → advisory judge (ladder over a
-`DecideBackend`) → content/coverage `order_and_trim` → bulk
-`choice` winner floats first → chat rerank (verified permutation)
-→ synthesis or digest → `render.rs` Markdown + JSON twin from the
-same rows. Stages and the flags that skip them: `--plan` (plan
-only), `--no-chat` (skip chat model; closed verdicts still judge),
-`--limit` (default 8, hard cap 32), `--trace` (provenance).
-Recall fuses lexical and vector pools (`evidence.rs
-::collect_recall` / `fuse_pools`, rung `fused` when both fire).
+### Explain evidence and grounding
+
+The grounding engine decides which evidence to serve through Codanna's
+adapters. `CodannaDomainAdapter::grounding_policy` passes retrieval's grounding
+verdict to the engine. `VerifiedSubstantiation` requires live-source evidence
+for narration; closed decision votes remain advisory. The engine implementation
+lives in the sibling `fluent-grounding` crate, outside a Codanna-only index.
+
+`retrieve_candidates` resolves symbol IDs, names embedded in prose, and indexed
+paths before broad recall. Resolved definitions anchor the answer and carry
+indexed neighborhoods. For unresolved questions, `collect_recall` fuses lexical
+and vector results; live document sections can supply code references. A thin
+conceptual pool can
+trigger one bounded round of schema-validated chat analysis and evidence-backed
+lookups. `render_markdown` and `render_answer_json` share the resulting evidence.
+
+The CLI and MCP use `answer_generic_with_service`. `--plan` previews routing
+without retrieval, `--no-chat` bypasses generative analysis and synthesis,
+`--limit` sets the serving budget (default 8, maximum 32), and `--trace` shows
+the investigation, judgments, and gaps.
 Answering requires a usable embedding backend: `vectors_gate`
 refuses otherwise (plan-only exempt) on both the CLI and the MCP
 `explain` tool (`src/mcp/tools/explain.rs`, read-only over
@@ -74,12 +80,10 @@ refuses otherwise (plan-only exempt) on both the CLI and the MCP
 while other commands lite-load (`codanna mcp explain` joins the
 full-load set).
 
-Two legs run beside code recall. `docs.rs ::grep` reads workspace
-markdown/text through the shared walker and serves heading-anchored
-sections cited `file :: heading`, admitted only when the heading is
-about the question (`heading_focus` ≥ 0.5) and coverage clears the
-floor; it serves when the code pool has no usable verdict or a
-section grounds every term. `snippet.rs ::source_snippet` serves the
+`docs.rs ::grep_scoped` reads configured Markdown and text paths through
+the shared walker. It cites heading-anchored excerpts as `file :: heading`.
+Indexed document hits are leads and must still match live bytes within the
+configured paths. `snippet.rs ::source_snippet` serves the
 declaration plus the window grounding the most query terms when a
 body is longer than twice the cap, marking the elided span in place.
 Model prose passes `synthesize.rs ::tidy_prose` (reasoning tags,

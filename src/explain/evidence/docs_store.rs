@@ -158,14 +158,7 @@ fn configured_doc_paths(
         };
         for path in &collection.paths {
             configured = true;
-            let absolute = if path.is_absolute() {
-                path.clone()
-            } else {
-                root.join(path)
-            };
-            if absolute.exists() {
-                paths.push(absolute.canonicalize().unwrap_or(absolute));
-            }
+            paths.extend(configured_doc_path(root, path));
         }
     }
     if !configured {
@@ -174,6 +167,71 @@ fn configured_doc_paths(
     paths.sort();
     paths.dedup();
     Some(paths)
+}
+
+fn configured_doc_path(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    root.join(path).canonicalize().ok()
+}
+
+/// Resolve a literal document in the configured corpus, independent of the
+/// code index's file table.
+pub(crate) fn collect_document_path(
+    config: &Settings,
+    query: &str,
+    limit: usize,
+    evidence: &mut Evidence,
+) -> bool {
+    let Some(path) = crate::explain::docs::document_path(query) else {
+        return false;
+    };
+    let raw = path.display();
+    let root = workspace_dir(config.workspace_root.as_deref());
+    let allowed = configured_doc_paths(config, &root)
+        .unwrap_or_else(|| root.canonicalize().into_iter().collect());
+    let source = configured_doc_path(&root, path)
+        .filter(|source| allowed.iter().any(|allowed| source.starts_with(allowed)));
+    let Some(source) = source else {
+        evidence.gaps.push(Gap {
+            kind: "docs-outside-scope".into(),
+            detail: format!("'{raw}' does not resolve within the configured documentation corpus"),
+        });
+        return true;
+    };
+    let Some(text) = crate::explain::docs::read_bounded_text(&source) else {
+        evidence.gaps.push(Gap {
+            kind: "docs-source-limited".into(),
+            detail: format!("'{raw}' could not be read as a bounded documentation file"),
+        });
+        return true;
+    };
+    let file = source
+        .strip_prefix(&root)
+        .unwrap_or(&source)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut docs = crate::explain::docs::sections(&file, &text);
+    let total = docs.len();
+    if total == 0 {
+        evidence.gaps.push(Gap {
+            kind: "docs-no-sections".into(),
+            detail: format!("'{raw}' has no citable heading with content"),
+        });
+        return true;
+    }
+    let count = limit.min(EXPLAIN_DOC_ROWS);
+    docs.truncate(count);
+    if total > count {
+        evidence.gaps.push(Gap {
+            kind: "docs-capped".into(),
+            detail: format!("showing {count} of {total} sections in {file}"),
+        });
+    }
+    evidence.scope = "document".into();
+    evidence.docs = docs;
+    true
 }
 
 /// Budgets for the bounded read-only indexed-document fallback.
@@ -238,33 +296,28 @@ pub fn store_fallback_eligible(
 fn store_fallback_sections(
     config: &Settings,
     root: &std::path::Path,
-    allowed: &[std::path::PathBuf],
     terms: &[String],
-) -> Vec<DocSection> {
-    if allowed.is_empty() {
-        return Vec::new();
-    }
+) -> Result<Vec<DocSection>, Gap> {
     let store_path = config.index_path.join("documents");
-    let Ok(store) = crate::documents::DocumentStore::open_existing(&store_path) else {
-        return Vec::new();
-    };
-    let mut collections: Vec<String> = config
+    let store =
+        crate::documents::DocumentStore::open_existing(&store_path).map_err(|error| Gap {
+            kind: "docs-index-unavailable".into(),
+            detail: format!("indexed documentation fallback unavailable: {error}"),
+        })?;
+    let mut collections: Vec<_> = config
         .documents
         .collections
         .iter()
-        .filter(|(_, collection)| {
-            collection.paths.iter().any(|path| {
-                let absolute = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    root.join(path)
-                };
-                absolute.exists()
-            })
+        .filter_map(|(name, collection)| {
+            let paths: Vec<_> = collection
+                .paths
+                .iter()
+                .filter_map(|path| configured_doc_path(root, path))
+                .collect();
+            (!paths.is_empty()).then_some((name, paths))
         })
-        .map(|(name, _)| name.clone())
         .collect();
-    collections.sort();
+    collections.sort_by_key(|(name, _)| *name);
     // Query the lookup with content terms only: generic how-to frame nouns
     // and question fillers would otherwise dominate the literal-term match
     // with chunks that merely repeat them.
@@ -275,17 +328,22 @@ fn store_fallback_sections(
         .collect::<Vec<_>>()
         .join(" ");
     if search_text.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
     let mut checked = 0usize;
-    for collection in collections.iter().take(STORE_FALLBACK_COLLECTIONS) {
+    for (collection, paths) in collections.iter().take(STORE_FALLBACK_COLLECTIONS) {
         if started.elapsed().as_millis() > STORE_FALLBACK_TIME_MS {
-            break;
+            return Err(Gap {
+                kind: "docs-index-cap".into(),
+                detail: format!(
+                    "indexed documentation lookup reached its {STORE_FALLBACK_TIME_MS} ms budget"
+                ),
+            });
         }
         let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
             text: search_text.clone(),
-            collection: Some(collection.clone()),
+            collection: Some((*collection).clone()),
             limit: STORE_FALLBACK_HITS,
             ..Default::default()
         }) else {
@@ -293,25 +351,36 @@ fn store_fallback_sections(
         };
         for hit in found.iter().take(STORE_FALLBACK_HITS) {
             if checked >= STORE_FALLBACK_CANDIDATES {
-                return Vec::new();
+                return Err(Gap {
+                    kind: "docs-index-cap".into(),
+                    detail: format!(
+                        "checked {STORE_FALLBACK_CANDIDATES} indexed document leads without a verified answer"
+                    ),
+                });
             }
             checked += 1;
-            let Some(mut section) = crate::explain::docs::from_store_hit_with_workspace(
-                hit,
-                allowed,
-                Some(root),
-                terms,
-            ) else {
+            let Some(mut section) =
+                crate::explain::docs::from_store_hit_with_workspace(hit, paths, Some(root), terms)
+            else {
                 continue;
             };
             if !admits_store_direct(&section, terms) {
                 continue;
             }
             section.store_verified = true;
-            return vec![section];
+            return Ok(vec![section]);
         }
     }
-    Vec::new()
+    if collections.len() > STORE_FALLBACK_COLLECTIONS {
+        return Err(Gap {
+            kind: "docs-index-cap".into(),
+            detail: format!(
+                "checked {STORE_FALLBACK_COLLECTIONS} of {} configured document collections",
+                collections.len()
+            ),
+        });
+    }
+    Ok(Vec::new())
 }
 
 /// Shared doc-candidate gathering: live grep plus store fallback, no
@@ -336,14 +405,17 @@ pub(crate) fn collect_doc_candidates(
     let root = workspace_dir(config.workspace_root.as_deref());
     let allowed = configured_doc_paths(config, &root);
     let doc_terms = doc_required_terms(query);
-    let mut gaps = Vec::new();
-    let mut docs = grep_docs_scoped(&root, allowed.as_deref(), query, EXPLAIN_DOC_ROWS);
-    if docs.len() >= EXPLAIN_DOC_ROWS {
+    let (mut docs, mut gaps) = crate::explain::docs::grep_scoped_with_gaps(
+        &root,
+        allowed.as_deref(),
+        query,
+        EXPLAIN_DOC_ROWS,
+    );
+    if allowed.as_ref().is_some_and(Vec::is_empty) {
         gaps.push(Gap {
-            kind: "docs-capped".to_string(),
-            detail: format!(
-                "documentation grep reached {EXPLAIN_DOC_ROWS} sections; served lower bound, remainder unknown"
-            ),
+            kind: "docs-outside-scope".to_string(),
+            detail: "None of the configured document collection paths exists in this workspace"
+                .to_string(),
         });
     }
     // The card already rendered its own sources; a section from the same
@@ -352,9 +424,15 @@ pub(crate) fn collect_doc_candidates(
     let live_qualified = docs.iter().any(|doc| qualifies(doc, &doc_terms));
     if !live_qualified
         && store_fallback_eligible(config, intent, query, evidence, &doc_terms)
-        && let Some(allowed_paths) = allowed.as_deref()
+        && allowed.as_ref().is_some_and(|paths| !paths.is_empty())
     {
-        let fallback = store_fallback_sections(config, &root, allowed_paths, &doc_terms);
+        let fallback = match store_fallback_sections(config, &root, &doc_terms) {
+            Ok(sections) => sections,
+            Err(gap) => {
+                gaps.push(gap);
+                Vec::new()
+            }
+        };
         if !fallback.is_empty() {
             let mut merged = fallback;
             for doc in docs {
