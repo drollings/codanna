@@ -376,6 +376,24 @@ const SIGNAL_RULES: &[SignalRule] = &[
         false,
     ),
     rule(
+        MatchMode::Phrase("who uses"),
+        Operation::ListCallers,
+        Intent::CallerSeeking,
+        0.9,
+        true,
+        true,
+        false,
+    ),
+    rule(
+        MatchMode::Phrase("what uses"),
+        Operation::ListCallers,
+        Intent::CallerSeeking,
+        0.9,
+        true,
+        true,
+        false,
+    ),
+    rule(
         MatchMode::Phrase("callers of"),
         Operation::ListCallers,
         Intent::CallerSeeking,
@@ -1009,7 +1027,7 @@ const CALLER_SUBJECT_NOISE: &[&str] = &[
 const CALLER_TOPIC_NOUNS: &[&str] = &["call graph", "call-graph", "callee", "callees"];
 const CALLER_SIGNAL_WORDS: &[&str] = &[
     "call", "calls", "caller", "callers", "calling", "called", "callee", "callees", "graph",
-    "used", "usages", "by",
+    "used", "usages", "by", "uses", "use", "using",
 ];
 
 /// Ownership ask owned by the card plane.

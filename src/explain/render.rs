@@ -106,6 +106,8 @@ pub struct Provenance {
     pub degraded: bool,
     /// Present only when the model composed the body.
     pub model: Option<ModelAudit>,
+    /// Configured model identity, present for served and fallback output.
+    pub model_identity: super::synthesize::ModelIdentity,
     /// Chat rerank ordered the served rows (positions only, keep-all).
     pub reranked: bool,
     /// Follow-up terms accepted from the docs-grounded interpretation pass.
@@ -750,10 +752,17 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         if provenance.degraded {
             out.push_str("- degraded: served deterministic order\n");
         }
+        let identity = &provenance.model_identity;
+        let status = identity.status(&provenance.body_source);
         if let Some(model) = &provenance.model {
             out.push_str(&format!(
-                "- model: {}@{} (sent {} chars, redacted: {})\n",
-                model.model, model.host, model.sent_chars, model.redacted
+                "- model: {}@{} (status: {}; sent {} chars, redacted: {})\n",
+                identity.model, identity.host, status, model.sent_chars, model.redacted
+            ));
+        } else {
+            out.push_str(&format!(
+                "- model: {}@{} (status: {}; no served-synthesis audit)\n",
+                identity.model, identity.host, status
             ));
         }
         if provenance.reranked {
@@ -909,7 +918,11 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
                 "kind": answer.provenance.substantiation.kind(),
                 "reasons": answer.provenance.substantiation.reasons(),
             },
-            "model": answer.provenance.model.as_ref().map(|model| serde_json::json!({
+            "model": answer.provenance.model_identity.model,
+            "model_host": answer.provenance.model_identity.host,
+            "model_fingerprint": answer.provenance.model_identity.fingerprint,
+            "model_status": answer.provenance.model_identity.status(&answer.provenance.body_source),
+            "model_audit": answer.provenance.model.as_ref().map(|model| serde_json::json!({
                 "model": model.model,
                 "host": model.host,
                 "fingerprint": model.fingerprint,

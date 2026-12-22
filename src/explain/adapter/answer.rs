@@ -249,6 +249,7 @@ pub fn map_answer(
             rungs: answer.provenance.rungs.clone(),
             degraded: answer.provenance.degraded,
             model,
+            model_identity: context.model_identity.clone(),
             reranked: answer.provenance.reranked,
             followup: answer.provenance.followup_terms.clone(),
             interpreted: answer.provenance.interpreted,

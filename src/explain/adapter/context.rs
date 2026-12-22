@@ -41,6 +41,8 @@ pub struct RequestContext {
     pub no_chat: bool,
     /// Whether a chat endpoint is configured and usable.
     pub chat_usable: bool,
+    /// Configured model identity, retained even when synthesis falls back.
+    pub model_identity: crate::explain::synthesize::ModelIdentity,
     /// Judge authority line for display (deterministic when unjudged).
     pub auth: String,
 }
@@ -87,6 +89,8 @@ impl RequestContext {
         no_chat: bool,
     ) -> Self {
         let intent = crate::query::classify(&planned.query).intent;
+        let model_identity =
+            crate::explain::synthesize::ModelIdentity::from_settings(settings, !no_chat);
         Self {
             query: planned.query.clone(),
             intent,
@@ -106,7 +110,8 @@ impl RequestContext {
             recall_audit: bundle.facts.recall_audit.clone(),
             answer_keys: bundle.facts.answer_keys.clone(),
             no_chat,
-            chat_usable: crate::explain::synthesize::chat_usable(settings),
+            chat_usable: model_identity.usable,
+            model_identity,
             auth: deterministic_auth_label(
                 settings,
                 &bundle.facts.scope,

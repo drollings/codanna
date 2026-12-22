@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "notes": "Agent-natural benchmark corpus: questions a newcomer or external agent asks with little codebase context (30 cases) plus Rust-verifiable cases (22: trait impls, macros, generics, async, modules, errors, test splits, one-hop callers; 15 marked blind). Complements tests/fixtures/explain_corpus.json (routing pins) and src/query/goldens.json (synthetic excerpts). Every expectation below was verified against the live index; intent pins record actual classifier behavior (including misses like 'where is'->definition and 'what uses'->unknown). Semantic arms load persisted vectors via the same load_semantic_search path as the serving layer, whatever backend the resolved config selects, and report unavailable (never fail) on backend drift. Cases with blind:true form the blind slice: never tuned against; the battery reports blind hit-rates with paired bootstrap widths. Harness: tests/decision_battery.rs (ignored live test, read-only). Conventions: no git writes, hermetic tests never dial; this corpus runs live+read-only and stays #[ignore]d.",
+  "notes": "Agent-natural benchmark corpus: questions a newcomer or external agent asks with little codebase context (30 cases) plus Rust-verifiable cases (22: trait impls, macros, generics, async, modules, errors, test splits, one-hop callers; 15 marked blind). Complements tests/fixtures/explain_corpus.json (routing pins) and src/query/goldens.json (synthetic excerpts). Every expectation below was verified against the live index; intent pins record actual classifier behavior (including misses like 'where is'->definition). Semantic arms load persisted vectors via the same load_semantic_search path as the serving layer, whatever backend the resolved config selects, and report unavailable (never fail) on backend drift. Cases with blind:true form the blind slice: never tuned against; the battery reports blind hit-rates with paired bootstrap widths. Harness: tests/decision_battery.rs (ignored live test, read-only). Conventions: no git writes, hermetic tests never dial; this corpus runs live+read-only and stays #[ignore]d.",
   "cases": [
     {
       "id": "ori-newcomer-purpose",
@@ -103,12 +103,12 @@
       "question": "what uses the cache?",
       "paraphrases": [],
       "class": "caller-naive",
-      "expected_intent": "unknown",
+      "expected_intent": "caller_seeking",
       "deterministic": [
         {"tool": "search", "query": "uses cache", "top": 8}
       ],
       "expect": {"any_of": ["find_uses", "get_uses"], "min_items": 1, "top_n": 32},
-      "note": "'what uses' is not a caller signal (table has 'used by'/'usages'), so this routes unknown; recall still lands on find_uses/get_uses vocabulary."
+      "note": "'what uses' routes caller_seeking like 'what calls'; the verb is stripped from the subject. (Was a documented unknown-route miss.)"
     },
     {
       "id": "caller-judge-choice-best",

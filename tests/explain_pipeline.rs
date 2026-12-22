@@ -1250,6 +1250,10 @@ fn answer_with(body: String, items: Vec<EvidenceItem>, gaps: Vec<codanna::query:
             rungs: Vec::new(),
             degraded: false,
             model: None,
+            model_identity: codanna::explain::synthesize::ModelIdentity::from_settings(
+                &Settings::default(),
+                false,
+            ),
             reranked: false,
             followup: vec!["followup_term".to_string()],
             interpreted: false,
@@ -1267,6 +1271,46 @@ fn answer_with(body: String, items: Vec<EvidenceItem>, gaps: Vec<codanna::query:
             },
         },
     }
+}
+
+#[test]
+fn explain_model_identity_is_explicit_on_fallback_and_disabled_output() {
+    let mut settings = Settings::default();
+    settings.models.chat.enabled = true;
+    settings.models.chat.base_url = "http://localhost:8080".to_string();
+    settings.models.chat.model = "code".to_string();
+
+    let mut fallback = answer_with(
+        "deterministic fallback".to_string(),
+        vec![synthetic_item("multiply")],
+        Vec::new(),
+    );
+    fallback.provenance.model_identity =
+        codanna::explain::synthesize::ModelIdentity::from_settings(&settings, true);
+    let json = render_answer_json(&fallback);
+    assert_eq!(json["provenance"]["model"], "code");
+    assert_eq!(json["provenance"]["model_host"], "localhost");
+    assert!(
+        !json["provenance"]["model_fingerprint"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert_eq!(json["provenance"]["model_status"], "fallback");
+    assert!(json["provenance"]["model_audit"].is_null());
+    let trace = render_markdown(&fallback, true);
+    assert!(trace.contains("model: code@localhost"), "{trace}");
+    assert!(trace.contains("status: fallback"), "{trace}");
+
+    let disabled = answer_with(
+        "deterministic fallback".to_string(),
+        vec![synthetic_item("multiply")],
+        Vec::new(),
+    );
+    let json = render_answer_json(&disabled);
+    assert_eq!(json["provenance"]["model"], "unconfigured");
+    assert_eq!(json["provenance"]["model_status"], "disabled");
+    assert!(!json["provenance"]["model"].is_null());
 }
 
 #[test]

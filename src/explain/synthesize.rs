@@ -35,6 +35,74 @@ pub struct ModelAudit {
     pub redacted: bool,
 }
 
+/// Configured model identity, independent of whether synthesis was served.
+///
+/// Fallback output must not erase the model name: consumers need to distinguish
+/// the configured/dialed model from the optional served-synthesis audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelIdentity {
+    /// Non-empty configured model name, or `unconfigured`.
+    pub model: String,
+    /// Non-empty endpoint host, or `unconfigured`.
+    pub host: String,
+    /// Stable model fingerprint, or `unconfigured`.
+    pub fingerprint: String,
+    /// Whether chat stages were explicitly requested for this answer.
+    pub requested: bool,
+    /// Whether the configured chat transport is usable.
+    pub usable: bool,
+}
+
+impl ModelIdentity {
+    /// Read model identity without network I/O or changing serving state.
+    #[must_use]
+    pub fn from_settings(settings: &Settings, requested: bool) -> Self {
+        let record = &settings.models.chat;
+        let configured = record.model.trim();
+        let model = if configured.is_empty() {
+            "unconfigured"
+        } else {
+            configured
+        };
+        let host = if record.base_url.trim().is_empty() {
+            "unconfigured".to_string()
+        } else {
+            let host = fluent_llm::chat_transport::endpoint_host(&record.base_url);
+            if host.is_empty() {
+                "unconfigured".to_string()
+            } else {
+                host
+            }
+        };
+        let fingerprint = if configured.is_empty() {
+            "unconfigured".to_string()
+        } else {
+            fluent_llm::chat_transport::model_fingerprint(configured)
+        };
+        Self {
+            model: model.to_string(),
+            host,
+            fingerprint,
+            requested,
+            usable: chat_usable(settings),
+        }
+    }
+
+    /// Serving outcome for this identity; the audit remains a separate field.
+    #[must_use]
+    pub fn status(&self, body_source: &str) -> &'static str {
+        if body_source == "chat synthesis" {
+            "served"
+        } else if !self.requested {
+            "disabled"
+        } else if !self.usable {
+            "unavailable"
+        } else {
+            "fallback"
+        }
+    }
+}
+
 pub(crate) fn item_prompt_text(item: &EvidenceItem) -> String {
     let mut out = format!(
         "[{} :: {}] ({}, {})",

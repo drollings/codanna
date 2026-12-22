@@ -832,8 +832,10 @@ async fn generic_engine_live_deterministic_parity() {
                 "top row cited in body {label}"
             );
         }
+        assert_eq!(generic_value["provenance"]["model"], "unconfigured");
+        assert_eq!(generic_value["provenance"]["model_status"], "disabled");
         assert!(
-            generic_value["provenance"]["model"].is_null(),
+            generic_value["provenance"]["model_audit"].is_null(),
             "zero dials {label}"
         );
         total_chars += generic_body.len();
@@ -1108,8 +1110,13 @@ async fn full_generic_battery_e2e() {
             assert_eq!(dupes, 0, "no fan-out duplicate collapses {label}");
             // Cost: single shared retrieval (one call per lookup), zero
             // dials with stages disabled, zero writes anywhere.
+            assert_eq!(generic_value["provenance"]["model"], "unconfigured");
+            assert_eq!(
+                generic_value["provenance"]["model_status"],
+                if chat { "unavailable" } else { "disabled" }
+            );
             assert!(
-                generic_value["provenance"]["model"].is_null(),
+                generic_value["provenance"]["model_audit"].is_null(),
                 "zero dials {label}"
             );
             assert!(

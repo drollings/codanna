@@ -364,10 +364,22 @@ pub fn retrieve_candidates(
             evidence.citations.push(citation);
         }
         let mut named = Vec::new();
+        // Caller asks supplement by target terms only: the frame verb
+        // (`uses`/`calls`) would otherwise name-match same-named symbols
+        // the question never asked about.
+        let supplement_query: String =
+            if intent == Intent::CallerSeeking {
+                match crate::query::interpret_structure(query).subject {
+                    crate::query::Subject::Descriptive(terms) => terms.join(" "),
+                    _ => query.to_string(),
+                }
+            } else {
+                query.to_string()
+            };
         name_ids = supplement_names(
             facade,
             config,
-            query,
+            &supplement_query,
             &evidence.followup_terms,
             &mut seen,
             excerpt_cap,

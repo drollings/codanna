@@ -575,6 +575,46 @@ fn structured_operation_and_subject_stay_separate() {
 }
 
 #[test]
+fn what_uses_is_a_caller_ask() {
+    use codanna::query::{Intent, Operation, Subject, classify, interpret_structure};
+    // Fronted usage asks route like their `calls` twins; the verb is
+    // asking frame, never subject vocabulary.
+    for query in ["what uses fluent-llm?", "who uses the cache?"] {
+        let parsed = interpret_structure(query);
+        assert_eq!(parsed.operation, Operation::ListCallers, "{query}");
+        let verdict = classify(query);
+        assert_eq!(verdict.intent, Intent::CallerSeeking, "{query}");
+        assert!(
+            !verdict.subject.iter().any(|term| term == "uses"),
+            "uses stripped from verdict subject: {query}: {:?}",
+            verdict.subject
+        );
+        match &parsed.subject {
+            Subject::Descriptive(terms) => assert!(
+                !terms.iter().any(|term| term == "uses"),
+                "uses stripped from subject: {query}: {terms:?}"
+            ),
+            other => panic!("descriptive subject expected for {query}: {other:?}"),
+        }
+    }
+    // Content terms (recall/rank vocabulary) strip the frame too.
+    let content = codanna::query::query_content("what uses fluent-llm?");
+    assert!(
+        !content
+            .content_terms
+            .iter()
+            .any(|term| term == "uses" || term == "what"),
+        "frame stripped from content terms: {:?}",
+        content.content_terms
+    );
+    // Transitive mechanism asks keep their conceptual route.
+    assert_ne!(
+        interpret_structure("how does the indexer use the walker?").operation,
+        Operation::ListCallers
+    );
+}
+
+#[test]
 fn structured_controls_never_confer_exactness_or_caller_route() {
     use codanna::query::{Operation, Subject, interpret_structure};
     // Exact/file requests stay exact; descriptive never collapses.

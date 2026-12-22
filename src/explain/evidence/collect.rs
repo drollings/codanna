@@ -567,7 +567,17 @@ pub(crate) fn collect_resolved(
                         terms.join(" ")
                     ),
                 });
-                collect_recall(facade, query, limit, excerpt_cap, config, evidence);
+                // Recall over the stripped subject, not the full ask:
+                // the frame verb (`uses`/`calls`) is symbol-shaped and
+                // would flood the lexical pool with same-named utilities.
+                collect_recall(
+                    facade,
+                    &terms.join(" "),
+                    limit,
+                    excerpt_cap,
+                    config,
+                    evidence,
+                );
                 return;
             }
         }
