@@ -2,6 +2,8 @@ pub mod facade;
 pub mod file_info;
 pub mod freshness;
 pub mod progress;
+pub mod scip;
+pub mod sidecar;
 pub mod walker;
 
 // Parallel pipeline for high-performance indexing
@@ -16,4 +18,6 @@ pub use walker::FileWalker;
 pub use pipeline::{Pipeline, PipelineConfig};
 
 // Facade - primary API for indexing operations
-pub use facade::{FacadeResult, IndexFacade, IndexingStats, SyncStats};
+pub use facade::{
+    FacadeResult, IndexFacade, IndexingStats, PurposeSyncStats, ScipApplyStats, SyncStats,
+};

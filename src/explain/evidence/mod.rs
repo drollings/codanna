@@ -15,10 +15,10 @@ use crate::indexing::IndexFacade;
 use crate::query::DEFAULT_VECTOR_RANK_FLOOR;
 use crate::query::recall::{rank_floor_ids, rrf_fuse_by};
 use crate::query::{
-    Citation, Freshness, Gap, Intent, Operation, RecallAudit, Rung, ambiguity_gap, build_card,
-    capability_of_query, capability_table, cite_row_anchored, classify_symbol, debug_emit,
-    interpret_structure, is_path_query, live_bytes_for, render_card, significant_terms,
-    steer_is_subject, steering_target, workspace_dir,
+    Citation, Freshness, Gap, Intent, Operation, QueryContent, RecallAudit, Rung, ambiguity_gap,
+    build_card, capability_of_query, capability_table, cite_row_anchored, debug_emit,
+    interpret_structure, is_path_query, live_bytes_for, render_card, row_domain_of,
+    significant_terms, steer_is_subject, steering_target, workspace_dir,
 };
 
 use super::docs::{
@@ -271,10 +271,7 @@ pub fn domain_of(terms: &[String]) -> String {
 
 /// Domain tag for one row, when its name, module, or doc matches.
 fn row_domain(name: &str, module: &str, doc: &str) -> Option<String> {
-    let table = capability_table();
-    classify_symbol(table, name, module, doc)
-        .first()
-        .map(|(id, _)| id.clone())
+    row_domain_of(capability_table(), name, module, doc)
 }
 
 /// Judge label of one row, when marked.
@@ -429,8 +426,7 @@ pub(crate) fn item_from_symbol(
     (item, citation)
 }
 
-fn order_terms_from(query: &str) -> Vec<String> {
-    let mut terms = significant_terms(query);
+fn order_terms_from_base(query: &str, mut terms: Vec<String>) -> Vec<String> {
     for token in case_tokens(query) {
         let lower = token.to_lowercase();
         if !terms.contains(&lower) {
@@ -450,6 +446,17 @@ fn order_terms_from(query: &str) -> Vec<String> {
     }
     terms.extend(stems);
     terms
+}
+
+fn order_terms_from(query: &str) -> Vec<String> {
+    order_terms_from_base(query, significant_terms(query))
+}
+
+/// Ordering terms over the query-content projection's content terms: the
+/// same case-token and stem expansion as [`order_terms`], with recognized
+/// action frames stripped before expansion.
+pub(crate) fn order_terms_from_content(content: &QueryContent) -> Vec<String> {
+    order_terms_from_base(&content.focused, content.content_terms.clone())
 }
 
 /// Coverage atoms for retrieval/ordering.

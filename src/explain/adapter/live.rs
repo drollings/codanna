@@ -336,7 +336,74 @@ impl CodannaRetrievalSource {
                 let bundle = crate::explain::retrieval::retrieve_candidates(
                     &facade, &settings, intent, &query, limit,
                 );
-                let batch = bundle_to_source_batch(&bundle);
+                let mut batch = bundle_to_source_batch(&bundle);
+                // Grounded-row count shared by both supplements below:
+                // recall can serve ungrounded lead rows, which are not
+                // code answers. Coverage is the deterministic measure.
+                let grounded_rows = {
+                    let grounding_terms = crate::explain::evidence::order_terms(&query);
+                    bundle
+                        .rows
+                        .iter()
+                        .filter(|(item, _)| {
+                            crate::explain::evidence::coverage_of(item, &grounding_terms) > 0
+                        })
+                        .count()
+                };
+                // Empty-pool supplement: configured document collections
+                // serve verified sections only when neither grounded code
+                // rows nor live docs answered, so healthy code routes
+                // keep their bytes and docs precedence rules downstream.
+                // Read-only: the collection source opens a store only.
+                if grounded_rows == 0
+                    && bundle.docs.is_empty()
+                    && crate::explain::evidence::wants_docs(intent)
+                    && settings.documents.enabled
+                    && !settings.documents.collections.is_empty()
+                {
+                    let terms = crate::explain::docs::required_terms(&query);
+                    let source =
+                        crate::explain::adapter::document_source::DocumentCollectionSource::new(
+                            Arc::clone(&settings),
+                        );
+                    let (sections, gaps) = source.collect(&query, &terms, limit);
+                    for section in &sections {
+                        let doc = crate::explain::adapter::source::to_generic_doc(section);
+                        if !batch.docs.iter().any(|existing| existing.id == doc.id) {
+                            batch.docs.push(doc);
+                        }
+                    }
+                    batch.gaps.extend(
+                        gaps.iter()
+                            .map(crate::explain::adapter::source::to_generic_gap),
+                    );
+                }
+                // Purpose supplement: deterministic sufficiency requires
+                // no grounded code row; purpose docs then answer through
+                // the same admission/arbitration rules as live docs.
+                // Freshness and gaps ride each record; no model vote.
+                if crate::explain::adapter::purpose_source::should_supplement(
+                    grounded_rows,
+                    crate::explain::evidence::wants_docs(intent),
+                ) {
+                    let terms = crate::explain::docs::required_terms(&query);
+                    let workspace = crate::query::workspace_dir(settings.workspace_root.as_deref());
+                    let source =
+                        crate::explain::adapter::purpose_source::PurposeMetadataSource::new(
+                            Arc::clone(facade.document_index()),
+                            workspace,
+                        );
+                    let (docs, gaps) = source.collect(&terms, limit);
+                    for doc in docs {
+                        if !batch.docs.iter().any(|existing| existing.id == doc.id) {
+                            batch.docs.push(doc);
+                        }
+                    }
+                    batch.gaps.extend(
+                        gaps.iter()
+                            .map(crate::explain::adapter::source::to_generic_gap),
+                    );
+                }
                 *common_core::sync::lock(&bundle_slot) = Some(Arc::new(bundle));
                 batch
             };
@@ -670,6 +737,10 @@ pub async fn answer_live_generic_with_service(
     let bundle = retrieval_source
         .bundle()
         .ok_or_else(|| "retrieval produced no bundle".to_string())?;
+    let rank_context = Arc::new(crate::explain::rank::QueryRankContext::from_query_and_rows(
+        &generic_plan.query,
+        bundle.rows.iter().map(|(item, _)| item),
+    ));
     let context = RequestContext::from_plan_and_bundle(planned, &bundle, &settings, no_chat);
     let anchored = !bundle.investigation.targets.is_empty();
     let literal_lookup =
@@ -808,6 +879,7 @@ pub async fn answer_live_generic_with_service(
                         | "generated"
                 )
             }),
+            context: Some(Arc::clone(&rank_context)),
         }),
         sources,
         terms: crate::explain::docs::required_terms(query),
@@ -1021,9 +1093,10 @@ fn configured_chat_stage(
     if crate::config::models::check_endpoint_base_url(&record.base_url).is_err() {
         return None;
     }
-    // Each optional chat turn must leave room for the remaining phases
-    // (including the shared transport's single cold-start retry).
-    let timeout = std::time::Duration::from_millis(record.timeout_ms.clamp(1, 2_500));
+    // Honor the configured per-attempt budget; the whole-answer deadline
+    // and abort token still bound the turn (including the shared
+    // transport's single cold-start retry).
+    let timeout = std::time::Duration::from_millis(record.timeout_ms.max(1));
     let config = fluent_llm::LlmConfig::new()
         .api_url(record.base_url.clone())
         .model(record.model.clone())

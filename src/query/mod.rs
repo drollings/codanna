@@ -16,8 +16,8 @@ pub mod vocabulary;
 pub use capability::{
     CAPABILITIES_JSON, CAPABILITY_GOLDENS_JSON, CapabilityDomain, CapabilityTable, DOC_WEIGHT,
     GoldenCapQuery, GoldenCapSymbol, MODULE_WEIGHT, NAME_WEIGHT, boost_by_capability,
-    capability_of_query, classify_symbol, load_capabilities, load_capability_goldens,
-    table as capability_table,
+    capability_of_query, classify_row_domains, classify_symbol, load_capabilities,
+    load_capability_goldens, row_domain_of, table as capability_table,
 };
 pub use cards::{
     ProjectCard, apply_budget, budget_for, build_card, finalize_output, render_card,
@@ -43,15 +43,17 @@ pub use gate::{
     subject_coverage, term_floor, word_grounded_atoms,
 };
 pub use intent::{
-    Intent, IntentVerdict, Operation, STEER_THRESHOLD, StructuredInterpretation, Subject, classify,
-    interpret_structure, is_path_query, mechanism_action_target, steer_is_subject, steering_target,
-    task_shape, task_shape_with,
+    Intent, IntentVerdict, Operation, QueryContent, STEER_THRESHOLD, StructuredInterpretation,
+    Subject, classify, interpret_structure, is_path_query, mechanism_action_target, query_content,
+    steer_is_subject, steering_target, task_shape, task_shape_with,
 };
 pub use recall::{
     DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, recall_with, rrf_fuse,
 };
 pub use vocabulary::{
-    TERM_CAP, contains_cjk, focus_query, is_cjk_char, is_exact_id_query, is_filler,
-    is_procedure_frame, is_procedure_frame_query, significant_terms, split_camel_token,
-    stem_variants, tokens_with_camel_subtokens,
+    TERM_CAP, contains_cjk, focus_clause, focus_query, has_howto_phrase, is_cjk_char,
+    is_exact_id_query, is_filler, is_generic_structural_term, is_generic_subject_term,
+    is_procedure_frame, is_procedure_frame_query, query_term_groups, significant_terms,
+    split_camel_token, stem_variants, term_forms, term_grounded_in_forms, term_matches_token,
+    text_token_forms, token_forms, tokens_with_camel_subtokens, whole_token_match,
 };

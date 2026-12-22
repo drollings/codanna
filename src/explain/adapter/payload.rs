@@ -128,6 +128,74 @@ pub struct DocPayload {
     pub truncated: bool,
 }
 
+/// Purpose payload schema version (independent additive variant; the
+/// v1 evidence/doc payloads are untouched).
+pub const PURPOSE_PAYLOAD_VERSION: u32 = 1;
+
+/// Typed purpose payload: provenance and serving scores for one purpose
+/// record, encoded through this codec only.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PurposePayload {
+    /// Schema version.
+    pub v: u32,
+    /// Subject kind: `file`, `directory`, or `crate`.
+    pub subject_kind: String,
+    /// Subject label shown in citations.
+    pub subject_label: String,
+    /// Citation identity (`path :: file purpose` and kin).
+    pub citation: String,
+    /// Heading identity (`file purpose` and kin).
+    pub heading: String,
+    /// Provenance origin spelling.
+    pub origin: String,
+    /// Review state spelling.
+    pub review_state: String,
+    /// Source hash the record was derived from.
+    pub source_hash: String,
+    /// True when the source is gone (archived metadata).
+    pub archived: bool,
+    /// Distinct query terms grounded in heading plus text.
+    pub coverage: usize,
+    /// A query term appears in the heading or label.
+    pub heading_hit: bool,
+}
+
+impl PurposePayload {
+    /// Rebuild the purpose record this payload describes.
+    #[must_use]
+    pub fn to_record(&self, purpose_text: &str) -> crate::purpose::PurposeRecord {
+        let subject = match self.subject_kind.as_str() {
+            "directory" => crate::purpose::PurposeSubject::Directory(std::path::PathBuf::from(
+                &self.subject_label,
+            )),
+            "crate" => {
+                crate::purpose::PurposeSubject::Crate(std::path::PathBuf::from(&self.subject_label))
+            }
+            _ => {
+                crate::purpose::PurposeSubject::File(std::path::PathBuf::from(&self.subject_label))
+            }
+        };
+        crate::purpose::PurposeRecord {
+            version: crate::purpose::PURPOSE_SCHEMA_VERSION,
+            subject,
+            purpose: purpose_text.to_string(),
+            origin: match self.origin.as_str() {
+                "review-annotated" => crate::purpose::PurposeOrigin::ReviewAnnotated,
+                "synthesized" => crate::purpose::PurposeOrigin::Synthesized,
+                _ => crate::purpose::PurposeOrigin::CommentDerived,
+            },
+            review_state: if self.review_state == "reviewed" {
+                crate::purpose::PurposeReviewState::Reviewed
+            } else {
+                crate::purpose::PurposeReviewState::Unreviewed
+            },
+            source_hash: self.source_hash.clone(),
+            review_ref: None,
+            archived: self.archived,
+        }
+    }
+}
+
 /// One conversion API for adapter payloads.
 pub struct CodannaPayloadCodec;
 
@@ -222,6 +290,80 @@ impl CodannaPayloadCodec {
             return None;
         }
         Some(payload)
+    }
+
+    /// Encode one purpose record with serving scores for a query.
+    #[must_use]
+    pub fn encode_purpose(
+        record: &crate::purpose::PurposeRecord,
+        coverage: usize,
+        heading_hit: bool,
+    ) -> serde_json::Value {
+        let payload = PurposePayload {
+            v: PURPOSE_PAYLOAD_VERSION,
+            subject_kind: match &record.subject {
+                crate::purpose::PurposeSubject::File(_) => "file".to_string(),
+                crate::purpose::PurposeSubject::Directory(_) => "directory".to_string(),
+                crate::purpose::PurposeSubject::Crate(_) => "crate".to_string(),
+            },
+            subject_label: record.subject.label(),
+            citation: record.citation(),
+            heading: record.subject.heading().to_string(),
+            origin: record.origin.as_str().to_string(),
+            review_state: record.review_state.as_str().to_string(),
+            source_hash: record.source_hash.clone(),
+            archived: record.archived,
+            coverage,
+            heading_hit,
+        };
+        serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Decode one purpose payload; `None` on version/type mismatch.
+    #[must_use]
+    pub fn decode_purpose(value: &serde_json::Value) -> Option<PurposePayload> {
+        let payload: PurposePayload = serde_json::from_value(value.clone()).ok()?;
+        if payload.v != PURPOSE_PAYLOAD_VERSION {
+            return None;
+        }
+        Some(payload)
+    }
+
+    /// Native doc section for one generic doc record: doc payloads and
+    /// purpose payloads share this one reconstruction home.
+    #[must_use]
+    pub fn doc_section_for_record(
+        doc: &fluent_grounding::grounded::DocRecord,
+    ) -> Option<DocSection> {
+        if let Some(payload) = Self::decode_doc(&doc.payload) {
+            return Some(DocSection {
+                file: payload.file,
+                heading: payload.heading,
+                start_line: payload.start_line,
+                end_line: payload.end_line,
+                total_lines: payload.total_lines,
+                text: doc.text.clone(),
+                truncated: doc.truncated,
+                coverage: payload.coverage,
+                heading_hit: payload.heading_hit,
+                heading_focus: payload.heading_focus,
+                store_verified: payload.store_verified,
+            });
+        }
+        let payload = Self::decode_purpose(&doc.payload)?;
+        Some(DocSection {
+            file: payload.subject_label,
+            heading: payload.heading,
+            start_line: 0,
+            end_line: 0,
+            total_lines: 0,
+            text: doc.text.clone(),
+            truncated: doc.truncated,
+            coverage: payload.coverage,
+            heading_hit: payload.heading_hit,
+            heading_focus: 0.0,
+            store_verified: false,
+        })
     }
 
     /// Effective judge label for one generic record: the last `relevance`

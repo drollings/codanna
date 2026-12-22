@@ -186,6 +186,11 @@ pub enum Commands {
         /// Maximum number of files to index
         #[arg(long)]
         max_files: Option<usize>,
+
+        /// Optional compiler-index (SCIP) artifact file or directory;
+        /// repeatable. Off by default: no artifact is read.
+        #[arg(long = "scip", value_name = "PATH")]
+        scip: Vec<PathBuf>,
     },
 
     /// Add a directory to the indexed paths list
@@ -265,7 +270,7 @@ pub enum Commands {
     #[command(
         about = "Explain a codebase question with cited evidence (read-only)",
         long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Never writes, never persists; exits nonzero on a blank question.",
-        after_help = "Examples:\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --no-chat --trace"
+        after_help = "Examples:\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --chat --trace"
     )]
     Explain {
         /// Question words (joined with spaces)
@@ -284,10 +289,11 @@ pub enum Commands {
         #[arg(long)]
         limit: Option<usize>,
 
-        /// Skip the chat model (synthesis and rerank) even when configured;
-        /// closed decision verdicts still run; serve digest + deterministic order
+        /// Enable the chat model stages (synthesis, interpretation/rescue,
+        /// analyst) when configured; off by default — deterministic digest
+        /// serves. Closed decision verdicts still run when configured.
         #[arg(long)]
-        no_chat: bool,
+        chat: bool,
 
         /// Include routing and judge provenance
         #[arg(long)]

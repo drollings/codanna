@@ -10,6 +10,8 @@
 //! relevance advisory, else the payload snapshot mark), mirroring native
 //! overwrite-on-rejudge. Identity tie-breaks stay in the core.
 
+use std::sync::Arc;
+
 use fluent_grounding::grounded::RankPolicy;
 
 /// Serving adds structural witnesses ahead of the calibrated task-value
@@ -18,6 +20,9 @@ pub(crate) struct InvestigationRank {
     pub anchors: Vec<u32>,
     pub document_links: Vec<u32>,
     pub prefer_production: bool,
+    /// Request-scoped rank inputs built once after evidence preparation;
+    /// absent only for legacy/context-free harness construction.
+    pub context: Option<Arc<crate::explain::rank::QueryRankContext>>,
 }
 
 impl RankPolicy for InvestigationRank {
@@ -36,7 +41,11 @@ impl RankPolicy for InvestigationRank {
                     || crate::explain::evidence::path_penalty(&item.file, &item.symbol) == 0,
             ),
         ];
-        key.extend(CodannaRank.key(record, plan));
+        let task_values = match &self.context {
+            Some(context) => context.task_value_key(&item).ordered_values(),
+            None => CodannaRank.key(record, plan),
+        };
+        key.extend(task_values);
         key
     }
 }
@@ -50,31 +59,17 @@ impl RankPolicy for CodannaRank {
         record: &fluent_grounding::grounded::EvidenceRecord,
         plan: &fluent_grounding::grounded::Plan,
     ) -> Vec<i64> {
-        // Structured shape over the focused question text and its ordering
-        // terms. Reuses the native feature projection so the staged order
-        // twins `sort_by_rank` without a second ranking vocabulary.
+        // Structured shape over the query-content projection (focused text
+        // and action-frame-stripped content terms). Reuses the native feature
+        // projection so the staged order twins `sort_by_rank` without a second
+        // ranking vocabulary.
         let item = crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record);
-        let focused = crate::query::focus_query(&plan.query).unwrap_or(plan.query.as_str());
-        let shape = crate::explain::rank::QueryShape::from_query(
-            focused,
-            &crate::explain::evidence::order_terms(focused),
-        );
+        let content = crate::query::query_content(&plan.query);
+        let shape = crate::explain::rank::QueryShape::from_content(&content);
         let features = crate::explain::rank::task_value_features(&item, &shape);
-        // Staged order matches `TaskValueKey::cmp_stages`: contentful,
-        // implements, subject, path, domain, grounded, edge, operation,
-        // production. Retrieval standing never ranks (audit only);
-        // confidence never ranks.
-        vec![
-            i64::from(features.contentful),
-            i64::from(features.implements_arrival),
-            features.subject_matches as i64,
-            i64::from(features.path_witness),
-            i64::from(features.domain_witness),
-            features.grounded_atoms as i64,
-            i64::from(features.edge_witness),
-            i64::from(features.operation_fit),
-            i64::from(features.production),
-        ]
+        // One ordered stage projection serves both native comparison and
+        // adapter keys; retrieval standing and judge confidence never rank.
+        crate::explain::rank::TaskValueKey::from_features(features).ordered_values()
     }
 
     fn advisory_tier(&self, record: &fluent_grounding::grounded::EvidenceRecord) -> i64 {

@@ -24,7 +24,7 @@ fn explain_request(question: &str, plan: bool, format: &str) -> ExplainRequest {
         question: question.to_string(),
         limit: None,
         plan,
-        no_chat: true,
+        chat: false,
         trace: false,
         format: if format == "json" {
             codanna::mcp::requests::ExplainFormat::Json
@@ -53,8 +53,7 @@ fn zero_vector_index_refuses_naming_the_count() {
         "hermetic facade holds no vectors"
     );
     assert_eq!(facade.semantic_search_embedding_count(), 0);
-    let err = codanna::explain::vectors_gate(&facade)
-        .expect_err("zero vectors must refuse");
+    let err = codanna::explain::vectors_gate(&facade).expect_err("zero vectors must refuse");
     assert!(
         err.contains("holds 0 vectors"),
         "refusal names the count, got: {err}"
@@ -164,10 +163,7 @@ fn lexical_answer_without_semantics_carries_no_vector_leg_gap() {
         "lexical pool serves without vectors"
     );
     assert!(
-        !bundle
-            .gaps
-            .iter()
-            .any(|gap| gap.kind == "vector-leg-empty"),
+        !bundle.gaps.iter().any(|gap| gap.kind == "vector-leg-empty"),
         "no vector-leg gap when no semantic index is loaded: {:?}",
         bundle.gaps.iter().map(|g| &g.kind).collect::<Vec<_>>()
     );

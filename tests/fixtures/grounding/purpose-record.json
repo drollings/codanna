@@ -1,0 +1,8 @@
+{
+  "subject": "src/worker.rs",
+  "purpose": "Runs one bounded scheduling step per request.",
+  "origin": "comment-derived",
+  "review_state": "unreviewed",
+  "source_hash": "fixture",
+  "review_ref": null
+}

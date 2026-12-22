@@ -15,6 +15,8 @@ pub struct IndexArgs {
     pub progress: bool,
     pub dry_run: bool,
     pub max_files: Option<usize>,
+    /// Compiler-index artifacts to overlay after indexing (may be empty).
+    pub scip: Vec<PathBuf>,
     pub cli_config: Option<PathBuf>,
     /// Mirrors `--no-user-config` for the post-edit stack reload.
     pub include_user: bool,
@@ -37,9 +39,13 @@ pub fn run(
         progress,
         dry_run,
         max_files,
+        scip,
         cli_config,
         include_user,
     } = args;
+    if !scip.is_empty() {
+        config.indexing.scip_paths = scip;
+    }
 
     // Activity signal for the explain pause gate: held for the whole index
     // operation so a concurrent explain waits instead of refusing. Best

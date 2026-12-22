@@ -1960,6 +1960,7 @@ mod tests {
             context: None,
             receiver: Some(receiver.into()),
             static_call: false,
+            provenance: None,
         });
         unresolved
     }

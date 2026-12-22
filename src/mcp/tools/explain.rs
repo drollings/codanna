@@ -12,7 +12,7 @@ use crate::mcp::server::CodeIntelligenceServer;
 #[tool_router(router = explain_router, vis = "pub(crate)")]
 impl CodeIntelligenceServer {
     #[tool(
-        description = "Ask a natural-language question about the codebase and get a composed, cited answer in one call. Intent-routed retrieval with judged relevance: rows are cited (file :: symbol), gaps are named, abstention is explicit. Read-only. Use plan=true to preview the search plan without collecting evidence; no_chat=true serves the deterministic digest without model prose."
+        description = "Ask a natural-language question about the codebase and get a composed, cited answer in one call. Intent-routed retrieval with judged relevance: rows are cited (file :: symbol), gaps are named, abstention is explicit. Read-only. Use plan=true to preview the search plan without collecting evidence; chat=true (default false) enables model prose stages when configured."
     )]
     pub async fn explain(
         &self,
@@ -41,9 +41,20 @@ impl CodeIntelligenceServer {
                         deadline,
                     ),
                     other => {
-                        let detail = crate::explain::refusal_for_gate(other)
-                            .expect("settled gate outcomes have a refusal");
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                        // Documentation questions with an available
+                        // non-code source bypass the vector refusal; the
+                        // shared answer path names the diminished
+                        // capability. All other refusals fail closed.
+                        if crate::explain::source_policy::documentation_bypass_eligible(
+                            indexer.settings(),
+                            &req.question,
+                        ) {
+                            (None, deadline)
+                        } else {
+                            let detail = crate::explain::refusal_for_gate(other)
+                                .expect("settled gate outcomes have a refusal");
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                        }
                     }
                 }
             };
@@ -68,9 +79,14 @@ impl CodeIntelligenceServer {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
                     }
                     other => {
-                        let detail = crate::explain::refusal_for_gate(other)
-                            .expect("settled gate outcomes have a refusal");
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                        if !crate::explain::source_policy::documentation_bypass_eligible(
+                            indexer.settings(),
+                            &req.question,
+                        ) {
+                            let detail = crate::explain::refusal_for_gate(other)
+                                .expect("settled gate outcomes have a refusal");
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(detail)]));
+                        }
                     }
                 }
             }
@@ -81,7 +97,7 @@ impl CodeIntelligenceServer {
             json: matches!(req.format, ExplainFormat::Json),
             plan_only: req.plan,
             limit: req.limit.map(|l| l as usize),
-            no_chat: req.no_chat,
+            chat: req.chat,
             trace: req.trace,
         };
         // Same serving path as the CLI; this async context awaits the

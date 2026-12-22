@@ -9,13 +9,14 @@ pub mod admission;
 pub mod docs;
 pub mod evidence;
 pub mod interpret;
-mod investigation;
+pub mod investigation;
 pub mod plan;
 mod project;
 pub mod rank;
 pub mod render;
 pub mod retrieval;
 pub mod snippet;
+pub mod source_policy;
 pub mod synthesize;
 pub mod vectors_gate;
 
@@ -46,8 +47,9 @@ pub struct ExplainArgs {
     pub plan_only: bool,
     /// Maximum evidence items served.
     pub limit: Option<usize>,
-    /// Skip the model even when configured; serve the digest.
-    pub no_chat: bool,
+    /// Enable the chat model stages (synthesis, interpretation/rescue,
+    /// analyst) when configured; off by default — the digest serves.
+    pub chat: bool,
     /// Include routing and judge provenance.
     pub trace: bool,
 }
@@ -170,12 +172,22 @@ async fn answer_generic_with_vector_check(
             notes: Vec::new(),
         });
     }
+    let mut docs_only_bypass = false;
     if enforce_vectors {
         match gate_decision(indexer) {
             GateDecision::Ready => {}
             GateDecision::Wait => return Err(activity_wait_refusal(INDEX_ACTIVITY_WAIT)),
             other => {
-                if let Some(detail) = refusal_for_gate(other) {
+                // Explicit documentation questions may serve from
+                // available non-code sources without code vectors; every
+                // other settled refusal keeps failing closed. The bypass
+                // is named loudly below (gap + notes), never silent.
+                if crate::explain::source_policy::documentation_bypass_eligible(
+                    indexer.settings(),
+                    &query,
+                ) {
+                    docs_only_bypass = true;
+                } else if let Some(detail) = refusal_for_gate(other) {
                     return Err(detail);
                 }
             }
@@ -190,12 +202,12 @@ async fn answer_generic_with_vector_check(
     let settings = Arc::clone(indexer.settings());
     let facade_arc: Arc<IndexFacade> = Arc::new(shared_serving_facade(indexer));
     // Model legs mirror native gating: judgment runs whenever the decision
-    // backend is usable (it never generates prose); chat legs run unless
-    // `--no-chat` skips them. Stages self-gate to zero dials when their
+    // backend is usable (it never generates prose); chat legs run only
+    // when `--chat` enables them. Stages self-gate to zero dials when their
     // backends are missing or misconfigured.
     let with_judgment = true;
-    let with_chat = !args.no_chat;
-    let (native_answer, generic_answer, calls, latency_ms) =
+    let with_chat = args.chat;
+    let (mut native_answer, generic_answer, calls, latency_ms) =
         generic_live::answer_live_generic_with_service(
             &query,
             verdict.intent,
@@ -203,7 +215,7 @@ async fn answer_generic_with_vector_check(
             facade_arc,
             Arc::clone(&settings),
             limit,
-            args.no_chat,
+            !args.chat,
             with_judgment,
             with_chat,
             service,
@@ -224,12 +236,31 @@ async fn answer_generic_with_vector_check(
         .judgments
         .iter()
         .any(|audit| audit.degraded);
-    let notes = crate::explain::adapter::answer::capability_notes(
+    let mut notes = crate::explain::adapter::answer::capability_notes(
         &settings,
         judgment_degraded,
         declined,
-        args.no_chat,
+        !args.chat,
     );
+    if docs_only_bypass {
+        let facts = crate::explain::source_policy::AvailabilityFacts {
+            document_store_exists: settings
+                .index_path
+                .join("documents/tantivy/meta.json")
+                .exists(),
+            ..Default::default()
+        };
+        let classified = crate::explain::source_policy::statuses(&settings, &facts, !args.chat);
+        notes.extend(crate::explain::source_policy::diminished_capability_notes(
+            &classified,
+        ));
+        for gap in crate::explain::source_policy::degradation_gaps(&classified) {
+            native_answer.gaps.push(crate::query::Gap {
+                kind: gap.kind.as_str().to_string(),
+                detail: gap.detail.clone(),
+            });
+        }
+    }
     Ok(finish_native_from_generic(args, native_answer, notes))
 }
 

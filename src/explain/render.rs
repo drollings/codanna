@@ -16,6 +16,31 @@ use crate::query::{GAP_AMBIGUITY, GAP_NO_DEFINITION, GAP_TRUNCATED, Gap};
 
 use super::docs::DocSection;
 use super::evidence::{EvidenceItem, worth_serving};
+
+/// Single presentation policy for the Markdown twin: repetition bounds
+/// and caveat handling in one place. Presentation only — membership,
+/// order, scoring, and JSON completeness never change here. Bounds are
+/// task-value presentation constants (calibrated in the concision
+/// gate), never producer-confidence thresholds.
+struct PresentationPolicy {
+    /// Relationship neighbors listed per target before an omitted count.
+    max_neighbors: usize,
+    /// Verified call sites listed per target before an omitted count.
+    max_call_sites: usize,
+}
+
+const PRESENTATION: PresentationPolicy = PresentationPolicy {
+    max_neighbors: 4,
+    max_call_sites: 4,
+};
+
+/// True for purpose-metadata headings (`file purpose` and kin).
+fn is_purpose_heading(heading: &str) -> bool {
+    matches!(
+        heading,
+        "file purpose" | "directory purpose" | "crate purpose"
+    )
+}
 use super::snippet::fence_language;
 use super::synthesize::{ModelAudit, dedup_evidence, one_line_merged};
 
@@ -151,6 +176,18 @@ fn sentence(detail: &str) -> String {
     }
 }
 
+/// Drop exact-duplicate caveat sentences, first occurrence wins.
+/// Distinct gaps always survive (JSON keeps every one regardless).
+fn dedupe_preserve_order(caveats: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for caveat in caveats {
+        if !out.contains(&caveat) {
+            out.push(caveat);
+        }
+    }
+    out
+}
+
 /// High-confidence inline caveats, in reading order. Only structural
 /// measurements qualify: ambiguity counted over distinct served
 /// locations, grounding abstention, a unanimous all-irrelevant judge
@@ -161,10 +198,21 @@ fn sentence(detail: &str) -> String {
 /// `no-docstring`, generic budget cuts) stay in `--trace`/JSON only.
 /// Caveats qualify evidence, so an empty pool earns none.
 fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
-    if deduped.is_empty() {
-        return Vec::new();
-    }
     let has = |kind: &str| answer.gaps.iter().any(|gap| gap.kind == kind);
+    let mut out: Vec<String> = Vec::new();
+    // Expected-source degradation rides inline first, including on
+    // docs-only pools with no code rows: a loud capability loss is
+    // never buried in trace while prose reads confident.
+    for gap in answer
+        .gaps
+        .iter()
+        .filter(|gap| gap.kind == "source-unavailable")
+    {
+        out.push(sentence(&gap.detail));
+    }
+    if deduped.is_empty() {
+        return dedupe_preserve_order(out);
+    }
     // Documentation sections clear a deterministic coverage bar, so a
     // code pool the judge dismissed no longer makes the whole answer thin.
     let has_docs = !answer.docs.is_empty();
@@ -175,7 +223,6 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
             .find(|gap| gap.kind == kind)
             .map(|gap| gap.detail.as_str())
     };
-    let mut out: Vec<String> = Vec::new();
     if let Some(detail) = first(GAP_AMBIGUITY) {
         let name = detail
             .strip_prefix('\'')
@@ -239,7 +286,7 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
     {
         out.push(sentence(detail));
     }
-    out
+    dedupe_preserve_order(out)
 }
 
 /// Compressed rung tally in first-appearance order: `judged×3, graph×1`.
@@ -352,12 +399,19 @@ fn docs_section(docs: &[DocSection], terms: &[String]) -> Option<String> {
     }
     let mut out = String::from("\n## Docs\n\n");
     for doc in docs {
-        let mut head = format!(
-            "**`{}`** · lines {}-{}",
-            doc.citation(),
-            doc.start_line,
-            doc.end_line
-        );
+        // Purpose metadata carries no live line span; its heading is
+        // the identity, and the qualifier keeps it from reading as a
+        // verified documentation section.
+        let mut head = if is_purpose_heading(&doc.heading) {
+            format!("**`{}`** · purpose metadata", doc.citation())
+        } else {
+            format!(
+                "**`{}`** · lines {}-{}",
+                doc.citation(),
+                doc.start_line,
+                doc.end_line
+            )
+        };
         if doc.truncated {
             head.push_str(&format!(" ({0}-line section; excerpt)", doc.total_lines));
         }
@@ -512,21 +566,36 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
             heading = true;
         }
         out.push_str(&format!("- `{}`:\n", target.citation));
-        for neighbor in target
-            .neighbors
-            .iter()
-            .take(if trace { usize::MAX } else { 4 })
-        {
+        for neighbor in target.neighbors.iter().take(if trace {
+            usize::MAX
+        } else {
+            PRESENTATION.max_neighbors
+        }) {
             out.push_str(&format!(
                 "  - {:?}: `{}`\n",
                 neighbor.relation, neighbor.citation
             ));
             shown_neighbors += 1;
         }
-        for site in &target.call_sites {
+        let shown_sites = target
+            .call_sites
+            .iter()
+            .take(if trace {
+                usize::MAX
+            } else {
+                PRESENTATION.max_call_sites
+            })
+            .count();
+        for site in target.call_sites.iter().take(shown_sites) {
             out.push_str(&format!(
                 "  - Verified call site: `{}` (line {}) — `{}`\n",
                 site.citation, site.line, site.text
+            ));
+        }
+        if target.call_sites.len() > shown_sites {
+            out.push_str(&format!(
+                "  - … {} call site(s) omitted; see JSON.\n",
+                target.call_sites.len() - shown_sites
             ));
         }
     }
@@ -849,4 +918,27 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             })),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caveat_dedupe_keeps_first_occurrence_only() {
+        let deduped = dedupe_preserve_order(vec![
+            "one".to_string(),
+            "two".to_string(),
+            "one".to_string(),
+        ]);
+        assert_eq!(deduped, vec!["one".to_string(), "two".to_string()]);
+    }
+
+    #[test]
+    fn purpose_headings_are_recognised() {
+        assert!(is_purpose_heading("file purpose"));
+        assert!(is_purpose_heading("directory purpose"));
+        assert!(is_purpose_heading("crate purpose"));
+        assert!(!is_purpose_heading("Scheduling contract"));
+    }
 }

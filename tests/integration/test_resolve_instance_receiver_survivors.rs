@@ -82,6 +82,7 @@ fn typed_receiver_call(caller_file: u32) -> (UnresolvedRelationship, Vec<Variabl
             context: None,
             receiver: Some("v".into()),
             static_call: false,
+            provenance: None,
         }),
         to_range: Some(Range::new(5, 1, 5, 20)),
     };
@@ -277,6 +278,7 @@ fn span_local_class_anchors_same_file_duplicates() {
             context: None,
             receiver: Some("x".into()),
             static_call: false,
+            provenance: None,
         }),
         to_range: Some(Range::new(10, 1, 10, 20)),
     };

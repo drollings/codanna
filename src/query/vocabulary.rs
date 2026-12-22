@@ -171,10 +171,68 @@ const PROCEDURE_FRAME_TERMS: &[&str] = &[
     "procedures",
 ];
 
+/// Extended generic-noun filter for the calibrated structural witness tiers
+/// and rank-local weighted coverage: adds generic container/action ordinals
+/// such as `file`/`files`/`used`/`change` without changing the legacy
+/// `subject_matches` field's compatibility stoplist. Provisional task-value
+/// heuristic.
+#[must_use]
+pub fn is_generic_structural_term(term: &str) -> bool {
+    is_generic_subject_term(term)
+        || matches!(
+            term,
+            "file" | "files" | "used" | "change" | "changes" | "changed" | "changing"
+        )
+}
+
 /// True for a generic how-to frame word that carries no action or object.
 #[must_use]
 pub fn is_procedure_frame(term: &str) -> bool {
     PROCEDURE_FRAME_TERMS.contains(&term)
+}
+
+/// Generic code nouns name the kind of thing being asked about rather than
+/// a distinctive target. Provisional task-value heuristic subject to
+/// calibration: counting them as structured subject witnesses lets generic
+/// rows displace the actual mechanism witness. One shared predicate; no
+/// per-module stop-list copies.
+#[must_use]
+pub fn is_generic_subject_term(term: &str) -> bool {
+    matches!(
+        term,
+        "new"
+            | "disk"
+            | "query"
+            | "index"
+            | "indices"
+            | "read"
+            | "reads"
+            | "write"
+            | "writes"
+            | "code"
+            | "data"
+            | "path"
+            | "paths"
+            | "use"
+            | "line"
+            | "lines"
+            | "name"
+            | "names"
+            | "type"
+            | "types"
+            | "value"
+            | "values"
+            | "module"
+            | "modules"
+            | "function"
+            | "functions"
+            | "method"
+            | "methods"
+            | "struct"
+            | "structs"
+            | "class"
+            | "classes"
+    )
 }
 
 /// True for an explicit how-to phrase without a `how` signal.
@@ -187,6 +245,16 @@ const HOWTO_PHRASES: &[&str] = &[
     " in order to ",
     " what do i need to ",
 ];
+
+/// True only for an explicit how-to phrase (no generic-term arm).
+/// Stricter than [`is_procedure_frame_query`]: gates that must never
+/// fire on a bare procedure term (for example "what does X do") use
+/// this shape instead.
+#[must_use]
+pub fn has_howto_phrase(query: &str) -> bool {
+    let lower = format!(" {} ", query.to_lowercase());
+    HOWTO_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
 
 /// True when the question carries a how-to frame phrase or a generic
 /// procedure-frame term. One shared shape rule for docs, evidence, and
@@ -292,6 +360,179 @@ pub fn is_exact_id_query(query: &str) -> bool {
     !q.is_empty() && q.starts_with("symbol_id:")
 }
 
+/// Byte spans that focus extraction must never split: backticked code,
+/// double/single-quoted identifiers, and URLs. Spans cover the delimiters.
+fn protected_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' {
+            if let Some(rel) = text[i + 1..].find('`') {
+                let end = i + 1 + rel + 1;
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+            spans.push((i, text.len()));
+            break;
+        }
+        if b == b'"' {
+            let mut j = i + 1;
+            let mut escaped = false;
+            while j < bytes.len() {
+                if escaped {
+                    escaped = false;
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'\\' {
+                    escaped = true;
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            spans.push((i, j));
+            i = j;
+            continue;
+        }
+        if b == b'\'' {
+            let prev_alnum = i > 0
+                && text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            let next_alnum = text[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+            if !prev_alnum && !next_alnum {
+                if let Some(rel) = text[i + 1..].find('\'') {
+                    let end = i + 1 + rel + 1;
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if text[i..].starts_with("http://") || text[i..].starts_with("https://") {
+            let mut j = i;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'"' | b'\'' | b'<' | b'>')
+            {
+                j += 1;
+            }
+            spans.push((i, j));
+            i = j;
+            continue;
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    spans
+}
+
+fn inside_spans(spans: &[(usize, usize)], index: usize) -> bool {
+    spans
+        .iter()
+        .any(|(start, end)| index >= *start && index < *end)
+}
+
+/// True when a clause carries an explicit interrogative shape: a question
+/// mark or a whole-word interrogative token. Pure and script-safe.
+fn is_explicit_interrogative(text: &str) -> bool {
+    if text.contains('?') || text.contains('？') {
+        return true;
+    }
+    let tokens = tokens_with_camel_subtokens(&text.to_lowercase());
+    tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "which" | "what" | "how" | "where" | "why" | "who" | "whom" | "whose" | "when"
+        )
+    })
+}
+
+/// Generalized focus extraction: a long/instruction-like preamble can hide
+/// a final explicit interrogative clause after a sentence, dash, or colon
+/// boundary. Never splits inside `::` citations, URLs, quoted identifiers,
+/// or backticked code, and never focuses short queries. Unlike
+/// [`focus_query`], boundaries include sentence and dash delimiters and the
+/// final clause is chosen from the right. Pure over the query text.
+#[must_use]
+pub fn focus_clause(query: &str) -> Option<&str> {
+    let trimmed = query.trim();
+    if trimmed.len() < 80 {
+        return None;
+    }
+    let protected = protected_spans(trimmed);
+    let mut boundaries: Vec<usize> = Vec::new();
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    for (position, (index, ch)) in chars.iter().copied().enumerate() {
+        if inside_spans(&protected, index) {
+            continue;
+        }
+        let next = chars.get(position + 1).map(|(_, c)| *c);
+        if matches!(ch, '.' | '!' | '?') && next.is_none_or(char::is_whitespace) {
+            boundaries.push(index + ch.len_utf8());
+            continue;
+        }
+        if ch == ':' {
+            let prev = trimmed[..index].chars().next_back();
+            if prev == Some(':') || next == Some(':') {
+                continue;
+            }
+            if next.is_some_and(char::is_whitespace) {
+                boundaries.push(index + 1);
+            }
+            continue;
+        }
+        if matches!(ch, '—' | '–') {
+            boundaries.push(index + ch.len_utf8());
+            continue;
+        }
+        if ch == '-' {
+            let prev = trimmed[..index].chars().next_back();
+            if prev.is_some_and(char::is_whitespace)
+                && next.is_some_and(|c| c.is_whitespace() || c == '-')
+            {
+                boundaries.push(index + 1);
+            } else if prev == Some('-')
+                && trimmed[..index - 1]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+            {
+                boundaries.push(index + 1);
+            }
+            continue;
+        }
+        if ch == '\n' {
+            boundaries.push(index + 1);
+        }
+    }
+    for boundary in boundaries.into_iter().rev() {
+        let suffix = trimmed[boundary..].trim();
+        if suffix.len() < 8 || suffix.len() * 2 >= trimmed.len() {
+            continue;
+        }
+        if !is_explicit_interrogative(suffix) {
+            continue;
+        }
+        if significant_terms(suffix).len() < 2 {
+            continue;
+        }
+        return Some(suffix);
+    }
+    None
+}
+
 /// Suffixes stripped to reach a root, longest first. Deliberately small:
 /// these are the inflections and derivations English questions put on a
 /// verb or noun that code spells in its root form (`reranking` → `rerank`,
@@ -346,4 +587,118 @@ pub fn stem_variants(term: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// All whole-token match forms of one term: the lowercased term itself plus
+/// its stem roots, first-seen order and deduplicated. One derivation serves
+/// docs scoring, rank grouping, and row matching; the shared gate keeps its
+/// own contract untouched.
+#[must_use]
+pub fn term_forms(term: &str) -> Vec<String> {
+    let lower = term.to_lowercase();
+    let mut forms = vec![lower];
+    for stem in stem_variants(term) {
+        if stem.len() >= 3 && !forms.contains(&stem) {
+            forms.push(stem);
+        }
+    }
+    forms
+}
+
+/// Alias of [`term_forms`] for code/prose tokens; both sides use the same
+/// morphological derivation.
+#[must_use]
+pub fn token_forms(token: &str) -> Vec<String> {
+    term_forms(token)
+}
+
+/// Whole-word token forms of a text: camel/snake-aware tokens plus their
+/// stem aliases. Row-side stems let inflected code tokens match root terms
+/// without any substring matching.
+#[must_use]
+pub fn text_token_forms(text: &str) -> std::collections::HashSet<String> {
+    let base = tokens_with_camel_subtokens(text);
+    let mut tokens: std::collections::HashSet<String> = base.iter().cloned().collect();
+    for token in &base {
+        tokens.extend(stem_variants(token));
+    }
+    tokens
+}
+
+/// True when a lowercased term is present as an already-expanded whole
+/// token: no query-side stem expansion and never a substring.
+#[must_use]
+pub fn whole_token_match(term: &str, tokens: &std::collections::HashSet<String>) -> bool {
+    tokens.contains(&term.to_lowercase())
+}
+
+/// True when any form of `term` (term or stem alias) is in an expanded token
+/// set. Used by docs coverage and heading focus.
+#[must_use]
+pub fn term_grounded_in_forms(term: &str, tokens: &std::collections::HashSet<String>) -> bool {
+    term_forms(term).iter().any(|form| tokens.contains(form))
+}
+
+/// Group query terms whose form sets overlap by stem. Each group is counted
+/// at most once by coverage, so one word (`settings`) never inflates atoms
+/// as several (`settings`, `setting`, `sett`).
+#[must_use]
+pub fn query_term_groups(terms: &[String]) -> Vec<std::collections::HashSet<String>> {
+    let mut groups: Vec<std::collections::HashSet<String>> = Vec::new();
+    for term in terms {
+        let forms: std::collections::HashSet<String> = term_forms(term).into_iter().collect();
+        if let Some(group) = groups.iter_mut().find(|group| !group.is_disjoint(&forms)) {
+            group.extend(forms);
+        } else {
+            groups.push(forms);
+        }
+    }
+    groups
+}
+
+/// Whole-word morphological matching between one term and one token.
+///
+/// Exact tokens, plural/inflection stems, and derivational prefixes only:
+/// substring containment would let `blast` match the parser tag `ast` and
+/// `client` match the CLI tag `cli`. Short roots require an exact stem match
+/// so their prefixes cannot fire on unrelated words.
+#[must_use]
+pub fn term_matches_token(term: &str, token: &str) -> bool {
+    let token = token.to_lowercase();
+    let term = term.to_lowercase();
+    if token == term {
+        return true;
+    }
+    let term_stems = stem_variants(&term);
+    if term_stems.iter().any(|stem| stem == &token) {
+        return true;
+    }
+    let token_stems = stem_variants(&token);
+    if token_stems.iter().any(|stem| stem == &term) {
+        return true;
+    }
+    const MIN_PREFIX: usize = 4;
+    if term.chars().count() >= MIN_PREFIX && token.starts_with(&term) {
+        return true;
+    }
+    if token.chars().count() >= MIN_PREFIX && term.starts_with(&token) {
+        return true;
+    }
+    for token_form in std::iter::once(&token).chain(token_stems.iter()) {
+        for term_form in std::iter::once(&term).chain(term_stems.iter()) {
+            if token_form == term_form {
+                return true;
+            }
+            let token_len = token_form.chars().count();
+            let term_len = term_form.chars().count();
+            if token_len >= MIN_PREFIX
+                && term_len >= MIN_PREFIX
+                && (token_form.starts_with(term_form.as_str())
+                    || term_form.starts_with(token_form.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }

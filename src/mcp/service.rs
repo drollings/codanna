@@ -560,7 +560,7 @@ mod tests {
         );
         assert_eq!(
             accepted_params_line("explain"),
-            "Accepted parameters for explain: format, limit, no_chat, plan, question, trace"
+            "Accepted parameters for explain: chat, format, limit, plan, question, trace"
         );
         assert_eq!(
             accepted_params_line("get_index_info"),

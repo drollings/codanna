@@ -80,57 +80,14 @@ pub fn load_capabilities() -> Result<CapabilityTable, String> {
     Ok(CapabilityTable { domains })
 }
 
-/// Whole-word morphological matching between one token and one domain term.
-///
-/// Exact tokens, plural/inflection stems, and derivational prefixes only:
-/// substring containment would let `blast` match the parser tag `ast` and
-/// `client` match the CLI tag `cli`. Short roots require an exact stem match
-/// so their prefixes cannot fire on unrelated words.
-fn token_matches_term(token: &str, term: &str) -> bool {
-    let token = token.to_lowercase();
-    let term = term.to_lowercase();
-    if token == term {
-        return true;
-    }
-    let term_stems = super::vocabulary::stem_variants(&term);
-    if term_stems.iter().any(|stem| stem == &token) {
-        return true;
-    }
-    let token_stems = super::vocabulary::stem_variants(&token);
-    if token_stems.iter().any(|stem| stem == &term) {
-        return true;
-    }
-    const MIN_PREFIX: usize = 4;
-    if term.chars().count() >= MIN_PREFIX && token.starts_with(&term) {
-        return true;
-    }
-    if token.chars().count() >= MIN_PREFIX && term.starts_with(&token) {
-        return true;
-    }
-    for token_form in std::iter::once(&token).chain(token_stems.iter()) {
-        for term_form in std::iter::once(&term).chain(term_stems.iter()) {
-            if token_form == term_form {
-                return true;
-            }
-            let token_len = token_form.chars().count();
-            let term_len = term_form.chars().count();
-            if token_len >= MIN_PREFIX
-                && term_len >= MIN_PREFIX
-                && (token_form.starts_with(term_form.as_str())
-                    || term_form.starts_with(token_form.as_str()))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Score one text field against a domain term set.
 fn field_score(tokens: &[String], terms: &[String], weight: f32) -> f32 {
     let mut hits = 0u32;
     for term in terms {
-        if tokens.iter().any(|token| token_matches_term(token, term)) {
+        if tokens
+            .iter()
+            .any(|token| super::vocabulary::term_matches_token(term, token))
+        {
             hits += 1;
         }
     }
@@ -166,6 +123,33 @@ pub fn classify_symbol(
     scored
 }
 
+/// One row capability-domain projection owner: ranked domain scores for a
+/// row's symbol name, module/file path, and doc. Display tags and
+/// request-scoped rank witnesses both consume this projection.
+#[must_use]
+pub fn classify_row_domains(
+    table: &CapabilityTable,
+    name: &str,
+    module_path: &str,
+    doc: &str,
+) -> Vec<(String, f32)> {
+    classify_symbol(table, name, module_path, doc)
+}
+
+/// Top capability domain id for one row, when any domain attaches.
+#[must_use]
+pub fn row_domain_of(
+    table: &CapabilityTable,
+    name: &str,
+    module_path: &str,
+    doc: &str,
+) -> Option<String> {
+    classify_row_domains(table, name, module_path, doc)
+        .into_iter()
+        .next()
+        .map(|(id, _)| id)
+}
+
 /// Rank domains for a query from its significant terms.
 ///
 /// Each matching query term votes with its own specificity (character
@@ -185,7 +169,7 @@ pub fn capability_of_query(table: &CapabilityTable, terms: &[String]) -> Vec<(St
                 domain
                     .terms
                     .iter()
-                    .any(|domain_term| token_matches_term(term, domain_term))
+                    .any(|domain_term| super::vocabulary::term_matches_token(domain_term, term))
             })
             .map(|(index, _)| index)
             .collect();

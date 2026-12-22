@@ -5,12 +5,18 @@
 //! never leak into the task-value stage. Ordering is a staged lexicographic
 //! key rather than a weighted sum, so each feature's intent is inspectable.
 
+use std::collections::{HashMap, HashSet};
+
+use crate::explain::adapter::analysis::TargetNature;
 use crate::query::{
-    GroundedHit, Intent, Operation, Subject, classify, interpret_structure, stem_variants,
-    tokens_with_camel_subtokens,
+    GroundedHit, Intent, Operation, QueryContent, Subject, classify, interpret_structure,
+    is_generic_structural_term, is_generic_subject_term, query_term_groups, text_token_forms,
+    tokens_with_camel_subtokens, whole_token_match,
 };
 
-use super::evidence::{EvidenceItem, is_definition_kind, path_penalty};
+use super::evidence::{
+    EvidenceItem, is_definition_kind, is_fixture_path, path_penalty, row_identity_key,
+};
 
 /// Query structure used by the task-value projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +29,8 @@ pub struct QueryShape {
     pub subject_terms: Vec<String>,
     /// Shared ordering terms for the row.
     pub terms: Vec<String>,
+    /// Content terms before stem/case expansion (action frames stripped).
+    pub content_terms: Vec<String>,
     /// Query capability domains, most specific first.
     pub domains: Vec<String>,
 }
@@ -49,6 +57,36 @@ impl QueryShape {
             operation: parsed.operation,
             subject_terms,
             terms: terms.to_vec(),
+            content_terms: terms.to_vec(),
+            domains,
+        }
+    }
+
+    /// Build from the shared query-content projection: focused text,
+    /// action-frame-stripped content terms, capability domains over those
+    /// content terms, and the shared structured interpretation.
+    #[must_use]
+    pub fn from_content(content: &QueryContent) -> Self {
+        let terms = super::evidence::order_terms_from_content(content);
+        let parsed = interpret_structure(&content.focused);
+        let subject_terms = match parsed.subject {
+            Subject::Exact(name) => vec![name.to_lowercase()],
+            Subject::Descriptive(terms) => terms,
+            Subject::Unresolved => Vec::new(),
+        };
+        let domains = crate::query::capability_of_query(
+            crate::query::capability_table(),
+            &content.content_terms,
+        )
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+        Self {
+            intent: classify(&content.focused).intent,
+            operation: parsed.operation,
+            subject_terms,
+            terms,
+            content_terms: content.content_terms.clone(),
             domains,
         }
     }
@@ -62,6 +100,7 @@ impl QueryShape {
             operation: Operation::Unknown,
             subject_terms: Vec::new(),
             terms: terms.to_vec(),
+            content_terms: terms.to_vec(),
             domains: Vec::new(),
         }
     }
@@ -78,6 +117,7 @@ impl QueryShape {
             intent,
             operation,
             subject_terms,
+            content_terms: terms.clone(),
             terms,
             domains: Vec::new(),
         }
@@ -105,6 +145,31 @@ pub struct TaskValueFeatures {
     pub operation_fit: u8,
     /// Production path outranks fixture/test paths.
     pub production: u8,
+    /// Candidate tiered subject witness: 3 name, 2 edge/usage,
+    /// 1 signature/doc, 0 none. Not in the default key until calibrated.
+    pub subject_tier: u8,
+    /// Candidate count of non-generic subject terms named by the symbol.
+    pub name_subject_matches: usize,
+    /// Candidate count of non-generic subject terms named by edges/usage.
+    pub edge_subject_matches: usize,
+    /// Candidate count of non-generic subject terms named by signature/doc.
+    pub signature_doc_subject_matches: usize,
+    /// Candidate domain-guarded file-path ownership witness; not in the
+    /// default key until calibrated.
+    pub domain_guarded_path_witness: u8,
+    /// Rank-local pool-weighted grounded group sum: distinct from the shared
+    /// whole-word coverage measure and excluded from the default key until
+    /// calibrated. Weights are deterministic bounded integers derived from
+    /// prepared-pool document frequency (neutral for empty/all-shared pools).
+    pub weighted_coverage: i64,
+    /// Candidate pure target-nature fit over query Operation/Intent and row
+    /// kind/location/name-shape metadata (reuses the analyst `TargetNature`
+    /// vocabulary); excluded from the default key until calibrated.
+    pub target_nature_fit: u8,
+    /// Candidate late pool-concentration/distinctness fit derived from the
+    /// prepared pool's per-file and per-primary-domain row counts. Higher is
+    /// less crowded; excluded from the default key until calibrated.
+    pub pool_concentration_fit: u8,
 }
 
 /// Staged lexicographic task-value key; earlier stages dominate later ones.
@@ -118,9 +183,60 @@ pub struct TaskValueKey {
     pub path_witness: u8,
     pub domain_witness: u8,
     pub grounded_atoms: usize,
+    pub weighted_coverage: i64,
     pub edge_witness: u8,
-    pub operation_fit: u8,
+    pub target_nature_fit: u8,
     pub production: u8,
+}
+
+/// Ordered task-value stages: earlier stages dominate later ones. One fixed
+/// projection feeds both the native key comparison and the adapter key so
+/// the two can never drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankStage {
+    Contentful,
+    ImplementsArrival,
+    SubjectMatches,
+    PathWitness,
+    DomainWitness,
+    GroundedAtoms,
+    EdgeWitness,
+    TargetNatureFit,
+    Production,
+    WeightedCoverage,
+}
+
+/// The single ordered list of task-value stages.
+pub const RANK_STAGES: [RankStage; 10] = [
+    RankStage::Contentful,
+    RankStage::ImplementsArrival,
+    RankStage::SubjectMatches,
+    RankStage::PathWitness,
+    RankStage::DomainWitness,
+    RankStage::GroundedAtoms,
+    RankStage::EdgeWitness,
+    RankStage::TargetNatureFit,
+    RankStage::Production,
+    RankStage::WeightedCoverage,
+];
+
+impl RankStage {
+    /// Numeric value of this stage for one key.
+    #[must_use]
+    pub fn value(self, key: &TaskValueKey) -> i64 {
+        match self {
+            Self::Contentful => i64::from(key.contentful),
+            Self::ImplementsArrival => i64::from(key.implements_arrival),
+            Self::SubjectMatches => key.subject_matches as i64,
+            Self::PathWitness => i64::from(key.path_witness),
+            Self::DomainWitness => i64::from(key.domain_witness),
+            Self::GroundedAtoms => key.grounded_atoms as i64,
+            Self::EdgeWitness => i64::from(key.edge_witness),
+            Self::TargetNatureFit => i64::from(key.target_nature_fit),
+            Self::Production => i64::from(key.production),
+            Self::WeightedCoverage => key.weighted_coverage,
+        }
+    }
 }
 
 impl TaskValueKey {
@@ -134,23 +250,22 @@ impl TaskValueKey {
             path_witness: features.path_witness,
             domain_witness: features.domain_witness,
             grounded_atoms: features.grounded_atoms,
+            weighted_coverage: features.weighted_coverage,
             edge_witness: features.edge_witness,
-            operation_fit: features.operation_fit,
+            target_nature_fit: features.target_nature_fit,
             production: features.production,
         }
     }
 
+    /// Ordered numeric stage values; the one projection shared with the
+    /// adapter's key policy.
+    #[must_use]
+    pub fn ordered_values(&self) -> Vec<i64> {
+        RANK_STAGES.iter().map(|stage| stage.value(self)).collect()
+    }
+
     fn cmp_stages(&self, other: &Self) -> std::cmp::Ordering {
-        self.contentful
-            .cmp(&other.contentful)
-            .then_with(|| self.implements_arrival.cmp(&other.implements_arrival))
-            .then_with(|| self.subject_matches.cmp(&other.subject_matches))
-            .then_with(|| self.path_witness.cmp(&other.path_witness))
-            .then_with(|| self.domain_witness.cmp(&other.domain_witness))
-            .then_with(|| self.grounded_atoms.cmp(&other.grounded_atoms))
-            .then_with(|| self.edge_witness.cmp(&other.edge_witness))
-            .then_with(|| self.operation_fit.cmp(&other.operation_fit))
-            .then_with(|| self.production.cmp(&other.production))
+        self.ordered_values().cmp(&other.ordered_values())
     }
 }
 
@@ -180,6 +295,230 @@ pub struct RankKey {
     pub judge_tier: u8,
 }
 
+/// Bounded integer specificity constants for rank-local pool weighting.
+/// Rare query term groups approach `MAX`; common/shared groups stay at least
+/// `MIN`; empty, single-row, and all-shared pools use `NEUTRAL`.
+pub const POOL_SPECIFICITY_MIN: i64 = 1;
+pub const POOL_SPECIFICITY_MAX: i64 = 8;
+pub const POOL_SPECIFICITY_NEUTRAL: i64 = 4;
+
+/// File/domain crowding heuristic constants for the candidate late rank
+/// stage (task-value heuristic, never producer confidence). A row loses one
+/// fit point for each repeated slot in its file (bounded at two) and one for
+/// a primary capability domain holding at least the domain trigger; the
+/// stage is excluded from the default key until calibrated.
+pub const POOL_CONCENTRATION_TRIGGER: usize = 2;
+pub const POOL_CONCENTRATION_DOMAIN_TRIGGER: usize = 4;
+pub const POOL_CONCENTRATION_MAX: u8 = 3;
+
+fn pool_concentration_fit_values(file_count: usize, domain_count: usize) -> u8 {
+    let file_pressure = file_count
+        .saturating_sub(POOL_CONCENTRATION_TRIGGER - 1)
+        .min(2) as u8;
+    let domain_pressure = u8::from(domain_count >= POOL_CONCENTRATION_DOMAIN_TRIGGER);
+    POOL_CONCENTRATION_MAX.saturating_sub(file_pressure + domain_pressure)
+}
+
+fn specificity_weight(document_frequency: usize, total_rows: usize) -> i64 {
+    if total_rows <= 1 || document_frequency >= total_rows {
+        return POOL_SPECIFICITY_NEUTRAL;
+    }
+    if document_frequency == 0 {
+        return POOL_SPECIFICITY_MAX;
+    }
+    let span = POOL_SPECIFICITY_MAX - POOL_SPECIFICITY_MIN;
+    let numerator = (total_rows - document_frequency) as i64 * span;
+    let rounded = (numerator + (total_rows as i64 / 2)) / total_rows as i64;
+    (POOL_SPECIFICITY_MIN + rounded).clamp(POOL_SPECIFICITY_MIN, POOL_SPECIFICITY_MAX)
+}
+
+/// Immutable request-scoped rank inputs: one query shape, content term
+/// groups, query capability-domain ordering, bounded row-domain
+/// projections keyed by row identity, and bounded pool-derived term
+/// specificity weights. Built once per request from the prepared candidate
+/// rows with zero index reads; rank keys are pure reads.
+#[derive(Debug, Clone)]
+pub struct QueryRankContext {
+    shape: QueryShape,
+    term_groups: Vec<HashSet<String>>,
+    term_weights: Vec<i64>,
+    row_domains: HashMap<String, Vec<(String, f32)>>,
+    file_counts: HashMap<String, usize>,
+    domain_counts: HashMap<String, usize>,
+}
+
+impl QueryRankContext {
+    /// Build from a raw query and prepared rows. Applies the query-content
+    /// projection (generalized focus and action-frame-stripped content terms)
+    /// with the same shape derivation as the context-free adapter facade;
+    /// pure over the query text and row data, no index or workspace access.
+    #[must_use]
+    pub fn from_query_and_rows<'a>(
+        query: &str,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+    ) -> Self {
+        let content = crate::query::query_content(query);
+        let shape = QueryShape::from_content(&content);
+        Self::from_shape_and_rows(shape, rows)
+    }
+
+    /// Build from an explicit shape and prepared rows.
+    #[must_use]
+    pub fn from_shape_and_rows<'a>(
+        shape: QueryShape,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+    ) -> Self {
+        let term_groups = query_term_groups(&shape.terms);
+        let table = crate::query::capability_table();
+        let mut row_domains = HashMap::new();
+        let mut file_counts: HashMap<String, usize> = HashMap::new();
+        let mut domain_counts: HashMap<String, usize> = HashMap::new();
+        let mut seen_rows = HashSet::new();
+        let mut document_frequencies = vec![0usize; term_groups.len()];
+        for item in rows {
+            let key = super::adapter::source::canonical_evidence_id(&item.file, item.symbol_id);
+            row_domains.entry(key.clone()).or_insert_with(|| {
+                crate::query::classify_row_domains(table, &item.symbol, &item.file, &item.doc)
+            });
+            if !seen_rows.insert(row_identity_key(item)) {
+                continue;
+            }
+            *file_counts.entry(item.file.clone()).or_insert(0) += 1;
+            if let Some((domain, _)) = row_domains.get(&key).and_then(|scores| scores.first())
+                && domain != "general"
+            {
+                *domain_counts.entry(domain.clone()).or_insert(0) += 1;
+            }
+            let row_tokens =
+                text_token_forms(&format!("{} {} {}", item.symbol, item.signature, item.doc));
+            for (index, group) in term_groups.iter().enumerate() {
+                if group.iter().any(|form| row_tokens.contains(form)) {
+                    document_frequencies[index] += 1;
+                }
+            }
+        }
+        let total_rows = seen_rows.len();
+        let all_shared = total_rows > 1
+            && document_frequencies
+                .iter()
+                .all(|frequency| *frequency == total_rows);
+        let term_weights: Vec<i64> = if total_rows == 0 || all_shared {
+            vec![POOL_SPECIFICITY_NEUTRAL; term_groups.len()]
+        } else {
+            document_frequencies
+                .iter()
+                .map(|frequency| specificity_weight(*frequency, total_rows))
+                .collect()
+        };
+        Self {
+            shape,
+            term_groups,
+            term_weights,
+            row_domains,
+            file_counts,
+            domain_counts,
+        }
+    }
+
+    /// The request's query shape.
+    #[must_use]
+    pub fn shape(&self) -> &QueryShape {
+        &self.shape
+    }
+
+    /// Query capability domains, most specific first.
+    #[must_use]
+    pub fn domains(&self) -> &[String] {
+        &self.shape.domains
+    }
+
+    /// Content term groups owned by this request.
+    #[must_use]
+    pub fn term_groups(&self) -> &[HashSet<String>] {
+        &self.term_groups
+    }
+
+    /// Bounded pool-derived specificity weights aligned to `term_groups`.
+    #[must_use]
+    pub fn term_weights(&self) -> &[i64] {
+        &self.term_weights
+    }
+
+    fn lookup_row_domains(&self, item: &EvidenceItem) -> Option<&[(String, f32)]> {
+        let key = super::adapter::source::canonical_evidence_id(&item.file, item.symbol_id);
+        self.row_domains.get(&key).map(Vec::as_slice)
+    }
+
+    /// Bounded row-domain scores for a prepared row (computed once at
+    /// context construction); rows arriving after retrieval fall back to the
+    /// same centralized projection.
+    #[must_use]
+    pub fn row_domain_scores(&self, item: &EvidenceItem) -> Vec<(String, f32)> {
+        match self.lookup_row_domains(item) {
+            Some(scores) => scores.to_vec(),
+            None => crate::query::classify_row_domains(
+                crate::query::capability_table(),
+                &item.symbol,
+                &item.file,
+                &item.doc,
+            ),
+        }
+    }
+
+    /// Candidate late pool-concentration fit for one row from this
+    /// request context. Pure read: counts were computed once from the
+    /// deduplicated prepared pool; rows arriving later fall back to neutral
+    /// or the centralized row-domain projection.
+    #[must_use]
+    pub fn pool_concentration_fit(&self, item: &EvidenceItem) -> u8 {
+        let file_count = self.file_counts.get(&item.file).copied().unwrap_or(1);
+        let domain_count = match self
+            .lookup_row_domains(item)
+            .and_then(|scores| scores.first())
+        {
+            Some((domain, _)) if domain != "general" => {
+                self.domain_counts.get(domain).copied().unwrap_or(1)
+            }
+            Some(_) => 1,
+            None => {
+                let scores = crate::query::classify_row_domains(
+                    crate::query::capability_table(),
+                    &item.symbol,
+                    &item.file,
+                    &item.doc,
+                );
+                match scores.first() {
+                    Some((domain, _)) if domain != "general" => {
+                        self.domain_counts.get(domain).copied().unwrap_or(1)
+                    }
+                    _ => 1,
+                }
+            }
+        };
+        pool_concentration_fit_values(file_count, domain_count)
+    }
+
+    /// Pure task-value features for one row from this request context.
+    #[must_use]
+    pub fn features(&self, item: &EvidenceItem) -> TaskValueFeatures {
+        let mut features = task_value_features_parts(
+            item,
+            &self.shape,
+            &self.term_groups,
+            Some(&self.term_weights),
+            self.lookup_row_domains(item),
+        );
+        features.pool_concentration_fit = self.pool_concentration_fit(item);
+        features
+    }
+
+    /// Pure task-value key for one row from this request context.
+    #[must_use]
+    pub fn task_value_key(&self, item: &EvidenceItem) -> TaskValueKey {
+        TaskValueKey::from_features(self.features(item))
+    }
+}
+
 /// Shared grounded-hit view of one row for the existing query matchers.
 #[must_use]
 pub fn grounded_hit(item: &EvidenceItem) -> GroundedHit {
@@ -201,28 +540,35 @@ pub fn grounded_hit(item: &EvidenceItem) -> GroundedHit {
 /// stem and count each group at most once; row tokens keep their own stem
 /// forms so inflected code names still match. Rank-local: shared coverage
 /// and the gate stay unchanged.
-fn grouped_grounded_atoms(terms: &[String], hit: &GroundedHit) -> usize {
-    let haystack = format!("{} {} {}", hit.name, hit.content, hit.doc).to_lowercase();
-    let base = tokens_with_camel_subtokens(&haystack);
-    let mut tokens: std::collections::HashSet<String> = base.iter().cloned().collect();
-    for token in &base {
-        tokens.extend(stem_variants(token));
+fn eligible_weighted_group(group: &HashSet<String>) -> bool {
+    if group.iter().any(|form| is_generic_structural_term(form)) {
+        return false;
     }
-    let mut groups: Vec<std::collections::HashSet<String>> = Vec::new();
-    for term in terms {
-        let lower = term.to_lowercase();
-        let mut forms: std::collections::HashSet<String> = std::iter::once(lower.clone()).collect();
-        forms.extend(stem_variants(&lower));
-        if let Some(group) = groups.iter_mut().find(|group| !group.is_disjoint(&forms)) {
-            group.extend(forms);
-        } else {
-            groups.push(forms);
+    !group
+        .iter()
+        .all(|form| form.is_ascii() && form.chars().count() < 4)
+}
+
+fn coverage_with_groups(
+    groups: &[HashSet<String>],
+    weights: Option<&[i64]>,
+    hit: &GroundedHit,
+) -> (usize, i64) {
+    let haystack = format!("{} {} {}", hit.name, hit.content, hit.doc);
+    let tokens = text_token_forms(&haystack);
+    let mut count = 0usize;
+    let mut weighted = 0i64;
+    for (index, group) in groups.iter().enumerate() {
+        if group.iter().any(|form| tokens.contains(form)) {
+            count += 1;
+            if eligible_weighted_group(group) {
+                weighted += weights
+                    .and_then(|values| values.get(index).copied())
+                    .unwrap_or(POOL_SPECIFICITY_NEUTRAL);
+            }
         }
     }
-    groups
-        .iter()
-        .filter(|group| group.iter().any(|form| tokens.contains(form)))
-        .count()
+    (count, weighted)
 }
 
 /// Whole-word matching for structured subject witnesses: the query term
@@ -233,70 +579,90 @@ fn row_names_subject_whole(terms: &[String], hit: &GroundedHit) -> bool {
     if terms.is_empty() {
         return true;
     }
-    let haystack = format!("{} {} {}", hit.name, hit.edge_names.join(" "), hit.doc).to_lowercase();
-    let base = tokens_with_camel_subtokens(&haystack);
-    let mut tokens: std::collections::HashSet<String> = base.iter().cloned().collect();
-    for token in &base {
-        tokens.extend(stem_variants(token));
-    }
+    let haystack = format!("{} {} {}", hit.name, hit.edge_names.join(" "), hit.doc);
+    let tokens = text_token_forms(&haystack);
+    terms.iter().any(|term| whole_token_match(term, &tokens))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SubjectWitnesses {
+    matches: usize,
+    name: usize,
+    edge: usize,
+    signature_doc: usize,
+    tier: u8,
+}
+
+/// Count non-generic subject terms matching one already-expanded token set.
+fn matching_subject_count(terms: &[&String], tokens: &HashSet<String>) -> usize {
     terms
         .iter()
-        .any(|term| tokens.contains(&term.to_lowercase()))
+        .filter(|term| whole_token_match(term, tokens))
+        .count()
 }
 
-/// Generic code nouns name the kind of thing being asked about rather than a
-/// distinctive target. Counting them as structured subject witnesses lets
-/// generic rows displace the actual mechanism witness.
-fn is_generic_subject_term(term: &str) -> bool {
-    matches!(
-        term,
-        "new"
-            | "disk"
-            | "query"
-            | "index"
-            | "indices"
-            | "read"
-            | "reads"
-            | "write"
-            | "writes"
-            | "code"
-            | "data"
-            | "path"
-            | "paths"
-            | "use"
-            | "line"
-            | "lines"
-            | "name"
-            | "names"
-            | "type"
-            | "types"
-            | "value"
-            | "values"
-            | "module"
-            | "modules"
-            | "function"
-            | "functions"
-            | "method"
-            | "methods"
-            | "struct"
-            | "structs"
-            | "class"
-            | "classes"
-    )
-}
-
-/// Count structured subject terms named by the row using safe whole-word
-/// matching, one term at a time. Generic code nouns do not count.
-fn subject_matches(item: &EvidenceItem, subject_terms: &[String]) -> usize {
+/// Explicit tiered structural subject witnesses over existing row data.
+/// `matches` preserves the legacy unique-term count over name + caller/callee
+/// + doc evidence for the default key; the separate tiers are pure
+/// candidate features: symbol name (highest), edge/usage, signature/doc
+/// (lowest). All share the same whole-word/stem matcher and generic filter.
+fn subject_witnesses(item: &EvidenceItem, subject_terms: &[String]) -> SubjectWitnesses {
     if subject_terms.is_empty() {
-        return 0;
+        return SubjectWitnesses::default();
     }
-    let hit = grounded_hit(item);
-    subject_terms
+    let legacy_terms: Vec<&String> = subject_terms
         .iter()
         .filter(|term| !is_generic_subject_term(term))
-        .filter(|term| row_names_subject_whole(std::slice::from_ref(*term), &hit))
-        .count()
+        .collect();
+    let terms: Vec<&String> = subject_terms
+        .iter()
+        .filter(|term| !is_generic_structural_term(term))
+        .collect();
+    if legacy_terms.is_empty() && terms.is_empty() {
+        return SubjectWitnesses::default();
+    }
+    let name_tokens = text_token_forms(&item.symbol);
+    let legacy_edge_tokens = text_token_forms(&format!(
+        "{} {}",
+        item.callers.join(" "),
+        item.callees.join(" ")
+    ));
+    let usage_symbols: Vec<&str> = item.usage.iter().map(|site| site.symbol.as_str()).collect();
+    let edge_tokens = text_token_forms(&format!(
+        "{} {} {}",
+        item.callers.join(" "),
+        item.callees.join(" "),
+        usage_symbols.join(" ")
+    ));
+    let legacy_doc_tokens = text_token_forms(&item.doc);
+    let signature_doc_tokens = text_token_forms(&format!("{} {}", item.signature, item.doc));
+    let matches = legacy_terms
+        .iter()
+        .filter(|term| {
+            whole_token_match(term, &name_tokens)
+                || whole_token_match(term, &legacy_edge_tokens)
+                || whole_token_match(term, &legacy_doc_tokens)
+        })
+        .count();
+    let name = matching_subject_count(&terms, &name_tokens);
+    let edge = matching_subject_count(&terms, &edge_tokens);
+    let signature_doc = matching_subject_count(&terms, &signature_doc_tokens);
+    let tier = if name > 0 {
+        3
+    } else if edge > 0 {
+        2
+    } else if signature_doc > 0 {
+        1
+    } else {
+        0
+    };
+    SubjectWitnesses {
+        matches,
+        name,
+        edge,
+        signature_doc,
+        tier,
+    }
 }
 
 /// Edge/name/path structural witness over existing row data only.
@@ -336,10 +702,11 @@ fn path_witness(item: &EvidenceItem, subject_terms: &[String]) -> u8 {
         tokens_with_camel_subtokens(&item.symbol.to_lowercase())
             .into_iter()
             .collect();
-    u8::from(subject_terms.iter().any(|term| {
-        let lower = term.to_lowercase();
-        path_tokens.contains(&lower) && name_tokens.contains(&lower)
-    }))
+    u8::from(
+        subject_terms.iter().any(|term| {
+            whole_token_match(term, &path_tokens) && whole_token_match(term, &name_tokens)
+        }),
+    )
 }
 
 /// Domain witness: grade how strongly the row's own capability-domain
@@ -351,12 +718,14 @@ fn path_witness(item: &EvidenceItem, subject_terms: &[String]) -> u8 {
 /// mention 1. Secondary query domains stay capped at 1 so a generic supporting
 /// domain can never route the answer over the primary one. General domains
 /// never witness.
-fn domain_witness(item: &EvidenceItem, shape: &QueryShape) -> u8 {
+fn domain_witness_from_scores(
+    item: &EvidenceItem,
+    shape: &QueryShape,
+    row_domains: &[(String, f32)],
+) -> u8 {
     if shape.domains.is_empty() {
         return 0;
     }
-    let table = crate::query::capability_table();
-    let row_domains = crate::query::classify_symbol(table, &item.symbol, &item.file, &item.doc);
     let mut best = 0u8;
     for (position, query_domain) in shape.domains.iter().take(3).enumerate() {
         if query_domain == "general" || query_domain.is_empty() {
@@ -394,7 +763,240 @@ fn domain_witness(item: &EvidenceItem, shape: &QueryShape) -> u8 {
     best
 }
 
-/// Operation-aware symbol kind tier.
+/// Minimum term length for a path/ownership witness candidate: short tokens
+/// never qualify. Provisional task-value constant pending calibration.
+const DOMAIN_PATH_MIN_TERM_CHARS: usize = 4;
+
+/// Whole-word path-token match with a safe morphology bridge. Both sides
+/// use the shared form derivation; distinct -ing/-ed inflections are kept
+/// apart so `changing` never matches `changed`.
+fn path_term_matches(term: &str, file_name: &str) -> bool {
+    let tokens = text_token_forms(file_name);
+    let forms = crate::query::term_forms(term);
+    if !forms.iter().any(|form| tokens.contains(form)) {
+        return false;
+    }
+    let lower = term.to_lowercase();
+    !tokens_with_camel_subtokens(file_name).iter().any(|token| {
+        (lower.ends_with("ing") && token.ends_with("ed"))
+            || (lower.ends_with("ed") && token.ends_with("ing"))
+    })
+}
+
+/// Candidate domain-guarded path/ownership witness: a file-basename token
+/// matches a non-generic query content term through the shared forms, and
+/// the row's capability domain matches the primary query domain. Only the
+/// file's own name is used, so a matching directory never promotes every
+/// member. The existing symbol-name path witness remains the stronger
+/// tier; this candidate stays out of the default key until calibrated.
+fn domain_guarded_path_witness(
+    item: &EvidenceItem,
+    shape: &QueryShape,
+    row_domains: &[(String, f32)],
+) -> u8 {
+    let Some(primary) = shape.domains.first() else {
+        return 0;
+    };
+    if primary.is_empty() || primary == "general" {
+        return 0;
+    }
+    let domain_attached = row_domains
+        .iter()
+        .any(|(domain, score)| domain == primary && *score > 0.0)
+        || item.domain.as_deref() == Some(primary.as_str());
+    if !domain_attached {
+        return 0;
+    }
+    let file_name = item.file.rsplit('/').next().unwrap_or(&item.file);
+    let matched = shape.content_terms.iter().any(|term| {
+        !is_generic_structural_term(term)
+            && term.chars().count() >= DOMAIN_PATH_MIN_TERM_CHARS
+            && path_term_matches(term, file_name)
+    });
+    u8::from(matched)
+}
+
+/// Pure row target-nature projection over existing kind/location/name-shape
+/// metadata, reusing the analyst `TargetNature` vocabulary (no parallel
+/// enum). Test/fixture locations and test-named symbols map to `Test`;
+/// production kinds map to `Module`, `Callable`, or `Type`; remaining rows
+/// use location/name-shape only for configuration/error hints.
+#[must_use]
+pub fn target_nature_of(item: &EvidenceItem) -> TargetNature {
+    let lower_name = item.symbol.to_lowercase();
+    let test_named = lower_name.starts_with("test_")
+        || lower_name.ends_with("_test")
+        || lower_name.starts_with("tests_");
+    if is_fixture_path(&item.file) || test_named {
+        return TargetNature::Test;
+    }
+    match item.kind.as_str() {
+        "Module" => TargetNature::Module,
+        "Function" | "Method" | "Macro" => TargetNature::Callable,
+        "Struct" | "Enum" | "Trait" | "Interface" | "Class" | "TypeAlias" => TargetNature::Type,
+        _ => {
+            let lower_file = item.file.to_lowercase();
+            let name_tokens = tokens_with_camel_subtokens(&lower_name);
+            let config_path = lower_file
+                .split(['/', '.'])
+                .any(|segment| matches!(segment, "config" | "settings" | "configuration"));
+            if config_path
+                || name_tokens.iter().any(|token| {
+                    matches!(
+                        token.as_str(),
+                        "config" | "configuration" | "settings" | "setting"
+                    )
+                })
+            {
+                TargetNature::Configuration
+            } else if name_tokens
+                .iter()
+                .any(|token| matches!(token.as_str(), "error" | "errors"))
+            {
+                TargetNature::Error
+            } else {
+                TargetNature::Unknown
+            }
+        }
+    }
+}
+
+/// Named definition kind requested by a query's content terms, using the
+/// same `TargetNature` vocabulary.
+fn named_target_nature(shape: &QueryShape) -> Option<TargetNature> {
+    for term in &shape.content_terms {
+        let lower = term.to_lowercase();
+        let nature = match lower.as_str() {
+            "function" | "functions" | "method" | "methods" | "callable" | "callables" => {
+                Some(TargetNature::Callable)
+            }
+            "struct" | "structs" | "enum" | "enums" | "trait" | "traits" | "interface"
+            | "interfaces" | "class" | "classes" | "type" | "types" => Some(TargetNature::Type),
+            "module" | "modules" => Some(TargetNature::Module),
+            "config" | "configuration" | "settings" | "setting" => {
+                Some(TargetNature::Configuration)
+            }
+            "workflow" | "workflows" | "pipeline" | "pipelines" => Some(TargetNature::Workflow),
+            "test" | "tests" => Some(TargetNature::Test),
+            "documentation" | "document" | "documents" | "docs" | "readme" => {
+                Some(TargetNature::Documentation)
+            }
+            "architecture" => Some(TargetNature::Architecture),
+            "error" | "errors" => Some(TargetNature::Error),
+            _ => None,
+        };
+        if nature.is_some() {
+            return nature;
+        }
+    }
+    None
+}
+
+/// True for conventional module-owner filenames (language-agnostic set),
+/// used only by the pure locate/definition ownership fit.
+fn is_module_owner_file(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file).to_lowercase();
+    matches!(
+        name.as_str(),
+        "mod.rs"
+            | "lib.rs"
+            | "main.rs"
+            | "__init__.py"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+    )
+}
+
+/// Pure target-nature fit stage over existing `Operation`/`Intent`, kind,
+/// location, and name-shape metadata. Documented mapping:
+/// - `Define` aligns with a named definition kind when the query names one,
+///   otherwise prefers canonical definition kinds;
+/// - `Explain`/`ListCallers` prefer behavior definitions (`Callable`);
+/// - `Locate` (and definition-intent locate-style queries) prefer module /
+///   definition owners and canonical definitions;
+/// - `Lookup`/`Tour`/`Unknown` keep legacy definition-kind preference.
+/// Candidate ranking input only; excluded from the default key until
+/// calibrated. No producer confidence or judge label enters.
+#[must_use]
+pub fn target_nature_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
+    let nature = target_nature_of(item);
+    let definition = is_definition_kind(&item.kind);
+    let canonical = definition && path_penalty(&item.file, &item.symbol) == 0;
+    if shape.operation == Operation::Define {
+        if let Some(wanted) = named_target_nature(shape) {
+            return if nature == wanted {
+                3
+            } else if definition {
+                1
+            } else {
+                0
+            };
+        }
+        return if canonical {
+            3
+        } else if definition {
+            2
+        } else {
+            0
+        };
+    }
+    if matches!(shape.operation, Operation::Explain | Operation::ListCallers) {
+        return match nature {
+            TargetNature::Callable => {
+                if canonical {
+                    3
+                } else {
+                    2
+                }
+            }
+            TargetNature::Type
+            | TargetNature::Module
+            | TargetNature::Configuration
+            | TargetNature::Workflow
+            | TargetNature::Error => {
+                if definition {
+                    2
+                } else {
+                    1
+                }
+            }
+            TargetNature::Test | TargetNature::Documentation | TargetNature::Architecture => {
+                if definition {
+                    1
+                } else {
+                    0
+                }
+            }
+            TargetNature::Unknown => 0,
+        };
+    }
+    if shape.operation == Operation::Locate
+        || (shape.intent == Intent::Definition && shape.operation != Operation::Define)
+    {
+        let production = path_penalty(&item.file, &item.symbol) == 0;
+        if nature == TargetNature::Module || (is_module_owner_file(&item.file) && production) {
+            return 3;
+        }
+        return if canonical {
+            2
+        } else if definition {
+            1
+        } else {
+            0
+        };
+    }
+    if canonical {
+        2
+    } else if definition {
+        1
+    } else {
+        0
+    }
+}
+
+/// Operation-aware symbol kind tier (legacy compatibility field).
 fn operation_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
     let kind = item.kind.as_str();
     let behavior_kind = matches!(kind, "Function" | "Method");
@@ -429,9 +1031,13 @@ fn operation_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
     }
 }
 
-/// Pure task-value feature projection for one row.
-#[must_use]
-pub fn task_value_features(item: &EvidenceItem, shape: &QueryShape) -> TaskValueFeatures {
+fn task_value_features_parts(
+    item: &EvidenceItem,
+    shape: &QueryShape,
+    term_groups: &[HashSet<String>],
+    term_weights: Option<&[i64]>,
+    row_domains: Option<&[(String, f32)]>,
+) -> TaskValueFeatures {
     let hit = grounded_hit(item);
     let path_penalty = path_penalty(&item.file, &item.symbol);
     let production = match path_penalty {
@@ -439,17 +1045,60 @@ pub fn task_value_features(item: &EvidenceItem, shape: &QueryShape) -> TaskValue
         1 => 1,
         _ => 0,
     };
+    let computed_domains;
+    let row_domains = match row_domains {
+        Some(scores) => scores,
+        None => {
+            computed_domains = if shape.domains.is_empty() {
+                Vec::new()
+            } else {
+                crate::query::classify_row_domains(
+                    crate::query::capability_table(),
+                    &item.symbol,
+                    &item.file,
+                    &item.doc,
+                )
+            };
+            &computed_domains
+        }
+    };
+    let domain_witness = domain_witness_from_scores(item, shape, row_domains);
+    let domain_guarded_path = domain_guarded_path_witness(item, shape, row_domains);
+    let subjects = subject_witnesses(item, &shape.subject_terms);
+    let (grounded_atoms, weighted_coverage) = coverage_with_groups(term_groups, term_weights, &hit);
     TaskValueFeatures {
         contentful: u8::from(!item.signature.is_empty() || !item.doc.is_empty()),
         implements_arrival: u8::from(item.implements_arrival),
-        subject_matches: subject_matches(item, &shape.subject_terms),
+        subject_matches: subjects.matches,
         path_witness: path_witness(item, &shape.subject_terms),
-        domain_witness: domain_witness(item, shape),
-        grounded_atoms: grouped_grounded_atoms(&shape.terms, &hit),
+        domain_witness,
+        grounded_atoms,
         edge_witness: edge_witness(item, shape),
         operation_fit: operation_fit(item, shape),
         production,
+        subject_tier: subjects.tier,
+        name_subject_matches: subjects.name,
+        edge_subject_matches: subjects.edge,
+        signature_doc_subject_matches: subjects.signature_doc,
+        domain_guarded_path_witness: domain_guarded_path,
+        weighted_coverage,
+        target_nature_fit: target_nature_fit(item, shape),
+        pool_concentration_fit: POOL_CONCENTRATION_MAX,
     }
+}
+
+/// Candidate late crowding-guard stage value (higher fit is less crowded);
+/// kept out of the default ordered key until calibrated.
+#[must_use]
+pub fn pool_concentration_stage(features: &TaskValueFeatures) -> i64 {
+    i64::from(features.pool_concentration_fit)
+}
+
+/// Pure task-value feature projection for one row.
+#[must_use]
+pub fn task_value_features(item: &EvidenceItem, shape: &QueryShape) -> TaskValueFeatures {
+    let term_groups = query_term_groups(&shape.terms);
+    task_value_features_parts(item, shape, &term_groups, None, None)
 }
 
 /// Pure task-value key for one row.

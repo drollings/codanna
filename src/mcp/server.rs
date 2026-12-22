@@ -140,10 +140,7 @@ impl CodeIntelligenceServer {
 
     /// Replace the shared explain admission service (tests/embedding callers).
     #[must_use]
-    pub fn with_explain_service(
-        mut self,
-        service: Arc<crate::explain::ExplainService>,
-    ) -> Self {
+    pub fn with_explain_service(mut self, service: Arc<crate::explain::ExplainService>) -> Self {
         self.explain_service = service;
         self
     }

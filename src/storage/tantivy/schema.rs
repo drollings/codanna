@@ -38,6 +38,7 @@ pub struct IndexSchema {
     pub relation_context: Field,
     pub relation_receiver: Field,
     pub relation_static_call: Field,
+    pub relation_provenance: Field,
 
     // File info fields
     pub file_id: Field,
@@ -158,6 +159,11 @@ impl IndexSchema {
         // Test attribution: 1 = test, 0 = production, absent = unknown.
         // Appended last for the same positional-id reason.
         let is_test = builder.add_u64_field("is_test", STORED);
+        // Edge provenance (tree-sitter / scip / heuristic), appended
+        // last: older indexes lack the field and read as absent
+        // (unknown); writing it requires a rebuilt index, since the
+        // stored schema of an older index has no such field id.
+        let relation_provenance = builder.add_text_field("relation_provenance", STRING | STORED);
 
         let schema = builder.build();
         let index_schema = IndexSchema {
@@ -203,6 +209,7 @@ impl IndexSchema {
             import_is_glob,
             import_is_type_only,
             is_test,
+            relation_provenance,
         };
 
         (schema, index_schema)

@@ -69,6 +69,52 @@ impl SyncStats {
     }
 }
 
+/// Outcome of one compiler-index overlay application.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScipApplyStats {
+    /// Indexed files covered by at least one artifact document.
+    pub files_covered: usize,
+    /// New provenance-stamped edges written.
+    pub edges_added: usize,
+    /// Artifact edges already present (heuristic or prior overlay).
+    pub edges_existing: usize,
+    /// Loud named gaps (missing/malformed/stale artifacts).
+    pub gaps: Vec<crate::query::Gap>,
+}
+
+/// Indexed symbols for one workspace-relative label (cached per pass).
+fn scip_symbols_for<'a>(
+    facade: &IndexFacade,
+    cache: &'a mut HashMap<String, Vec<Symbol>>,
+    root: &Path,
+    label: &str,
+) -> &'a Vec<Symbol> {
+    cache.entry(label.to_string()).or_insert_with(|| {
+        let absolute = root.join(label);
+        let file_id = facade
+            .get_file_id_for_path(label)
+            .or_else(|| facade.get_file_id_for_path(&absolute.to_string_lossy()));
+        file_id
+            .map(|id| facade.get_symbols_by_file(id))
+            .unwrap_or_default()
+    })
+}
+
+/// Outcome counts for one purpose-metadata sync pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurposeSyncStats {
+    /// Records (re)written to the index.
+    pub indexed: usize,
+    /// Records already identical; no rewrite happened.
+    pub unchanged: usize,
+    /// Records deleted because the candidate vanished or broke.
+    pub removed: usize,
+    /// Orphaned records pruned with their sidecars.
+    pub pruned: usize,
+    /// Per-file failures (malformed sidecars, io) counted, not raised.
+    pub errors: usize,
+}
+
 /// IndexFacade - Unified interface for code intelligence operations
 ///
 /// This facade wraps DocumentIndex (for queries) and Pipeline (for indexing),
@@ -1619,6 +1665,660 @@ impl IndexFacade {
         self.document_index.document_count().map_err(Into::into)
     }
 
+    /// Index one purpose record through the existing document index.
+    ///
+    /// Explicit maintenance write (never on serving paths): replaces
+    /// any prior purpose document for the same subject label.
+    pub fn index_purpose_metadata(
+        &self,
+        record: &crate::purpose::PurposeRecord,
+    ) -> crate::storage::StorageResult<()> {
+        self.write_purpose_batch(std::slice::from_ref(record), &[])
+    }
+
+    /// Batched purpose writes: deletes then replaces in one index
+    /// batch/commit, so a sync pass pays one commit (and one merge
+    /// wait) instead of one per record. Any staging error rolls back
+    /// the whole batch; the index never holds a half-applied pass.
+    fn write_purpose_batch(
+        &self,
+        writes: &[crate::purpose::PurposeRecord],
+        deletes: &[String],
+    ) -> crate::storage::StorageResult<()> {
+        if writes.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        // Encode every payload before opening the batch: a codec
+        // failure must not leave a half-staged batch behind.
+        let mut staged_records: Vec<(String, &'static str, String, String)> =
+            Vec::with_capacity(writes.len());
+        for record in writes {
+            let context = crate::explain::adapter::payload::CodannaPayloadCodec::encode_purpose(
+                record, 0, false,
+            );
+            let context_json = serde_json::to_string(&context)
+                .map_err(|error| crate::storage::StorageError::Serialization(error.to_string()))?;
+            let kind = match &record.subject {
+                crate::purpose::PurposeSubject::File(_) => "file",
+                crate::purpose::PurposeSubject::Directory(_) => "directory",
+                crate::purpose::PurposeSubject::Crate(_) => "crate",
+            };
+            staged_records.push((
+                record.subject.label(),
+                kind,
+                record.purpose.clone(),
+                context_json,
+            ));
+        }
+        self.document_index.start_batch()?;
+        let staged = (|| {
+            for label in deletes {
+                self.document_index.delete_purpose_for_label(label)?;
+            }
+            for (label, kind, text, context_json) in &staged_records {
+                self.document_index.delete_purpose_for_label(label)?;
+                self.document_index
+                    .index_purpose(label, kind, text, context_json)?;
+            }
+            Ok::<(), crate::storage::StorageError>(())
+        })();
+        match staged {
+            Ok(()) => self.document_index.commit_batch(),
+            Err(error) => {
+                let _ = self.document_index.rollback_batch();
+                Err(error)
+            }
+        }
+    }
+
+    /// Delete purpose metadata for one subject label (explicit path).
+    pub fn delete_purpose_metadata(
+        &self,
+        subject_label: &str,
+    ) -> crate::storage::StorageResult<()> {
+        self.document_index.start_batch()?;
+        match self.document_index.delete_purpose_for_label(subject_label) {
+            Ok(()) => self.document_index.commit_batch(),
+            Err(error) => {
+                let _ = self.document_index.rollback_batch();
+                Err(error)
+            }
+        }
+    }
+
+    fn purpose_store(&self) -> Option<crate::indexing::sidecar::SidecarStore> {
+        self.settings.workspace_root.as_ref().map(|root| {
+            crate::indexing::sidecar::SidecarStore::new(
+                root.clone(),
+                self.settings.index_path.clone(),
+            )
+        })
+    }
+
+    fn purpose_label_for_stored(&self, stored: &Path) -> String {
+        let rel = match (
+            stored.is_absolute(),
+            self.settings.workspace_root.as_deref(),
+        ) {
+            (true, Some(root)) => {
+                let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                stored
+                    .strip_prefix(&root)
+                    .map(|rel| rel.to_path_buf())
+                    .unwrap_or_else(|_| stored.to_path_buf())
+            }
+            _ => stored.to_path_buf(),
+        };
+        rel.to_string_lossy().replace('\\', "/")
+    }
+
+    fn resolve_purpose_candidate(
+        &self,
+        store: &crate::indexing::sidecar::SidecarStore,
+        label: &str,
+        documented: Option<&[Symbol]>,
+    ) -> Result<Option<crate::purpose::PurposeRecord>, crate::indexing::sidecar::SidecarError> {
+        let rel = Path::new(label);
+        if rel.is_relative()
+            && let Some(record) = store.read(rel)?
+        {
+            if record.subject.label() == label {
+                return Ok(Some(record));
+            }
+            return Err(crate::indexing::sidecar::SidecarError::SubjectMismatch(
+                format!(
+                    "sidecar subject {} does not match {label}",
+                    record.subject.key()
+                ),
+            ));
+        }
+        let Some(symbols) = documented else {
+            return Ok(None);
+        };
+        let Some(root) = self.settings.workspace_root.as_deref() else {
+            return Ok(None);
+        };
+        let full = if rel.is_absolute() {
+            rel.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        let Ok(text) = std::fs::read_to_string(&full) else {
+            return Ok(None);
+        };
+        Ok(crate::purpose::extract_comment_purpose(
+            symbols,
+            &crate::purpose::source_hash_for_text(&text),
+        ))
+    }
+
+    fn purpose_hit_matches(
+        existing_text: &str,
+        existing_context: &str,
+        record: &crate::purpose::PurposeRecord,
+    ) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(existing_context) else {
+            return false;
+        };
+        let Some(payload) =
+            crate::explain::adapter::payload::CodannaPayloadCodec::decode_purpose(&value)
+        else {
+            return false;
+        };
+        existing_text == record.purpose
+            && payload.source_hash == record.source_hash
+            && payload.origin == record.origin.as_str()
+            && payload.review_state == record.review_state.as_str()
+            && payload.archived == record.archived
+            && payload.subject_label == record.subject.label()
+    }
+
+    fn apply_purpose_candidate(
+        &self,
+        label: &str,
+        existing: Option<(&str, &str)>,
+        candidate: &Result<
+            Option<crate::purpose::PurposeRecord>,
+            crate::indexing::sidecar::SidecarError,
+        >,
+        stats: &mut PurposeSyncStats,
+    ) {
+        match candidate {
+            Ok(Some(record)) => {
+                let unchanged = existing.is_some_and(|(text, context)| {
+                    Self::purpose_hit_matches(text, context, record)
+                });
+                if unchanged {
+                    stats.unchanged += 1;
+                } else {
+                    match self.index_purpose_metadata(record) {
+                        Ok(()) => stats.indexed += 1,
+                        Err(_) => stats.errors += 1,
+                    }
+                }
+            }
+            Ok(None) => {
+                if existing.is_some() {
+                    let _ = self.delete_purpose_metadata(label);
+                    stats.removed += 1;
+                }
+            }
+            Err(error) => {
+                stats.errors += 1;
+                tracing::warn!("purpose sync for {label}: {error}");
+                if existing.is_some() {
+                    let _ = self.delete_purpose_metadata(label);
+                    stats.removed += 1;
+                }
+            }
+        }
+    }
+
+    /// Sync purpose metadata for every indexed file: sidecar records
+    /// win, documented files derive comment purpose, vanished
+    /// candidates delete, and orphaned file records prune with their
+    /// sidecars. Directory/crate records (never sidecars) are left
+    /// untouched. Per-file failures count in the stats; serving paths
+    /// never call this.
+    pub fn sync_purpose_metadata(&self) -> FacadeResult<PurposeSyncStats> {
+        let mut stats = PurposeSyncStats::default();
+        let Some(store) = self.purpose_store() else {
+            return Ok(stats);
+        };
+        let hits = self
+            .document_index
+            .search_purpose(usize::MAX)
+            .map_err(Into::<IndexError>::into)?;
+        let mut existing: HashMap<String, (String, String)> = HashMap::new();
+        for hit in &hits {
+            if hit.kind == "file" {
+                existing.insert(
+                    hit.file_path.clone(),
+                    (hit.text.clone(), hit.context_json.clone()),
+                );
+            }
+        }
+        let indexed_labels: HashSet<String> = self
+            .get_all_indexed_paths()
+            .iter()
+            .map(|stored| self.purpose_label_for_stored(stored))
+            .collect();
+
+        // Phase A: sidecar resolution per label (existence + read).
+        // Labels without a sidecar defer to derivation; the full
+        // documented-symbol scan below runs only when at least one
+        // label actually needs it.
+        let mut resolved: HashMap<
+            String,
+            Result<Option<crate::purpose::PurposeRecord>, crate::indexing::sidecar::SidecarError>,
+        > = HashMap::new();
+        let mut pending_derivation: Vec<String> = Vec::new();
+        for label in &indexed_labels {
+            let rel = Path::new(label);
+            if !rel.is_relative() {
+                pending_derivation.push(label.clone());
+                continue;
+            }
+            match store.read(rel) {
+                Ok(Some(record)) => {
+                    if record.subject.label() == *label {
+                        resolved.insert(label.clone(), Ok(Some(record)));
+                    } else {
+                        resolved.insert(
+                            label.clone(),
+                            Err(crate::indexing::sidecar::SidecarError::SubjectMismatch(
+                                format!(
+                                    "sidecar subject {} does not match {label}",
+                                    record.subject.key()
+                                ),
+                            )),
+                        );
+                    }
+                }
+                Ok(None) => pending_derivation.push(label.clone()),
+                Err(error) => {
+                    resolved.insert(label.clone(), Err(error));
+                }
+            }
+        }
+
+        // Phase B: one documented-symbol scan, only when derivation
+        // is actually needed, then file-hash extraction per label.
+        if !pending_derivation.is_empty() {
+            let mut documented: HashMap<String, Vec<Symbol>> = HashMap::new();
+            let _ = self.for_each_symbol::<crate::storage::StorageError>(|symbol| {
+                if symbol
+                    .doc_comment
+                    .as_deref()
+                    .is_some_and(|doc| crate::purpose::purpose_text(doc).is_some())
+                {
+                    documented
+                        .entry(symbol.file_path.to_string())
+                        .or_default()
+                        .push(symbol);
+                }
+                Ok(())
+            });
+            for label in &pending_derivation {
+                let candidate = self.resolve_purpose_candidate(
+                    &store,
+                    label,
+                    documented.get(label.as_str()).map(Vec::as_slice),
+                );
+                resolved.insert(label.clone(), candidate);
+            }
+        }
+
+        // Phase C: diff-only actions collected first, then applied in
+        // one batch/commit. Identical records never rewrite.
+        let mut writes: Vec<crate::purpose::PurposeRecord> = Vec::new();
+        let mut deletes: Vec<String> = Vec::new();
+        let mut removed_pending = 0usize;
+        for label in &indexed_labels {
+            let Some(candidate) = resolved.get(label) else {
+                continue;
+            };
+            let existing_ref = existing
+                .get(label)
+                .map(|(text, context)| (text.as_str(), context.as_str()));
+            match candidate {
+                Ok(Some(record)) => {
+                    let unchanged = existing_ref.is_some_and(|(text, context)| {
+                        Self::purpose_hit_matches(text, context, record)
+                    });
+                    if unchanged {
+                        stats.unchanged += 1;
+                    } else {
+                        writes.push(record.clone());
+                    }
+                }
+                Ok(None) => {
+                    if existing_ref.is_some() {
+                        deletes.push(label.clone());
+                        removed_pending += 1;
+                    }
+                }
+                Err(error) => {
+                    stats.errors += 1;
+                    tracing::warn!("purpose sync for {label}: {error}");
+                    if existing_ref.is_some() {
+                        deletes.push(label.clone());
+                        removed_pending += 1;
+                    }
+                }
+            }
+        }
+        let mut pruned_labels: Vec<String> = Vec::new();
+        for label in existing.keys() {
+            if !indexed_labels.contains(label) {
+                deletes.push(label.clone());
+                pruned_labels.push(label.clone());
+            }
+        }
+        let action_count = writes.len() + deletes.len();
+        match self.write_purpose_batch(&writes, &deletes) {
+            Ok(()) => {
+                stats.indexed = writes.len();
+                stats.removed = removed_pending;
+                stats.pruned = pruned_labels.len();
+                for label in &pruned_labels {
+                    if Path::new(label).is_relative() {
+                        let _ = store.delete(Path::new(label));
+                    }
+                }
+            }
+            Err(_) => {
+                stats.errors += action_count;
+            }
+        }
+        Ok(stats)
+    }
+
+    fn sync_purpose_for_file(&self, rel: &Path) -> FacadeResult<PurposeSyncStats> {
+        let mut stats = PurposeSyncStats::default();
+        let Some(store) = self.purpose_store() else {
+            return Ok(stats);
+        };
+        let label = rel.to_string_lossy().replace('\\', "/");
+        let documented: Vec<Symbol> = self
+            .get_file_id_for_path(&label)
+            .map(|file_id| self.get_symbols_by_file(file_id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|symbol| {
+                symbol
+                    .doc_comment
+                    .as_deref()
+                    .is_some_and(|doc| crate::purpose::purpose_text(doc).is_some())
+            })
+            .collect();
+        let existing_hit = self
+            .document_index
+            .search_purpose(512)
+            .ok()
+            .and_then(|hits| {
+                hits.into_iter()
+                    .find(|hit| hit.file_path == label && hit.kind == "file")
+            });
+        let candidate = self.resolve_purpose_candidate(&store, &label, Some(&documented));
+        let existing_ref = existing_hit
+            .as_ref()
+            .map(|hit| (hit.text.as_str(), hit.context_json.as_str()));
+        self.apply_purpose_candidate(&label, existing_ref, &candidate, &mut stats);
+        Ok(stats)
+    }
+
+    /// Apply the optional compiler-index overlay: add cross-file edges
+    /// from SCIP artifacts for covered files, stamped with provenance
+    /// and deduplicated against existing edges (heuristic resolution
+    /// keeps its edges; the overlay only fills gaps). Disabled by
+    /// default: empty `scip_paths` reads nothing and writes nothing.
+    /// Missing, malformed, or stale artifacts degrade to named gaps
+    /// with heuristic fallback, never silent authority.
+    pub fn apply_scip_overlay(&self) -> FacadeResult<ScipApplyStats> {
+        let mut stats = ScipApplyStats::default();
+        if self.settings.indexing.scip_paths.is_empty() {
+            return Ok(stats);
+        }
+        let (artifacts, mut gaps) =
+            crate::indexing::scip::collect_artifacts(&self.settings.indexing.scip_paths);
+        let root = self.settings.workspace_root.clone().unwrap_or_default();
+        let nonempty = self.document_count().unwrap_or(0) > 0;
+        let read_store = match crate::indexing::freshness::FreshnessStore::open(
+            &self.settings.index_path,
+            nonempty,
+        ) {
+            crate::indexing::freshness::StoreState::Clean(store) => Some(store),
+            crate::indexing::freshness::StoreState::Dirty(detail) => {
+                gaps.push(crate::query::Gap {
+                    kind: "scip-stale".to_string(),
+                    detail: format!(
+                        "freshness receipts unreadable ({detail}); stale checks skipped, overlay applied with gaps"
+                    ),
+                });
+                None
+            }
+        };
+        let mut write_store =
+            crate::indexing::freshness::FreshnessStore::open_for_write(&self.settings.index_path);
+        let mut recorded_any = false;
+
+        let mut symbols_cache: HashMap<String, Vec<Symbol>> = HashMap::new();
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut stale_files: HashSet<String> = HashSet::new();
+        let mut definitions: HashMap<String, SymbolId> = HashMap::new();
+        // (from, to, kind) edges to add this pass.
+        let mut additions: Vec<(SymbolId, SymbolId, Relationship)> = Vec::new();
+        let mut planned: HashSet<(u32, u32, u8)> = HashSet::new();
+        let mut existing_cache: HashMap<(u32, u8), Vec<u32>> = HashMap::new();
+
+        for artifact in &artifacts {
+            let bytes = match std::fs::read(artifact) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    gaps.push(crate::query::Gap {
+                        kind: "scip-missing".to_string(),
+                        detail: format!(
+                            "SCIP artifact {} unreadable ({error}); heuristic resolution serving",
+                            artifact.display()
+                        ),
+                    });
+                    continue;
+                }
+            };
+            let artifact_hash =
+                crate::purpose::source_hash_for_text(&String::from_utf8_lossy(&bytes));
+            let index = match crate::indexing::scip::decode_index(&bytes) {
+                Ok(index) => index,
+                Err(detail) => {
+                    gaps.push(crate::query::Gap {
+                        kind: "scip-malformed".to_string(),
+                        detail: format!(
+                            "SCIP artifact {} malformed ({detail}); heuristic resolution serving",
+                            artifact.display()
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            // Definitions first: symbol string -> indexed definition.
+            for document in &index.documents {
+                let label = document.relative_path.trim_start_matches("./").to_string();
+                if label.is_empty() || stale_files.contains(&label) {
+                    continue;
+                }
+                let symbols = scip_symbols_for(self, &mut symbols_cache, &root, &label).clone();
+                if symbols.is_empty() {
+                    continue;
+                }
+                covered.insert(label.clone());
+                for occurrence in &document.occurrences {
+                    if occurrence.is_definition
+                        && let Some(span) = occurrence.span
+                        && let Some(id) = crate::indexing::scip::innermost_containing(
+                            &symbols,
+                            span.start_line,
+                            span.start_column,
+                        )
+                    {
+                        definitions.entry(occurrence.symbol.clone()).or_insert(id);
+                    }
+                }
+            }
+
+            // References second pass over the same artifact.
+            for document in &index.documents {
+                let label = document.relative_path.trim_start_matches("./").to_string();
+                if label.is_empty() || !covered.contains(&label) || stale_files.contains(&label) {
+                    continue;
+                }
+                // Staleness: live bytes must still match the receipt
+                // the index was built from; otherwise the artifact
+                // describes older source and must not gain authority.
+                let live_hash = std::fs::read_to_string(root.join(&label))
+                    .ok()
+                    .map(|text| crate::purpose::source_hash_for_text(&text));
+                let receipt_hash = read_store
+                    .as_ref()
+                    .and_then(|store| store.file_hash(&label).map(str::to_string));
+                if receipt_hash.is_some() && receipt_hash != live_hash {
+                    stale_files.insert(label.clone());
+                    gaps.push(crate::query::Gap {
+                        kind: "scip-stale".to_string(),
+                        detail: format!(
+                            "SCIP coverage for {label} is stale against live bytes; heuristic resolution serving"
+                        ),
+                    });
+                    continue;
+                }
+                let symbols = scip_symbols_for(self, &mut symbols_cache, &root, &label).clone();
+                for occurrence in &document.occurrences {
+                    if occurrence.is_definition || occurrence.symbol.is_empty() {
+                        continue;
+                    }
+                    let Some(def_id) = definitions.get(&occurrence.symbol).copied().or_else(|| {
+                        crate::indexing::scip::symbol_short_name(&occurrence.symbol)
+                            .and_then(|name| Some(self.find_symbols_by_name(&name, None)))
+                            .and_then(|found| (found.len() == 1).then(|| found[0].id))
+                    }) else {
+                        continue;
+                    };
+                    let anchor = occurrence.enclosing_range.or(occurrence.span);
+                    let Some(anchor) = anchor else { continue };
+                    let Some(from_id) = crate::indexing::scip::innermost_containing(
+                        &symbols,
+                        anchor.start_line,
+                        anchor.start_column,
+                    ) else {
+                        continue;
+                    };
+                    if from_id == def_id {
+                        continue;
+                    }
+                    let from_symbol = symbols.iter().find(|s| s.id == from_id);
+                    let kind = match from_symbol.map(|s| s.kind) {
+                        Some(SymbolKind::Function | SymbolKind::Method) => RelationKind::Calls,
+                        _ => RelationKind::References,
+                    };
+                    let key = (from_id.value(), def_id.value(), kind as u8);
+                    if planned.contains(&key) {
+                        continue;
+                    }
+                    let existing = existing_cache
+                        .entry((from_id.value(), kind as u8))
+                        .or_insert_with(|| {
+                            self.document_index
+                                .get_relationships_from(from_id, kind)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(_, to, _)| to.value())
+                                .collect()
+                        });
+                    if existing.contains(&def_id.value()) {
+                        stats.edges_existing += 1;
+                        planned.insert(key);
+                        continue;
+                    }
+                    planned.insert(key);
+                    let mut metadata = crate::relationship::RelationshipMetadata::new()
+                        .with_provenance(crate::RelationProvenance::Scip);
+                    if let Some(span) = occurrence.span {
+                        metadata.line = Some(span.start_line.saturating_add(1));
+                        metadata.column = Some(span.start_column as u16);
+                    }
+                    additions.push((
+                        from_id,
+                        def_id,
+                        Relationship::new(kind).with_metadata(metadata),
+                    ));
+                }
+                if write_store.file_hash(&label).is_some()
+                    && write_store.file_scip_hash(&label) != Some(artifact_hash.as_str())
+                {
+                    write_store.record_scip_hash(&label, &artifact_hash);
+                    recorded_any = true;
+                }
+            }
+        }
+
+        if !additions.is_empty() {
+            self.document_index.start_batch()?;
+            let staged = (|| {
+                for (from, to, rel) in &additions {
+                    self.document_index.store_relationship(*from, *to, rel)?;
+                }
+                Ok::<(), crate::storage::StorageError>(())
+            })();
+            match staged {
+                Ok(()) => {
+                    self.document_index.commit_batch()?;
+                    stats.edges_added = additions.len();
+                }
+                Err(error) => {
+                    let _ = self.document_index.rollback_batch();
+                    gaps.push(crate::query::Gap {
+                        kind: "scip-fault".to_string(),
+                        detail: format!(
+                            "SCIP overlay write failed ({error}); heuristic resolution serving"
+                        ),
+                    });
+                }
+            }
+        }
+        if recorded_any && let Err(error) = write_store.commit() {
+            gaps.push(crate::query::Gap {
+                kind: "scip-fault".to_string(),
+                detail: format!("recording SCIP artifact hashes failed ({error})"),
+            });
+        }
+        stats.files_covered = covered.len();
+        stats.gaps = gaps;
+        Ok(stats)
+    }
+
+    fn run_scip_overlay_warn(&self) {
+        if self.settings.indexing.scip_paths.is_empty() {
+            return;
+        }
+        match self.apply_scip_overlay() {
+            Ok(stats) => {
+                for gap in &stats.gaps {
+                    tracing::warn!("scip overlay: {}", gap.detail);
+                }
+                tracing::debug!(
+                    "scip overlay: covered={} added={} existing={}",
+                    stats.files_covered,
+                    stats.edges_added,
+                    stats.edges_existing
+                );
+            }
+            Err(error) => {
+                tracing::warn!("scip overlay failed: {error}");
+            }
+        }
+    }
+
     /// True when the receipt pair is mixed and the next run must heal
     /// fully: unreadable receipts on a live index, or a manifest stamped
     /// past the last committed receipt generation.
@@ -1748,6 +2448,16 @@ impl IndexFacade {
             self.embedding_pool.clone(),
         )?;
 
+        // Explicit indexing path: keep this file's purpose record in
+        // step (sidecar read, else comment derivation). Failures warn
+        // and count inside the helper; indexing itself already succeeded.
+        {
+            let label = self.purpose_label_for_stored(path);
+            if let Err(error) = self.sync_purpose_for_file(Path::new(&label)) {
+                tracing::warn!("purpose sync for {label}: {error}");
+            }
+        }
+
         if stats.cached {
             Ok(crate::IndexingResult::Cached(stats.file_id))
         } else {
@@ -1813,6 +2523,17 @@ impl IndexFacade {
         };
 
         cleanup_stage.cleanup_files(std::slice::from_ref(lookup))?;
+        // Purpose lifecycle follows the source: drop its index record
+        // and mirrored sidecar on explicit removal.
+        {
+            let label = lookup.to_string_lossy().replace('\\', "/");
+            let _ = self.delete_purpose_metadata(&label);
+            if Path::new(&label).is_relative()
+                && let Some(store) = self.purpose_store()
+            {
+                let _ = store.delete(Path::new(&label));
+            }
+        }
         Ok(())
     }
 
@@ -1836,6 +2557,11 @@ impl IndexFacade {
 
         // Update tracked paths
         self.add_indexed_path(path);
+
+        if let Err(error) = self.sync_purpose_metadata() {
+            tracing::warn!("purpose sync after directory index: {error}");
+        }
+        self.run_scip_overlay_warn();
 
         Ok(IndexingStats {
             files_indexed: stats.new_files
@@ -1956,6 +2682,9 @@ impl IndexFacade {
             self.semantic_search.clone(),
             false,
         )?;
+        if let Err(error) = self.sync_purpose_metadata() {
+            tracing::warn!("purpose sync after deferred resolve: {error}");
+        }
         Ok(())
     }
 
@@ -2076,6 +2805,10 @@ impl IndexFacade {
                 self.semantic_search.clone(),
                 progress,
             )?;
+            if let Err(error) = self.sync_purpose_metadata() {
+                tracing::warn!("purpose sync after directory index: {error}");
+            }
+            self.run_scip_overlay_warn();
         }
 
         Ok(all_stats)
@@ -2162,6 +2895,11 @@ impl IndexFacade {
 
         // Update tracked paths
         self.indexed_paths = config_set;
+
+        if let Err(error) = self.sync_purpose_metadata() {
+            tracing::warn!("purpose sync after config sync: {error}");
+        }
+        self.run_scip_overlay_warn();
 
         Ok(stats)
     }

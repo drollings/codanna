@@ -53,20 +53,8 @@ pub fn evidence_item_from_record(
 pub fn doc_section_from_record(
     doc: &fluent_grounding::grounded::DocRecord,
 ) -> crate::explain::docs::DocSection {
-    if let Some(payload) = CodannaPayloadCodec::decode_doc(&doc.payload) {
-        return crate::explain::docs::DocSection {
-            file: payload.file,
-            heading: payload.heading,
-            start_line: payload.start_line,
-            end_line: payload.end_line,
-            total_lines: payload.total_lines,
-            text: doc.text.clone(),
-            truncated: doc.truncated,
-            coverage: payload.coverage,
-            heading_hit: payload.heading_hit,
-            heading_focus: payload.heading_focus,
-            store_verified: payload.store_verified,
-        };
+    if let Some(section) = CodannaPayloadCodec::doc_section_for_record(doc) {
+        return section;
     }
     crate::explain::docs::DocSection {
         file: String::new(),
@@ -292,24 +280,15 @@ pub fn capability_notes(
     if no_chat {
         return Vec::new();
     }
-    let mut model_faults = Vec::new();
     let chat_usable = crate::explain::synthesize::chat_usable(config);
     let decision = &config.models.decision;
     let decision_usable = decision.enabled
         && decision.validate().is_ok()
         && crate::decision::backend_for(crate::decision::ModelRole::Decision, config).is_some();
-    if !chat_usable {
-        model_faults.push(
-            "chat: no usable [models.chat] endpoint; the digest serves instead of prose."
-                .to_string(),
-        );
-    }
-    if !decision_usable {
-        model_faults.push(
-            "decision: no usable [models.decision] backend; rows serve in deterministic order."
-                .to_string(),
-        );
-    }
+    // Availability wording has one owner; runtime faults below keep
+    // their legacy order after the availability lines.
+    let mut model_faults =
+        crate::explain::source_policy::legacy_model_fault_lines(chat_usable, decision_usable);
     if judgment_degraded {
         model_faults.push("decision judging degraded (no usable verdicts)".to_string());
     }

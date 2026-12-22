@@ -144,7 +144,7 @@ fn shadow_store_probe(config: &Settings, query: &str) {
 /// carries paths, fall back to the workspace root (the legacy behavior
 /// for unconfigured checkouts and tests). Missing configured paths are
 /// skipped, never silently widened back to the whole workspace.
-fn configured_doc_paths(
+pub(crate) fn configured_doc_paths(
     config: &Settings,
     root: &std::path::Path,
 ) -> Option<Vec<std::path::PathBuf>> {

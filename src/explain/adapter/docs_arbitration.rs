@@ -29,23 +29,11 @@ impl fluent_grounding::grounded::DocsArbitrationPolicy for CodannaDocsArbitratio
         let mut sections = Vec::with_capacity(input.docs.len());
         let mut ids = Vec::with_capacity(input.docs.len());
         for doc in input.docs {
-            let Some(payload) = CodannaPayloadCodec::decode_doc(&doc.payload) else {
+            let Some(section) = CodannaPayloadCodec::doc_section_for_record(doc) else {
                 continue;
             };
             ids.push(doc.id.clone());
-            sections.push(crate::explain::docs::DocSection {
-                file: payload.file,
-                heading: payload.heading,
-                start_line: payload.start_line,
-                end_line: payload.end_line,
-                total_lines: payload.total_lines,
-                text: doc.text.clone(),
-                truncated: doc.truncated,
-                coverage: payload.coverage,
-                heading_hit: payload.heading_hit,
-                heading_focus: payload.heading_focus,
-                store_verified: payload.store_verified,
-            });
+            sections.push(section);
         }
         let code_terms = crate::explain::evidence::order_terms(&input.plan.query);
         let doc_terms = crate::explain::docs::required_terms(&input.plan.query);

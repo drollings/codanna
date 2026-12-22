@@ -809,3 +809,459 @@ fn single_identifier(query: &str) -> Option<String> {
     }
     None
 }
+
+/// Phase label for candidates withheld by the bounded acquisition probe.
+const TARGETED_ACQUISITION_PHASE: &str = "targeted-acquisition";
+
+/// True when the bounded capability/domain-filtered acquisition probe may
+/// inspect an unresolved or conceptual pool. Exact, definition, caller,
+/// file, card, ambiguity, document-path/document-lead routes and pools with
+/// an already healthy code answer are excluded.
+#[must_use]
+pub fn targeted_acquisition_eligible(
+    intent: Intent,
+    query: &str,
+    evidence: &Evidence,
+    investigation: &crate::explain::investigation::Investigation,
+) -> bool {
+    if !matches!(intent, Intent::Conceptual | Intent::Unknown) {
+        return false;
+    }
+    let content = crate::query::query_content(query);
+    if content.content_terms.is_empty() {
+        return false;
+    }
+    if crate::query::is_path_query(query)
+        || crate::query::is_exact_id_query(query)
+        || crate::explain::docs::document_path(query).is_some()
+    {
+        return false;
+    }
+    if matches!(
+        content.operation,
+        crate::query::Operation::Lookup
+            | crate::query::Operation::Define
+            | crate::query::Operation::ListCallers
+            | crate::query::Operation::Tour
+    ) {
+        return false;
+    }
+    if evidence.list_only
+        || evidence.card_text.is_some()
+        || !evidence.card_files.is_empty()
+        || evidence.scope != "none"
+        || !evidence.docs.is_empty()
+        || !investigation.document_candidates.is_empty()
+        || !investigation.document_links.is_empty()
+        || !investigation.targets.is_empty()
+    {
+        return false;
+    }
+    !has_healthy_code_answer(evidence, &content.content_terms)
+}
+
+fn omit_probe_hit(
+    facade: &IndexFacade,
+    symbol_id: u32,
+    reason: &'static str,
+    investigation: &mut crate::explain::investigation::Investigation,
+    gaps: &mut Vec<Gap>,
+) {
+    let Some(symbol) = facade.get_symbol(crate::SymbolId(symbol_id)) else {
+        gaps.push(Gap {
+            kind: "targeted-acquisition-unbacked".to_string(),
+            detail: format!(
+                "targeted acquisition probe hit symbol {symbol_id} has no indexed symbol body"
+            ),
+        });
+        return;
+    };
+    investigation
+        .omitted_candidates
+        .push(crate::explain::investigation::Candidate::from_symbol(
+            &symbol,
+            TARGETED_ACQUISITION_PHASE,
+            reason,
+        ));
+}
+
+/// One bounded capability/domain-filtered acquisition probe for eligible
+/// unresolved or conceptual pools. Reuses `search_gated`, shared query
+/// content terms, the capability table, live-verified row builders, and
+/// identity collapse. Read-only: returns the number of rows appended to
+/// `evidence`; every inspected hit that was not served is accounted through
+/// `investigation.omitted_candidates` or an explicit gap.
+pub fn probe_targeted_acquisition(
+    facade: &IndexFacade,
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    limit: usize,
+    excerpt_cap: usize,
+    evidence: &mut Evidence,
+    investigation: &mut crate::explain::investigation::Investigation,
+) -> usize {
+    if !targeted_acquisition_eligible(intent, query, evidence, investigation) {
+        return 0;
+    }
+    let content = crate::query::query_content(query);
+    let table = capability_table();
+    let query_domains: Vec<String> = capability_of_query(table, &content.content_terms)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if query_domains.is_empty() {
+        return 0;
+    }
+    let search_text = content.content_terms.join(" ");
+    let rows = match facade.search_gated(&search_text, EXPLAIN_RECALL_DEPTH, None, None, None) {
+        Ok(rows) => rows,
+        Err(detail) => {
+            evidence.gaps.push(Gap {
+                kind: "targeted-acquisition-degraded".to_string(),
+                detail: format!("targeted acquisition probe unavailable: {detail}"),
+            });
+            return 0;
+        }
+    };
+    investigation.rounds.push("targeted-acquisition");
+    let query_domain_set: HashSet<&str> = query_domains.iter().map(String::as_str).collect();
+    let served_ids: HashSet<u32> = evidence.items.iter().map(|item| item.symbol_id).collect();
+    let served_identities: HashSet<RowIdentity> =
+        evidence.items.iter().map(row_identity_key).collect();
+    let mut seen_hits: HashSet<u32> = HashSet::new();
+    let mut qualified: Vec<(EvidenceItem, Citation)> = Vec::new();
+    for hit in rows
+        .kept
+        .into_iter()
+        .chain(rows.demoted)
+        .chain(rows.unjudged)
+    {
+        let id = hit.symbol_id.value();
+        if !seen_hits.insert(id) {
+            continue;
+        }
+        if served_ids.contains(&id) {
+            continue;
+        }
+        let domains = crate::query::classify_symbol(
+            table,
+            &hit.name,
+            &hit.module_path,
+            hit.doc_comment.as_deref().unwrap_or(""),
+        );
+        let attached = domains
+            .first()
+            .is_some_and(|(domain, _)| query_domain_set.contains(domain.as_str()));
+        if !attached {
+            omit_probe_hit(
+                facade,
+                id,
+                "outside-query-domain",
+                investigation,
+                &mut evidence.gaps,
+            );
+            continue;
+        }
+        let (item, citation) = item_from_search(config, &hit, excerpt_cap);
+        if served_identities.contains(&row_identity_key(&item)) {
+            omit_probe_hit(
+                facade,
+                id,
+                "duplicate-existing-row",
+                investigation,
+                &mut evidence.gaps,
+            );
+            continue;
+        }
+        qualified.push((item, citation));
+    }
+    let qualified_ids: Vec<u32> = qualified.iter().map(|(item, _)| item.symbol_id).collect();
+    let (collapsed, merged) = collapse_rows(qualified);
+    let survivor_ids: HashSet<u32> = collapsed.iter().map(|(item, _)| item.symbol_id).collect();
+    if merged > 0 {
+        for id in qualified_ids {
+            if !survivor_ids.contains(&id) {
+                omit_probe_hit(
+                    facade,
+                    id,
+                    "duplicate-identity",
+                    investigation,
+                    &mut evidence.gaps,
+                );
+            }
+        }
+    }
+    let cap = EXPLAIN_NAME_ROWS.min(limit.max(1));
+    let mut added = 0usize;
+    for (index, (item, citation)) in collapsed.into_iter().enumerate() {
+        if index < cap {
+            evidence.items.push(item);
+            evidence.citations.push(citation);
+            added += 1;
+        } else {
+            let id = item.symbol_id;
+            omit_probe_hit(facade, id, "probe-cap", investigation, &mut evidence.gaps);
+        }
+    }
+    added
+}
+
+/// Relation families the operation collector may request. Configuration and
+/// documentation relations have no existing safe graph API and are not
+/// registered; those requests never fan out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FanoutRelation {
+    /// Symbols that call the seed.
+    Callers,
+    /// Symbols called by the seed.
+    Callees,
+    /// Implementers of a trait/interface seed.
+    Implementations,
+    /// Symbols using the seed.
+    Usages,
+    /// Test-attributed callers of the seed.
+    Tests,
+}
+
+impl FanoutRelation {
+    /// Stable label for audits and omissions.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Callers => "callers",
+            Self::Callees => "callees",
+            Self::Implementations => "implementations",
+            Self::Usages => "usages",
+            Self::Tests => "tests",
+        }
+    }
+}
+
+/// Per-relation cap for operation fan-out rows.
+pub const EXPLAIN_FANOUT_PER_RELATION: usize = 2;
+/// Total cap across all requested relations for one fan-out pass.
+pub const EXPLAIN_FANOUT_TOTAL: usize = 3;
+
+/// Explicit operation/relation request table. Only conceptual mechanism and
+/// caller-seeking questions on recall routes fan out; exact/definition/
+/// orientation/unknown intents, file/document paths, and unrelated operations
+/// never request a relation. Explicit relation words add their matching
+/// relation; otherwise the operation's default relation is used.
+#[must_use]
+pub fn fanout_relations(
+    operation: crate::query::Operation,
+    intent: Intent,
+    query: &str,
+) -> Vec<FanoutRelation> {
+    if !matches!(intent, Intent::Conceptual | Intent::CallerSeeking) {
+        return Vec::new();
+    }
+    if crate::query::is_path_query(query)
+        || crate::query::is_exact_id_query(query)
+        || crate::explain::docs::document_path(query).is_some()
+    {
+        return Vec::new();
+    }
+    let terms = crate::query::significant_terms(query);
+    let mut relations = Vec::new();
+    if operation == crate::query::Operation::Explain && intent == Intent::Conceptual {
+        relations.push(FanoutRelation::Callees);
+    }
+    if operation == crate::query::Operation::ListCallers && intent == Intent::CallerSeeking {
+        relations.push(FanoutRelation::Callers);
+    }
+    if terms
+        .iter()
+        .any(|term| crate::query::term_matches_token("implement", term))
+    {
+        relations.push(FanoutRelation::Implementations);
+    }
+    if terms
+        .iter()
+        .any(|term| crate::query::term_matches_token("usage", term))
+    {
+        relations.push(FanoutRelation::Usages);
+    }
+    if terms
+        .iter()
+        .any(|term| crate::query::term_matches_token("test", term))
+    {
+        relations.push(FanoutRelation::Tests);
+    }
+    relations.sort();
+    relations.dedup();
+    relations
+}
+
+/// True when the operation fan-out collector may inspect a route. Recall
+/// routes only; exact/definition/caller-resolved/file/ambiguity/card/document
+/// link paths and unrelated operations are excluded before any graph read.
+#[must_use]
+pub fn fanout_eligible(
+    intent: Intent,
+    operation: crate::query::Operation,
+    query: &str,
+    evidence: &Evidence,
+    investigation: &crate::explain::investigation::Investigation,
+) -> bool {
+    if !matches!(intent, Intent::Conceptual | Intent::CallerSeeking) {
+        return false;
+    }
+    if !matches!(
+        operation,
+        crate::query::Operation::Explain | crate::query::Operation::ListCallers
+    ) {
+        return false;
+    }
+    if crate::query::is_path_query(query)
+        || crate::query::is_exact_id_query(query)
+        || crate::explain::docs::document_path(query).is_some()
+    {
+        return false;
+    }
+    if evidence.scope != "none"
+        || evidence.list_only
+        || evidence.card_text.is_some()
+        || !evidence.card_files.is_empty()
+        || !investigation.targets.is_empty()
+        || !investigation.document_links.is_empty()
+    {
+        return false;
+    }
+    !fanout_relations(operation, intent, query).is_empty()
+}
+
+fn omit_fanout_symbol(
+    symbol: &crate::Symbol,
+    reason: &'static str,
+    investigation: &mut crate::explain::investigation::Investigation,
+) {
+    investigation
+        .omitted_candidates
+        .push(crate::explain::investigation::Candidate::from_symbol(
+            symbol,
+            "operation-fanout",
+            reason,
+        ));
+}
+
+fn fanout_relation_symbols(
+    facade: &IndexFacade,
+    relation: FanoutRelation,
+    seed_id: crate::SymbolId,
+) -> Vec<crate::Symbol> {
+    match relation {
+        FanoutRelation::Callers => facade.get_calling_functions(seed_id),
+        FanoutRelation::Callees => facade.get_called_functions(seed_id),
+        FanoutRelation::Implementations => facade.get_implementations(seed_id),
+        FanoutRelation::Usages => facade.get_used_by(seed_id),
+        FanoutRelation::Tests => facade
+            .get_calling_functions(seed_id)
+            .into_iter()
+            .filter(|symbol| symbol.is_test == Some(true) || is_fixture_path(&symbol.file_path))
+            .collect(),
+    }
+}
+
+/// One bounded operation-specific relation collector. Reuses existing facade
+/// graph reads and `item_from_symbol` live verification; appends only new
+/// rows and citations in lockstep, never reorders existing evidence or
+/// anchors, and accounts every considered row through
+/// `Investigation.omitted_candidates` with phase/reason/freshness. Not called
+/// from retrieval until calibrated.
+pub fn collect_operation_fanout(
+    facade: &IndexFacade,
+    config: &Settings,
+    operation: crate::query::Operation,
+    intent: Intent,
+    query: &str,
+    excerpt_cap: usize,
+    seeds: &[EvidenceItem],
+    evidence: &mut Evidence,
+    investigation: &mut crate::explain::investigation::Investigation,
+) -> usize {
+    if seeds.is_empty() || !fanout_eligible(intent, operation, query, evidence, investigation) {
+        return 0;
+    }
+    let relations = fanout_relations(operation, intent, query);
+    if relations.is_empty() {
+        return 0;
+    }
+    investigation.rounds.push("operation-fanout");
+    let seed_ids: HashSet<u32> = seeds.iter().map(|seed| seed.symbol_id).collect();
+    let served_ids: HashSet<u32> = evidence.items.iter().map(|item| item.symbol_id).collect();
+    let served_identities: HashSet<RowIdentity> =
+        evidence.items.iter().map(row_identity_key).collect();
+    let mut considered_ids: HashSet<u32> = HashSet::new();
+    let mut accepted: Vec<(EvidenceItem, Citation, crate::Symbol)> = Vec::new();
+    for relation in relations {
+        let mut symbols: Vec<crate::Symbol> = Vec::new();
+        for seed in seeds.iter().take(EXPLAIN_GRAPH_SEEDS) {
+            let Some(seed_id) = crate::SymbolId::new(seed.symbol_id) else {
+                continue;
+            };
+            symbols.extend(fanout_relation_symbols(facade, relation, seed_id));
+        }
+        symbols.sort_by(|left, right| {
+            (path_penalty(&left.file_path, &left.name), left.id.value()).cmp(&(
+                path_penalty(&right.file_path, &right.name),
+                right.id.value(),
+            ))
+        });
+        symbols.dedup_by_key(|symbol| symbol.id.value());
+        let mut per_relation = 0usize;
+        for symbol in symbols {
+            let id = symbol.id.value();
+            if seed_ids.contains(&id) || !considered_ids.insert(id) {
+                continue;
+            }
+            if per_relation >= EXPLAIN_FANOUT_PER_RELATION {
+                omit_fanout_symbol(&symbol, "relation-cap", investigation);
+                continue;
+            }
+            per_relation += 1;
+            if served_ids.contains(&id) {
+                continue;
+            }
+            let (item, citation) =
+                item_from_symbol(config, &symbol, Vec::new(), Vec::new(), excerpt_cap);
+            if served_identities.contains(&row_identity_key(&item)) {
+                omit_fanout_symbol(&symbol, "duplicate-existing-row", investigation);
+                continue;
+            }
+            accepted.push((item, citation, symbol));
+        }
+    }
+    let accepted_ids: Vec<u32> = accepted.iter().map(|(item, _, _)| item.symbol_id).collect();
+    let collapsed = collapse_rows(
+        accepted
+            .iter()
+            .map(|(item, citation, _)| (item.clone(), citation.clone()))
+            .collect(),
+    );
+    let (collapsed, merged) = collapsed;
+    if merged > 0 {
+        let survivor_ids: HashSet<u32> = collapsed.iter().map(|(item, _)| item.symbol_id).collect();
+        for (_, _, symbol) in &accepted {
+            if accepted_ids.contains(&symbol.id.value())
+                && !survivor_ids.contains(&symbol.id.value())
+            {
+                omit_fanout_symbol(symbol, "duplicate-identity", investigation);
+            }
+        }
+    }
+    let mut added = 0usize;
+    for (item, citation) in collapsed {
+        if added >= EXPLAIN_FANOUT_TOTAL {
+            if let Some(symbol) = facade.get_symbol(crate::SymbolId(item.symbol_id)) {
+                omit_fanout_symbol(&symbol, "total-cap", investigation);
+            }
+            continue;
+        }
+        evidence.items.push(item);
+        evidence.citations.push(citation);
+        added += 1;
+    }
+    added
+}

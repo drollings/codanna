@@ -274,6 +274,9 @@ impl DocumentIndex {
             if metadata.static_call {
                 doc.add_u64(self.schema.relation_static_call, 1);
             }
+            if let Some(provenance) = metadata.provenance {
+                doc.add_text(self.schema.relation_provenance, provenance.as_str());
+            }
         }
 
         writer.add_document(doc)?;

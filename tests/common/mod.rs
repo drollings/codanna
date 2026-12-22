@@ -51,13 +51,13 @@ pub fn make_item(
         callees: Vec::new(),
         gaps: Vec::new(),
         freshness,
-        judge: judge.map(|(label, confidence, rung)| {
-            codanna::explain::evidence::JudgeMark {
+        judge: judge.map(
+            |(label, confidence, rung)| codanna::explain::evidence::JudgeMark {
                 label: label.to_string(),
                 confidence,
                 rung: rung.to_string(),
-            }
-        }),
+            },
+        ),
         domain: None,
         excerpt: format!("{signature}\n{doc}"),
         recall_rungs: Vec::new(),
@@ -965,10 +965,11 @@ pub async fn run_generic_end_to_end(
             codanna::explain::adapter::grounding::CodannaGroundingPolicy::default(),
         )
             as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
-        .docs_admission_policy(Arc::new(
-            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+        .docs_admission_policy(
+            Arc::new(codanna::explain::adapter::docs::CodannaDocsAdmission::new(
+                terms.clone(),
+            )) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>,
         )
-            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("generic end-to-end engine builds");

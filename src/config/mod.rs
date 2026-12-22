@@ -162,6 +162,13 @@ pub struct IndexingConfig {
     /// while capping caller latency. Tune per orchestrator without a rebuild.
     #[serde(default = "default_index_activity_wait_ms")]
     pub index_activity_wait_ms: u64,
+
+    /// Optional compiler-index (SCIP) artifacts: `.scip` files or
+    /// directories scanned for them. Empty (default) disables the
+    /// overlay entirely; tree-sitter/heuristic resolution is then the
+    /// only edge authority, byte-identical to no-SCIP builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scip_paths: Vec<PathBuf>,
 }
 
 /// Source layout for project resolution
@@ -476,6 +483,7 @@ impl Default for IndexingConfig {
             pipeline_tracing: false,
             show_progress: true,
             index_activity_wait_ms: default_index_activity_wait_ms(),
+            scip_paths: Vec::new(),
         }
     }
 }

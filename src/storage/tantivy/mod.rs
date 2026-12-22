@@ -16,11 +16,13 @@ use tantivy::{
 };
 
 mod codec;
+mod purpose;
 mod query;
 mod schema;
 mod writer;
 
 pub use codec::VectorMetadata;
+pub use purpose::PurposeHit;
 pub use schema::IndexSchema;
 
 /// Search result with rich metadata

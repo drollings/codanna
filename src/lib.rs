@@ -24,6 +24,7 @@ pub mod parsing;
 pub mod plugins;
 pub mod profiles;
 pub mod project_resolver;
+pub mod purpose;
 pub mod query;
 pub mod relationship;
 pub mod retrieve;
@@ -43,7 +44,7 @@ pub use error::{
 };
 pub use indexing::calculate_hash;
 pub use parsing::RustParser;
-pub use relationship::{RelationKind, Relationship, RelationshipEdge};
+pub use relationship::{RelationKind, RelationProvenance, Relationship, RelationshipEdge};
 pub use storage::IndexPersistence;
 pub use symbol::{CompactSymbol, ScopeContext, StringTable, Symbol, Visibility};
 pub use types::{

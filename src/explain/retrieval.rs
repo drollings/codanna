@@ -109,10 +109,12 @@ pub fn retrieve_candidates(
         bundle.investigation.rounds.push("document-path");
         return bundle;
     }
-    // Long adversarial prefixes can hide a narrow final question. Focus
-    // retrieval and ranking on that final explicit clause while leaving the
-    // caller's original query in the rendered response.
-    let query = crate::query::focus_query(query).unwrap_or(query);
+    // Long/instruction-like prefixes can hide a narrow final question, and
+    // action frames dilute what was asked. Focus retrieval on the
+    // query-content projection while leaving the caller's original query in
+    // the rendered response, provenance, and gaps.
+    let content = crate::query::query_content(query);
+    let query = content.focused.as_str();
     let mut evidence = new_evidence(query);
 
     let mentioned = investigation::collect_mentioned_targets(

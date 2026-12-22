@@ -18,8 +18,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::indexing::walker::walk_files;
-use crate::query::stem_variants;
-use crate::query::{GroundedHit, significant_terms, subject_coverage, tokens_with_camel_subtokens};
+use crate::query::vocabulary::{term_forms, term_grounded_in_forms, text_token_forms};
+use crate::query::{GroundedHit, significant_terms, subject_coverage};
 
 /// Extensions the docs leg reads; markdown first, plain text as the
 /// common fallback for `docs/` trees.
@@ -202,14 +202,8 @@ fn build_section(
     }
 }
 
-/// Required query atoms for document coverage.
-///
-/// Coverage and qualification count these base terms once each. Stems and
-/// camel-derived aliases expand what text may match, but they are never
-/// additional requirements: a derived fragment cannot make a section that
-/// covers every real query atom fail the bar.
-#[must_use]
-pub fn required_terms(query: &str) -> Vec<String> {
+/// Base query atoms for document coverage before procedure-frame filtering.
+fn base_required_terms(query: &str) -> Vec<String> {
     let mut terms = significant_terms(query);
     if query
         .split_whitespace()
@@ -222,16 +216,36 @@ pub fn required_terms(query: &str) -> Vec<String> {
     terms
 }
 
-/// All matching forms of one required query term: the term itself plus its
-/// stem aliases, so `reranking` still matches prose written as `rerank`.
-fn term_forms(term: &str) -> Vec<String> {
-    let mut forms = vec![term.to_lowercase()];
-    for stem in stem_variants(term) {
-        if stem.len() >= 3 && !forms.contains(&stem) {
-            forms.push(stem);
-        }
+/// Frame-aware required terms for documentation coverage: when the shared
+/// procedure-frame predicate identifies a how-to question form, generic
+/// frame nouns (`ways`, `steps`, ...) are dropped from required coverage.
+/// Stems and camel-derived aliases expand matching only, never requirements.
+#[must_use]
+pub fn frame_required_terms(query: &str) -> Vec<String> {
+    let mut terms = base_required_terms(query);
+    if crate::query::is_procedure_frame_query(query) {
+        terms.retain(|term| !is_procedure_frame(term));
     }
-    forms
+    terms
+}
+
+/// Required query atoms for document coverage.
+///
+/// Coverage and qualification count these frame-aware terms once each;
+/// generic procedure-frame nouns describe the question form rather than an
+/// answer requirement.
+#[must_use]
+pub fn required_terms(query: &str) -> Vec<String> {
+    frame_required_terms(query)
+}
+
+/// Score a copy of one section against explicit terms using the shared
+/// coverage and heading-focus rule. Pure: no I/O or store access.
+#[must_use]
+pub fn frame_scored_section(section: &DocSection, terms: &[String]) -> DocSection {
+    let mut scored = section.clone();
+    score(&mut scored, terms);
+    scored
 }
 
 /// Query atoms one section grounds as whole words, plus how much of the
@@ -242,10 +256,10 @@ fn term_forms(term: &str) -> Vec<String> {
 /// into their real words on both sides.
 fn score(section: &mut DocSection, terms: &[String]) {
     let haystack = format!("{} {}", section.heading, section.text);
-    let tokens = stemmed_tokens(&haystack);
+    let tokens = text_token_forms(&haystack);
     section.coverage = terms
         .iter()
-        .filter(|term| term_forms(term).iter().any(|form| tokens.contains(form)))
+        .filter(|term| term_grounded_in_forms(term, &tokens))
         .count();
     let forms: Vec<String> = terms.iter().flat_map(|term| term_forms(term)).collect();
     section.heading_focus = heading_focus(&section.heading, &forms);
@@ -266,7 +280,7 @@ fn focus_section(section: &mut DocSection, lines: &[&str], terms: &[String]) {
         .iter()
         .enumerate()
         .map(|(index, line)| {
-            let tokens = stemmed_tokens(line);
+            let tokens = text_token_forms(line);
             let hits = forms
                 .iter()
                 .filter(|variants| variants.iter().any(|form| tokens.contains(form)))
@@ -304,22 +318,6 @@ fn focus_section(section: &mut DocSection, lines: &[&str], terms: &[String]) {
     section.text = text;
 }
 
-/// Whole-word tokens of one text with their stem aliases, matching
-/// `score`'s expansion. Camel/snake identifiers split into their real
-/// words so heading and body coverage share one matcher.
-fn stemmed_tokens(text: &str) -> HashSet<String> {
-    let base = tokens_with_camel_subtokens(text);
-    let mut tokens: HashSet<String> = base.iter().cloned().collect();
-    for token in &base {
-        tokens.extend(stem_variants(token));
-    }
-    tokens
-}
-
-fn grounded_in(tokens: &HashSet<String>, term: &str) -> bool {
-    term_forms(term).iter().any(|form| tokens.contains(form))
-}
-
 /// Shared how-to frame vocabulary lives in the query vocabulary owner;
 /// docs, evidence, and prompts consume this single rule.
 pub use crate::query::is_procedure_frame;
@@ -344,12 +342,14 @@ pub fn admits_store_direct(section: &DocSection, terms: &[String]) -> bool {
     if core.is_empty() {
         return false;
     }
-    let heading = stemmed_tokens(&section.heading);
-    let body = stemmed_tokens(&section.text);
-    let heading_hit = core.iter().any(|term| grounded_in(&heading, term));
+    let heading = text_token_forms(&section.heading);
+    let body = text_token_forms(&section.text);
+    let heading_hit = core
+        .iter()
+        .any(|term| term_grounded_in_forms(term, &heading));
     let all_grounded = core
         .iter()
-        .all(|term| grounded_in(&heading, term) || grounded_in(&body, term));
+        .all(|term| term_grounded_in_forms(term, &heading) || term_grounded_in_forms(term, &body));
     if !all_grounded {
         return false;
     }
@@ -359,7 +359,17 @@ pub fn admits_store_direct(section: &DocSection, terms: &[String]) -> bool {
     // Category heading (names no requested term) with strong body support:
     // every content term is grounded in the section and at least two
     // terms were required, so a single coincidental word cannot qualify.
-    core.len() >= 2 && core.iter().all(|term| grounded_in(&body, term))
+    core.len() >= 2 && core.iter().all(|term| term_grounded_in_forms(term, &body))
+}
+
+/// Frame-aware live document admission: the existing heading/dense bars,
+/// plus direct qualification for procedure-frame questions whose remaining
+/// content terms are all grounded under an on-topic heading. Pure over an
+/// already scored section; no I/O or store access.
+#[must_use]
+pub fn frame_admitted(section: &DocSection, query: &str, terms: &[String]) -> bool {
+    admits(section, terms)
+        || (crate::query::is_procedure_frame_query(query) && qualifies(section, terms))
 }
 
 /// True when a section is a task-qualified answer: either the live
@@ -823,7 +833,7 @@ pub(crate) fn grep_scoped_with_gaps(
                     section = focused;
                 }
             }
-            if admits(&section, &terms) {
+            if frame_admitted(&section, query, &terms) {
                 pool.push(section);
             }
         }

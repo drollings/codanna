@@ -293,7 +293,7 @@ impl DocumentIndex {
 
     /// Reconstruct `RelationshipMetadata` from a stored relationship document.
     /// Union-gate: returns `Some(metadata)` if ANY of `{line, column, context,
-    /// receiver, static_call}` is present; each field independently `Option`-set.
+    /// receiver, static_call, provenance}` is present; each field independently `Option`-set.
     /// Symmetric with `store_relationship`'s per-field-conditional write.
     pub(super) fn metadata_for_relationship_doc(
         &self,
@@ -317,12 +317,22 @@ impl DocumentIndex {
             .get_first(self.schema.relation_static_call)
             .and_then(|v| v.as_u64())
             .is_some_and(|n| n != 0);
+        let provenance = doc
+            .get_first(self.schema.relation_provenance)
+            .and_then(|v| v.as_str())
+            .and_then(|text| match text {
+                "tree-sitter" => Some(crate::RelationProvenance::TreeSitter),
+                "scip" => Some(crate::RelationProvenance::Scip),
+                "heuristic" => Some(crate::RelationProvenance::Heuristic),
+                _ => None,
+            });
 
         if line.is_none()
             && column.is_none()
             && context.is_none()
             && receiver.is_none()
             && !static_call
+            && provenance.is_none()
         {
             return None;
         }
@@ -333,6 +343,7 @@ impl DocumentIndex {
         metadata.context = context.map(Into::into);
         metadata.receiver = receiver.map(Into::into);
         metadata.static_call = static_call;
+        metadata.provenance = provenance;
         Some(metadata)
     }
 }

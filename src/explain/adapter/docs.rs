@@ -34,12 +34,24 @@ impl fluent_grounding::grounded::DocsAdmissionPolicy for CodannaDocsAdmission {
     fn qualifies(&self, doc: &fluent_grounding::grounded::DocRecord) -> bool {
         // Reuses the native qualification over scored fields carried in the
         // typed payload so docs-only substantiation twins serving bytes.
-        let Some(payload) =
+        // Purpose payloads carry the same scored shape under their own
+        // variant; unreviewed purpose metadata qualifies only on the
+        // heading-plus-coverage bar, never on freshness alone.
+        if let Some(payload) =
             crate::explain::adapter::payload::CodannaPayloadCodec::decode_doc(&doc.payload)
+        {
+            if self.document_path || payload.store_verified {
+                return true;
+            }
+            let need = self.terms.len().max(1);
+            return payload.heading_hit && payload.coverage >= need;
+        }
+        let Some(payload) =
+            crate::explain::adapter::payload::CodannaPayloadCodec::decode_purpose(&doc.payload)
         else {
             return false;
         };
-        if self.document_path || payload.store_verified {
+        if self.document_path {
             return true;
         }
         let need = self.terms.len().max(1);

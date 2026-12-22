@@ -163,9 +163,10 @@ pub struct ExplainRequest {
     /// Plan only: classify and report searches without collecting evidence
     #[serde(default)]
     pub plan: bool,
-    /// Skip the chat model even when configured; serve the deterministic digest
+    /// Enable the chat model stages when configured; off by default —
+    /// the deterministic digest serves
     #[serde(default)]
-    pub no_chat: bool,
+    pub chat: bool,
     /// Include routing and judge provenance in the Markdown rendering
     #[serde(default)]
     pub trace: bool,
@@ -287,7 +288,7 @@ mod tests {
         assert_eq!(req.question, "what calls main");
         assert_eq!(req.format, ExplainFormat::Markdown);
         assert_eq!(req.limit, None);
-        assert!(!req.plan && !req.no_chat && !req.trace);
+        assert!(!req.plan && !req.chat && !req.trace);
         let req: ExplainRequest =
             serde_json::from_value(json!({"question": "q", "format": "json", "limit": 4}))
                 .expect("explicit values");

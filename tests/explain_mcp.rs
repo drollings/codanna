@@ -144,7 +144,7 @@ fn request(question: &str) -> ExplainRequest {
         question: question.to_string(),
         limit: None,
         plan: true,
-        no_chat: false,
+        chat: true,
         trace: false,
         format: codanna::mcp::requests::ExplainFormat::Markdown,
     }
@@ -269,7 +269,7 @@ async fn explain_full_json_carries_parseable_twin_plus_notes_block() {
     let server = CodeIntelligenceServer::new(facade);
     let mut req = request("what does orchestrator do");
     req.plan = false;
-    req.no_chat = false;
+    req.chat = true;
     req.format = codanna::mcp::requests::ExplainFormat::Json;
     let out = server
         .explain(Parameters(req))
@@ -322,7 +322,7 @@ async fn explain_notes_present_on_mcp_for_unusable_chat() {
     let server = CodeIntelligenceServer::new(facade);
     let mut req = request("what does orchestrator do");
     req.plan = false;
-    req.no_chat = false;
+    req.chat = true;
     req.format = codanna::mcp::requests::ExplainFormat::Markdown;
     let out = server
         .explain(Parameters(req))
@@ -364,7 +364,7 @@ fn explain_answer_notes_fire_on_cli_shape_for_unusable_chat() {
             json: false,
             plan_only: false,
             limit: None,
-            no_chat: false,
+            chat: true,
             trace: false,
         },
         &facade,
@@ -396,7 +396,7 @@ async fn explain_cli_and_mcp_share_identical_json_twin() {
             json: true,
             plan_only: false,
             limit: None,
-            no_chat: true,
+            chat: false,
             trace: false,
         },
         &facade,
@@ -412,7 +412,7 @@ async fn explain_cli_and_mcp_share_identical_json_twin() {
             question: question.to_string(),
             limit: None,
             plan: false,
-            no_chat: true,
+            chat: false,
             trace: false,
             format: ExplainFormat::Json,
         }))
@@ -470,7 +470,7 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
             json: true,
             plan_only: false,
             limit: None,
-            no_chat: true,
+            chat: false,
             trace: false,
         },
         &facade,
@@ -486,7 +486,7 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
             question: question.to_string(),
             limit: None,
             plan: false,
-            no_chat: true,
+            chat: false,
             trace: false,
             format: ExplainFormat::Json,
         }))

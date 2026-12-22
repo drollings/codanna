@@ -390,6 +390,11 @@ async fn main() {
     {
         config.indexing.parallelism = *t;
     }
+    if let Commands::Index { scip, .. } = &cli.command
+        && !scip.is_empty()
+    {
+        config.indexing.scip_paths = scip.clone();
+    }
 
     // Set up persistence based on config
     // Use global path resolution that handles --config properly
@@ -1045,6 +1050,7 @@ async fn main() {
             no_progress,
             dry_run,
             max_files,
+            scip,
             ..
         } => {
             use codanna::cli::commands::index::{IndexArgs, run as run_index};
@@ -1057,6 +1063,7 @@ async fn main() {
                     progress,
                     dry_run,
                     max_files,
+                    scip,
                     cli_config: cli.config.clone(),
                     include_user,
                 },
@@ -1123,7 +1130,7 @@ async fn main() {
             json,
             plan,
             limit,
-            no_chat,
+            chat,
             trace,
         } => {
             let code = codanna::cli::commands::explain::run(
@@ -1132,7 +1139,7 @@ async fn main() {
                     json,
                     plan_only: plan,
                     limit,
-                    no_chat,
+                    chat,
                     trace,
                 },
                 indexer.as_ref().expect("explain requires indexer"),

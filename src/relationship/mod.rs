@@ -24,6 +24,32 @@ pub struct Relationship {
     pub metadata: Option<RelationshipMetadata>,
 }
 
+/// Provenance of one resolved edge: verification truth about which
+/// resolver produced it. Absent on every pre-overlay edge, so existing
+/// serialized output is byte-identical by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelationProvenance {
+    /// Tree-sitter extraction-time evidence.
+    TreeSitter,
+    /// Compiler-index (SCIP) overlay resolution.
+    Scip,
+    /// Heuristic name-based resolution.
+    Heuristic,
+}
+
+impl RelationProvenance {
+    /// Lowercase kebab spelling for JSON and prose.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TreeSitter => "tree-sitter",
+            Self::Scip => "scip",
+            Self::Heuristic => "heuristic",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RelationshipMetadata {
     pub line: Option<u32>,
@@ -31,6 +57,8 @@ pub struct RelationshipMetadata {
     pub context: Option<Box<str>>,
     pub receiver: Option<Box<str>>,
     pub static_call: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<RelationProvenance>,
 }
 
 #[repr(C)]
@@ -134,6 +162,11 @@ impl RelationshipMetadata {
 
     pub fn static_call(mut self, static_call: bool) -> Self {
         self.static_call = static_call;
+        self
+    }
+
+    pub fn with_provenance(mut self, provenance: RelationProvenance) -> Self {
+        self.provenance = Some(provenance);
         self
     }
 }

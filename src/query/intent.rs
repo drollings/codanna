@@ -2,7 +2,9 @@
 //!
 //! Unprobed phrasings fall to Unknown and run the ladder, never a model.
 
-use super::vocabulary::{is_exact_id_query, is_identifier_shaped, significant_terms};
+use super::vocabulary::{
+    TERM_CAP, focus_clause, is_exact_id_query, is_identifier_shaped, significant_terms,
+};
 
 /// Closed routing targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,202 @@ pub struct StructuredInterpretation {
     pub operation: Operation,
     /// Subject the operation acts on.
     pub subject: Subject,
+}
+
+/// Pure query-content projection for retrieval/ranking consumers.
+///
+/// Keeps the original query bytes intact for answers, provenance, and gaps;
+/// carries the generalized focused text plus content terms with recognized
+/// action frames stripped, and the structured interpretation already
+/// produced by the shared structure parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryContent {
+    /// Original query text, never rewritten.
+    pub original: String,
+    /// Focused retrieval text (final explicit interrogative clause when one
+    /// is found in a long preamble, otherwise the original query).
+    pub focused: String,
+    /// Significant content terms with recognized action frames stripped.
+    pub content_terms: Vec<String>,
+    /// Structured operation from the shared interpreter.
+    pub operation: Operation,
+    /// Structured subject from the shared interpreter.
+    pub subject: Subject,
+}
+
+/// Generic action-frame verb that names the asking move rather than its
+/// target. Recognized rule phrases come from `SIGNAL_RULES`; this single
+/// generic verb is provisional task-value vocabulary, not repository scope.
+const GENERIC_ACTION_FRAME_WORDS: &[&str] = &["trace"];
+
+/// Strip a whole-word/phrase occurrence without touching substrings.
+fn strip_whole_phrase(text: &str, phrase: &str) -> String {
+    if phrase.is_empty() || !text.contains(phrase) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find(phrase) {
+        let before = rest[..position].chars().next_back();
+        let after = rest[position + phrase.len()..].chars().next();
+        let before_ok = before.is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = after.is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            out.push_str(&rest[..position]);
+            out.push(' ');
+        } else {
+            out.push_str(&rest[..position + phrase.len()]);
+        }
+        rest = &rest[position + phrase.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip the shared subject signals plus action-frame phrases that subject
+/// stripping leaves in place, using the existing rule table as the source.
+fn strip_content_frames(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut out = strip_signals(&lower, false);
+    let mut extra: Vec<&str> = SIGNAL_RULES
+        .iter()
+        .filter(|rule| !rule.strip_subject)
+        .filter_map(|rule| match rule.mode {
+            MatchMode::Phrase(phrase) | MatchMode::Standalone(phrase) => Some(phrase),
+            MatchMode::PhraseAll(_) => None,
+        })
+        .collect();
+    extra.extend_from_slice(GENERIC_ACTION_FRAME_WORDS);
+    for phrase in extra {
+        out = strip_whole_phrase(&out, phrase);
+    }
+    out
+}
+
+/// Explicit code-shaped targets (quoted/backticked references, paths,
+/// identifier-shaped tokens, and `::` citation neighbours) from the
+/// original query. Preserved in content terms when a focused clause is
+/// extracted from a long preamble so a preamble target is never silently
+/// dropped. URLs are left intact inside the original/focused text but are
+/// not promoted into content terms.
+fn explicit_code_terms(query: &str) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    let bytes = query.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'`' || byte == b'"' {
+            if let Some(relative) = query[index + 1..].find(byte as char) {
+                let end = index + 1 + relative;
+                let content = query[index + 1..end].trim();
+                if !content.is_empty() && !content.contains("://") {
+                    texts.push(content.to_string());
+                }
+                index = end + 1;
+                continue;
+            }
+        }
+        if byte == b'\'' {
+            let prev_alnum = query[..index]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let next_alnum = query[index + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+            if !prev_alnum
+                && !next_alnum
+                && let Some(relative) = query[index + 1..].find('\'')
+            {
+                let end = index + 1 + relative;
+                let content = query[index + 1..end].trim();
+                if !content.is_empty() && !content.contains("://") {
+                    texts.push(content.to_string());
+                }
+                index = end + 1;
+                continue;
+            }
+        }
+        index += query[index..].chars().next().map_or(1, char::len_utf8);
+    }
+    fn trim(value: &str) -> &str {
+        value.trim_matches(|c: char| "?!.,;:'\"`()[]{}".contains(c))
+    }
+    fn code_shaped(token: &str) -> bool {
+        if token.contains("::")
+            || token.contains('_')
+            || token.contains('.')
+            || (token.contains('/') && token.chars().any(char::is_alphanumeric))
+            || is_path_query(token)
+        {
+            return true;
+        }
+        let has_interior_upper = token.chars().skip(1).any(|c| c.is_uppercase());
+        let all_upper = token
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(|c| c.is_uppercase());
+        has_interior_upper && !all_upper
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    for (position, raw) in tokens.iter().enumerate() {
+        if raw.trim() == "::" {
+            if let Some(next) = tokens.get(position + 1).map(|value| trim(value))
+                && !next.is_empty()
+                && !next.contains("://")
+            {
+                texts.push(next.to_string());
+            }
+            continue;
+        }
+        let token = trim(raw);
+        if token.is_empty() || token.contains("://") {
+            continue;
+        }
+        if code_shaped(token) {
+            texts.push(token.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        for term in significant_terms(&text) {
+            if !out.contains(&term) {
+                out.push(term);
+            }
+        }
+    }
+    out
+}
+
+/// Pure query-content projection: original text, generalized focused text,
+/// action-frame-stripped content terms, and the shared structured
+/// interpretation. No persistence, no index reads; unwired helpers stay
+/// pure so callers opt in explicitly.
+#[must_use]
+pub fn query_content(query: &str) -> QueryContent {
+    let focused = focus_clause(query).unwrap_or(query);
+    let interpretation = interpret_structure(focused);
+    let stripped = strip_content_frames(focused);
+    let mut content_terms = significant_terms(&stripped);
+    if content_terms.is_empty() {
+        content_terms = significant_terms(focused);
+    }
+    for term in explicit_code_terms(query) {
+        if content_terms.len() >= TERM_CAP {
+            break;
+        }
+        if !content_terms.contains(&term) {
+            content_terms.push(term);
+        }
+    }
+    QueryContent {
+        original: query.to_string(),
+        focused: focused.to_string(),
+        content_terms,
+        operation: interpretation.operation,
+        subject: interpretation.subject,
+    }
 }
 
 /// How one shared signal rule matches its pattern.

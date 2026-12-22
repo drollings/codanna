@@ -188,7 +188,7 @@ fn explain_blank_question_is_a_usage_error() {
                 json: false,
                 plan_only,
                 limit: None,
-                no_chat: true,
+                chat: false,
                 trace: false,
             },
             &indexer,
@@ -236,7 +236,7 @@ fn explain_run_succeeds_without_dialing() {
                 json,
                 plan_only: true,
                 limit: None,
-                no_chat: true,
+                chat: false,
                 trace: false,
             },
             &indexer,
@@ -255,16 +255,7 @@ fn explain_flag_parses() {
         command: Commands,
     }
     let probe = Probe::try_parse_from([
-        "codanna",
-        "explain",
-        "who",
-        "calls",
-        "foo",
-        "--json",
-        "--no-chat",
-        "--trace",
-        "--limit",
-        "4",
+        "codanna", "explain", "who", "calls", "foo", "--json", "--chat", "--trace", "--limit", "4",
         "--plan",
     ])
     .expect("flag parses");
@@ -274,11 +265,11 @@ fn explain_flag_parses() {
             json,
             plan,
             limit,
-            no_chat,
+            chat,
             trace,
         } => {
             assert_eq!(query, vec!["who", "calls", "foo"]);
-            assert!(json && plan && no_chat && trace);
+            assert!(json && plan && chat && trace);
             assert_eq!(limit, Some(4));
         }
         _ => panic!("explain subcommand"),
@@ -551,7 +542,7 @@ fn explain_abstention_never_dials() {
             json: false,
             plan_only: false,
             limit: None,
-            no_chat: true,
+            chat: false,
             trace: false,
         },
         &indexer,
@@ -584,7 +575,7 @@ fn explain_abstention_allows_one_rescue_dial() {
             json: false,
             plan_only: false,
             limit: None,
-            no_chat: false,
+            chat: true,
             trace: false,
         },
         &indexer,
@@ -2042,7 +2033,7 @@ fn explain_model_faults_degrade_instead_of_refusing() {
             json: true,
             plan_only: false,
             limit: None,
-            no_chat: false,
+            chat: true,
             trace: false,
         },
         &indexer,
@@ -3115,4 +3106,341 @@ fn supplement_names_orders_same_named_file_ties_by_content_identity() {
     assert!(added.len() >= 2, "both files supplement: {added:?}");
     assert_eq!(rows[0].0.file, "src/a.rs", "content identity orders files");
     assert_eq!(rows[0].0.symbol, rows[0].1.symbol);
+}
+
+#[test]
+fn explain_docs_frame_helper_reuses_procedure_frame_terms() {
+    use codanna::explain::docs::{
+        DocSection, admits_dense, frame_required_terms, frame_scored_section, qualifies,
+        required_terms, select_answer,
+    };
+    let query = "what are the ways to initialize the widget?";
+    let old_terms = vec![
+        "ways".to_string(),
+        "initialize".to_string(),
+        "widget".to_string(),
+    ];
+    assert_eq!(codanna::query::significant_terms(query), old_terms);
+    assert!(codanna::query::is_procedure_frame_query(query));
+    let framed = frame_required_terms(query);
+    assert_eq!(required_terms(query), framed);
+    assert_eq!(framed, vec!["initialize".to_string(), "widget".to_string()]);
+    assert!(
+        framed
+            .iter()
+            .all(|term| !codanna::query::is_procedure_frame(term))
+    );
+    let plain = "how do I configure model endpoints";
+    assert!(!codanna::query::is_procedure_frame_query(plain));
+    assert_eq!(frame_required_terms(plain), required_terms(plain));
+    for phrase in [
+        "what are the steps to configure the cache?",
+        "which methods validate the input?",
+        "what options control the pipeline?",
+        "what approaches initialize the widget?",
+    ] {
+        assert!(codanna::query::is_procedure_frame_query(phrase));
+        let terms = frame_required_terms(phrase);
+        assert!(!terms.is_empty(), "{phrase}");
+        assert!(
+            terms
+                .iter()
+                .all(|term| !codanna::query::is_procedure_frame(term)),
+            "{phrase}: {terms:?}"
+        );
+    }
+    assert!(
+        frame_required_terms("what are the options?").is_empty(),
+        "a frame-only question has no content terms"
+    );
+
+    let section = DocSection {
+        file: "README.md".to_string(),
+        heading: "Initialize".to_string(),
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        text: "# Initialize\nInitialize the widget.".to_string(),
+        truncated: false,
+        coverage: 0,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+    };
+    let old_scored = frame_scored_section(&section, &old_terms);
+    assert_eq!(old_scored.coverage, 2);
+    assert!(old_scored.heading_hit);
+    assert!(!qualifies(&old_scored, &old_terms));
+    assert!(select_answer(std::slice::from_ref(&old_scored), &old_terms).is_none());
+    let framed_scored = frame_scored_section(&section, &framed);
+    assert_eq!(framed_scored.coverage, 2);
+    assert!(framed_scored.heading_hit);
+    assert!(qualifies(&framed_scored, &framed));
+    assert!(select_answer(std::slice::from_ref(&framed_scored), &framed).is_some());
+
+    let category = DocSection {
+        file: "README.md".to_string(),
+        heading: "Guide".to_string(),
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        text: "# Guide\nInitialize the widget.".to_string(),
+        truncated: false,
+        coverage: 0,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+    };
+    let old_category = frame_scored_section(&category, &old_terms);
+    assert!(!admits_dense(&old_category, &old_terms));
+    let framed_category = frame_scored_section(&category, &framed);
+    assert!(admits_dense(&framed_category, &framed));
+
+    let missing_object = DocSection {
+        file: "README.md".to_string(),
+        heading: "Initialize".to_string(),
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        text: "# Initialize\nInitialize the gadget.".to_string(),
+        truncated: false,
+        coverage: 0,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+    };
+    let missing_scored = frame_scored_section(&missing_object, &framed);
+    assert_eq!(missing_scored.coverage, 1);
+    assert!(!qualifies(&missing_scored, &framed));
+    assert!(!admits_dense(&missing_scored, &framed));
+
+    let root = docs_workspace(&[(
+        "README.md",
+        "# Demo\n\n## Guide\n\nInitialize the widget here.\n",
+    )]);
+    let docs = docs_grep(&root, query, 3);
+    assert_eq!(
+        docs.len(),
+        1,
+        "frame-aware required terms and admission admit the category section: {docs:?}"
+    );
+    assert!(
+        required_terms(query).iter().all(|term| term != "ways"),
+        "required terms exclude the procedure frame noun"
+    );
+}
+
+#[test]
+fn explain_docs_frame_terms_preserve_clearing_and_no_store_writes() {
+    use codanna::explain::docs::{
+        DocSection, frame_required_terms, frame_scored_section, sections,
+    };
+    use codanna::explain::evidence::{docs_should_clear, order_terms};
+    let query = "what are the ways to initialize the widget?";
+    let framed = frame_required_terms(query);
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("docs")).expect("docs dir");
+    let guide = "# Initialize\n\nInstall and initialize the widget.\n";
+    let guide_path = dir.path().join("docs").join("guide.md");
+    std::fs::write(&guide_path, guide).expect("guide writes");
+    let raw_sections = sections("docs/guide.md", guide);
+    assert_eq!(raw_sections.len(), 1);
+    let framed_doc = frame_scored_section(&raw_sections[0], &framed);
+    assert!(codanna::explain::docs::qualifies(&framed_doc, &framed));
+    let mut code_item = synthetic_item("initialize");
+    code_item.judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "deterministic".to_string(),
+    });
+    let code_terms = order_terms(query);
+    assert!(
+        !docs_should_clear(
+            std::slice::from_ref(&code_item),
+            std::slice::from_ref(&framed_doc),
+            &code_terms,
+            &framed
+        ),
+        "a directly qualified frame-aware section stays beside a code answer"
+    );
+    let unrelated = DocSection {
+        file: "docs/misc.md".to_string(),
+        heading: "Misc".to_string(),
+        start_line: 1,
+        end_line: 2,
+        total_lines: 2,
+        text: "# Misc\nUnrelated prose.".to_string(),
+        truncated: false,
+        coverage: 0,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+    };
+    let unrelated_doc = frame_scored_section(&unrelated, &framed);
+    assert!(
+        docs_should_clear(
+            std::slice::from_ref(&code_item),
+            std::slice::from_ref(&unrelated_doc),
+            &code_terms,
+            &framed
+        ),
+        "a healthy code answer clears unrelated documentation"
+    );
+    let before = std::fs::read_to_string(&guide_path).expect("guide reads");
+    assert_eq!(before, guide);
+    let _ = &dir;
+    assert!(!dir.path().join(".codanna").exists());
+    assert!(!dir.path().join("index").join("documents").exists());
+
+    let store_dir = tempfile::tempdir().expect("store tempdir");
+    std::fs::create_dir_all(store_dir.path().join("docs")).expect("docs dir");
+    std::fs::write(
+        store_dir.path().join("docs").join("guide.md"),
+        "# Guide\n\nInitialize the gadget here.\n",
+    )
+    .expect("guide writes");
+    std::fs::write(
+        store_dir.path().join("sample.rs"),
+        "pub fn unrelated_code() {}\n",
+    )
+    .expect("sample writes");
+    let docs_path = store_dir.path().join("docs");
+    let settings = Settings {
+        index_path: store_dir.path().join("index"),
+        workspace_root: Some(store_dir.path().to_path_buf()),
+        documents: codanna::documents::config::DocumentsConfig {
+            enabled: true,
+            store_fallback: true,
+            collections: std::collections::HashMap::from([(
+                "docs".to_string(),
+                codanna::documents::config::CollectionConfig {
+                    paths: vec![docs_path],
+                    patterns: vec!["**/*.md".to_string()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let settings = std::sync::Arc::new(settings);
+    let mut facade = codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
+        .expect("facade builds");
+    facade
+        .index_file(store_dir.path().join("sample.rs").to_str().expect("utf8"))
+        .expect("sample indexes");
+    let snapshot = || {
+        let mut files = std::collections::BTreeMap::new();
+        let mut stack = vec![store_dir.path().to_path_buf()];
+        while let Some(top) = stack.pop() {
+            for entry in std::fs::read_dir(&top).expect("read dir") {
+                let entry = entry.expect("entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    files.insert(
+                        path.strip_prefix(store_dir.path()).unwrap().to_path_buf(),
+                        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    );
+                }
+            }
+        }
+        files
+    };
+    let before_snapshot = snapshot();
+    let intent = codanna::query::classify(query).intent;
+    let bundle =
+        codanna::explain::retrieval::retrieve_candidates(&facade, &settings, intent, query, 8);
+    assert!(
+        bundle
+            .doc_gaps
+            .iter()
+            .any(|gap| gap.kind == "docs-index-unavailable"),
+        "a missing document store is named explicitly: {:?}",
+        bundle.doc_gaps
+    );
+    assert!(
+        !settings.index_path.join("documents").exists(),
+        "the missing document store is never created"
+    );
+    let after_snapshot = snapshot();
+    assert_eq!(
+        before_snapshot, after_snapshot,
+        "docs candidate evaluation and frame helpers write nothing"
+    );
+    let _ = (bundle.rows.len(), bundle.docs.len());
+}
+
+#[test]
+fn explain_docs_frame_aware_admission_calibration_fixtures() {
+    use codanna::explain::docs::{
+        DocSection, frame_required_terms, frame_scored_section, qualifies, required_terms, sections,
+    };
+    let root = docs_workspace(&[
+        (
+            "README.md",
+            "# Demo\n\n### Install (macOS, Linux, WSL)\n\n```bash\ncurl -fsSL https://install.codanna.sh | sh\n```\n\n## Roadmap\n\nFuture plans for the next quarters.\n",
+        ),
+        (
+            "ARCHITECTURE.md",
+            "# Architecture\n\n## Model endpoints and calibration\n\nEvery endpoint is a record with `base_url` and `model`.\n",
+        ),
+    ]);
+    let paraphrase = "what are the ways to install it?";
+    assert_eq!(required_terms(paraphrase), frame_required_terms(paraphrase));
+    assert_eq!(required_terms(paraphrase), vec!["install".to_string()]);
+    let docs = docs_grep(&root, paraphrase, 3);
+    assert!(
+        docs.iter()
+            .any(|doc| doc.file == "README.md" && doc.heading.contains("Install")),
+        "README install section serves for the frame paraphrase: {docs:?}"
+    );
+    let primary = docs_grep(&root, "how do I install this on macOS?", 3);
+    assert!(
+        primary
+            .iter()
+            .any(|doc| doc.file == "README.md" && doc.heading.contains("Install")),
+        "README install section serves for the primary question: {primary:?}"
+    );
+    let conceptual = docs_grep(&root, "how do I configure model endpoints", 3);
+    assert!(
+        conceptual.iter().any(|doc| doc.file == "ARCHITECTURE.md"),
+        "conceptual architecture doc still serves: {conceptual:?}"
+    );
+    for negative in [
+        "what are the ways to configure zorblax?",
+        "what are the steps to deploy kubernetes?",
+        "what are the methods to validate the zorblax?",
+    ] {
+        assert!(
+            docs_grep(&root, negative, 3).is_empty(),
+            "unrelated docs stay out for {negative:?}"
+        );
+    }
+    let install_text = std::fs::read_to_string(root.join("README.md")).expect("readme reads");
+    let section = sections("README.md", &install_text)
+        .into_iter()
+        .find(|section| section.heading.contains("Install"))
+        .expect("install section");
+    let terms = frame_required_terms(paraphrase);
+    let scored = frame_scored_section(&section, &terms);
+    assert_eq!(scored.coverage, 1);
+    assert!(scored.heading_hit);
+    assert!(qualifies(&scored, &terms));
+    let unrelated = DocSection {
+        file: "README.md".to_string(),
+        heading: "Roadmap".to_string(),
+        start_line: 9,
+        end_line: 11,
+        total_lines: 3,
+        text: "# Roadmap\n\nFuture plans for the next quarters.".to_string(),
+        truncated: false,
+        coverage: 0,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+    };
+    let unrelated_scored = frame_scored_section(&unrelated, &terms);
+    assert!(!qualifies(&unrelated_scored, &terms));
 }
