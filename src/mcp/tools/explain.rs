@@ -99,6 +99,8 @@ impl CodeIntelligenceServer {
             limit: req.limit.map(|l| l as usize),
             chat: req.chat,
             trace: req.trace,
+            rounds: req.rounds.map(|n| n as usize),
+            round_chars: req.round_chars.map(|n| n as usize),
         };
         // Same serving path as the CLI; this async context awaits the
         // generic engine directly instead of blocking.

@@ -7,12 +7,14 @@
 pub mod adapter;
 pub mod admission;
 pub mod docs;
+pub mod drill;
 pub mod evidence;
 pub mod interpret;
 pub mod investigation;
 pub mod plan;
 pub mod policy;
 pub(crate) mod project;
+pub mod project_intro;
 pub mod rank;
 pub mod render;
 pub mod retrieval;
@@ -55,6 +57,12 @@ pub struct ExplainArgs {
     pub chat: bool,
     /// Include routing and judge provenance.
     pub trace: bool,
+    /// Optional bounded investigation rounds override (1 = single pass,
+    /// up to the named maximum); `Some` opts into the bounded loop for this
+    /// request even when the config gate is off.
+    pub rounds: Option<usize>,
+    /// Optional per-follow-up-round raw retrieval character budget override.
+    pub round_chars: Option<usize>,
 }
 
 /// Rendered outputs of one explain run: the requested body plus a separate
@@ -133,6 +141,10 @@ async fn answer_generic_with_vector_check(
 ) -> Result<ExplainOutput, String> {
     use crate::explain::adapter::live as generic_live;
     let query = args.query.join(" ");
+    if query.trim().is_empty() && !args.plan_only {
+        let answer = crate::explain::project_intro::project_intro_answer(indexer.settings());
+        return Ok(finish_native_from_generic(args, answer, Vec::new()));
+    }
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
     }
@@ -211,8 +223,11 @@ async fn answer_generic_with_vector_check(
     // backends are missing or misconfigured.
     let with_judgment = true;
     let with_chat = args.chat;
+    let mut loop_config =
+        crate::explain::drill::ExplainLoopConfig::resolve(&settings, args.rounds, args.round_chars);
+    loop_config.report_stopped = args.trace;
     let (mut native_answer, generic_answer, calls, latency_ms) =
-        generic_live::answer_live_generic_with_service(
+        generic_live::answer_live_generic_with_service_and_loop(
             &query,
             verdict.intent,
             &planned,
@@ -223,6 +238,7 @@ async fn answer_generic_with_vector_check(
             with_judgment,
             with_chat,
             service,
+            loop_config,
         )
         .await?;
     let _ = (calls, latency_ms);

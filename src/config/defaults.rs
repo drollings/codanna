@@ -144,6 +144,15 @@ pub(super) fn default_recall_domain_funnel() -> bool {
 pub(super) fn default_recall_cluster_mid() -> bool {
     true
 }
+pub(super) fn default_recall_explain_loop() -> bool {
+    false
+}
+pub(super) fn default_recall_explain_max_rounds() -> usize {
+    crate::explain::policy::EXPLAIN_LOOP_MAX_ROUNDS
+}
+pub(super) fn default_recall_explain_round_chars() -> usize {
+    crate::explain::policy::EXPLAIN_LOOP_ROUND_CHARS
+}
 pub(super) fn default_recall_steer_threshold() -> f32 {
     0.7
 }

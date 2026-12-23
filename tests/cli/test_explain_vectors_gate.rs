@@ -31,6 +31,8 @@ fn explain_request(question: &str, plan: bool, format: &str) -> ExplainRequest {
         } else {
             codanna::mcp::requests::ExplainFormat::Markdown
         },
+        rounds: None,
+        round_chars: None,
     }
 }
 

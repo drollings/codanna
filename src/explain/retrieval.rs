@@ -567,6 +567,13 @@ pub fn retrieve_candidates(
             )
         })
         .collect::<Vec<_>>();
+    if evidence.scope == "single-symbol"
+        && evidence.items.len() == 1
+        && investigation.symbol_context.is_none()
+        && let Some(symbol) = facade.get_symbol(crate::SymbolId(evidence.items[0].symbol_id))
+    {
+        investigation.symbol_context = Some(crate::retrieve::full_symbol_context(facade, &symbol));
+    }
     let mut bundle = bundle_from(&mut evidence, config, graph_ids, name_ids);
     bundle.investigation = investigation;
     bundle

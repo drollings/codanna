@@ -93,7 +93,7 @@ fn create_custom_help() -> String {
     );
     help.push_str("      --no-ladder        Disable the ordered recall ladder (control for recall comparisons)\n");
     help.push_str("      --no-gate          Disable the deterministic grounding gate (control for recall comparisons)\n");
-    help.push_str("      --debug            Show detailed diagnostics (loading info plus JSONL events on stderr)\n");
+    help.push_str("      --debug            Show detailed diagnostics (loading info, JSONL events on stderr, verbose explain output)\n");
     help.push_str("  -h, --help             Print help\n");
     help.push_str("  -V, --version          Print version\n\n");
 
@@ -146,7 +146,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_gate: bool,
 
-    /// Show detailed diagnostics: loading info plus JSONL events on stderr
+    /// Show detailed diagnostics: loading info, JSONL events on stderr, and verbose explain output
     #[arg(long, global = true, alias = "info")]
     pub debug: bool,
 
@@ -191,7 +191,6 @@ pub enum Commands {
         /// Maximum number of files to index
         #[arg(long)]
         max_files: Option<usize>,
-
     },
 
     /// Write a reviewed file-purpose note for the next index sync
@@ -278,8 +277,8 @@ pub enum Commands {
     /// Explain a codebase question through intent-routed searches (read-only)
     #[command(
         about = "Explain a codebase question with cited evidence (read-only)",
-        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Never writes, never persists; exits nonzero on a blank question.",
-        after_help = "Examples:\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --chat --trace"
+        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Without a question, introduce the project from a root README snippet, key documentation files, and drill-down terms. With a question, include documentation only after processing its hits and finding specific relevant references. A bounded read-only drill-down loop is off by default; --rounds and --round-chars opt in and bound follow-up rounds. Never writes, never persists.",
+        after_help = "Examples:\n  codanna explain\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --chat --trace\n  codanna explain \"how does indexing work\" --rounds 3 --round-chars 2500"
     )]
     Explain {
         /// Question words (joined with spaces)
@@ -309,9 +308,17 @@ pub enum Commands {
         #[arg(long)]
         no_chat: bool,
 
-        /// Include routing and judge provenance
+        /// Include routing, judge provenance, and internal explain accounting (also enabled by --debug)
         #[arg(long)]
         trace: bool,
+
+        /// Maximum investigation rounds (1 = single pass, up to 3); opts into the bounded drill-down loop
+        #[arg(long, value_name = "N")]
+        rounds: Option<usize>,
+
+        /// Raw retrieval character budget per follow-up round (default 2500)
+        #[arg(long, value_name = "CHARS")]
+        round_chars: Option<usize>,
     },
 
     /// Prune dead code (read-only dead-code report)

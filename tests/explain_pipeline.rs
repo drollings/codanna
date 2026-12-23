@@ -175,26 +175,40 @@ fn explain_corpus_routes_frozen_questions() {
 }
 
 #[test]
-fn explain_blank_question_is_a_usage_error() {
+fn explain_blank_question_plans_error_but_introduces_project() {
     for empty in [vec![], words(""), words("   ")] {
         let err = plan(&empty).expect_err("blank must not plan");
         assert!(err.contains("question"), "names the fix: {err}");
     }
     let indexer = facade();
-    for plan_only in [false, true] {
-        let code = run(
-            ExplainArgs {
-                query: vec![],
-                json: false,
-                plan_only,
-                limit: None,
-                chat: false,
-                trace: false,
-            },
-            &indexer,
-        );
-        assert_eq!(code, ExitCode::GeneralError);
-    }
+    let code = run(
+        ExplainArgs {
+            query: vec![],
+            json: false,
+            plan_only: false,
+            limit: None,
+            chat: false,
+            trace: false,
+            rounds: None,
+            round_chars: None,
+        },
+        &indexer,
+    );
+    assert_eq!(code, ExitCode::Success);
+    let code = run(
+        ExplainArgs {
+            query: vec![],
+            json: false,
+            plan_only: true,
+            limit: None,
+            chat: false,
+            trace: false,
+            rounds: None,
+            round_chars: None,
+        },
+        &indexer,
+    );
+    assert_eq!(code, ExitCode::GeneralError);
 }
 
 #[test]
@@ -238,6 +252,8 @@ fn explain_run_succeeds_without_dialing() {
                 limit: None,
                 chat: false,
                 trace: false,
+                rounds: None,
+                round_chars: None,
             },
             &indexer,
         );
@@ -268,6 +284,7 @@ fn explain_flag_parses() {
             chat,
             no_chat,
             trace,
+            ..
         } => {
             assert_eq!(query, vec!["who", "calls", "foo"]);
             assert!(json && plan && chat && trace && !no_chat);
@@ -545,6 +562,8 @@ fn explain_abstention_never_dials() {
             limit: None,
             chat: false,
             trace: false,
+            rounds: None,
+            round_chars: None,
         },
         &indexer,
     );
@@ -578,6 +597,8 @@ fn explain_abstention_allows_one_rescue_dial() {
             limit: None,
             chat: true,
             trace: false,
+            rounds: None,
+            round_chars: None,
         },
         &indexer,
     );
@@ -1430,7 +1451,10 @@ fn explain_markdown_lists_only_uncited_evidence() {
     let cited = synthetic_item("alpha_cited");
     let uncited = synthetic_item("beta_uncited");
     let body = format!("`src/demo.rs :: {}` does the cited work.\n", cited.symbol);
-    let answer = answer_with(body, vec![cited, uncited], Vec::new());
+    let mut answer = answer_with(body, vec![cited, uncited], Vec::new());
+    // Prose bodies keep the uncited supplement; deterministic digests list
+    // the compact best-first evidence directly.
+    answer.provenance.body_source = "chat synthesis".to_string();
     let text = render_markdown(&answer, false);
     let section = text.split("## Related").nth(1).unwrap_or("");
     assert!(
@@ -1649,7 +1673,8 @@ fn explain_inline_caveats_fire_only_when_confident() {
         "before body:\n{text}"
     );
 
-    // Abstention inlines without internal gate jargon.
+    // Grounding-abstention prose is internal accounting: hidden by default,
+    // restored by verbose/debug rendering without internal gate jargon.
     let answer = answer_with(
         "body text".to_string(),
         vec![synthetic_item("alpha")],
@@ -1660,10 +1685,21 @@ fn explain_inline_caveats_fire_only_when_confident() {
     );
     let text = render_markdown(&answer, false);
     assert!(
-        text.contains("Grounding abstained"),
-        "abstain inlines:\n{text}"
+        !text.contains("Grounding abstained"),
+        "abstain caveat stays out of default output:\n{text}"
     );
     assert!(!text.contains("floor"), "jargon stays out:\n{text}");
+    let verbose = render_markdown(&answer, true);
+    assert!(
+        verbose.contains("Grounding abstained"),
+        "abstain inlines in verbose output:\n{verbose}"
+    );
+    assert!(
+        !verbose
+            .lines()
+            .any(|line| line.starts_with("> Caveat:") && line.contains("floor")),
+        "caveat wording stays free of gate jargon:\n{verbose}"
+    );
 
     // No-relevant-hit inlines only on a unanimous irrelevant pool.
     let answer = answer_with(
@@ -1725,11 +1761,12 @@ fn explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
     dup.symbol_id = 99;
     dup.callers = vec!["caller_two".to_string()];
     dup.callees = vec!["callee_x".to_string()];
-    let answer = answer_with(
+    let mut answer = answer_with(
         "plain body, no citations".to_string(),
         vec![first, dup],
         Vec::new(),
     );
+    answer.intent = "conceptual".to_string();
     let text = render_markdown(&answer, false);
     assert_eq!(
         text.matches("`src/demo.rs :: used_by`").count(),
@@ -1741,24 +1778,16 @@ fn explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
         "merge is annotated, not silent:\n{text}"
     );
     assert!(
-        text.contains("caller_one"),
-        "first row edges survive:\n{text}"
-    );
-    assert!(
-        text.contains("caller_two"),
-        "duplicate row edges union in:\n{text}"
-    );
-    assert!(
         text.contains("callee_x"),
-        "duplicate callees union in:\n{text}"
+        "duplicate callees union into the mechanism row:\n{text}"
     );
     // JSON twin keeps every served row; merging is presentation-side.
     let json = render_answer_json(&answer);
-    assert_eq!(
-        json["evidence"].as_array().expect("array").len(),
-        2,
-        "JSON keeps both rows"
-    );
+    let rows = json["evidence"].as_array().expect("array");
+    assert_eq!(rows.len(), 2, "JSON keeps both rows");
+    assert_eq!(rows[0]["callers"], serde_json::json!(["caller_one"]));
+    assert_eq!(rows[1]["callers"], serde_json::json!(["caller_two"]));
+    assert_eq!(rows[1]["callees"], serde_json::json!(["callee_x"]));
 
     // Digest tiering merges the same way, primary annotated.
     let first = synthetic_item("used_by");
@@ -1778,11 +1807,12 @@ fn explain_evidence_dedups_exact_duplicates_and_backtick_cites() {
     // Backticked bare symbol, unique across rows, counts as cited.
     let cited = synthetic_item("alpha_cited");
     let uncited = synthetic_item("beta_uncited");
-    let answer = answer_with(
+    let mut answer = answer_with(
         "The `alpha_cited` helper does the work.".to_string(),
         vec![cited, uncited],
         Vec::new(),
     );
+    answer.provenance.body_source = "chat synthesis".to_string();
     let text = render_markdown(&answer, false);
     let section = text.split("## Related").nth(1).unwrap_or("");
     assert!(
@@ -1923,7 +1953,7 @@ fn explain_call_sites_carry_the_calling_line() {
 }
 
 #[test]
-fn explain_related_lists_only_rows_that_earn_it() {
+fn explain_related_keeps_all_uncited_citations() {
     let mut on_topic = synthetic_item("parser_worker");
     on_topic.doc = "Runs the parser worker.".to_string();
     let mut off_topic = synthetic_item("unrelated_thing");
@@ -1944,32 +1974,23 @@ fn explain_related_lists_only_rows_that_earn_it() {
         Vec::new(),
     );
     answer.terms = vec!["parser".to_string(), "worker".to_string()];
+    answer.provenance.body_source = "chat synthesis".to_string();
     let text = render_markdown(&answer, false);
     let section = text.split("## Related").nth(1).unwrap_or("");
+    for symbol in [
+        "parser_worker",
+        "unrelated_thing",
+        "parser_rejected",
+        "parser_bare",
+    ] {
+        assert!(
+            section.contains(symbol),
+            "listed evidence citations are never stripped ({symbol}):\n{text}"
+        );
+    }
     assert!(
-        section.contains("parser_worker"),
-        "a row sharing a term lists:\n{text}"
-    );
-    assert!(
-        !section.contains("unrelated_thing"),
-        "a row sharing no term stays out:\n{text}"
-    );
-    assert!(
-        section.contains("parser_rejected"),
-        "a dismissed row still lists keep-all; verdicts never withhold:\n{text}"
-    );
-    assert!(
-        !section.contains("parser_bare"),
-        "a bare name explains nothing:\n{text}"
-    );
-    // The guarantee is the count and the pointer, not the phrasing.
-    assert!(
-        text.contains("2 row(s) omitted"),
-        "omitted rows are counted, never silent:\n{text}"
-    );
-    assert!(
-        text.contains("JSON twin"),
-        "the reader is told where the omitted rows are:\n{text}"
+        !text.contains("row(s) omitted"),
+        "no hidden view-cap accounting line:\n{text}"
     );
 }
 
@@ -1993,7 +2014,8 @@ fn explain_code_section_shows_source_and_usage() {
         line: 42,
         text: "let sum = primary_fn();".to_string(),
     }];
-    let answer = answer_with("body".to_string(), vec![item], Vec::new());
+    let mut answer = answer_with("body".to_string(), vec![item], Vec::new());
+    answer.intent = "conceptual".to_string();
     let text = render_markdown(&answer, false);
     assert!(text.contains("## Code"), "source serves:\n{text}");
     assert!(
@@ -2082,6 +2104,8 @@ fn explain_model_faults_degrade_instead_of_refusing() {
             limit: None,
             chat: true,
             trace: false,
+            rounds: None,
+            round_chars: None,
         },
         &indexer,
     );

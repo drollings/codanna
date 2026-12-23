@@ -162,7 +162,6 @@ pub struct IndexingConfig {
     /// while capping caller latency. Tune per orchestrator without a rebuild.
     #[serde(default = "default_index_activity_wait_ms")]
     pub index_activity_wait_ms: u64,
-
 }
 
 /// Source layout for project resolution
@@ -552,6 +551,21 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub operation_fanout: bool,
 
+    /// Bounded deterministic drill-down loop: wide first pass, evaluate
+    /// deterministic confidence, then bounded follow-up rounds. Default
+    /// off until calibrated; explicit `--rounds` can opt in.
+    #[serde(default = "default_recall_explain_loop")]
+    pub explain_loop: bool,
+
+    /// Maximum total investigation rounds (initial pass included) when the
+    /// drill-down loop is active; bounded to the named maximum.
+    #[serde(default = "default_recall_explain_max_rounds")]
+    pub explain_max_rounds: usize,
+
+    /// Raw retrieval character budget for one follow-up round.
+    #[serde(default = "default_recall_explain_round_chars")]
+    pub explain_round_chars: usize,
+
     /// Steering confidence bar; pre-registered, earned in calibration
     #[serde(default = "default_recall_steer_threshold")]
     pub steer_threshold: f32,
@@ -721,6 +735,9 @@ impl Default for RecallConfig {
             domain_funnel: default_recall_domain_funnel(),
             enrich_all_edges: default_recall_policy_gate(),
             operation_fanout: default_recall_policy_gate(),
+            explain_loop: default_recall_explain_loop(),
+            explain_max_rounds: default_recall_explain_max_rounds(),
+            explain_round_chars: default_recall_explain_round_chars(),
             steer_threshold: default_recall_steer_threshold(),
             vector_margin: default_recall_vector_margin(),
             max_candidates: default_recall_max_candidates(),

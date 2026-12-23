@@ -56,9 +56,9 @@ pub const EXPLAIN_ENRICH_ROWS: usize = 3;
 pub const EXPLAIN_SNIPPET_ROWS: usize = 1;
 /// Line cap for one served snippet; a body longer than this is labelled
 /// truncated rather than silently cut.
-pub const EXPLAIN_SNIPPET_LINES: usize = 24;
+pub const EXPLAIN_SNIPPET_LINES: usize = 80;
 /// Char cap for one served snippet.
-pub const EXPLAIN_SNIPPET_CHARS: usize = 1_600;
+pub const EXPLAIN_SNIPPET_CHARS: usize = 8_000;
 /// Call sites rendered per row; the answer's usage examples.
 pub const EXPLAIN_USAGE_ROWS: usize = 2;
 /// Call sites rendered per row.

@@ -26,6 +26,8 @@ fn args_for(question: &str, json: bool, trace: bool) -> ExplainArgs {
         limit: Some(8),
         chat: false,
         trace,
+        rounds: None,
+        round_chars: None,
     }
 }
 
@@ -110,6 +112,8 @@ fn answer_json_markdown_twins_and_provenance_fields() {
     for trace in [false, true] {
         let args = ExplainArgs {
             trace,
+            rounds: None,
+            round_chars: None,
             ..args_for("what is multiply", true, false)
         };
         let out =
@@ -151,6 +155,8 @@ fn answer_json_markdown_twins_and_provenance_fields() {
         let md_args = ExplainArgs {
             json: false,
             trace,
+            rounds: None,
+            round_chars: None,
             ..args_for("what is multiply", false, false)
         };
         let md_out =
@@ -231,18 +237,41 @@ fn plan_only_and_empty_pools_make_zero_dials() {
     let live = common::live_workspace();
     let args = ExplainArgs {
         plan_only: true,
+        rounds: None,
+        round_chars: None,
         ..args_for("what is multiply", true, false)
     };
     let out = answer_without_vector_precondition(&args, &live.facade).expect("plan-only builds");
     let body = body_text(&out);
     assert!(body.contains("multiply") || body.contains("planned"));
 
-    // Empty question fails closed before any dial.
+    // Empty question introduces the project from live docs, zero dials.
     let empty = ExplainArgs {
         query: vec![],
+        rounds: None,
+        round_chars: None,
         ..args_for("", true, false)
     };
-    assert!(answer_without_vector_precondition(&empty, &live.facade).is_err());
+    let intro = answer_without_vector_precondition(&empty, &live.facade)
+        .expect("empty question returns project introduction");
+    let intro_json: serde_json::Value =
+        serde_json::from_str(&body_text(&intro)).expect("intro JSON parses");
+    assert_eq!(intro_json["scope"], serde_json::json!("project"));
+    assert!(
+        intro_json["answer"]
+            .as_str()
+            .is_some_and(|answer| answer.contains("Project:")),
+        "intro names the project: {intro_json}"
+    );
+    // Plan-only still rejects a blank question before any dial.
+    let empty_plan = ExplainArgs {
+        plan_only: true,
+        query: vec![],
+        rounds: None,
+        round_chars: None,
+        ..args_for("", true, false)
+    };
+    assert!(answer_without_vector_precondition(&empty_plan, &live.facade).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,6 +1309,8 @@ async fn answer_mapping_replays_native_twins() {
             &answer_without_vector_precondition(
                 &ExplainArgs {
                     json: false,
+                    rounds: None,
+                    round_chars: None,
                     ..args_for(question, false, false)
                 },
                 &live.facade,
@@ -2467,6 +2498,8 @@ fn capability_notes_twin_native_channel() {
         limit: Some(8),
         chat: true,
         trace: false,
+        rounds: None,
+        round_chars: None,
     };
     let native = answer_without_vector_precondition(&args, &live.facade).expect("native answers");
     let degraded = false;

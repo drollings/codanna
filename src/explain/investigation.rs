@@ -40,6 +40,42 @@ pub struct Investigation {
     pub judgments: Vec<fluent_grounding::grounded::JudgmentAudit>,
     pub analyst: Option<super::adapter::analysis::AnalysisReport>,
     pub omitted_candidates: Vec<Candidate>,
+    /// Bounded investigation-loop report; omitted from JSON while the loop
+    /// is inactive so single-pass output bytes stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_report: Option<LoopReport>,
+    /// Full symbol card for an expressly resolved single-symbol lookup:
+    /// metadata and all relationship lists shared with `retrieve describe`.
+    /// Omitted for other routes so existing output bytes stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_context: Option<crate::symbol::context::SymbolContext>,
+}
+
+/// Deterministic accounting for one bounded investigation loop. Records
+/// only structural decisions, counts, and budgets — never model output or
+/// confidence scores.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LoopReport {
+    /// `stop` or `drill` for the final decision.
+    pub decision: String,
+    /// Machine-readable deterministic reason.
+    pub reason: String,
+    /// Configured maximum total rounds.
+    pub max_rounds: usize,
+    /// Total rounds used, including the initial retrieval.
+    pub rounds_used: usize,
+    /// Candidate limit used for the initial wide retrieval.
+    pub retrieval_limit: usize,
+    /// Per-follow-up-round raw retrieval character budget.
+    pub round_chars: usize,
+    /// Raw retrieval characters used by each follow-up round.
+    pub chars_per_round: Vec<usize>,
+    /// Seed citations drilled, in order.
+    pub seeds: Vec<String>,
+    /// Follow-up rows appended to the candidate pool.
+    pub rows_added: usize,
+    /// Follow-up documentation sections appended to the pool.
+    pub docs_added: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

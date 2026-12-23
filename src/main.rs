@@ -334,6 +334,31 @@ async fn main() {
         }
     }
 
+    // Bare `codanna explain` introduces the project from live workspace
+    // docs without needing an index, vectors, or model legs.
+    if let Commands::Explain {
+        query,
+        json,
+        plan,
+        trace,
+        ..
+    } = &cli.command
+        && !*plan
+        && query.join(" ").trim().is_empty()
+    {
+        let body = codanna::explain::project_intro::render_project_intro(
+            &config,
+            *json,
+            *trace || cli.debug,
+        );
+        if *json {
+            println!("{body}");
+        } else {
+            print!("{body}");
+        }
+        std::process::exit(codanna::io::ExitCode::Success as i32);
+    }
+
     // Initialize logging with config (supports RUST_LOG env var override)
     // All logging goes to stderr to avoid polluting stdout (JSON output, piping)
     codanna::logging::init_with_config(&config.logging);
@@ -1157,6 +1182,8 @@ async fn main() {
             chat,
             no_chat,
             trace,
+            rounds,
+            round_chars,
         } => {
             let code = codanna::cli::commands::explain::run(
                 codanna::explain::ExplainArgs {
@@ -1165,7 +1192,9 @@ async fn main() {
                     plan_only: plan,
                     limit,
                     chat: chat && !no_chat,
-                    trace,
+                    trace: trace || cli.debug,
+                    rounds,
+                    round_chars,
                 },
                 indexer.as_ref().expect("explain requires indexer"),
             );

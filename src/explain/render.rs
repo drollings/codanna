@@ -6,16 +6,18 @@
 //! Markdown is the token-efficient view: the body carries cited rows,
 //! `Code` shows the primary row's own source and the places that call it,
 //! `Related` lists only rows the body never cited and the evidence
-//! supports, high-confidence caveats ride inline at the head of the
-//! answer, and everything else — full gap kinds, routing, judge
-//! metadata — lives behind `--trace`. A section that carries nothing new
-//! does not render, and rows left out of a section are counted where the
-//! reader can see them. The JSON twin stays complete for machines.
+//! supports, and high-confidence quality caveats ride inline at the head
+//! of the answer. Internal accounting and grounding-abstention prose stay
+//! behind `--debug`/`--trace`, along with full gap kinds, routing, and
+//! judge metadata. A section that carries nothing new does not render, and
+//! rows left out of a section are counted where the reader can see them.
+//! The JSON twin stays complete for machines.
 
 use crate::query::{GAP_AMBIGUITY, GAP_NO_DEFINITION, GAP_TRUNCATED, Gap};
 
 use super::docs::DocSection;
-use super::evidence::{EvidenceItem, worth_serving};
+use super::evidence::EvidenceItem;
+use crate::symbol::context::SymbolContext;
 
 /// Single presentation policy for the Markdown twin: repetition bounds
 /// and caveat handling in one place. Presentation only — membership,
@@ -42,7 +44,7 @@ fn is_purpose_heading(heading: &str) -> bool {
     )
 }
 use super::snippet::fence_language;
-use super::synthesize::{ModelAudit, dedup_evidence, one_line_merged};
+use super::synthesize::{ModelAudit, dedup_evidence};
 
 /// Routing and judge provenance behind one answer.
 #[derive(Debug, Clone)]
@@ -195,6 +197,23 @@ fn dedupe_preserve_order(caveats: Vec<String>) -> Vec<String> {
 /// prefix so both surfaces name the same fact.
 pub const DOCS_ONLY_GROUNDING_CAVEAT: &str = "code grounding abstained for this question; the answer below rests on documentation alone, which is unconfirmed.";
 
+/// Internal grounding-abstention caveat: kept in JSON and verbose
+/// (`--debug`/`--trace`) Markdown, hidden from the default concise view.
+pub const GROUNDING_ABSTAIN_CAVEAT: &str =
+    "Grounding abstained: the rows are recall candidates, not confirmed matches.";
+
+/// True for caveats that are internal accounting rather than answer-quality
+/// guidance; default Markdown hides them, verbose Markdown and JSON keep them.
+fn is_debug_only_caveat(caveat: &str) -> bool {
+    caveat == GROUNDING_ABSTAIN_CAVEAT
+}
+
+/// True for deterministic digest preambles that only restate internal
+/// grounding state; default Markdown hides them, verbose Markdown keeps them.
+fn is_debug_only_lead(lead: &str) -> bool {
+    lead.starts_with("Grounding did not substantiate the question")
+}
+
 /// High-confidence inline caveats, in reading order. Only structural
 /// measurements qualify: ambiguity counted over distinct served
 /// locations, grounding abstention, a unanimous all-irrelevant judge
@@ -251,10 +270,7 @@ pub fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String>
         }
     }
     if has("abstain") && !has_docs {
-        out.push(
-            "Grounding abstained: the rows are recall candidates, not confirmed matches."
-                .to_string(),
-        );
+        out.push(GROUNDING_ABSTAIN_CAVEAT.to_string());
     }
     if let Some(detail) = first("model-deadline") {
         out.push(sentence(detail));
@@ -336,77 +352,6 @@ fn rung_tally(rungs: &[String]) -> String {
         .join(", ")
 }
 
-/// True when a row earns a line in the listing: it explains something,
-/// the judge did not dismiss it, and it shares a term with the question.
-/// Rows that fail are counted where the reader sees them, never dropped
-/// in silence.
-fn worth_listing(item: &EvidenceItem, terms: &[String]) -> bool {
-    worth_serving(item, terms)
-}
-
-/// `Code` section: the primary row's own source plus the places that
-/// call it. The citation identity leads; the line span is a live-bytes
-/// convenience for opening the file, never the citation itself. A short
-/// body nobody calls — a two-field struct, a one-line accessor — teaches
-/// nothing the citation and signature did not already say, so it earns no
-/// section and the tokens go to the answer instead.
-fn code_section(item: &EvidenceItem) -> Option<String> {
-    let snippet = item.snippet.as_ref()?;
-    if !shows_code(item) {
-        return None;
-    }
-    let mut out = String::from("\n## Code\n\n");
-    let mut head = format!("**`{} :: {}`** · {}", item.file, item.symbol, item.kind);
-    head.push_str(&format!(
-        " · lines {}-{}",
-        snippet.start_line, snippet.end_line
-    ));
-    if item.freshness.as_str() != "fresh" {
-        head.push_str(&format!(" · {}", item.freshness.as_str()));
-    }
-    out.push_str(&head);
-    out.push('\n');
-    let fence = fence_language(&item.file);
-    out.push_str(&format!("```{fence}\n{}\n```\n", snippet.text));
-    if snippet.focused {
-        let spans: Vec<String> = snippet
-            .spans
-            .iter()
-            .map(|(start, end)| format!("{start}-{end}"))
-            .collect();
-        out.push_str(&format!(
-            "Query-focused window: lines {} of a {}-line body; open the file for the rest.\n",
-            spans.join(", "),
-            snippet.total_lines
-        ));
-    } else if snippet.truncated {
-        out.push_str(&format!(
-            "Showing {} of {} lines; open the file for the rest.\n",
-            snippet.end_line.saturating_sub(snippet.start_line) + 1,
-            snippet.total_lines
-        ));
-    }
-    if !item.usage.is_empty() {
-        out.push_str("\nUsed by:\n");
-        for site in &item.usage {
-            let location = if site.line > 0 {
-                format!(" (line {})", site.line)
-            } else {
-                String::new()
-            };
-            if site.text.is_empty() {
-                out.push_str(&format!("- `{} :: {}`{location}\n", site.file, site.symbol));
-            } else {
-                out.push_str(&format!(
-                    "- `{} :: {}`{location} — `{}`\n",
-                    site.file, site.symbol, site.text
-                ));
-            }
-        }
-    }
-    Some(out)
-}
-
 /// `Docs` section: one cited excerpt per documentation section that
 /// grounded the question. The heading is the citation identity, so the
 /// quote below it drops the heading line and keeps the prose that answers.
@@ -457,6 +402,432 @@ pub(crate) fn shows_code(item: &EvidenceItem) -> bool {
     item.snippet.as_ref().is_some_and(|snippet| {
         snippet.text.lines().count() >= CODE_SECTION_MIN_LINES || !item.usage.is_empty()
     })
+}
+
+/// Presentation style chosen from the routed intent. Lookup-style answers
+/// stay terse (`file :: symbol` plus signature); caller-seeking answers keep
+/// caller context; mechanism answers expose edges and one bounded source
+/// window. Presentation only: rows, order, and citations never change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowStyle {
+    Lookup,
+    Caller,
+    Mechanism,
+    Orientation,
+}
+
+fn row_style(intent: &str) -> RowStyle {
+    let lower = intent.to_lowercase();
+    if lower.contains("caller") {
+        RowStyle::Caller
+    } else if lower.contains("conceptual") || lower.contains("unknown") {
+        RowStyle::Mechanism
+    } else if lower.contains("orientation") {
+        RowStyle::Orientation
+    } else {
+        RowStyle::Lookup
+    }
+}
+
+/// Collapse whitespace, trim at a token boundary, and mark the cut with an
+/// ellipsis so a reader never mistakes a truncated identifier for a whole
+/// one.
+fn trim_tokens(text: &str, cap: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= cap {
+        return collapsed;
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut end = cap;
+    while end > 0 {
+        let c = chars[end - 1];
+        if c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '{' | '}' | '[' | ']') {
+            break;
+        }
+        end -= 1;
+    }
+    if end == 0 {
+        end = cap;
+    }
+    let head: String = chars[..end].iter().collect();
+    format!("{}…", head.trim_end())
+}
+
+/// Normalize one indexed signature for a one-line view: collapse whitespace
+/// and drop the repeated visibility prefix (`pub`, `pub(crate)`, ...).
+fn compact_signature(signature: &str, cap: usize) -> String {
+    let collapsed = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapsed
+        .strip_prefix("pub(crate) ")
+        .or_else(|| collapsed.strip_prefix("pub(super) "))
+        .or_else(|| collapsed.strip_prefix("pub(self) "))
+        .or_else(|| collapsed.strip_prefix("pub "))
+        .unwrap_or(&collapsed)
+        .trim_start()
+        .to_string();
+    trim_tokens(&collapsed, cap)
+}
+
+/// First sentence of a docstring, or its first line, capped for a one-line
+/// summary.
+fn doc_head(doc: &str, cap: usize) -> String {
+    let first_line = doc
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let sentence = first_line
+        .split_once(". ")
+        .map(|(head, _)| format!("{head}."))
+        .unwrap_or_else(|| first_line.to_string());
+    trim_tokens(&sentence, cap)
+}
+
+/// One compact presentation line for a row. Never more than one line, even
+/// when the underlying signature is multi-line.
+fn compact_row_line(item: &EvidenceItem, count: usize, style: RowStyle, primary: bool) -> String {
+    let citation = format!("{} :: {}", item.file, item.symbol);
+    let cite = if primary {
+        format!("**`{citation}`**")
+    } else {
+        format!("`{citation}`")
+    };
+    let kind = if primary {
+        format!("{} · ", item.kind)
+    } else {
+        String::new()
+    };
+    let (sig_cap, doc_cap) = match style {
+        RowStyle::Lookup => (96, 110),
+        RowStyle::Caller => (88, 100),
+        RowStyle::Mechanism => (104, 100),
+        RowStyle::Orientation => (96, 96),
+    };
+    let sig = compact_signature(&item.signature, sig_cap);
+    let doc = doc_head(&item.doc, doc_cap);
+    // Match retrieve's concise row shape: always keep the brief one-line
+    // description when the index carries one, alongside the signature.
+    let summary = if !sig.is_empty() && !doc.is_empty() {
+        format!("{sig} — {doc}")
+    } else if !sig.is_empty() {
+        sig
+    } else if !doc.is_empty() {
+        doc
+    } else {
+        String::new()
+    };
+    let mut line = if summary.is_empty() {
+        format!("- {cite} — {kind}")
+    } else {
+        format!("- {cite} — {kind}{summary}")
+    };
+    if item.freshness.as_str() == "stale" {
+        line.push_str(" [stale excerpt]");
+    }
+    match style {
+        RowStyle::Caller if primary && !item.callers.is_empty() => {
+            let callers: Vec<&str> = item.callers.iter().take(3).map(String::as_str).collect();
+            let suffix = if item.callers.len() > callers.len() {
+                format!(", +{}", item.callers.len() - callers.len())
+            } else {
+                String::new()
+            };
+            line.push_str(&format!(" [callers: {}{suffix}]", callers.join(", ")));
+        }
+        RowStyle::Mechanism if primary && !item.callees.is_empty() => {
+            let callees: Vec<&str> = item.callees.iter().take(3).map(String::as_str).collect();
+            let suffix = if item.callees.len() > callees.len() {
+                format!(", +{}", item.callees.len() - callees.len())
+            } else {
+                String::new()
+            };
+            line.push_str(&format!(" → calls: {}{suffix}", callees.join(", ")));
+        }
+        _ => {}
+    }
+    if count > 1 {
+        line.push_str(&format!(" [×{count} identical rows merged]"));
+    }
+    line
+}
+
+/// Leading prose already present in a deterministic digest body (for
+/// example an abstention sentence or a synthetic test body). Digest rows
+/// follow; the listing is re-rendered compactly below.
+fn digest_lead(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("### ")
+        || trimmed.starts_with("- `")
+        || trimmed.starts_with("- **")
+    {
+        return None;
+    }
+    let mut lead: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.starts_with("### ") || t.starts_with("- `") || t.starts_with("```") {
+            break;
+        }
+        lead.push(line);
+    }
+    let text = lead.join("\n").trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Concise documentation block: one cited line per section (best matching
+/// prose line), with overflow named. JSON keeps full section text.
+fn concise_docs_section(docs: &[DocSection], terms: &[String]) -> Option<String> {
+    if docs.is_empty() {
+        return None;
+    }
+    const MAX_DOCS: usize = 3;
+    let mut out = String::from("\n## Docs\n\n");
+    for doc in docs.iter().take(MAX_DOCS) {
+        let (quotes, omitted) = quote_lines(&doc.text, terms);
+        let quote = quotes
+            .first()
+            .map(|line| trim_tokens(line, 160))
+            .unwrap_or_default();
+        let mut line = if is_purpose_heading(&doc.heading) {
+            format!("- `{}`", doc.citation())
+        } else {
+            format!(
+                "- `{}` · lines {}-{}",
+                doc.citation(),
+                doc.start_line,
+                doc.end_line
+            )
+        };
+        if !quote.is_empty() {
+            line.push_str(&format!(" — {quote}"));
+        }
+        if doc.truncated || omitted > 0 {
+            line.push_str(" …");
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if docs.len() > MAX_DOCS {
+        out.push_str(&format!(
+            "\n> {} more documentation section(s) in JSON.\n",
+            docs.len() - MAX_DOCS
+        ));
+    }
+    Some(out)
+}
+
+/// Concise symbol code window: bounded to the default 80-line function
+/// window, with the live line span and usage call sites named visibly.
+fn concise_code_section(item: &EvidenceItem) -> Option<String> {
+    const MAX_USAGE: usize = 5;
+    let snippet = item.snippet.as_ref()?;
+    let max_lines = super::evidence::EXPLAIN_SNIPPET_LINES;
+    let mut out = String::from("\n## Code\n\n");
+    let mut head = format!(
+        "`{} :: {}` · lines {}-{}",
+        item.file, item.symbol, snippet.start_line, snippet.end_line
+    );
+    if item.freshness.as_str() != "fresh" {
+        head.push_str(&format!(" · {}", item.freshness.as_str()));
+    }
+    out.push_str(&head);
+    out.push('\n');
+    let all_lines: Vec<&str> = snippet.text.lines().collect();
+    let lines: Vec<&str> = all_lines.iter().take(max_lines).copied().collect();
+    let body = lines.join("\n");
+    let fence = fence_language(&item.file);
+    out.push_str(&format!("```{fence}\n{body}\n```\n"));
+    let shown_lines = lines.len();
+    let total_lines = snippet.total_lines.max(all_lines.len() as u32);
+    if snippet.focused || snippet.truncated || all_lines.len() > max_lines {
+        out.push_str(&format!(
+            "Showing {shown_lines} of {total_lines} lines; open the file for the rest.\n"
+        ));
+    }
+    if !item.usage.is_empty() {
+        out.push_str("Used by:\n");
+        for site in item.usage.iter().take(MAX_USAGE) {
+            let text = if site.text.is_empty() {
+                String::new()
+            } else {
+                format!(" — `{}`", trim_tokens(&site.text, 120))
+            };
+            out.push_str(&format!(
+                "- `{} :: {}` (line {}){text}\n",
+                site.file, site.symbol, site.line
+            ));
+        }
+        if item.usage.len() > MAX_USAGE {
+            out.push_str(&format!(
+                "> {} more call site(s) in JSON.\n",
+                item.usage.len() - MAX_USAGE
+            ));
+        }
+    }
+    Some(out)
+}
+
+fn relationship_citation(symbol: &crate::Symbol) -> String {
+    format!("{} :: {}", symbol.file_path, symbol.name)
+}
+
+fn relation_entries(symbols: &[crate::Symbol], include_signature: bool) -> String {
+    symbols
+        .iter()
+        .map(|symbol| {
+            let mut entry = format!(
+                "`{}` ({})",
+                relationship_citation(symbol),
+                format!("{:?}", symbol.kind)
+            );
+            if include_signature
+                && let Some(signature) = symbol.signature.as_deref()
+                && !signature.trim().is_empty()
+            {
+                entry.push_str(&format!(" — `{}`", trim_tokens(signature, 88)));
+            }
+            entry
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn call_relation_entries(
+    edges: &[(
+        crate::Symbol,
+        Option<crate::relationship::RelationshipMetadata>,
+    )],
+    itself_file: &str,
+) -> String {
+    edges
+        .iter()
+        .map(|(symbol, metadata)| {
+            let mut entry = format!(
+                "`{}` ({})",
+                relationship_citation(symbol),
+                format!("{:?}", symbol.kind)
+            );
+            if let Some(line) = metadata.as_ref().and_then(|meta| meta.line) {
+                entry.push_str(&format!(
+                    " (called at {}:{})",
+                    itself_file,
+                    line.saturating_add(1)
+                ));
+            }
+            entry
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Full single-symbol relationship lists shared with `retrieve describe`.
+fn symbol_relationships_section(context: &SymbolContext) -> Option<String> {
+    let rel = &context.relationships;
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(defines) = rel.defines.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Defines ({}):** {}",
+            defines.len(),
+            relation_entries(defines, true)
+        ));
+    }
+    if let Some(implements) = rel.implements.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Implements ({}):** {}",
+            implements.len(),
+            relation_entries(implements, false)
+        ));
+    }
+    if let Some(implemented_by) = rel
+        .implemented_by
+        .as_deref()
+        .filter(|list| !list.is_empty())
+    {
+        lines.push(format!(
+            "- **Implemented by ({}):** {}",
+            implemented_by.len(),
+            relation_entries(implemented_by, false)
+        ));
+    }
+    if let Some(extends) = rel.extends.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Extends ({}):** {}",
+            extends.len(),
+            relation_entries(extends, false)
+        ));
+    }
+    if let Some(extended_by) = rel.extended_by.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Extended by ({}):** {}",
+            extended_by.len(),
+            relation_entries(extended_by, false)
+        ));
+    }
+    if let Some(uses) = rel.uses.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Uses ({}):** {}",
+            uses.len(),
+            relation_entries(uses, false)
+        ));
+    }
+    if let Some(used_by) = rel.used_by.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Used by ({}):** {}",
+            used_by.len(),
+            relation_entries(used_by, false)
+        ));
+    }
+    if let Some(calls) = rel.calls.as_deref().filter(|list| !list.is_empty()) {
+        lines.push(format!(
+            "- **Calls ({}):** {}",
+            calls.len(),
+            call_relation_entries(calls, &context.file_path)
+        ));
+    }
+    if let Some(called_by) = rel.called_by.as_deref().filter(|list| !list.is_empty()) {
+        let entries = called_by
+            .iter()
+            .map(|(symbol, metadata)| {
+                let mut entry = format!(
+                    "`{}` ({})",
+                    relationship_citation(symbol),
+                    format!("{:?}", symbol.kind)
+                );
+                if let Some(line) = metadata.as_ref().and_then(|meta| meta.line) {
+                    entry.push_str(&format!(
+                        " (at {}:{})",
+                        symbol.file_path,
+                        line.saturating_add(1)
+                    ));
+                }
+                entry
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **Called by ({}):** {entries}", called_by.len()));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("\n## Relationships\n\n{}\n", lines.join("\n")))
+    }
+}
+
+fn symbol_metadata_line(context: &SymbolContext) -> String {
+    let symbol = &context.symbol;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(module) = symbol.module_path.as_deref().filter(|m| !m.is_empty()) {
+        parts.push(format!("Module: `{module}`"));
+    }
+    parts.push(format!(
+        "lines {}-{}",
+        symbol.range.start_line + 1,
+        symbol.range.end_line + 1
+    ));
+    parts.push(format!("Visibility: {:?}", symbol.visibility));
+    parts.push(format!("symbol_id:{}", symbol.id.value()));
+    parts.join(" · ")
 }
 /// Quoted lines per doc section; enough to read the answer, not the essay.
 const DOC_QUOTE_LINES: usize = 4;
@@ -524,27 +895,82 @@ fn cap_line(line: &str) -> String {
     format!("{}…", head.trim_end())
 }
 
-/// Markdown render: answer (with inline high-confidence caveats), the
-/// primary row's source, the rows the body never cited, optional
-/// provenance. Sections appear only when they carry new information;
-/// there is no Gaps section — caveats ride inline and every other gap
-/// kind stays in `--trace`/JSON.
+/// Markdown render: answer (with inline high-confidence quality caveats),
+/// the primary row's source, the rows the body never cited, optional
+/// provenance. Default output omits internal grounding-abstention prose and
+/// candidate/relationship accounting; `--debug`/`--trace` restores them.
+/// Sections appear only when they carry new information; there is no Gaps
+/// section — caveats ride inline and every other gap kind stays in
+/// `--debug`/`--trace`/JSON.
 #[must_use]
 pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     let mut out = String::new();
     let deduped = dedup_evidence(&answer.evidence);
-    out.push_str(&format!("# explain: {}\n", answer.query));
+    let title = if answer.query.trim().is_empty() {
+        "project introduction".to_string()
+    } else {
+        trim_tokens(&answer.query, 160)
+    };
+    out.push_str(&format!("# explain: {title}\n"));
     out.push_str("\n## Answer\n\n");
     let deduped_refs: Vec<&EvidenceItem> = deduped.iter().map(|(item, _)| item).collect();
-    let caveats = inline_caveats(answer, &deduped_refs);
+    let all_caveats = inline_caveats(answer, &deduped_refs);
+    let caveats: Vec<String> = if trace {
+        all_caveats
+    } else {
+        all_caveats
+            .into_iter()
+            .filter(|caveat| !is_debug_only_caveat(caveat))
+            .collect()
+    };
     for caveat in &caveats {
         out.push_str(&format!("> Caveat: {caveat}\n"));
     }
     if !caveats.is_empty() {
         out.push('\n');
     }
-    out.push_str(answer.body.trim());
-    out.push('\n');
+    let style = row_style(&answer.intent);
+    let digest = answer.provenance.body_source == "deterministic digest";
+    let single_symbol_lookup =
+        answer.scope == "single-symbol" && matches!(style, RowStyle::Lookup | RowStyle::Mechanism);
+    let symbol_card = answer
+        .investigation
+        .symbol_context
+        .as_ref()
+        .filter(|_| single_symbol_lookup);
+    if digest {
+        let raw_lead = digest_lead(&answer.body);
+        let lead = raw_lead
+            .as_ref()
+            .filter(|lead| trace || !is_debug_only_lead(lead));
+        if let Some(lead) = lead {
+            out.push_str(lead);
+            out.push_str("\n\n");
+        }
+        let mut rows = String::new();
+        for (index, (item, count)) in deduped.iter().enumerate() {
+            rows.push_str(&compact_row_line(item, *count, style, index == 0));
+            rows.push('\n');
+        }
+        if !rows.is_empty() {
+            out.push_str(&rows);
+            if let Some(context) = symbol_card {
+                let metadata = symbol_metadata_line(context);
+                if !metadata.is_empty() {
+                    out.push_str(&format!("  - {metadata}\n"));
+                }
+            }
+        } else if lead.is_none()
+            && !answer.body.trim().is_empty()
+            && (trace || !is_debug_only_lead(answer.body.trim()))
+        {
+            out.push_str(answer.body.trim());
+            out.push('\n');
+        }
+    } else {
+        out.push_str(answer.body.trim());
+        out.push('\n');
+    }
     let doc_led =
         !answer.docs.is_empty() && answer.provenance.body_source == "deterministic excerpt";
     let uncited_docs: Vec<_> = answer
@@ -553,7 +979,12 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         .filter(|doc| !doc_led || !answer.body.starts_with(&doc.citation()))
         .cloned()
         .collect();
-    if let Some(section) = docs_section(&uncited_docs, &answer.terms) {
+    let docs_rendered = if trace {
+        docs_section(&uncited_docs, &answer.terms)
+    } else {
+        concise_docs_section(&uncited_docs, &answer.terms)
+    };
+    if let Some(section) = docs_rendered {
         out.push_str(&section);
     }
     let primary = deduped.first().map(|(item, _)| item);
@@ -563,13 +994,57 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     let primary_dismissed = primary.is_some_and(|item| {
         !answer.docs.is_empty() && matches!(&item.judge, Some(mark) if mark.label == "irrelevant")
     });
-    let code = if primary_dismissed || doc_led {
-        None
+    let show_code = primary.is_some_and(|item| {
+        item.snippet.is_some()
+            && !primary_dismissed
+            && !doc_led
+            && match style {
+                RowStyle::Lookup => single_symbol_lookup || shows_code(item),
+                RowStyle::Mechanism => single_symbol_lookup || shows_code(item),
+                RowStyle::Caller | RowStyle::Orientation => false,
+            }
+    });
+    let code = if show_code {
+        primary.and_then(concise_code_section)
     } else {
-        primary.and_then(code_section)
+        None
     };
     if let Some(section) = &code {
         out.push_str(section);
+    }
+    if let Some(context) = symbol_card
+        && let Some(section) = symbol_relationships_section(context)
+    {
+        out.push_str(&section);
+    }
+    if !digest {
+        let primary_id = primary.map(|item| item.symbol_id);
+        let mut related: Vec<&(EvidenceItem, usize)> = Vec::new();
+        for entry in &deduped {
+            let (item, _) = entry;
+            let unique_symbol = deduped
+                .iter()
+                .filter(|(other, _)| other.symbol == item.symbol)
+                .count()
+                == 1;
+            // The Code section already showed this row's source; listing it
+            // again would repeat the citation for nothing.
+            if code.is_some() && primary_id == Some(item.symbol_id) {
+                continue;
+            }
+            if body_cites(&answer.body, item, unique_symbol) {
+                continue;
+            }
+            related.push(entry);
+        }
+        if !related.is_empty() {
+            out.push_str("\n## Related\n\n");
+            for (item, count) in &related {
+                let primary_row = Some(item.symbol_id) == primary_id && !related.is_empty();
+                out.push_str(&compact_row_line(item, *count, style, primary_row));
+                out.push('\n');
+            }
+        }
     }
     let mut heading = false;
     let mut shown_neighbors = 0;
@@ -579,61 +1054,55 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         .iter()
         .map(|target| target.neighbors.len())
         .sum::<usize>();
-    for target in &answer.investigation.targets {
-        if target.neighbors.is_empty()
-            || !answer
-                .evidence
+    if trace {
+        for target in &answer.investigation.targets {
+            if target.neighbors.is_empty()
+                || !answer
+                    .evidence
+                    .iter()
+                    .any(|item| item.symbol_id == target.symbol_id)
+            {
+                continue;
+            }
+            if !heading {
+                out.push_str("\n## Indexed relationships\n\n");
+                heading = true;
+            }
+            out.push_str(&format!("- `{}`:\n", target.citation));
+            for neighbor in target.neighbors.iter().take(PRESENTATION.max_neighbors) {
+                out.push_str(&format!(
+                    "  - {:?}: `{}`\n",
+                    neighbor.relation, neighbor.citation
+                ));
+                shown_neighbors += 1;
+            }
+            let shown_sites = target
+                .call_sites
                 .iter()
-                .any(|item| item.symbol_id == target.symbol_id)
-        {
-            continue;
+                .take(PRESENTATION.max_call_sites)
+                .count();
+            for site in target.call_sites.iter().take(shown_sites) {
+                out.push_str(&format!(
+                    "  - Verified call site: `{}` (line {}) — `{}`\n",
+                    site.citation, site.line, site.text
+                ));
+            }
+            if target.call_sites.len() > shown_sites {
+                out.push_str(&format!(
+                    "  - … {} call site(s) omitted; see JSON.\n",
+                    target.call_sites.len() - shown_sites
+                ));
+            }
         }
-        if !heading {
-            out.push_str("\n## Indexed relationships\n\n");
-            heading = true;
-        }
-        out.push_str(&format!("- `{}`:\n", target.citation));
-        for neighbor in target.neighbors.iter().take(if trace {
-            usize::MAX
-        } else {
-            PRESENTATION.max_neighbors
-        }) {
+        if neighbors > shown_neighbors {
             out.push_str(&format!(
-                "  - {:?}: `{}`\n",
-                neighbor.relation, neighbor.citation
-            ));
-            shown_neighbors += 1;
-        }
-        let shown_sites = target
-            .call_sites
-            .iter()
-            .take(if trace {
-                usize::MAX
-            } else {
-                PRESENTATION.max_call_sites
-            })
-            .count();
-        for site in target.call_sites.iter().take(shown_sites) {
-            out.push_str(&format!(
-                "  - Verified call site: `{}` (line {}) — `{}`\n",
-                site.citation, site.line, site.text
+                "\n> {} neighborhood row(s) omitted; see JSON.\n",
+                neighbors - shown_neighbors
             ));
         }
-        if target.call_sites.len() > shown_sites {
-            out.push_str(&format!(
-                "  - … {} call site(s) omitted; see JSON.\n",
-                target.call_sites.len() - shown_sites
-            ));
-        }
-    }
-    if neighbors > shown_neighbors {
-        out.push_str(&format!(
-            "\n> {} neighborhood row(s) omitted; see JSON.\n",
-            neighbors - shown_neighbors
-        ));
     }
     let omitted_candidates = answer.investigation.selection.trimmed_record_ids.len();
-    if omitted_candidates > 0 {
+    if trace && omitted_candidates > 0 {
         out.push_str(&format!("\n> {omitted_candidates} ranked candidate(s) exceed the serving limit; see JSON or use `--limit`.\n"));
     }
     let acquisition_omitted = answer
@@ -642,48 +1111,8 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         .iter()
         .filter(|candidate| candidate.phase == "acquisition-cap")
         .count();
-    if acquisition_omitted > 0 {
+    if trace && acquisition_omitted > 0 {
         out.push_str(&format!("\n> {acquisition_omitted} resolved candidate(s) were not live-verified because of the acquisition cap; see JSON.\n"));
-    }
-    let primary_id = primary.map(|item| item.symbol_id);
-    let mut omitted = 0usize;
-    let mut related: Vec<&(EvidenceItem, usize)> = Vec::new();
-    for entry in &deduped {
-        let (item, _) = entry;
-        let unique_symbol = deduped
-            .iter()
-            .filter(|(other, _)| other.symbol == item.symbol)
-            .count()
-            == 1;
-        // The Code section already showed this row's source; listing it
-        // again would repeat the citation for nothing.
-        if code.is_some() && primary_id == Some(item.symbol_id) {
-            continue;
-        }
-        if body_cites(&answer.body, item, unique_symbol) {
-            continue;
-        }
-        let linked_doc = answer.investigation.document_links.iter().any(|link| {
-            link.symbol_id == item.symbol_id
-                && answer.docs.iter().any(|doc| link.section == doc.citation())
-        });
-        if !linked_doc && (doc_led || !worth_listing(item, &answer.terms)) {
-            omitted += 1;
-            continue;
-        }
-        related.push(entry);
-    }
-    if !related.is_empty() {
-        out.push_str("\n## Related\n\n");
-        for (item, count) in &related {
-            out.push_str(&one_line_merged(item, *count));
-            out.push('\n');
-        }
-    }
-    if omitted > 0 {
-        out.push_str(&format!(
-            "\n> {omitted} row(s) omitted (nothing to add); the JSON twin lists them.\n"
-        ));
     }
     if trace {
         let provenance = &answer.provenance;
@@ -751,6 +1180,16 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
                     ));
                 }
             }
+        }
+        if let Some(loop_report) = &investigation.loop_report {
+            out.push_str(&format!(
+                "- loop: {} ({}) · {}/{} rounds · chars {:?}\n",
+                loop_report.decision,
+                loop_report.reason,
+                loop_report.rounds_used,
+                loop_report.max_rounds,
+                loop_report.chars_per_round
+            ));
         }
         out.push_str(&format!("- body: {}\n", provenance.body_source));
         out.push_str(&format!("- judge: {}\n", provenance.auth));

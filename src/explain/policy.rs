@@ -220,3 +220,116 @@ pub fn gated_unanswerable_cap(enabled: bool, facts: &UnanswerableFacts) -> Unans
         }
     }
 }
+
+/// Wide first-pass candidate budget used by the bounded investigation loop
+/// before the final serving trim. Task-value constant; never a producer
+/// confidence threshold.
+pub const EXPLAIN_LOOP_WIDE_LIMIT: usize = 30;
+/// Maximum total investigation rounds including the initial retrieval.
+pub const EXPLAIN_LOOP_MAX_ROUNDS: usize = 3;
+/// Default raw retrieval character budget for one follow-up round.
+pub const EXPLAIN_LOOP_ROUND_CHARS: usize = 2_500;
+/// Lower/upper bounds accepted for a configured per-round budget.
+pub const EXPLAIN_LOOP_MIN_ROUND_CHARS: usize = 200;
+pub const EXPLAIN_LOOP_MAX_ROUND_CHARS: usize = 5_000;
+/// Maximum candidate seeds drilled per follow-up round.
+pub const EXPLAIN_LOOP_SEED_LIMIT: usize = 2;
+/// Maximum graph-neighbor rows considered per seed in one follow-up round.
+pub const EXPLAIN_LOOP_NEIGHBOR_CAP: usize = 4;
+/// Maximum rows accepted from one derived follow-up explain query.
+pub const EXPLAIN_LOOP_FOLLOWUP_LIMIT: usize = 6;
+/// Maximum new rows admitted from one follow-up round before the serving
+/// pool is re-ranked (budget is also bounded by `round_chars`).
+pub const EXPLAIN_LOOP_ROUND_ROWS: usize = 6;
+
+/// Deterministic facts for the bounded drill-down stopping rule. Every
+/// field is a count or structural flag over already-retrieved rows; no
+/// judge label, model score, or producer confidence enters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrillFacts {
+    /// Route already answers without further retrieval (card, file, document,
+    /// single resolved symbol, ambiguity list).
+    pub head_complete: bool,
+    /// Documentation already grounds the answer.
+    pub docs_present: bool,
+    /// Candidate rows available to evaluate.
+    pub candidates: usize,
+    /// Structured subject terms in the normalized question.
+    pub subject_terms: usize,
+    /// Subject terms named by the deterministically best row.
+    pub top_subject_matches: usize,
+    /// Maximum subject-term match count across the candidate pool.
+    pub pool_max_subject: usize,
+    /// The best row carries a signature or docstring.
+    pub top_contentful: bool,
+    /// The best row is verified fresh against live bytes.
+    pub top_fresh: bool,
+    /// Whole-word query atoms grounded by the best row.
+    pub top_grounded_atoms: usize,
+    /// The pool carries an abstention-shaped gap or leg abstention.
+    pub abstention_gap: bool,
+}
+
+/// The bounded loop's next action with a deterministic machine-readable
+/// reason. No confidence number is emitted or consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillDecision {
+    /// Stop; the pool is confident or cannot be usefully seeded.
+    Stop(&'static str),
+    /// Run one bounded follow-up round for the named deterministic reason.
+    Drill(&'static str),
+}
+
+/// Confidence/stopping rule for the bounded drill-down loop.
+///
+/// A pool is confident when the deterministically best row reaches the
+/// pool-maximum structured subject match, carries content, and is live-verified
+/// fresh, with no abstention-shaped gap. Subject-less, empty, docs-backed,
+/// complete-head, and no-subject-match controls stop without drilling; an
+/// abstention gap drills only when a subject-matched seed exists.
+#[must_use]
+pub fn drill_decision(facts: &DrillFacts) -> DrillDecision {
+    if facts.head_complete {
+        return DrillDecision::Stop("complete-route");
+    }
+    if facts.candidates == 0 {
+        return DrillDecision::Stop("no-candidates");
+    }
+    if facts.subject_terms == 0 {
+        return DrillDecision::Stop("no-subject");
+    }
+    if facts.pool_max_subject == 0 {
+        return DrillDecision::Stop("no-subject-match");
+    }
+    // A gate abstention means the pool did not substantiate: it is not a
+    // confident stop. Seeds still must be subject-matched above, so
+    // unanswerable/no-subject controls stay put.
+    if facts.abstention_gap {
+        return DrillDecision::Drill("abstention-gap");
+    }
+    if facts.docs_present {
+        return DrillDecision::Stop("docs-present");
+    }
+    let subject_agreed = facts.top_subject_matches == facts.pool_max_subject;
+    let complete = facts.top_subject_matches > 0 && facts.top_contentful && facts.top_fresh;
+    if subject_agreed && complete {
+        return DrillDecision::Stop("subject-max-confident");
+    }
+    if !subject_agreed {
+        return DrillDecision::Drill("subject-disagreement");
+    }
+    if !facts.top_contentful || !facts.top_fresh {
+        return DrillDecision::Drill("incomplete-evidence");
+    }
+    DrillDecision::Drill("weak-grounding")
+}
+
+/// Gated drill decision: disabled never drills.
+#[must_use]
+pub fn gated_drill_decision(enabled: bool, facts: &DrillFacts) -> DrillDecision {
+    if enabled {
+        drill_decision(facts)
+    } else {
+        DrillDecision::Stop("disabled")
+    }
+}

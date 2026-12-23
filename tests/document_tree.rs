@@ -421,6 +421,8 @@ async fn explain_answers_language_question_from_readme_preamble() {
         limit: Some(8),
         chat: false,
         trace: false,
+        rounds: None,
+        round_chars: None,
     };
     let out = codanna::explain::answer_generic_without_vector_precondition(&args, &facade)
         .await

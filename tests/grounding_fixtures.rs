@@ -89,6 +89,8 @@ fn args(query: &str, chat: bool) -> ExplainArgs {
         limit: Some(8),
         chat,
         trace: false,
+        rounds: None,
+        round_chars: None,
     }
 }
 
@@ -175,6 +177,8 @@ fn document_question_bypasses_vector_refusal_loudly_but_code_question_refuses() 
         limit: Some(8),
         chat: false,
         trace: false,
+        rounds: None,
+        round_chars: None,
     };
     let out = codanna::explain::answer(&docs_args, &ws.facade)
         .expect("document question bypasses the vector refusal");
@@ -213,6 +217,8 @@ fn document_question_bypasses_vector_refusal_loudly_but_code_question_refuses() 
         limit: Some(8),
         chat: false,
         trace: false,
+        rounds: None,
+        round_chars: None,
     };
     let refused = match codanna::explain::answer(&code_args, &ws.facade) {
         Ok(_) => panic!("code question must refuse without vectors"),
@@ -235,6 +241,8 @@ fn procedure_question_without_document_store_still_requires_vectors() {
         limit: Some(8),
         chat: false,
         trace: false,
+        rounds: None,
+        round_chars: None,
     };
     let detail = codanna::explain::answer(&args, &ws.facade)
         .err()

@@ -277,6 +277,7 @@ pub struct CodannaRetrievalSource {
     limit: usize,
     calls: Arc<AtomicUsize>,
     bundle_slot: Arc<std::sync::Mutex<Option<Arc<RetrievalBundle>>>>,
+    loop_config: crate::explain::drill::ExplainLoopConfig,
 }
 
 impl CodannaRetrievalSource {
@@ -291,6 +292,7 @@ impl CodannaRetrievalSource {
         limit: usize,
         calls: Arc<AtomicUsize>,
         bundle_slot: Arc<std::sync::Mutex<Option<Arc<RetrievalBundle>>>>,
+        loop_config: crate::explain::drill::ExplainLoopConfig,
     ) -> Self {
         Self {
             service,
@@ -301,6 +303,7 @@ impl CodannaRetrievalSource {
             limit,
             calls,
             bundle_slot,
+            loop_config,
         }
     }
 
@@ -323,6 +326,7 @@ impl CodannaRetrievalSource {
         let limit = self.limit;
         let calls = Arc::clone(&self.calls);
         let bundle_slot = Arc::clone(&self.bundle_slot);
+        let loop_config = self.loop_config;
         let _ = request;
         Box::pin(async move {
             if control.abort.is_cancelled() {
@@ -333,8 +337,16 @@ impl CodannaRetrievalSource {
                 .deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
             let work = move || {
-                let bundle = crate::explain::retrieval::retrieve_candidates(
+                let mut bundle = crate::explain::retrieval::retrieve_candidates(
                     &facade, &settings, intent, &query, limit,
+                );
+                crate::explain::drill::augment_bundle(
+                    &facade,
+                    &settings,
+                    &query,
+                    intent,
+                    &mut bundle,
+                    loop_config,
                 );
                 let mut batch = bundle_to_source_batch(&bundle);
                 // Grounded-row count shared by both supplements below:
@@ -690,6 +702,46 @@ pub async fn answer_live_generic_with_service(
     ),
     String,
 > {
+    answer_live_generic_with_service_and_loop(
+        query,
+        intent,
+        planned,
+        facade,
+        settings,
+        limit,
+        no_chat,
+        with_judgment,
+        with_chat,
+        service,
+        crate::explain::drill::ExplainLoopConfig::disabled(),
+    )
+    .await
+}
+
+/// Full live answer through a caller-owned shared explain service with the
+/// bounded drill-down budget resolved for this request.
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_live_generic_with_service_and_loop(
+    query: &str,
+    intent: crate::query::Intent,
+    planned: &crate::explain::plan::ExplainPlan,
+    facade: Arc<crate::indexing::IndexFacade>,
+    settings: Arc<crate::config::Settings>,
+    limit: usize,
+    no_chat: bool,
+    with_judgment: bool,
+    with_chat: bool,
+    service: Arc<crate::explain::ExplainService>,
+    loop_config: crate::explain::drill::ExplainLoopConfig,
+) -> Result<
+    (
+        crate::explain::render::Answer,
+        fluent_grounding::grounded::GroundedAnswer,
+        usize,
+        u128,
+    ),
+    String,
+> {
     let terms = planned.subject.clone();
     let mut config = GroundedConfig::default();
     config.max_records = limit.clamp(1, crate::explain::evidence::EXPLAIN_MAX_ITEMS);
@@ -720,6 +772,7 @@ pub async fn answer_live_generic_with_service(
         limit,
         Arc::clone(&calls),
         bundle_slot,
+        loop_config,
     ));
     let lookup_control = fluent_grounding::grounded::LookupControl {
         abort: abort.clone(),

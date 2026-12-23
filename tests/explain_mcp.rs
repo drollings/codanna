@@ -147,6 +147,8 @@ fn request(question: &str) -> ExplainRequest {
         chat: true,
         trace: false,
         format: codanna::mcp::requests::ExplainFormat::Markdown,
+        rounds: None,
+        round_chars: None,
     }
 }
 
@@ -366,6 +368,8 @@ fn explain_answer_notes_fire_on_cli_shape_for_unusable_chat() {
             limit: None,
             chat: true,
             trace: false,
+            rounds: None,
+            round_chars: None,
         },
         &facade,
     )
@@ -398,6 +402,8 @@ async fn explain_cli_and_mcp_share_identical_json_twin() {
             limit: None,
             chat: false,
             trace: false,
+            rounds: None,
+            round_chars: None,
         },
         &facade,
     )
@@ -415,6 +421,8 @@ async fn explain_cli_and_mcp_share_identical_json_twin() {
             chat: false,
             trace: false,
             format: ExplainFormat::Json,
+            rounds: None,
+            round_chars: None,
         }))
         .await
         .expect("mcp answers");
@@ -472,6 +480,8 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
             limit: None,
             chat: false,
             trace: false,
+            rounds: None,
+            round_chars: None,
         },
         &facade,
     )
@@ -489,6 +499,8 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
             chat: false,
             trace: false,
             format: ExplainFormat::Json,
+            rounds: None,
+            round_chars: None,
         }))
         .await
         .expect("mcp answers");

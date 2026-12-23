@@ -173,6 +173,13 @@ pub struct ExplainRequest {
     /// Output rendering: "markdown" (default) or "json" (the machine twin)
     #[serde(default)]
     pub format: ExplainFormat,
+    /// Maximum investigation rounds (1 = single pass, up to 3); opts into
+    /// the bounded drill-down loop for this request
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u32>,
+    /// Raw retrieval character budget per follow-up round (default 2500)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_chars: Option<u32>,
 }
 
 /// The `explain` output rendering. A closed vocabulary so the emitted

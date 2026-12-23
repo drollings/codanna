@@ -675,34 +675,11 @@ pub fn retrieve_search(
     }
 }
 
-/// Execute retrieve describe command
-///
-/// Uses QueryContext for symbol resolution with ambiguous handling.
-/// Returns full symbol context with all relationships.
-pub fn retrieve_describe(
-    indexer: &IndexFacade,
-    symbol_name: &str,
-    language: Option<&str>,
-    format: OutputFormat,
-    fields: Option<Vec<String>>,
-) -> ExitCode {
-    // Use QueryContext for symbol resolution
-    let ctx = QueryContext::new(
-        indexer,
-        format,
-        fields.clone(),
-        EnvelopeEntityType::Symbol,
-        "describe",
-    );
-
-    // Resolve symbol (handles not-found, ambiguous, invalid id)
-    let symbol = match ctx.resolve_symbol(symbol_name, language) {
-        ResolveResult::Found(s) => s,
-        other => return ctx.handle_resolve_error(other, symbol_name),
-    };
-
+/// Build the full symbol/relationship context shared by `retrieve describe`
+/// and single-symbol `explain` lookups.
+pub fn full_symbol_context(indexer: &IndexFacade, symbol: &Symbol) -> SymbolContext {
     // Build rich context with all relationships
-    let file_path = SymbolContext::symbol_location(&symbol);
+    let file_path = SymbolContext::symbol_location(symbol);
 
     let mut context = SymbolContext {
         symbol: symbol.clone(),
@@ -775,6 +752,37 @@ pub fn retrieve_describe(
     if !used_by.is_empty() {
         context.relationships.used_by = Some(used_by);
     }
+
+    context
+}
+
+/// Execute retrieve describe command
+///
+/// Uses QueryContext for symbol resolution with ambiguous handling.
+/// Returns full symbol context with all relationships.
+pub fn retrieve_describe(
+    indexer: &IndexFacade,
+    symbol_name: &str,
+    language: Option<&str>,
+    format: OutputFormat,
+    fields: Option<Vec<String>>,
+) -> ExitCode {
+    // Use QueryContext for symbol resolution
+    let ctx = QueryContext::new(
+        indexer,
+        format,
+        fields.clone(),
+        EnvelopeEntityType::Symbol,
+        "describe",
+    );
+
+    // Resolve symbol (handles not-found, ambiguous, invalid id)
+    let symbol = match ctx.resolve_symbol(symbol_name, language) {
+        ResolveResult::Found(s) => s,
+        other => return ctx.handle_resolve_error(other, symbol_name),
+    };
+
+    let context = full_symbol_context(indexer, &symbol);
 
     // Output
     if format == OutputFormat::Json {

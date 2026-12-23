@@ -22,6 +22,8 @@ fn args_for(question: &str) -> ExplainArgs {
         limit: Some(8),
         chat: false,
         trace: false,
+        rounds: None,
+        round_chars: None,
     }
 }
 
@@ -741,10 +743,22 @@ async fn ambiguous_cap_preserves_all_resolved_identities() {
         panic!("Markdown twin requested");
     };
     assert!(
+        !body.contains("acquisition cap"),
+        "default Markdown hides internal acquisition accounting:\n{body}"
+    );
+    markdown_args.trace = true;
+    let verbose_out =
+        codanna::explain::answer_generic_without_vector_precondition(&markdown_args, &live.facade)
+            .await
+            .expect("answers the verbose Markdown twin");
+    let codanna::explain::ExplainBody::Markdown(body) = verbose_out.body else {
+        panic!("Markdown twin requested");
+    };
+    assert!(
         body.contains(
             "> 9 resolved candidate(s) were not live-verified because of the acquisition cap; see JSON."
         ),
-        "Markdown names acquisition omissions:\n{body}"
+        "verbose Markdown names acquisition omissions:\n{body}"
     );
 }
 
@@ -1048,6 +1062,8 @@ async fn full_generic_battery_e2e() {
                 limit: Some(8),
                 chat,
                 trace: true,
+                rounds: None,
+                round_chars: None,
             };
             let generic =
                 codanna::explain::answer_generic_without_vector_precondition(&args, &live.facade)

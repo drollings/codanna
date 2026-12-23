@@ -1408,6 +1408,24 @@ pub fn classify_with_enabled(query: &str, intent_enabled: bool) -> IntentVerdict
         };
     }
     let selected = select_rule(trimmed);
+    // Location-shaped phrasing ("where does … live") stays orientation only
+    // for project topics. A question naming a concrete code artifact
+    // (`DependencyGraph structs`, `which module` …) falls through to code
+    // recall instead of serving the README/project card as the answer.
+    if let Some(rule) = selected
+        && rule.intent == Intent::Orientation
+        && matches!(
+            rule.mode,
+            MatchMode::Phrase("where does" | "live in" | "lives")
+        )
+        && task_shape(trimmed)
+    {
+        return IntentVerdict {
+            intent: Intent::Unknown,
+            confidence: 0.0,
+            subject: significant_terms(trimmed),
+        };
+    }
     // A lone token is a symbol lookup even when it matches a topic word,
     // except caller asks that matched before token shape historically.
     if let Some(rule) = selected
