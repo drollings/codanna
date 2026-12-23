@@ -46,29 +46,6 @@ pub fn per_file_cap_indices(files: &[&str]) -> Vec<usize> {
     kept
 }
 
-/// Sole-index tiebreak for ambiguity steering: index of the only candidate
-/// carrying a compiler definition identity, when the question is
-/// definition-shaped and at least two candidates exist.
-#[must_use]
-pub fn scip_definition_steer_index(
-    definition_shaped: bool,
-    has_scip_definition: &[bool],
-) -> Option<usize> {
-    if !definition_shaped || has_scip_definition.len() < 2 {
-        return None;
-    }
-    let marked: Vec<usize> = has_scip_definition
-        .iter()
-        .enumerate()
-        .filter(|(_, marked)| **marked)
-        .map(|(index, _)| index)
-        .collect();
-    match marked.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    }
-}
-
 /// Deterministic facts for the prose substantiation gate. Counts derive
 /// from relevance labels only; label confidence never enters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

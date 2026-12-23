@@ -31,6 +31,7 @@ pub mod retrieve;
 pub mod semantic;
 pub mod storage;
 pub mod symbol;
+pub mod taxonomy;
 pub mod types;
 pub mod utils;
 pub mod vector;

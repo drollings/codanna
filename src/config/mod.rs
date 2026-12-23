@@ -163,12 +163,6 @@ pub struct IndexingConfig {
     #[serde(default = "default_index_activity_wait_ms")]
     pub index_activity_wait_ms: u64,
 
-    /// Optional compiler-index (SCIP) artifacts: `.scip` files or
-    /// directories scanned for them. Empty (default) disables the
-    /// overlay entirely; tree-sitter/heuristic resolution is then the
-    /// only edge authority, byte-identical to no-SCIP builds.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scip_paths: Vec<PathBuf>,
 }
 
 /// Source layout for project resolution
@@ -540,6 +534,22 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub hybrid_rescue: bool,
 
+    /// Generated domain-taxonomy funnel witness (sidecar built at
+    /// index time). Calibrated zero-regression (192-cell A/B);
+    /// absent sidecar falls back to flat domain matching.
+    #[serde(default = "default_recall_domain_funnel")]
+    pub domain_funnel: bool,
+
+    /// Widen refiner edge enrichment to the whole pool (off: top-3
+    /// rows only); default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub enrich_all_edges: bool,
+
+    /// Wire operation fan-out for eligible conceptual pools; default
+    /// off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub operation_fanout: bool,
+
     /// Steering confidence bar; pre-registered, earned in calibration
     #[serde(default = "default_recall_steer_threshold")]
     pub steer_threshold: f32,
@@ -593,7 +603,6 @@ impl Default for IndexingConfig {
             pipeline_tracing: false,
             show_progress: true,
             index_activity_wait_ms: default_index_activity_wait_ms(),
-            scip_paths: Vec::new(),
         }
     }
 }
@@ -707,6 +716,9 @@ impl Default for RecallConfig {
             leg_agreement: default_recall_policy_gate(),
             cluster_rwr2: default_recall_policy_gate(),
             hybrid_rescue: default_recall_policy_gate(),
+            domain_funnel: default_recall_domain_funnel(),
+            enrich_all_edges: default_recall_policy_gate(),
+            operation_fanout: default_recall_policy_gate(),
             steer_threshold: default_recall_steer_threshold(),
             vector_margin: default_recall_vector_margin(),
             max_candidates: default_recall_max_candidates(),

@@ -38,6 +38,7 @@ pub(crate) struct InvestigationRank {
     pub cluster_guarded: bool,
     pub cluster_rwr: bool,
     pub cluster_subject: bool,
+    pub domain_funnel: bool,
     pub leg_agreement: bool,
     pub cluster_rwr2: bool,
     /// When true, insert the plain cluster fit mid-key (after the
@@ -162,6 +163,13 @@ impl RankPolicy for InvestigationRank {
                 || self.cluster_rwr2)
         {
             key.push(cluster_fit);
+        }
+        if self.domain_funnel {
+            let fit = match &self.context {
+                Some(context) => i64::from(context.funnel_fit(&item)),
+                None => 0,
+            };
+            key.push(fit);
         }
         if self.leg_agreement {
             let fit = match &self.context {

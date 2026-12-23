@@ -2,7 +2,6 @@ pub mod facade;
 pub mod file_info;
 pub mod freshness;
 pub mod progress;
-pub mod scip;
 pub mod sidecar;
 pub mod walker;
 
@@ -19,5 +18,5 @@ pub use pipeline::{Pipeline, PipelineConfig};
 
 // Facade - primary API for indexing operations
 pub use facade::{
-    FacadeResult, IndexFacade, IndexingStats, PurposeSyncStats, ScipApplyStats, SyncStats,
+    FacadeResult, IndexFacade, IndexingStats, PurposeSyncStats, SyncStats,
 };

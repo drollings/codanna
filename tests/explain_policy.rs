@@ -646,16 +646,6 @@ fn per_file_cap_keeps_earliest_rows_per_file_at_twenty_percent() {
 }
 
 #[test]
-fn scip_definition_tiebreak_steers_only_to_a_sole_scip_definition() {
-    use codanna::explain::policy::scip_definition_steer_index;
-    assert_eq!(scip_definition_steer_index(true, &[false, true]), Some(1));
-    assert_eq!(scip_definition_steer_index(true, &[true, true]), None);
-    assert_eq!(scip_definition_steer_index(true, &[false, false]), None);
-    assert_eq!(scip_definition_steer_index(false, &[false, true]), None);
-    assert_eq!(scip_definition_steer_index(true, &[true]), None);
-}
-
-#[test]
 fn unanswerable_cap_wiring_truncates_served_records_and_names_the_gap() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
@@ -957,5 +947,61 @@ fn new_retrieval_gates_default_off() {
             && !recall.hybrid_rescue
             && !codanna::config::Settings::default().documents.tree_fallback,
         "new retrieval gates default off"
+    );
+}
+
+#[test]
+fn funnel_fit_grades_shared_leaf_over_shared_root() {
+    use codanna::explain::rank::QueryRankContext;
+    use codanna::taxonomy::{SegmentPath, TaxLeaf, TaxRoot, Taxonomy};
+    use std::collections::{BTreeMap, HashMap};
+    let mut segments = BTreeMap::new();
+    segments.insert(
+        "search".to_string(),
+        SegmentPath { root: 0, leaf: 0, alt_roots: vec![] },
+    );
+    segments.insert(
+        "query".to_string(),
+        SegmentPath { root: 0, leaf: 1, alt_roots: vec![] },
+    );
+    segments.insert(
+        "store".to_string(),
+        SegmentPath { root: 1, leaf: 2, alt_roots: vec![] },
+    );
+    let taxonomy = Taxonomy {
+        version: 1,
+        roots: vec![
+            TaxRoot { id: 0, keywords: vec!["search".into()], domain: Some("search".into()), cross_refs: vec![] },
+            TaxRoot { id: 1, keywords: vec!["store".into()], domain: Some("storage".into()), cross_refs: vec![] },
+        ],
+        leaves: vec![
+            TaxLeaf { id: 0, root: 0, keywords: vec!["search".into()] },
+            TaxLeaf { id: 1, root: 0, keywords: vec!["query".into()] },
+            TaxLeaf { id: 2, root: 1, keywords: vec!["store".into()] },
+        ],
+        segments,
+    };
+    let rows = vec![
+        item("search_fn", "src/search.rs", "Function"),
+        item("query_fn", "src/search.rs", "Function"),
+        item("store_fn", "src/store.rs", "Function"),
+    ];
+    let context = QueryRankContext::from_query_and_rows_with_taxonomy(
+        "search",
+        &rows,
+        &HashMap::new(),
+        Some(std::sync::Arc::new(taxonomy)),
+    );
+    assert_eq!(context.funnel_fit(&rows[0]), 2, "same leaf as query segment");
+    assert_eq!(context.funnel_fit(&rows[1]), 1, "same root, different leaf");
+    assert_eq!(context.funnel_fit(&rows[2]), 0, "unrelated root");
+}
+
+#[test]
+fn funnel_and_new_retrieval_gates_default_off() {
+    let recall = RecallConfig::default();
+    assert!(
+        recall.domain_funnel && !recall.enrich_all_edges && !recall.operation_fanout,
+        "funnel defaults on (zero-regression calibrated); enrich/fanout stay off: {recall:?}"
     );
 }

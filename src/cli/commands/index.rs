@@ -15,11 +15,57 @@ pub struct IndexArgs {
     pub progress: bool,
     pub dry_run: bool,
     pub max_files: Option<usize>,
-    /// Compiler-index artifacts to overlay after indexing (may be empty).
-    pub scip: Vec<PathBuf>,
     pub cli_config: Option<PathBuf>,
     /// Mirrors `--no-user-config` for the post-edit stack reload.
     pub include_user: bool,
+}
+
+/// Post-save data population for explicitly enabled sidecars and
+/// stores. Index-time only (write path): taxonomy generation embeds
+/// segments via the configured backend; document building reuses the
+/// `documents index` command. Failures degrade to warnings — the code
+/// index itself is already saved.
+fn post_index_population(config: &Settings, indexer: &IndexFacade) {
+    if config.recall.domain_funnel {
+        match crate::taxonomy::generate_for_index(config, indexer) {
+            Ok(taxonomy) => {
+                eprintln!(
+                    "Taxonomy sidecar: {} segments, {} roots, {} leaves",
+                    taxonomy.segments.len(),
+                    taxonomy.roots.len(),
+                    taxonomy.leaves.len()
+                );
+            }
+            Err(e) => {
+                eprintln!("Warning: taxonomy generation skipped: {e}");
+            }
+        }
+    }
+    if config.documents.build_on_index
+        && config.documents.enabled
+        && !config.documents.collections.is_empty()
+    {
+        eprintln!("Building document collections...");
+        match std::env::current_exe() {
+            Ok(exe) => {
+                match std::process::Command::new(exe)
+                    .args(["documents", "index"])
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        eprintln!("Warning: documents index exited {status}");
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: documents index spawn failed: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Warning: documents index executable unavailable: {e}");
+            }
+        }
+    }
 }
 
 /// Run the index command.
@@ -39,14 +85,9 @@ pub fn run(
         progress,
         dry_run,
         max_files,
-        scip,
         cli_config,
         include_user,
     } = args;
-    if !scip.is_empty() {
-        config.indexing.scip_paths = scip;
-    }
-
     // Activity signal for the explain pause gate: held for the whole index
     // operation so a concurrent explain waits instead of refusing. Best
     // effort: indexing stays correct without it, only the signal is lost.
@@ -144,6 +185,7 @@ pub fn run(
                         eprintln!("Error saving index: {e}");
                         std::process::exit(1);
                     }
+                    post_index_population(config, indexer);
                     return;
                 }
                 Some(false) | None => {
@@ -361,6 +403,7 @@ fn save_index(indexer: &mut IndexFacade, persistence: &IndexPersistence, config:
                 "Index saved to: {}",
                 crate::parsing::paths::render_absolute_path(&config.index_path).display()
             );
+            post_index_population(config, indexer);
         }
         Err(e) => {
             eprintln!("Error: Could not save index: {e}");

@@ -755,11 +755,17 @@ pub async fn answer_live_generic_with_service(
             map.entry(to).or_default().insert(from);
             map
         });
+    let taxonomy = if settings.recall.domain_funnel {
+        crate::taxonomy::Taxonomy::load(&settings.index_path).map(Arc::new)
+    } else {
+        None
+    };
     let rank_context = Arc::new(
-        crate::explain::rank::QueryRankContext::from_query_and_rows_with_adjacency(
+        crate::explain::rank::QueryRankContext::from_query_and_rows_with_taxonomy(
             &generic_plan.query,
             bundle.rows.iter().map(|(item, _)| item),
             &adjacency,
+            taxonomy,
         ),
     );
     let context = RequestContext::from_plan_and_bundle(planned, &bundle, &settings, no_chat);
@@ -922,6 +928,7 @@ pub async fn answer_live_generic_with_service(
             cluster_subject: settings.recall.cluster_subject,
             leg_agreement: settings.recall.leg_agreement,
             cluster_rwr2: settings.recall.cluster_rwr2,
+            domain_funnel: settings.recall.domain_funnel,
             cluster_mid: settings.recall.cluster_mid,
         }),
         sources,

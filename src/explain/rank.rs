@@ -503,13 +503,14 @@ pub struct QueryRankContext {
     dominant_file: Option<String>,
     pooled_names: HashSet<String>,
     file_grounded_counts: HashMap<String, usize>,
-    file_subject_counts: HashMap<String, usize>,
     file_max_subject_counts: HashMap<String, usize>,
     pool_max_subject: usize,
     rwr_mass: HashMap<super::evidence::RowIdentity, f64>,
     rwr_max: f64,
     rwr_nodes: usize,
     file_leg_counts: HashMap<String, usize>,
+    taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
+    query_paths: Vec<crate::taxonomy::SegmentPath>,
     rwr2_mass: HashMap<super::evidence::RowIdentity, f64>,
     rwr2_max: f64,
     rwr2_nodes: usize,
@@ -560,6 +561,30 @@ impl QueryRankContext {
         rows: impl IntoIterator<Item = &'a EvidenceItem>,
         adjacency: &HashMap<u32, HashSet<u32>>,
     ) -> Self {
+        Self::from_shape_and_rows_full(shape, rows, adjacency, None)
+    }
+
+    /// Build from a raw query, prepared rows, adjacency, and an
+    /// optional generated taxonomy sidecar for funnel fitting.
+    #[must_use]
+    pub fn from_query_and_rows_with_taxonomy<'a>(
+        query: &str,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+        adjacency: &HashMap<u32, HashSet<u32>>,
+        taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
+    ) -> Self {
+        let content = crate::query::query_content(query);
+        let shape = QueryShape::from_content(&content);
+        Self::from_shape_and_rows_full(shape, rows, adjacency, taxonomy)
+    }
+
+    #[must_use]
+    pub fn from_shape_and_rows_full<'a>(
+        shape: QueryShape,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+        adjacency: &HashMap<u32, HashSet<u32>>,
+        taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
+    ) -> Self {
         let term_groups = query_term_groups(&shape.terms);
         let table = crate::query::capability_table();
         let mut row_domains = HashMap::new();
@@ -568,7 +593,6 @@ impl QueryRankContext {
         let mut seen_rows = HashSet::new();
         let mut pooled_names = HashSet::new();
         let mut file_grounded_counts: HashMap<String, usize> = HashMap::new();
-        let mut file_subject_counts: HashMap<String, usize> = HashMap::new();
         let mut descriptors: Vec<(super::evidence::RowIdentity, Vec<String>, usize, u32)> =
             Vec::new();
         let mut file_leg_counts: HashMap<String, usize> = HashMap::new();
@@ -588,9 +612,6 @@ impl QueryRankContext {
                 *file_grounded_counts.entry(item.file.clone()).or_insert(0) += 1;
             }
             let subject_matches = subject_witnesses(item, &shape.subject_terms).matches;
-            if subject_matches > 0 {
-                *file_subject_counts.entry(item.file.clone()).or_insert(0) += 1;
-            }
             let mut links: Vec<String> = item
                 .callers
                 .iter()
@@ -666,6 +687,24 @@ impl QueryRankContext {
         }
         let (rwr_mass, rwr_max) = random_walk_restart_tiers(&descriptors, &pooled_names);
         let (rwr2_mass, rwr2_max) = random_walk_restart_ids(&descriptors, adjacency);
+        let query_paths: Vec<crate::taxonomy::SegmentPath> = match &taxonomy {
+            Some(taxonomy) => {
+                let mut paths = Vec::new();
+                let mut seen_segments: HashSet<String> = HashSet::new();
+                for term in shape.terms.iter().chain(shape.subject_terms.iter()) {
+                    for segment in crate::query::split_identifier_segments(term) {
+                        if segment.chars().count() >= 3
+                            && seen_segments.insert(segment.clone())
+                            && let Some(path) = taxonomy.segments.get(&segment)
+                        {
+                            paths.push(path.clone());
+                        }
+                    }
+                }
+                paths
+            }
+            None => Vec::new(),
+        };
         Self {
             shape,
             term_groups,
@@ -673,7 +712,6 @@ impl QueryRankContext {
             row_domains,
             file_counts,
             file_grounded_counts,
-            file_subject_counts,
             file_max_subject_counts,
             pool_max_subject,
             domain_counts,
@@ -683,6 +721,8 @@ impl QueryRankContext {
             rwr_max,
             rwr_nodes: descriptors.len(),
             file_leg_counts,
+            taxonomy,
+            query_paths,
             rwr2_mass,
             rwr2_max,
             rwr2_nodes: descriptors.len(),
@@ -935,6 +975,20 @@ impl QueryRankContext {
             1
         } else {
             0
+        }
+    }
+
+    /// Taxonomy funnel fit for one row: shared funnel depth (leaf 2,
+    /// root/cross-reference 1) between the row symbol's segment paths
+    /// and the query segment paths; 0 without a taxonomy sidecar.
+    #[must_use]
+    pub fn funnel_fit(&self, item: &EvidenceItem) -> u8 {
+        match &self.taxonomy {
+            Some(taxonomy) => {
+                let segments = crate::query::split_identifier_segments(&item.symbol);
+                taxonomy.funnel_fit(&self.query_paths, &segments)
+            }
+            None => 0,
         }
     }
 

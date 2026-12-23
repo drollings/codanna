@@ -40,6 +40,11 @@ pub struct DocumentsConfig {
     #[serde(default)]
     pub tree_fallback: bool,
 
+    /// Build configured document collections after a successful code
+    /// index (`codanna index`); explicit write command only.
+    #[serde(default)]
+    pub build_on_index: bool,
+
     /// Default chunking configuration (applies to all collections unless overridden).
     #[serde(default)]
     pub defaults: ChunkingConfig,
@@ -85,6 +90,7 @@ impl Default for DocumentsConfig {
             store_fallback: true,
             tree_primary: false,
             tree_fallback: false,
+            build_on_index: false,
             defaults: ChunkingConfig::default(),
             search: SearchConfig::default(),
             collections: HashMap::new(),

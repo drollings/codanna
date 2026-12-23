@@ -457,7 +457,27 @@ pub fn retrieve_candidates(
     // Optional thin-pool rescues, in order: targeted acquisition for
     // eligible conceptual/unknown pools, then hybrid seed rescue when
     // still thin. Both append live-verified rows only.
-    if config.recall.targeted_acquisition {
+    if config.recall.operation_fanout {
+        let operation = crate::query::interpret_structure(query).operation;
+        let seeds: Vec<EvidenceItem> = evidence.items.clone();
+        super::evidence::collect_operation_fanout(
+            facade,
+            config,
+            operation,
+            intent,
+            query,
+            excerpt_cap,
+            &seeds,
+            &mut evidence,
+            &mut investigation,
+        );
+    }
+    let contentful_rows = evidence
+        .items
+        .iter()
+        .filter(|item| !item.signature.is_empty() || !item.doc.is_empty())
+        .count();
+    if config.recall.targeted_acquisition && contentful_rows == 0 {
         super::evidence::probe_targeted_acquisition(
             facade,
             config,

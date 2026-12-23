@@ -378,13 +378,7 @@ impl CleanupStage {
             let ordinal = peers.iter().position(|s| s.id == symbol.id).unwrap_or(0);
             for kind in ALL_RELATION_KINDS {
                 for (from, _to, relationship) in self.index.get_relationships_to(symbol.id, kind)? {
-                    // Compiler edges are rebuilt from verified artifact spans;
-                    // a name-based rebind cannot revalidate them after an edit.
-                    if in_flight.contains(&from)
-                        || relationship.metadata.as_ref().is_some_and(|meta| {
-                            meta.provenance == Some(crate::RelationProvenance::Scip)
-                        })
-                    {
+                    if in_flight.contains(&from) {
                         continue;
                     }
                     captured.push(CapturedInboundEdge {
@@ -556,12 +550,11 @@ impl CleanupStage {
         let symbol_ids: Vec<SymbolId> = symbols.iter().map(|s| s.id).collect();
         let symbol_count = symbol_ids.len();
 
-        // Step 3: Remove relationships (both outgoing and incoming) and
-        // SCIP identity records tied to the removed symbols. This
-        // garbage-collects orphaned refs when a symbol is renamed/deleted.
+        // Step 3: Remove relationships (both outgoing and incoming)
+        // tied to the removed symbols. This garbage-collects orphaned
+        // refs when a symbol is renamed/deleted.
         for symbol_id in &symbol_ids {
             self.index.delete_relationships_for_symbol(*symbol_id)?;
-            self.index.delete_scip_records_for_symbol(*symbol_id)?;
         }
 
         // Step 4: Remove file documents from Tantivy

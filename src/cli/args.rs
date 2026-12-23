@@ -192,10 +192,6 @@ pub enum Commands {
         #[arg(long)]
         max_files: Option<usize>,
 
-        /// Optional compiler-index (SCIP) artifact file or directory;
-        /// repeatable. Off by default: no artifact is read.
-        #[arg(long = "scip", value_name = "PATH")]
-        scip: Vec<PathBuf>,
     },
 
     /// Write a reviewed file-purpose note for the next index sync

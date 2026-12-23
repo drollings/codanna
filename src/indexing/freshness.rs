@@ -62,9 +62,6 @@ struct FileReceipt {
     hash: String,
     #[serde(default)]
     symbols: Vec<SymbolReceipt>,
-    /// Compiler-index artifact hash last applied to this file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scip_hash: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -290,10 +287,10 @@ impl FreshnessStore {
             .map_err(|e| FreshnessError(format!("unreadable {key}: {e}")))?;
         // Prior symbol hashes survive until the caller replaces them, so a
         // file-level record never blanks interface evidence by itself.
-        let (symbols, scip_hash) = self
+        let symbols = self
             .files
             .get(key)
-            .map(|r| (r.symbols.clone(), r.scip_hash.clone()))
+            .map(|r| r.symbols.clone())
             .unwrap_or_default();
         self.files.insert(
             key.to_string(),
@@ -302,7 +299,6 @@ impl FreshnessStore {
                 size: meta.len(),
                 hash: calculate_hash(&content),
                 symbols,
-                scip_hash,
             },
         );
         Ok(())
@@ -327,22 +323,6 @@ impl FreshnessStore {
     #[must_use]
     pub fn file_hash(&self, key: &str) -> Option<&str> {
         self.files.get(key).map(|receipt| receipt.hash.as_str())
-    }
-
-    /// Compiler-index artifact hash last applied to one file key.
-    #[must_use]
-    pub fn file_scip_hash(&self, key: &str) -> Option<&str> {
-        self.files
-            .get(key)
-            .and_then(|receipt| receipt.scip_hash.as_deref())
-    }
-
-    /// Record the artifact hash applied to one file. No-op without a
-    /// receipt: hashes never fabricate file state.
-    pub fn record_scip_hash(&mut self, key: &str, hash: &str) {
-        if let Some(receipt) = self.files.get_mut(key) {
-            receipt.scip_hash = Some(hash.to_string());
-        }
     }
 
     pub fn forget(&mut self, keys: &[String]) {

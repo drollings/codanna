@@ -751,39 +751,15 @@ pub(crate) fn collect_ambiguous(
                 .collect(),
         };
         let kind_steer = crate::explain::policy::gated_ambiguity_steer_index(true, &facts);
-        // Compiler-identity tiebreak: when several candidates are
-        // definition-kind, a sole SCIP definition record decides.
-        let scip_index = if kind_steer.is_none() && definition_shaped {
-            let records = facade.scip_records().unwrap_or_default();
-            let flags: Vec<bool> = candidates
-                .iter()
-                .map(|candidate| {
-                    records.iter().any(|record| {
-                        record.symbol_id == Some(candidate.id.value())
-                            && record.relation_kind
-                                == crate::indexing::scip::ScipRecordKind::Definition
-                            && !record.external
-                    })
-                })
-                .collect();
-            crate::explain::policy::scip_definition_steer_index(true, &flags)
-        } else {
-            None
-        };
-        if let Some(index) = kind_steer.or(scip_index)
+        if let Some(index) = kind_steer
             && let Some(chosen) = candidates.get(index)
         {
             let chosen = chosen.clone();
             let total = candidates.len();
-            let basis = if kind_steer.is_some() {
-                ""
-            } else {
-                " by sole compiler definition identity"
-            };
             evidence.gaps.push(Gap {
                 kind: "ambiguity-steered".to_string(),
                 detail: format!(
-                    "definition-shaped question steered to {} ({}){basis}; serving 1 of {total} same-named candidates",
+                    "definition-shaped question steered to {} ({}); serving 1 of {total} same-named candidates",
                     chosen.name, chosen.id.value()
                 ),
             });

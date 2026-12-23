@@ -415,12 +415,6 @@ async fn main() {
     {
         config.indexing.parallelism = *t;
     }
-    if let Commands::Index { scip, .. } = &cli.command
-        && !scip.is_empty()
-    {
-        config.indexing.scip_paths = scip.clone();
-    }
-
     // Set up persistence based on config
     // Use global path resolution that handles --config properly
     let index_path = codanna::init::resolve_index_path(&config, cli.config.as_deref());
@@ -1081,7 +1075,6 @@ async fn main() {
             no_progress,
             dry_run,
             max_files,
-            scip,
             ..
         } => {
             use codanna::cli::commands::index::{IndexArgs, run as run_index};
@@ -1094,7 +1087,6 @@ async fn main() {
                     progress,
                     dry_run,
                     max_files,
-                    scip,
                     cli_config: cli.config.clone(),
                     include_user,
                 },

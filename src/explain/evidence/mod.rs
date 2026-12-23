@@ -270,11 +270,11 @@ pub fn is_dismissed(item: &EvidenceItem) -> bool {
     judge_label(item) == Some("irrelevant")
 }
 
-/// Fill missing caller/callee names on the best-ranked rows from the
-/// relationship graph. Already-populated edges (resolved rows) stand;
-/// genuinely empty results stay empty — the lookup is the truth.
-pub(crate) fn enrich_top_edges(facade: &IndexFacade, items: &mut [EvidenceItem]) {
-    for item in items.iter_mut().take(EXPLAIN_ENRICH_ROWS) {
+/// Fill missing caller/callee names on the first `limit` rows from the
+/// relationship graph. Already-populated edges stand; genuinely empty
+/// results stay empty — the lookup is the truth.
+pub(crate) fn enrich_edges(facade: &IndexFacade, items: &mut [EvidenceItem], limit: usize) {
+    for item in items.iter_mut().take(limit) {
         if !item.callers.is_empty() && !item.callees.is_empty() {
             continue;
         }
