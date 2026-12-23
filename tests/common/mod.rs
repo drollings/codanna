@@ -135,6 +135,7 @@ pub fn fixture_docs() -> Vec<DocSection> {
             heading_hit: true,
             heading_focus: 1.0,
             store_verified: false,
+            branch: None,
         },
         DocSection {
             file: "NOTES.md".to_string(),
@@ -148,6 +149,7 @@ pub fn fixture_docs() -> Vec<DocSection> {
             heading_hit: false,
             heading_focus: 0.0,
             store_verified: false,
+            branch: None,
         },
     ]
 }
@@ -167,6 +169,7 @@ pub fn qualified_doc() -> DocSection {
         heading_hit: true,
         heading_focus: 1.0,
         store_verified: true,
+        branch: None,
     }
 }
 

@@ -1,5 +1,7 @@
 //! Documentation-store fallback and doc-candidate collection.
 
+use crate::documents::tree::DocBranchContext;
+
 use super::*;
 
 /// Serve the documentation sections that ground the question, and let the
@@ -189,10 +191,7 @@ pub(crate) fn collect_document_path(
     };
     let raw = path.display();
     let root = workspace_dir(config.workspace_root.as_deref());
-    let allowed = configured_doc_paths(config, &root)
-        .unwrap_or_else(|| root.canonicalize().into_iter().collect());
-    let source = configured_doc_path(&root, path)
-        .filter(|source| allowed.iter().any(|allowed| source.starts_with(allowed)));
+    let source = resolve_document_path(config, path);
     let Some(source) = source else {
         evidence.gaps.push(Gap {
             kind: "docs-outside-scope".into(),
@@ -234,11 +233,136 @@ pub(crate) fn collect_document_path(
     true
 }
 
+pub(crate) fn resolve_document_path(config: &Settings, path: &Path) -> Option<PathBuf> {
+    let root = workspace_dir(config.workspace_root.as_deref());
+    let allowed = configured_doc_paths(config, &root)
+        .unwrap_or_else(|| root.canonicalize().into_iter().collect());
+    configured_doc_path(&root, path)
+        .filter(|source| allowed.iter().any(|allowed| source.starts_with(allowed)))
+}
+
 /// Budgets for the bounded read-only indexed-document fallback.
 const STORE_FALLBACK_HITS: usize = 5;
 const STORE_FALLBACK_TIME_MS: u128 = 500;
 const STORE_FALLBACK_COLLECTIONS: usize = 2;
 const STORE_FALLBACK_CANDIDATES: usize = 5;
+const TREE_FIRST_COLLECTIONS: usize = 2;
+
+/// Read-only policy for preferring verified indexed document-tree branches
+/// over live workspace grep. Enabled only by the opt-in settings flag; an
+/// absent store or a stale/out-of-scope tree miss falls back to live grep.
+pub(crate) struct DocumentTreeFirst<'a> {
+    config: &'a Settings,
+    root: &'a Path,
+}
+
+impl<'a> DocumentTreeFirst<'a> {
+    pub(crate) fn new(config: &'a Settings, root: &'a Path) -> Self {
+        Self { config, root }
+    }
+
+    pub(crate) fn enabled(&self, allowed: Option<&[PathBuf]>) -> bool {
+        self.config.documents.enabled
+            && self.config.documents.tree_primary
+            && !self.config.documents.collections.is_empty()
+            && allowed.is_some_and(|paths| !paths.is_empty())
+    }
+
+    fn collections(&self) -> Vec<(String, Vec<PathBuf>)> {
+        let mut names: Vec<&String> = self.config.documents.collections.keys().collect();
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            let Some(collection) = self.config.documents.collections.get(name) else {
+                continue;
+            };
+            let paths: Vec<PathBuf> = collection
+                .paths
+                .iter()
+                .filter_map(|path| configured_doc_path(self.root, path))
+                .collect();
+            if !paths.is_empty() {
+                out.push((name.clone(), paths));
+            }
+        }
+        out
+    }
+
+    fn collect(
+        &self,
+        terms: &[String],
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<DocSection>, Vec<DocBranchContext>, Vec<Gap>), Gap> {
+        let store_path = self.config.index_path.join("documents");
+        if !store_path.join("tantivy").join("meta.json").exists() {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let store =
+            crate::documents::DocumentStore::open_existing(&store_path).map_err(|error| Gap {
+                kind: "docs-index-unavailable".into(),
+                detail: format!("indexed document tree unavailable: {error}"),
+            })?;
+        let collections = self.collections();
+        if collections.is_empty() {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let mut gaps = Vec::new();
+        let scoped: Vec<_> = collections
+            .iter()
+            .take(TREE_FIRST_COLLECTIONS)
+            .cloned()
+            .collect();
+        if collections.len() > scoped.len() {
+            gaps.push(Gap {
+                kind: "docs-index-cap".into(),
+                detail: format!(
+                    "checked {TREE_FIRST_COLLECTIONS} of {} configured document collections",
+                    collections.len()
+                ),
+            });
+        }
+        let search_text = if terms.is_empty() {
+            query.to_string()
+        } else {
+            terms.join(" ")
+        };
+        if search_text.trim().is_empty() {
+            return Ok((Vec::new(), Vec::new(), gaps));
+        }
+        let cap = limit.max(1);
+        let set = crate::explain::docs::collect_tree_candidates_with_branches(
+            &store,
+            &scoped,
+            Some(self.root),
+            &search_text,
+            terms,
+            cap,
+        );
+        let mut sections = set.sections;
+        sections.retain_mut(|section| crate::explain::docs::admit_verified_section(section, terms));
+        if set.total_verified > sections.len() && sections.len() >= cap {
+            gaps.push(Gap {
+                kind: "docs-capped".into(),
+                detail: format!(
+                    "{} of {} matching document sections retained",
+                    sections.len(),
+                    set.total_verified
+                ),
+            });
+        }
+        let files: std::collections::HashSet<&str> = sections
+            .iter()
+            .map(|section| section.file.as_str())
+            .collect();
+        let branches: Vec<DocBranchContext> = set
+            .branches
+            .into_iter()
+            .filter(|branch| files.contains(branch.file.as_str()))
+            .collect();
+        Ok((sections, branches, gaps))
+    }
+}
 
 /// True when a fresh code row covers every required base term; such a
 /// confirmed code answer keeps precedence over indexed documentation.
@@ -304,7 +428,7 @@ fn store_fallback_sections(
             kind: "docs-index-unavailable".into(),
             detail: format!("indexed documentation fallback unavailable: {error}"),
         })?;
-    let mut collections: Vec<_> = config
+    let mut collections: Vec<(String, Vec<std::path::PathBuf>)> = config
         .documents
         .collections
         .iter()
@@ -314,10 +438,10 @@ fn store_fallback_sections(
                 .iter()
                 .filter_map(|path| configured_doc_path(root, path))
                 .collect();
-            (!paths.is_empty()).then_some((name, paths))
+            (!paths.is_empty()).then_some((name.clone(), paths))
         })
         .collect();
-    collections.sort_by_key(|(name, _)| *name);
+    collections.sort_by_key(|(name, _)| name.clone());
     // Query the lookup with content terms only: generic how-to frame nouns
     // and question fillers would otherwise dominate the literal-term match
     // with chunks that merely repeat them.
@@ -331,6 +455,27 @@ fn store_fallback_sections(
         return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
+    // Layered tree lookup first: branches with heading paths find the
+    // best section quickly and preserve preamble sections.
+    let scoped: Vec<(String, Vec<std::path::PathBuf>)> = collections
+        .iter()
+        .take(STORE_FALLBACK_COLLECTIONS)
+        .cloned()
+        .collect();
+    for mut section in crate::explain::docs::collect_tree_candidates(
+        &store,
+        &scoped,
+        Some(root),
+        &search_text,
+        terms,
+        STORE_FALLBACK_HITS,
+    ) {
+        if !admits_store_direct(&section, terms) {
+            continue;
+        }
+        section.store_verified = true;
+        return Ok(vec![section]);
+    }
     let mut checked = 0usize;
     for (collection, paths) in collections.iter().take(STORE_FALLBACK_COLLECTIONS) {
         if started.elapsed().as_millis() > STORE_FALLBACK_TIME_MS {
@@ -343,7 +488,7 @@ fn store_fallback_sections(
         }
         let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
             text: search_text.clone(),
-            collection: Some((*collection).clone()),
+            collection: Some(collection.clone()),
             limit: STORE_FALLBACK_HITS,
             ..Default::default()
         }) else {
@@ -383,18 +528,25 @@ fn store_fallback_sections(
     Ok(Vec::new())
 }
 
-/// Shared doc-candidate gathering: live grep plus store fallback, no
-/// clearing and no answer-key mutation. The retrieval owner and the
-/// native tail share this; post-judgment clearing lives in the tail and
+/// Shared doc-candidate gathering: tree-first or live grep plus store
+/// fallback, no clearing and no answer-key mutation. The retrieval owner and
+/// the native tail share this; post-judgment clearing lives in the tail and
 /// in the adapter arbitration policy, never here.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocCandidateCollection {
+    pub docs: Vec<DocSection>,
+    pub gaps: Vec<Gap>,
+    pub branches: Vec<DocBranchContext>,
+}
+
 pub(crate) fn collect_doc_candidates(
     config: &Settings,
     intent: Intent,
     query: &str,
     evidence: &Evidence,
-) -> (Vec<DocSection>, Vec<Gap>) {
+) -> DocCandidateCollection {
     if !wants_docs(intent) || evidence.list_only {
-        return (Vec::new(), Vec::new());
+        return DocCandidateCollection::default();
     }
     // Query text is used as-is; no preamble focus transform.
     // Shadow indexed fallback (no serving effect): one bounded read-only
@@ -405,12 +557,38 @@ pub(crate) fn collect_doc_candidates(
     let root = workspace_dir(config.workspace_root.as_deref());
     let allowed = configured_doc_paths(config, &root);
     let doc_terms = doc_required_terms(query);
-    let (mut docs, mut gaps) = crate::explain::docs::grep_scoped_with_gaps(
+    let mut tree_gaps = Vec::new();
+    let tree_first = DocumentTreeFirst::new(config, &root);
+    if tree_first.enabled(allowed.as_deref()) {
+        match tree_first.collect(&doc_terms, query, EXPLAIN_DOC_ROWS) {
+            Ok((mut docs, branches, gaps)) => {
+                docs.retain(|doc| !evidence.card_files.contains(&doc.file));
+                if !docs.is_empty() {
+                    let files: std::collections::HashSet<&str> =
+                        docs.iter().map(|doc| doc.file.as_str()).collect();
+                    let branches = branches
+                        .into_iter()
+                        .filter(|branch| files.contains(branch.file.as_str()))
+                        .collect();
+                    return DocCandidateCollection {
+                        docs,
+                        gaps,
+                        branches,
+                    };
+                }
+                tree_gaps.extend(gaps);
+            }
+            Err(gap) => tree_gaps.push(gap),
+        }
+    }
+    let (mut docs, live_gaps) = crate::explain::docs::grep_scoped_with_gaps(
         &root,
         allowed.as_deref(),
         query,
         EXPLAIN_DOC_ROWS,
     );
+    let mut gaps = tree_gaps;
+    gaps.extend(live_gaps);
     if allowed.as_ref().is_some_and(Vec::is_empty) {
         gaps.push(Gap {
             kind: "docs-outside-scope".to_string(),
@@ -449,7 +627,31 @@ pub(crate) fn collect_doc_candidates(
             docs = merged;
         }
     }
-    (docs, gaps)
+    // Fallback-only tree retrieval: the indexed tree is consulted only
+    // when live grep and the indexed-section fallback produced nothing,
+    // unlike tree-primary which preempts live grep.
+    if config.documents.tree_fallback && docs.is_empty() {
+        match tree_first.collect(&doc_terms, query, EXPLAIN_DOC_ROWS) {
+            Ok((mut tree_docs, branches, tree_gaps)) => {
+                tree_docs.retain(|doc| !evidence.card_files.contains(&doc.file));
+                if !tree_docs.is_empty() {
+                    gaps.extend(tree_gaps);
+                    return DocCandidateCollection {
+                        docs: tree_docs,
+                        gaps,
+                        branches,
+                    };
+                }
+                gaps.extend(tree_gaps);
+            }
+            Err(gap) => gaps.push(gap),
+        }
+    }
+    DocCandidateCollection {
+        docs,
+        gaps,
+        branches: Vec::new(),
+    }
 }
 
 /// Post-judgment docs clearing rule, shared by serving and calibration:
@@ -484,9 +686,10 @@ pub(crate) fn collect_docs(
     }
     let code_terms = order_terms(query);
     let doc_terms = doc_required_terms(query);
-    let (docs, gaps) = collect_doc_candidates(config, intent, query, evidence);
-    evidence.docs = docs;
-    evidence.gaps.extend(gaps);
+    let candidates = collect_doc_candidates(config, intent, query, evidence);
+    evidence.docs = candidates.docs;
+    evidence.gaps.extend(candidates.gaps);
+    evidence.doc_branches = candidates.branches;
     // Deterministic admission: docs earn the answer when the code pool
     // lacks grounding — never on a judge verdict alone, but a code pool
     // that merely mentions a term must not evict documentation that
@@ -496,9 +699,11 @@ pub(crate) fn collect_docs(
     // judged relevant or partial: lexical coincidence is not an answer.
     if docs_should_clear(&evidence.items, &evidence.docs, &code_terms, &doc_terms) {
         evidence.docs.clear();
+        evidence.doc_branches.clear();
         return;
     }
     evidence
         .answer_keys
         .extend(evidence.docs.iter().map(DocSection::citation));
 }
+use std::path::{Path, PathBuf};

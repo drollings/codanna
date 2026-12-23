@@ -303,6 +303,11 @@ async fn main() {
         config.recall.debug_flow = true;
     }
 
+    // `explain` (CLI or MCP one-shot) is a pure read tool: it never syncs,
+    // reindexes, or creates an index on the serving path.
+    let is_explain_command = matches!(&cli.command, Commands::Explain { .. })
+        || matches!(&cli.command, Commands::Mcp { tool, .. } if tool == "explain");
+
     // Plan previews classify only: dispatch after settings validation but
     // before facade creation, sync, or model probing so `--plan` never
     // touches the index or dials.
@@ -311,8 +316,8 @@ async fn main() {
     } = &cli.command
     {
         if *plan {
-            use codanna::explain::{plan as plan_route, render_json, render_text};
-            match plan_route(query) {
+            use codanna::explain::{plan_with_intent, render_json, render_text};
+            match plan_with_intent(query, config.recall.intent) {
                 Err(detail) => {
                     eprintln!("Error: {detail}");
                     std::process::exit(codanna::io::ExitCode::GeneralError as i32);
@@ -332,6 +337,26 @@ async fn main() {
     // Initialize logging with config (supports RUST_LOG env var override)
     // All logging goes to stderr to avoid polluting stdout (JSON output, piping)
     codanna::logging::init_with_config(&config.logging);
+
+    if let Commands::Purpose { source, text } = &cli.command {
+        let index_path = codanna::init::resolve_index_path(&config, cli.config.as_deref());
+        let Some(root) = config.workspace_root.as_ref() else {
+            eprintln!("Error: no workspace root configured");
+            std::process::exit(codanna::io::ExitCode::ConfigError as i32);
+        };
+        let store = codanna::indexing::sidecar::SidecarStore::new(root, index_path);
+        match store.annotate(source, text) {
+            Ok(path) => println!(
+                "Wrote {}; run 'codanna index' to publish the note.",
+                path.display()
+            ),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(codanna::io::ExitCode::GeneralError as i32);
+            }
+        }
+        return;
+    }
 
     // Determine resource requirements based on command type
     // Commands are categorized by what infrastructure they need:
@@ -483,7 +508,6 @@ async fn main() {
     // lexical-only pool, so the dispatch below fails closed for it.
     // Plan-only is exempt: it classifies and reports searches without
     // collecting evidence.
-    let explain_needs_vectors = matches!(&cli.command, Commands::Explain { plan: false, .. });
 
     // Emission-semantics gate: an index stamped with a different (or no)
     // emission version must not be read or incrementally extended -- a
@@ -553,7 +577,7 @@ async fn main() {
     // Full `explain` never creates an index: without persisted state it
     // reports the configured roots awaiting explicit indexing instead
     // of manufacturing an empty facade (plan already exited above).
-    if matches!(cli.command, Commands::Explain { .. }) && !index_preexisted {
+    if is_explain_command && !index_preexisted {
         if config.indexing.indexed_paths.is_empty() {
             eprintln!("Error: no index found. Run 'codanna index <path>' to build one.");
         } else {
@@ -695,11 +719,17 @@ async fn main() {
         }
         // Fail closed: without a usable embedding backend `explain` would
         // silently answer from a lexical-only pool, so refuse instead.
-        if explain_needs_vectors {
-            if let Err(detail) = codanna::explain::vectors_gate(idx) {
-                eprintln!("Error: {detail}");
-                std::process::exit(codanna::io::ExitCode::BlockingError as i32);
-            }
+        if let Commands::Explain {
+            query, plan: false, ..
+        } = &cli.command
+            && !codanna::explain::source_policy::documentation_bypass_eligible(
+                idx.settings(),
+                &query.join(" "),
+            )
+            && let Err(detail) = codanna::explain::vectors_gate(idx)
+        {
+            eprintln!("Error: {detail}");
+            std::process::exit(codanna::io::ExitCode::BlockingError as i32);
         }
     }
     // `explain` answers at full capability by default: the capability probe
@@ -843,7 +873,8 @@ async fn main() {
         // re-checks a read snapshot after the activity gate instead of
         // mutating startup state. Indexing stays an explicit
         // `codanna index` (or watcher) operation.
-        let is_read_only_serve = matches!(cli.command, Commands::Explain { .. });
+        let is_read_only_serve =
+            is_explain_command || matches!(&cli.command, Commands::Mcp { watch: false, .. });
         if !is_read_only_serve
             && persistence.exists()
             && !is_force_index
@@ -1074,6 +1105,7 @@ async fn main() {
             );
         }
 
+        Commands::Purpose { .. } => unreachable!("purpose dispatches before facade setup"),
         Commands::AddDir { path } => {
             codanna::cli::commands::directories::run_add_dir(
                 path,
@@ -1131,6 +1163,7 @@ async fn main() {
             plan,
             limit,
             chat,
+            no_chat,
             trace,
         } => {
             let code = codanna::cli::commands::explain::run(
@@ -1139,7 +1172,7 @@ async fn main() {
                     json,
                     plan_only: plan,
                     limit,
-                    chat,
+                    chat: chat && !no_chat,
                     trace,
                 },
                 indexer.as_ref().expect("explain requires indexer"),
@@ -1219,8 +1252,9 @@ async fn main() {
         } => {
             let mut indexer = indexer.expect("mcp requires indexer");
 
-            // If --watch is enabled, check for file changes and reindex
-            if watch {
+            // If --watch is enabled, check for file changes and reindex.
+            // `explain` stays read-only even if --watch is passed.
+            if watch && tool != "explain" {
                 let paths = config.get_indexed_paths();
                 if !paths.is_empty() {
                     let mut total_indexed = 0usize;

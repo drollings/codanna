@@ -28,6 +28,10 @@ pub struct Investigation {
     pub targets: Vec<Target>,
     pub document_links: Vec<DocumentLink>,
     pub document_candidates: Vec<DocSection>,
+    /// Branch orientation for indexed documentation candidates; omitted from
+    /// JSON while empty so default live-document surfaces stay unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_branches: Vec<crate::documents::tree::DocBranchContext>,
     pub deadline_ms: u64,
     #[serde(skip)]
     pub elapsed_ms: u128,
@@ -224,6 +228,7 @@ pub(crate) fn collect_exact_subject(
                     evidence,
                     candidates,
                     omitted,
+                    intent == Intent::Definition,
                 );
                 true
             } else {
@@ -412,6 +417,7 @@ pub(crate) fn collect_mentioned_targets(
                         evidence,
                         candidates,
                         omitted,
+                        intent == Intent::Definition,
                     );
                     true
                 } else {
@@ -515,6 +521,7 @@ pub(crate) fn collect_mentioned_targets(
             evidence,
             symbols,
             omitted,
+            intent == Intent::Definition,
         );
     }
     true

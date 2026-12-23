@@ -352,7 +352,14 @@ fn is_known_path(path: &[String]) -> bool {
         ["guidance", "variables", _] => true,
         ["documents", key] => matches!(
             *key,
-            "enabled" | "sync_on_read" | "store_fallback" | "defaults" | "search" | "collections"
+            "enabled"
+                | "sync_on_read"
+                | "store_fallback"
+                | "tree_primary"
+                | "tree_fallback"
+                | "defaults"
+                | "search"
+                | "collections"
         ),
         ["documents", "defaults", key] => matches!(
             *key,
@@ -398,6 +405,27 @@ fn is_known_path(path: &[String]) -> bool {
                 | "intent"
                 | "ladder"
                 | "gate"
+                | "hybrid_search"
+                | "syntax_navigation"
+                | "prose_gate"
+                | "orientation_fallback"
+                | "ambiguity_steering"
+                | "conceptual_demotion"
+                | "unanswerable_cap"
+                | "hybrid_seed_only"
+                | "dominant_file_boost"
+                | "per_file_cap"
+                | "cluster_boost"
+                | "cluster_prefix"
+                | "cluster_grounded"
+                | "cluster_guarded"
+                | "cluster_rwr"
+                | "cluster_mid"
+                | "cluster_subject"
+                | "targeted_acquisition"
+                | "leg_agreement"
+                | "cluster_rwr2"
+                | "hybrid_rescue"
                 | "steer_threshold"
                 | "vector_margin"
                 | "max_candidates"

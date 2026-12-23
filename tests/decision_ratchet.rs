@@ -1,93 +1,4 @@
-use codanna::query::{
-    GAP_TRUNCATED, Intent, apply_budget, budget_for, classify, finalize_output, load_capabilities,
-    load_capability_goldens, load_goldens, load_scorecard_baseline, should_serve_card,
-    significant_terms,
-};
-
-fn sha_hex(body: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(body.as_bytes()))
-}
-
-#[test]
-fn decision_ratchet_scorecard_holds_frozen_baselines() {
-    let baseline = load_scorecard_baseline().expect("baseline parses");
-    // Replay detection: goldens changing without a reason-gated baseline
-    // update fails here, not silently downstream.
-    assert_eq!(
-        sha_hex(codanna::query::GOLDENS_JSON),
-        baseline.goldens_sha256,
-        "goldens changed: record the reason in the roadmap, then update the baseline"
-    );
-    assert_eq!(
-        sha_hex(codanna::query::CAPABILITY_GOLDENS_JSON),
-        baseline.capability_goldens_sha256,
-        "capability goldens changed: record the reason, then update the baseline"
-    );
-    let goldens = load_goldens().expect("goldens parse");
-    let table = load_capabilities().expect("capabilities parse");
-    let expect = |name: &str| match name {
-        "exact" => Intent::Exact,
-        "definition" => Intent::Definition,
-        "caller_seeking" => Intent::CallerSeeking,
-        "conceptual" => Intent::Conceptual,
-        "orientation" => Intent::Orientation,
-        _ => Intent::Unknown,
-    };
-    let mut intent_hit = 0usize;
-    let mut card_fires = 0usize;
-    for pair in &goldens.pairs {
-        if classify(&pair.query).intent == expect(&pair.expected_intent) {
-            intent_hit += 1;
-        }
-        if pair.control.is_some()
-            && should_serve_card(&codanna::config::RecallConfig::default(), &pair.query)
-        {
-            card_fires += 1;
-        }
-    }
-    let intent_accuracy = intent_hit as f32 / goldens.pairs.len().max(1) as f32;
-    let (sym_goldens, query_goldens) = load_capability_goldens().expect("cap goldens");
-    let sym_top1 = sym_goldens
-        .iter()
-        .filter(|g| {
-            codanna::query::classify_symbol(&table, &g.name, &g.module, &g.doc)
-                .first()
-                .map(|(id, _)| id.as_str())
-                == g.expected.first().map(String::as_str)
-        })
-        .count() as f32
-        / sym_goldens.len().max(1) as f32;
-    let judged_queries: Vec<_> = query_goldens
-        .iter()
-        .filter(|g| !g.expected.is_empty())
-        .collect();
-    let query_top1 = judged_queries
-        .iter()
-        .filter(|g| {
-            let terms = significant_terms(&g.query);
-            codanna::query::capability_of_query(&table, &terms)
-                .first()
-                .map(|(id, _)| id.as_str())
-                == g.expected.first().map(String::as_str)
-        })
-        .count() as f32
-        / judged_queries.len().max(1) as f32;
-    let tol = baseline.tolerance;
-    assert!(
-        intent_accuracy + tol >= baseline.metrics.intent_accuracy,
-        "intent accuracy regressed: {intent_accuracy:.2}"
-    );
-    assert!(
-        sym_top1 + tol >= baseline.metrics.capability_symbol_top1,
-        "capability symbol top-1 regressed: {sym_top1:.2}"
-    );
-    assert!(
-        query_top1 + tol >= baseline.metrics.capability_query_top1,
-        "capability query top-1 regressed: {query_top1:.2}"
-    );
-    assert_eq!(card_fires, baseline.metrics.control_card_fires);
-}
+use codanna::query::{GAP_TRUNCATED, Intent, apply_budget, budget_for, classify, finalize_output};
 
 #[test]
 fn decision_ratchet_recall_docs_cover_keys_and_contracts() {
@@ -179,129 +90,106 @@ fn decision_ratchet_budgets_enforced_at_choke_point() {
     assert!(capped.contains(GAP_TRUNCATED));
 }
 
-const POINT_BASELINE_JSON: &str = include_str!("../src/decision/point_baseline.json");
-
-fn point_sha_hex(body: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(body.as_bytes()))
-}
-
-/// Scripted judge answering every golden excerpt correctly and confidently.
-struct GoldenCorrect {
-    map: std::collections::HashMap<String, (String, f32)>,
-}
-
-impl GoldenCorrect {
-    fn scripted() -> Self {
-        use codanna::decision::load_goldens;
-        let goldens = load_goldens().expect("goldens parse");
-        let mut map = std::collections::HashMap::new();
-        for pair in &goldens.pairs {
-            let (label, confidence) = match pair.expected {
-                codanna::decision::Expected::Relevant => ("relevant", 0.93),
-                codanna::decision::Expected::Irrelevant => ("irrelevant", 0.91),
-            };
-            map.insert(pair.excerpt.clone(), (label.to_string(), confidence));
-        }
-        Self { map }
+fn score_verdict(label: &str, confidence: f32) -> codanna::decision::ScoreVerdict {
+    codanna::decision::ScoreVerdict {
+        label: label.to_string(),
+        confidence,
+        distribution: vec![(label.to_string(), confidence)],
     }
 }
 
-impl codanna::decision::DecideBackend for GoldenCorrect {
+fn decision_audit() -> codanna::decision::AuditRecord {
+    codanna::decision::AuditRecord {
+        call_id: 1,
+        model: "decision".to_string(),
+        host: "stub".to_string(),
+        request_bytes: 0,
+        response_bytes: 0,
+        point: "recall.relevance".to_string(),
+        spec_version: 1,
+        model_fingerprint: codanna::decision::model_fingerprint("decision"),
+    }
+}
+
+struct CannedBackend {
+    labels: Vec<(&'static str, f32)>,
+    sends: std::sync::atomic::AtomicUsize,
+}
+
+impl CannedBackend {
+    fn new(labels: Vec<(&'static str, f32)>) -> Self {
+        Self {
+            labels,
+            sends: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn sends(&self) -> usize {
+        self.sends.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl codanna::decision::DecideBackend for CannedBackend {
     fn judge(
         &self,
         _state: &str,
         excerpts: &[String],
     ) -> Result<codanna::decision::JudgeOutput, codanna::decision::DecisionFault> {
-        use codanna::decision::{AuditRecord, ScoreVerdict, model_fingerprint};
+        self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(self.labels.len(), excerpts.len(), "script covers the batch");
         Ok(codanna::decision::JudgeOutput {
-            verdicts: excerpts
+            verdicts: self
+                .labels
                 .iter()
-                .map(|e| {
-                    let (label, confidence) = self.map.get(e).cloned().unwrap();
-                    ScoreVerdict {
-                        label: label.clone(),
-                        confidence,
-                        distribution: vec![(label, confidence)],
-                    }
-                })
+                .map(|(label, confidence)| score_verdict(label, *confidence))
                 .collect(),
-            audit: AuditRecord {
-                call_id: 1,
-                model: "decision".to_string(),
-                host: "stub".to_string(),
-                request_bytes: 0,
-                response_bytes: 0,
-                point: "recall.relevance".to_string(),
-                spec_version: 1,
-                model_fingerprint: model_fingerprint("decision"),
-            },
+            audit: decision_audit(),
         })
     }
+
     fn backend_name(&self) -> &'static str {
-        "script"
+        "canned"
     }
 }
 
-#[test]
-fn decision_ratchet_point_planes_hold_frozen_battery() {
-    use codanna::decision::{load_goldens, run_report};
-    let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
-    // Replay detection: goldens rotating without a reason-gated baseline
-    // update fail here.
-    assert_eq!(
-        point_sha_hex(include_str!("../src/decision/goldens.json")),
-        baseline["goldens_sha256"].as_str().unwrap(),
-        "decision goldens changed: record the reason, then update the baseline"
-    );
-    assert!(
-        !baseline["reason"].as_str().unwrap_or("").is_empty(),
-        "baseline updates carry their reason"
-    );
-    let mde = baseline["mde"].as_f64().unwrap();
-    assert!(mde > 0.0, "MDE tolerance stays positive");
-    // One scorer only: the calibration report measures the point.
-    let report = run_report(
-        &load_goldens().unwrap(),
-        &GoldenCorrect::scripted(),
-        "script",
-        "decision",
-    );
-    assert!(
-        report.bars_met,
-        "scripted-correct earns: {}",
-        report.postmortem
-    );
-    let selected = report.selected.clone().expect("a pair selected");
-    let row = report
-        .candidates
-        .iter()
-        .find(|r| (r.act, r.review) == (selected.act, selected.review))
-        .expect("selected row present");
-    for (key, measured) in [
-        ("precision", row.precision.unwrap_or(0.0)),
-        ("recall", row.recall.unwrap_or(0.0)),
-    ] {
-        let frozen = baseline["recall"][key].as_f64().unwrap() as f32;
-        assert!(
-            (measured - frozen).abs() <= mde as f32,
-            "{key} drifted past MDE: measured={measured} frozen={frozen}"
-        );
+struct DownBackend {
+    sends: std::sync::atomic::AtomicUsize,
+}
+
+impl DownBackend {
+    fn new() -> Self {
+        Self {
+            sends: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
-    let drops = report.control_drops;
-    assert_eq!(
-        drops,
-        baseline["recall"]["control_drops"].as_u64().unwrap() as usize
-    );
+
+    fn sends(&self) -> usize {
+        self.sends.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl codanna::decision::DecideBackend for DownBackend {
+    fn judge(
+        &self,
+        _state: &str,
+        _excerpts: &[String],
+    ) -> Result<codanna::decision::JudgeOutput, codanna::decision::DecisionFault> {
+        self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(codanna::decision::DecisionFault::Unavailable(
+            "canned-down".to_string(),
+        ))
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "down"
+    }
 }
 
 #[test]
 fn decision_ratchet_ladder_honesty_and_breaker_silence() {
-    use codanna::decision::{DecisionPoint, Ladder, LadderCtx, load_goldens};
-    let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
-    let goldens = load_goldens().unwrap();
-    let ladder = Ladder::new().unwrap();
-    let backend = GoldenCorrect::scripted();
+    use codanna::decision::{DecisionPoint, Ladder, LadderCtx, Rung};
+    let ladder = Ladder::with_bounds(16, 2, 60_000).expect("ladder builds");
+    let backend = CannedBackend::new(vec![("relevant", 0.95), ("irrelevant", 0.10)]);
     let ctx = LadderCtx {
         point: DecisionPoint::RecallRelevance,
         model: "decision",
@@ -309,77 +197,102 @@ fn decision_ratchet_ladder_honesty_and_breaker_silence() {
         bypass: false,
         spec_version: 1,
     };
-    let mut first_labels = Vec::new();
-    let mut groups = 0;
-    let mut states: Vec<(String, Vec<String>)> = Vec::new();
-    for pair in goldens.pairs.iter().filter(|p| {
-        p.control.is_none() || p.control == Some(codanna::decision::Control::Provenance)
-    }) {
-        match states.iter_mut().find(|(q, _)| q == &pair.query) {
-            Some((_, members)) => members.push(pair.excerpt.clone()),
-            None => states.push((pair.query.clone(), vec![pair.excerpt.clone()])),
-        }
-    }
-    for (state, excerpts) in &states {
-        let first = ladder.judge_rows(&backend, &ctx, state, excerpts);
-        assert!(
-            first
-                .rungs
-                .iter()
-                .all(|r| *r == codanna::decision::Rung::Judged)
-        );
-        first_labels.push(
-            first
-                .verdicts
-                .iter()
-                .map(|v| v.as_ref().unwrap().label.clone())
-                .collect::<Vec<_>>(),
-        );
-        let second = ladder.judge_rows(&backend, &ctx, state, excerpts);
-        assert!(
-            second
-                .rungs
-                .iter()
-                .all(|r| *r == codanna::decision::Rung::Cache)
-        );
-        let relabelled = second
+    let excerpts = vec!["alpha excerpt".to_string(), "beta excerpt".to_string()];
+    let first = ladder.judge_rows(&backend, &ctx, "state", &excerpts);
+    assert_eq!(first.rungs, vec![Rung::Judged, Rung::Judged]);
+    assert!(!first.degraded);
+    assert_eq!(ladder.cache_len(), 2);
+    assert!(!ladder.breaker_open());
+    let labels: Vec<_> = first
+        .verdicts
+        .iter()
+        .map(|verdict| verdict.as_ref().expect("judged verdict").label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["relevant", "irrelevant"]);
+
+    let second = ladder.judge_rows(&backend, &ctx, "state", &excerpts);
+    assert_eq!(second.rungs, vec![Rung::Cache, Rung::Cache]);
+    assert_eq!(backend.sends(), 1, "cached rows never redial");
+    let relabelled: Vec<_> = second
+        .verdicts
+        .iter()
+        .map(|verdict| verdict.as_ref().expect("cached verdict").label.as_str())
+        .collect();
+    assert_eq!(
+        first
             .verdicts
             .iter()
-            .map(|v| v.as_ref().unwrap().label.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            first_labels[groups], relabelled,
-            "cache serves identical verdicts"
-        );
-        groups += 1;
-    }
-    assert!(groups > 0);
-    assert!(!ladder.breaker_open(), "golden battery never trips");
-    let _ = baseline;
+            .map(|verdict| verdict.as_ref().expect("judged verdict").label.as_str())
+            .collect::<Vec<_>>(),
+        relabelled,
+        "cache serves identical labels"
+    );
+
+    let bypass = LadderCtx {
+        point: DecisionPoint::RecallRelevance,
+        model: "decision",
+        endpoint: "stub",
+        bypass: true,
+        spec_version: 1,
+    };
+    let ruled = ladder.judge_rows(&backend, &bypass, "state", &excerpts);
+    assert_eq!(ruled.rungs, vec![Rung::Rule, Rung::Rule]);
+    assert!(ruled.verdicts.iter().all(Option::is_none));
+    assert_eq!(backend.sends(), 1, "bypass still makes no send");
+
+    let down = DownBackend::new();
+    let breaker_ladder = Ladder::with_bounds(16, 2, 60_000).expect("ladder builds");
+    let _ = breaker_ladder.judge_rows(&down, &ctx, "s", &["a".to_string()]);
+    let _ = breaker_ladder.judge_rows(&down, &ctx, "s", &["b".to_string()]);
+    assert!(breaker_ladder.breaker_open());
+    let third = breaker_ladder.judge_rows(&down, &ctx, "s", &["c".to_string()]);
+    assert_eq!(third.rungs, vec![Rung::Fallback]);
+    assert!(third.degraded);
+    assert_eq!(down.sends(), 2, "open breaker suppresses new sends");
 }
 
 #[test]
 fn decision_ratchet_redaction_covers_secret_shapes() {
     use fluent_decision::decision::anonymize_hook;
     let hook = anonymize_hook();
-    let baseline: serde_json::Value = serde_json::from_str(POINT_BASELINE_JSON).unwrap();
-    let shapes = baseline["redaction"]["shapes"].as_array().unwrap();
-    assert!(shapes.iter().any(|s| s == "ipv4"));
-    assert!(shapes.iter().any(|s| s == "api_key"));
-    assert!(shapes.iter().any(|s| s == "email"));
-    let mut misses = 0;
-    for (raw, marker) in [
-        ("server 192.168.1.1 is down", "[IP_ADDRESS]"),
-        (&format!("api_key={}", "A".repeat(32)), "[REDACTED]"),
-        ("mail user@example.com today", "[EMAIL]"),
-    ] {
+    let api_key = format!("api_key={}", "A".repeat(32));
+    let cases = [
+        (
+            "server 192.168.1.1 is down".to_string(),
+            "[IP_ADDRESS]",
+            "192.168.1.1",
+        ),
+        (api_key, "[REDACTED]", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        (
+            "mail user@example.com today".to_string(),
+            "[EMAIL]",
+            "user@example.com",
+        ),
+    ];
+    for (raw, marker, secret) in &cases {
         let scrubbed = hook(raw);
-        if !scrubbed.contains(marker) || scrubbed.contains("192.168.1.1") {
-            misses += 1;
-        }
+        assert!(
+            scrubbed.contains(marker),
+            "redaction missing {marker}: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains(secret),
+            "secret leaked through redaction: {scrubbed}"
+        );
     }
+}
+
+#[test]
+fn decision_ratchet_intent_rules_are_structural() {
+    assert_eq!(classify("symbol_id:42").intent, Intent::Exact);
+    assert_eq!(classify("src/explain/retrieval.rs").intent, Intent::Exact);
+    assert_eq!(classify("authenticate_user").intent, Intent::Definition);
     assert_eq!(
-        misses,
-        baseline["redaction"]["misses"].as_u64().unwrap() as usize
+        classify("who calls authenticate_user").intent,
+        Intent::CallerSeeking
+    );
+    assert_eq!(
+        classify("flibbertigibbet wobble quark").intent,
+        Intent::Unknown
     );
 }

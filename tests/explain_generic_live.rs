@@ -1248,6 +1248,7 @@ fn probe_evidence(query: &str) -> codanna::explain::evidence::Evidence {
         interpreted_fresh: false,
         docs: Vec::new(),
         card_files: Vec::new(),
+        doc_branches: Vec::new(),
     }
 }
 
@@ -1314,6 +1315,7 @@ fn partial_config_doc(query: &str) -> codanna::explain::docs::DocSection {
         heading_hit: true,
         heading_focus: 0.5,
         store_verified: false,
+        branch: None,
     };
     assert!(
         !codanna::explain::docs::qualifies(&section, &terms),
@@ -1493,6 +1495,11 @@ fn targeted_acquisition_probe_collapses_duplicate_identity() {
     assert_eq!(evidence.items.len(), 1);
     assert_eq!(evidence.items[0].symbol_id, original.id.value());
     assert_eq!(evidence.citations[0].symbol_id, original.id.value());
+    assert!(
+        evidence.gaps.iter().any(|gap| gap.kind == "duplicate-rows"),
+        "duplicate identity is explicitly accounted as a gap: {:?}",
+        evidence.gaps
+    );
     let duplicate_omission = investigation
         .omitted_candidates
         .iter()

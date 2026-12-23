@@ -514,6 +514,7 @@ struct CodannaDomainAdapter {
     post_rescue_judgment: bool,
     doctrine_abstained: bool,
     doctrine_reasons: Vec<String>,
+    prose_gate: bool,
 }
 
 impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
@@ -584,10 +585,12 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
     }
 
     fn substantiation(&self) -> Option<Arc<dyn fluent_grounding::grounded::SubstantiationPolicy>> {
-        Some(
-            Arc::new(crate::explain::adapter::substantiation::VerifiedSubstantiation)
-                as Arc<dyn fluent_grounding::grounded::SubstantiationPolicy>,
+        Some(Arc::new(
+            crate::explain::adapter::substantiation::VerifiedSubstantiation {
+                prose_gate: self.prose_gate,
+            },
         )
+            as Arc<dyn fluent_grounding::grounded::SubstantiationPolicy>)
     }
 
     fn fallback_body(&self) -> Option<Arc<dyn fluent_grounding::grounded::FallbackBodyPolicy>> {
@@ -737,15 +740,35 @@ pub async fn answer_live_generic_with_service(
     let bundle = retrieval_source
         .bundle()
         .ok_or_else(|| "retrieval produced no bundle".to_string())?;
-    let rank_context = Arc::new(crate::explain::rank::QueryRankContext::from_query_and_rows(
-        &generic_plan.query,
-        bundle.rows.iter().map(|(item, _)| item),
-    ));
+    let adjacency: std::collections::HashMap<u32, std::collections::HashSet<u32>> = bundle
+        .investigation
+        .targets
+        .iter()
+        .flat_map(|target| {
+            target
+                .neighbors
+                .iter()
+                .map(move |neighbor| (target.symbol_id, neighbor.symbol_id))
+        })
+        .fold(std::collections::HashMap::new(), |mut map, (from, to)| {
+            map.entry(from).or_default().insert(to);
+            map.entry(to).or_default().insert(from);
+            map
+        });
+    let rank_context = Arc::new(
+        crate::explain::rank::QueryRankContext::from_query_and_rows_with_adjacency(
+            &generic_plan.query,
+            bundle.rows.iter().map(|(item, _)| item),
+            &adjacency,
+        ),
+    );
     let context = RequestContext::from_plan_and_bundle(planned, &bundle, &settings, no_chat);
+    let branch_context = crate::explain::docs::branch_context_summary(&context.doc_branches);
     let anchored = !bundle.investigation.targets.is_empty();
     let literal_lookup =
         crate::query::interpret_structure(query).operation == crate::query::Operation::Lookup;
     let analysis = super::analysis::AnalysisSlot::default();
+    let decision_hint = decision_context_hint(planned, &context, &bundle);
     let ranked_candidates = RankedCandidates::default();
     remember_candidates(&ranked_candidates, bundle.rows.iter().map(|(item, _)| item));
     // Model legs mirror the native gates: judgment and choice run only
@@ -764,7 +787,13 @@ pub async fn answer_live_generic_with_service(
     judge_settings.models.decision.timeout_ms =
         judge_settings.models.decision.timeout_ms.min(2_500);
     let judgment_stage = if judgeable {
-        super::decision::judgment_stage(&judge_settings, Arc::clone(&service))
+        super::decision::judgment_stage_with_context(
+            &judge_settings,
+            Arc::clone(&service),
+            Some(Arc::clone(&analysis)),
+            Some(decision_hint.clone()),
+            context.doc_branches.clone(),
+        )
     } else {
         None
     };
@@ -772,10 +801,12 @@ pub async fn answer_live_generic_with_service(
         && (bundle.facts.recall_rung.is_some() || bundle.facts.list_only)
         && bundle.rows.len() > 1;
     let choice_stage = if choiceable {
-        super::decision::choice_stage(
+        super::decision::choice_stage_with_context(
             &judge_settings,
             bundle.facts.list_only,
             Some(Arc::clone(&analysis)),
+            Some(decision_hint),
+            context.doc_branches.clone(),
             Arc::clone(&service),
         )
     } else {
@@ -795,6 +826,7 @@ pub async fn answer_live_generic_with_service(
             context.list_only,
             &context.card_files,
             context.card_text.is_some(),
+            branch_context.as_deref(),
         )
         .map(|stage| {
             Arc::new(stage.with_analysis(Arc::clone(&analysis)))
@@ -880,6 +912,17 @@ pub async fn answer_live_generic_with_service(
                 )
             }),
             context: Some(Arc::clone(&rank_context)),
+            conceptual_demotion: settings.recall.conceptual_demotion,
+            dominant_file_boost: settings.recall.dominant_file_boost,
+            cluster_boost: settings.recall.cluster_boost,
+            cluster_prefix: settings.recall.cluster_prefix,
+            cluster_grounded: settings.recall.cluster_grounded,
+            cluster_guarded: settings.recall.cluster_guarded,
+            cluster_rwr: settings.recall.cluster_rwr,
+            cluster_subject: settings.recall.cluster_subject,
+            leg_agreement: settings.recall.leg_agreement,
+            cluster_rwr2: settings.recall.cluster_rwr2,
+            cluster_mid: settings.recall.cluster_mid,
         }),
         sources,
         terms: crate::explain::docs::required_terms(query),
@@ -900,6 +943,7 @@ pub async fn answer_live_generic_with_service(
         post_rescue_judgment,
         doctrine_abstained: bundle.facts.doctrine_abstained,
         doctrine_reasons: bundle.facts.doctrine_reasons.clone(),
+        prose_gate: settings.recall.prose_gate,
     };
     let has_models =
         adapter.chat.is_some() || adapter.judgment.is_some() || adapter.choice.is_some();
@@ -992,6 +1036,45 @@ pub async fn answer_live_generic_with_service(
     Ok((native, generic, calls_n, latency_ms))
 }
 
+/// Bounded deterministic context summary handed to the decision stages.
+///
+/// Carries route facts and served documentation branch citations so the
+/// decision model can tell code, documentation, and route scope apart when
+/// the chat analyst has not supplied (or before it supplies) a hypothesis.
+fn decision_context_hint(
+    planned: &crate::explain::plan::ExplainPlan,
+    context: &RequestContext,
+    bundle: &crate::explain::retrieval::RetrievalBundle,
+) -> String {
+    let mut out = format!(
+        "intent={}; scope={}; domain={}; terms={}; candidates={}",
+        planned.intent,
+        context.scope,
+        context.domain,
+        planned.subject.join(","),
+        bundle.rows.len()
+    );
+    if !bundle.rows.is_empty() {
+        let top: Vec<String> = bundle
+            .rows
+            .iter()
+            .take(3)
+            .map(|(item, _)| format!("{} :: {}", item.file, item.symbol))
+            .collect();
+        out.push_str(&format!("; top=[{}]", top.join(" | ")));
+    }
+    if !bundle.docs.is_empty() {
+        let docs: Vec<String> = bundle
+            .docs
+            .iter()
+            .take(3)
+            .map(crate::explain::docs::DocSection::citation)
+            .collect();
+        out.push_str(&format!("; docs=[{}]", docs.join(" | ")));
+    }
+    crate::decision::truncate_excerpt(&out, 320)
+}
+
 fn build_engine(
     adapter: CodannaDomainAdapter,
     config: GroundedConfig,
@@ -1063,6 +1146,7 @@ pub fn live_chat_stage_with_card(
         list_only,
         card_files,
         card_present,
+        None,
     )
     .map(|stage| Arc::new(stage) as Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
 }
@@ -1078,6 +1162,7 @@ fn configured_chat_stage(
     list_only: bool,
     card_files: &[String],
     card_present: bool,
+    branch_context: Option<&str>,
 ) -> Option<super::chat::CodannaGovernedChatStage> {
     if no_chat {
         return None;
@@ -1104,14 +1189,16 @@ fn configured_chat_stage(
         .build();
     let transport =
         fluent_llm::chat_transport::ChatTransport::with_config(config).with_allow_remote(true);
-    let projection = Arc::new(
-        crate::explain::adapter::prompts::CodannaPromptProjection::new(
-            query.to_string(),
-            intent_label.to_string(),
-            scope.to_string(),
-            domain.to_string(),
-        ),
+    let mut projection = crate::explain::adapter::prompts::CodannaPromptProjection::new(
+        query.to_string(),
+        intent_label.to_string(),
+        scope.to_string(),
+        domain.to_string(),
     );
+    if let Some(branch) = branch_context {
+        projection = projection.with_branch_context(branch);
+    }
+    let projection = Arc::new(projection);
     let stage = crate::explain::adapter::chat::CodannaGovernedChatStage::new(
         transport,
         projection,

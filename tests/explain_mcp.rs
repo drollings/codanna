@@ -511,3 +511,162 @@ async fn explain_cli_and_mcp_twins_match_on_equal_key_ordering_fixture() {
     assert_eq!(cli_json["answer"], mcp_json["answer"]);
     assert_eq!(cli_json["gaps"], mcp_json["gaps"]);
 }
+
+fn binary_path() -> std::path::PathBuf {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_codanna") {
+        let bin = std::path::PathBuf::from(path);
+        if bin.exists() {
+            return bin;
+        }
+    }
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/codanna")
+}
+
+fn run_cli(dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let home = dir.join(".home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let output = std::process::Command::new(binary_path())
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", &home)
+        .output()
+        .expect("run codanna CLI");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+fn snapshot_workspace(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == ".home") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.is_file() {
+                out.push((
+                    path.strip_prefix(root)
+                        .expect("relative")
+                        .to_string_lossy()
+                        .to_string(),
+                    std::fs::read(&path).expect("read file"),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn mcp_explain_and_read_tools_never_sync_or_write_workspace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    std::fs::write(
+        root.join("src/alpha.rs"),
+        "pub fn schema_target() -> i32 {\n    1\n}\n",
+    )
+    .expect("write source");
+    std::fs::create_dir_all(root.join("docs")).expect("docs dir");
+    std::fs::write(
+        root.join("docs/guide.md"),
+        "# Harbor Guide\n\nThe harbor lighthouse guides ships at night.\n",
+    )
+    .expect("write doc");
+    std::fs::create_dir_all(root.join(".codanna")).expect("config dir");
+    let src_abs = root.join("src").canonicalize().expect("canonical src");
+    let docs_abs = root.join("docs").canonicalize().expect("canonical docs");
+    let settings = format!(
+        r#"
+index_path = ".codanna/index"
+
+[indexing]
+indexed_paths = [{}]
+
+[documents]
+enabled = true
+sync_on_read = false
+
+[documents.collections.docs]
+paths = [{}]
+patterns = ["**/*.md"]
+
+[semantic_search]
+enabled = false
+"#,
+        toml::Value::from(src_abs.to_str().expect("utf8")),
+        toml::Value::from(docs_abs.to_str().expect("utf8")),
+    );
+    std::fs::write(root.join(".codanna/settings.toml"), settings).expect("write settings");
+    let (code, stdout, stderr) = run_cli(root, &["index", "src", "--no-progress"]);
+    assert_eq!(code, 0, "seed index\nstdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let before = snapshot_workspace(root);
+    // Edit a source file after indexing so a pre-dispatch sync would write.
+    std::fs::write(
+        root.join("src/alpha.rs"),
+        "pub fn schema_target() -> i32 {\n    2\n}\n",
+    )
+    .expect("edit source");
+    let index_meta = root.join(".codanna/index/index.meta");
+    let index_before = std::fs::read(&index_meta).expect("index meta");
+
+    // MCP explain (document-path bypass) must answer from live docs without
+    // syncing/reindexing, creating an interpret cache, or writing the index.
+    let (code, stdout, stderr) = run_cli(root, &["mcp", "explain", "docs/guide.md", "--json"]);
+    assert_eq!(
+        code, 0,
+        "mcp explain answers\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("json answer");
+    assert_eq!(value["scope"], serde_json::json!("document"));
+    // A read tool also serves without pre-dispatch sync.
+    let (code, stdout, stderr) = run_cli(
+        root,
+        &["mcp", "find_symbol", "name:schema_target", "--json"],
+    );
+    assert_eq!(
+        code, 0,
+        "mcp find_symbol answers\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&index_meta).expect("index meta after"),
+        index_before,
+        "MCP read tools never rewrite the index"
+    );
+    assert!(
+        !root.join(".codanna/interpret-cache.json").exists(),
+        "no interpretation cache written"
+    );
+    assert!(
+        !root.join(".codanna/index/documents").exists(),
+        "read tools never create a document store"
+    );
+    // Source edit is the only expected change; index files stay untouched.
+    let after = snapshot_workspace(root);
+    let index_after: Vec<_> = after
+        .iter()
+        .filter(|(path, _)| path.starts_with(".codanna/index/"))
+        .cloned()
+        .collect();
+    let index_before_files: Vec<_> = before
+        .iter()
+        .filter(|(path, _)| path.starts_with(".codanna/index/"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        index_after, index_before_files,
+        "MCP reads do not write index"
+    );
+}

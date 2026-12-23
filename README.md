@@ -48,7 +48,7 @@ codanna serve --https        # HTTPS
 
 ```bash
 codanna mcp find_symbol name:"my_function"
-codanna mcp analyze_impact symbol_name:"my_function"
+codanna mcp analyze_impact name:"my_function"
 codanna mcp semantic_search_with_context query:"recursively extract function calls"
 ```
 

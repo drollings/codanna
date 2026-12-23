@@ -146,7 +146,7 @@ pub struct TaskValueFeatures {
     /// Production path outranks fixture/test paths.
     pub production: u8,
     /// Candidate tiered subject witness: 3 name, 2 edge/usage,
-    /// 1 signature/doc, 0 none. Not in the default key until calibrated.
+    /// 1 signature/doc, 0 none. Used only by candidate comparisons.
     pub subject_tier: u8,
     /// Candidate count of non-generic subject terms named by the symbol.
     pub name_subject_matches: usize,
@@ -154,23 +154,43 @@ pub struct TaskValueFeatures {
     pub edge_subject_matches: usize,
     /// Candidate count of non-generic subject terms named by signature/doc.
     pub signature_doc_subject_matches: usize,
-    /// Candidate domain-guarded file-path ownership witness; not in the
-    /// default key until calibrated.
+    /// Domain-guarded file-path ownership witness for candidate comparisons.
     pub domain_guarded_path_witness: u8,
     /// Rank-local pool-weighted grounded group sum: distinct from the shared
-    /// whole-word coverage measure and excluded from the default key until
-    /// calibrated. Weights are deterministic bounded integers derived from
+    /// whole-word coverage measure. Weights are deterministic bounded integers derived from
     /// prepared-pool document frequency (neutral for empty/all-shared pools).
     pub weighted_coverage: i64,
-    /// Candidate pure target-nature fit over query Operation/Intent and row
+    /// Target-nature fit over query Operation/Intent and row
     /// kind/location/name-shape metadata (reuses the analyst `TargetNature`
-    /// vocabulary); excluded from the default key until calibrated.
+    /// vocabulary).
     pub target_nature_fit: u8,
     /// Candidate late pool-concentration/distinctness fit derived from the
     /// prepared pool's per-file and per-primary-domain row counts. Higher is
-    /// less crowded; excluded from the default key until calibrated.
+    /// less crowded. Used only by candidate comparisons.
     pub pool_concentration_fit: u8,
+    /// Candidate conceptual-question demotion fit: production definition
+    /// rows score highest; test/fixture/generated locations and
+    /// field/parameter rows score lower for conceptual targets only.
+    /// Excluded from the ordered [`TaskValueKey`] projection.
+    pub conceptual_demotion_fit: u8,
+    /// Candidate dominant-file fit: rows from the pool's dominant file
+    /// (at least [`DOMINANT_FILE_MULTIPLIER`] times the runner-up file's
+    /// row count) score highest. Excluded from the ordered projection.
+    pub dominant_file_fit: u8,
+    /// Candidate cluster-concentration fit: pooled rows co-located in
+    /// the same file and graph-linked (caller/callee/usage names) to
+    /// other pooled rows score higher. Excluded from the ordered
+    /// [`TaskValueKey`] projection.
+    pub cluster_fit: u8,
 }
+
+/// Maximum cluster-concentration fit.
+pub const CLUSTER_FIT_MAX: u8 = 3;
+
+/// Maximum dominant-file fit (row is in the dominant file, or no file
+/// dominates); non-dominant rows score one less when a dominant file
+/// exists.
+pub const DOMINANT_FILE_FIT_MAX: u8 = 2;
 
 /// Staged lexicographic task-value key; earlier stages dominate later ones.
 /// One fixed feature order serves every caller; producer judge labels stay
@@ -311,6 +331,141 @@ pub const POOL_CONCENTRATION_TRIGGER: usize = 2;
 pub const POOL_CONCENTRATION_DOMAIN_TRIGGER: usize = 4;
 pub const POOL_CONCENTRATION_MAX: u8 = 3;
 
+/// Random-walk-with-restart mass over pooled rows using true graph
+/// adjacency by symbol id (undirected closure, alpha 0.25, 25
+/// iterations, dangling mass redistributed uniformly).
+fn random_walk_restart_ids(
+    descriptors: &[(super::evidence::RowIdentity, Vec<String>, usize, u32)],
+    adjacency: &HashMap<u32, HashSet<u32>>,
+) -> (HashMap<super::evidence::RowIdentity, f64>, f64) {
+    let nodes = descriptors.len();
+    if nodes <= 1 {
+        return (HashMap::new(), 0.0);
+    }
+    let mut id_to_indices: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, (_, _, _, symbol_id)) in descriptors.iter().enumerate() {
+        id_to_indices.entry(*symbol_id).or_default().push(index);
+    }
+    let mut neighbors: Vec<HashSet<usize>> = vec![HashSet::new(); nodes];
+    for (index, (_, _, _, symbol_id)) in descriptors.iter().enumerate() {
+        if let Some(linked_ids) = adjacency.get(symbol_id) {
+            for linked in linked_ids {
+                if let Some(targets) = id_to_indices.get(linked) {
+                    for &target in targets {
+                        if target != index {
+                            neighbors[index].insert(target);
+                            neighbors[target].insert(index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let degrees: Vec<usize> = neighbors.iter().map(HashSet::len).collect();
+    let uniform = 1.0 / nodes as f64;
+    let mut mass = vec![uniform; nodes];
+    for _ in 0..25 {
+        let dangling: f64 = mass
+            .iter()
+            .zip(&degrees)
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(value, _)| *value)
+            .sum();
+        let mut next = vec![0.25 * uniform + 0.75 * dangling * uniform; nodes];
+        for (index, links) in neighbors.iter().enumerate() {
+            for &neighbor in links {
+                next[index] += 0.75 * mass[neighbor] / degrees[neighbor] as f64;
+            }
+        }
+        mass = next;
+    }
+    let max_mass = mass.iter().copied().fold(0.0f64, f64::max);
+    let keyed = descriptors
+        .iter()
+        .map(|(identity, _, _, _)| identity.clone())
+        .zip(mass)
+        .collect();
+    (keyed, max_mass)
+}
+
+/// Shared cluster tier table over (edge links to pooled rows, file
+/// mates): two or more links (or one link plus two mates) earn the top
+/// tier; a lone link or three mates earn the middle tier; any mate (or
+/// the middle conditions) earns the low tier; otherwise zero.
+fn cluster_tier(edge_links: usize, file_mates: usize) -> u8 {
+    if edge_links >= 2 || (edge_links == 1 && file_mates >= 2) {
+        CLUSTER_FIT_MAX
+    } else if edge_links == 1 || file_mates >= 3 {
+        CLUSTER_FIT_MAX - 1
+    } else if file_mates >= 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Random-walk-with-restart mass over the pooled name-link graph:
+/// parameters mirror the explore-style walk (restart alpha 0.25 toward
+/// uniform, 25 power iterations, undirected adjacency, dangling mass
+/// redistributed uniformly). Returns per-row mass keyed by content
+/// identity plus the pool maximum. Pure over construction descriptors.
+fn random_walk_restart_tiers(
+    descriptors: &[(super::evidence::RowIdentity, Vec<String>, usize, u32)],
+    pooled_names: &HashSet<String>,
+) -> (HashMap<super::evidence::RowIdentity, f64>, f64) {
+    let nodes = descriptors.len();
+    if nodes <= 1 {
+        return (HashMap::new(), 0.0);
+    }
+    let mut name_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, (identity, _, _, _)) in descriptors.iter().enumerate() {
+        name_to_indices
+            .entry(identity.symbol.to_lowercase())
+            .or_default()
+            .push(index);
+    }
+    let mut adjacency: Vec<HashSet<usize>> = vec![HashSet::new(); nodes];
+    for (index, (_, links, _, _)) in descriptors.iter().enumerate() {
+        for link in links {
+            if pooled_names.contains(link)
+                && let Some(targets) = name_to_indices.get(link.as_str())
+            {
+                for &target in targets {
+                    if target != index {
+                        adjacency[index].insert(target);
+                        adjacency[target].insert(index);
+                    }
+                }
+            }
+        }
+    }
+    let degrees: Vec<usize> = adjacency.iter().map(HashSet::len).collect();
+    let uniform = 1.0 / nodes as f64;
+    let mut mass = vec![uniform; nodes];
+    for _ in 0..25 {
+        let dangling: f64 = mass
+            .iter()
+            .zip(&degrees)
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(value, _)| *value)
+            .sum();
+        let mut next = vec![0.25 * uniform + 0.75 * dangling * uniform; nodes];
+        for (index, neighbors) in adjacency.iter().enumerate() {
+            for &neighbor in neighbors {
+                next[index] += 0.75 * mass[neighbor] / degrees[neighbor] as f64;
+            }
+        }
+        mass = next;
+    }
+    let max_mass = mass.iter().copied().fold(0.0f64, f64::max);
+    let keyed = descriptors
+        .iter()
+        .map(|(identity, _, _, _)| identity.clone())
+        .zip(mass)
+        .collect();
+    (keyed, max_mass)
+}
+
 fn pool_concentration_fit_values(file_count: usize, domain_count: usize) -> u8 {
     let file_pressure = file_count
         .saturating_sub(POOL_CONCENTRATION_TRIGGER - 1)
@@ -345,6 +500,19 @@ pub struct QueryRankContext {
     row_domains: HashMap<String, Vec<(String, f32)>>,
     file_counts: HashMap<String, usize>,
     domain_counts: HashMap<String, usize>,
+    dominant_file: Option<String>,
+    pooled_names: HashSet<String>,
+    file_grounded_counts: HashMap<String, usize>,
+    file_subject_counts: HashMap<String, usize>,
+    file_max_subject_counts: HashMap<String, usize>,
+    pool_max_subject: usize,
+    rwr_mass: HashMap<super::evidence::RowIdentity, f64>,
+    rwr_max: f64,
+    rwr_nodes: usize,
+    file_leg_counts: HashMap<String, usize>,
+    rwr2_mass: HashMap<super::evidence::RowIdentity, f64>,
+    rwr2_max: f64,
+    rwr2_nodes: usize,
 }
 
 impl QueryRankContext {
@@ -362,11 +530,35 @@ impl QueryRankContext {
         Self::from_shape_and_rows(shape, rows)
     }
 
+    /// Build from a raw query, prepared rows, and id adjacency.
+    #[must_use]
+    pub fn from_query_and_rows_with_adjacency<'a>(
+        query: &str,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+        adjacency: &HashMap<u32, HashSet<u32>>,
+    ) -> Self {
+        let content = crate::query::query_content(query);
+        let shape = QueryShape::from_content(&content);
+        Self::from_shape_and_rows_with_adjacency(shape, rows, adjacency)
+    }
+
     /// Build from an explicit shape and prepared rows.
     #[must_use]
     pub fn from_shape_and_rows<'a>(
         shape: QueryShape,
         rows: impl IntoIterator<Item = &'a EvidenceItem>,
+    ) -> Self {
+        Self::from_shape_and_rows_with_adjacency(shape, rows, &HashMap::new())
+    }
+
+    /// Build from an explicit shape, prepared rows, and true graph
+    /// adjacency by symbol id (investigation neighbors). Adjacency only
+    /// feeds the id-based walk tier; name-link signals are unchanged.
+    #[must_use]
+    pub fn from_shape_and_rows_with_adjacency<'a>(
+        shape: QueryShape,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+        adjacency: &HashMap<u32, HashSet<u32>>,
     ) -> Self {
         let term_groups = query_term_groups(&shape.terms);
         let table = crate::query::capability_table();
@@ -374,6 +566,12 @@ impl QueryRankContext {
         let mut file_counts: HashMap<String, usize> = HashMap::new();
         let mut domain_counts: HashMap<String, usize> = HashMap::new();
         let mut seen_rows = HashSet::new();
+        let mut pooled_names = HashSet::new();
+        let mut file_grounded_counts: HashMap<String, usize> = HashMap::new();
+        let mut file_subject_counts: HashMap<String, usize> = HashMap::new();
+        let mut descriptors: Vec<(super::evidence::RowIdentity, Vec<String>, usize, u32)> =
+            Vec::new();
+        let mut file_leg_counts: HashMap<String, usize> = HashMap::new();
         let mut document_frequencies = vec![0usize; term_groups.len()];
         for item in rows {
             let key = super::adapter::source::canonical_evidence_id(&item.file, item.symbol_id);
@@ -383,7 +581,32 @@ impl QueryRankContext {
             if !seen_rows.insert(row_identity_key(item)) {
                 continue;
             }
+            pooled_names.insert(item.symbol.to_lowercase());
             *file_counts.entry(item.file.clone()).or_insert(0) += 1;
+            let (atoms, _) = coverage_with_groups(&term_groups, None, &grounded_hit(item));
+            if atoms > 0 {
+                *file_grounded_counts.entry(item.file.clone()).or_insert(0) += 1;
+            }
+            let subject_matches = subject_witnesses(item, &shape.subject_terms).matches;
+            if subject_matches > 0 {
+                *file_subject_counts.entry(item.file.clone()).or_insert(0) += 1;
+            }
+            let mut links: Vec<String> = item
+                .callers
+                .iter()
+                .chain(item.callees.iter())
+                .map(|name| name.to_lowercase())
+                .collect();
+            links.extend(item.usage.iter().map(|site| site.symbol.to_lowercase()));
+            descriptors.push((
+                row_identity_key(item),
+                links,
+                subject_matches,
+                item.symbol_id,
+            ));
+            if item.recall_rungs.len() >= 2 {
+                *file_leg_counts.entry(item.file.clone()).or_insert(0) += 1;
+            }
             if let Some((domain, _)) = row_domains.get(&key).and_then(|scores| scores.first())
                 && domain != "general"
             {
@@ -410,13 +633,59 @@ impl QueryRankContext {
                 .map(|frequency| specificity_weight(*frequency, total_rows))
                 .collect()
         };
+        let dominant_file = {
+            let mut counts: Vec<(&String, usize)> = file_counts
+                .iter()
+                .map(|(file, count)| (file, *count))
+                .collect();
+            counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            match counts.as_slice() {
+                [(top_file, top_count), (_, second), ..]
+                    if *top_count >= crate::explain::policy::DOMINANT_FILE_MULTIPLIER * second
+                        && *top_count >= 2 =>
+                {
+                    Some((*top_file).clone())
+                }
+                _ => None,
+            }
+        };
+        let pool_max_subject = descriptors
+            .iter()
+            .map(|(_, _, matches, _)| *matches)
+            .max()
+            .unwrap_or(0);
+        let mut file_max_subject_counts: HashMap<String, usize> = HashMap::new();
+        if pool_max_subject > 0 {
+            for (identity, _, matches, _) in &descriptors {
+                if *matches == pool_max_subject {
+                    *file_max_subject_counts
+                        .entry(identity.file.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        let (rwr_mass, rwr_max) = random_walk_restart_tiers(&descriptors, &pooled_names);
+        let (rwr2_mass, rwr2_max) = random_walk_restart_ids(&descriptors, adjacency);
         Self {
             shape,
             term_groups,
             term_weights,
             row_domains,
             file_counts,
+            file_grounded_counts,
+            file_subject_counts,
+            file_max_subject_counts,
+            pool_max_subject,
             domain_counts,
+            dominant_file,
+            pooled_names,
+            rwr_mass,
+            rwr_max,
+            rwr_nodes: descriptors.len(),
+            file_leg_counts,
+            rwr2_mass,
+            rwr2_max,
+            rwr2_nodes: descriptors.len(),
         }
     }
 
@@ -509,13 +778,187 @@ impl QueryRankContext {
             self.lookup_row_domains(item),
         );
         features.pool_concentration_fit = self.pool_concentration_fit(item);
+        features.dominant_file_fit = self.dominant_file_fit(item);
+        features.cluster_fit = self.cluster_fit(item);
         features
+    }
+
+    /// Cluster-concentration fit for one row from this request context:
+    /// file mates (other pooled rows in the same file) and graph links
+    /// (distinct pooled symbol names in the row's caller/callee/usage
+    /// names) combine into a 0..=[`CLUSTER_FIT_MAX`] tier. Uniform pools
+    /// score flat, so the signal cannot fire without concentration.
+    #[must_use]
+    pub fn cluster_fit(&self, item: &EvidenceItem) -> u8 {
+        let file_mates = self
+            .file_counts
+            .get(&item.file)
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        cluster_tier(self.cluster_edge_links(item), file_mates)
+    }
+
+    /// Distinct pooled symbol names this row links to by name.
+    fn cluster_edge_links(&self, item: &EvidenceItem) -> usize {
+        let own_name = item.symbol.to_lowercase();
+        let mut linked: HashSet<String> = HashSet::new();
+        for name in item.callers.iter().chain(item.callees.iter()) {
+            let lower = name.to_lowercase();
+            if lower != own_name && self.pooled_names.contains(&lower) {
+                linked.insert(lower);
+            }
+        }
+        for site in &item.usage {
+            let lower = site.symbol.to_lowercase();
+            if lower != own_name && self.pooled_names.contains(&lower) {
+                linked.insert(lower);
+            }
+        }
+        linked.len()
+    }
+
+    /// Grounded cluster fit: file mates count only when the mate row
+    /// itself matches query term groups (grounded atoms > 0), mirroring
+    /// distinct-matched-symbol co-location rather than raw pool density.
+    #[must_use]
+    pub fn cluster_fit_grounded(&self, item: &EvidenceItem) -> u8 {
+        let (own_atoms, _) = coverage_with_groups(&self.term_groups, None, &grounded_hit(item));
+        let grounded_in_file = self
+            .file_grounded_counts
+            .get(&item.file)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(usize::from(own_atoms > 0));
+        cluster_tier(self.cluster_edge_links(item), grounded_in_file)
+    }
+
+    /// Guarded cluster fit: the plain fit, withheld entirely from rows
+    /// with no query grounding (no grounded atoms and no subject match),
+    /// so isolated-but-relevant rows are not demoted below clustered
+    /// noise.
+    #[must_use]
+    pub fn cluster_fit_guarded(&self, item: &EvidenceItem) -> u8 {
+        let (atoms, _) = coverage_with_groups(&self.term_groups, None, &grounded_hit(item));
+        if atoms == 0 && subject_witnesses(item, &self.shape.subject_terms).matches == 0 {
+            return 0;
+        }
+        self.cluster_fit(item)
+    }
+
+    /// Subject cluster fit: plain tiers computed over file mates that
+    /// themselves match structured subject terms, withheld entirely
+    /// when the row itself has no subject match. This separates
+    /// "the answer's home file" (subject-matching mates) from "a big
+    /// file that merely contributed many pool rows".
+    #[must_use]
+    pub fn cluster_fit_subject(&self, item: &EvidenceItem) -> u8 {
+        let own_matches = subject_witnesses(item, &self.shape.subject_terms).matches;
+        if own_matches == 0 || own_matches < self.pool_max_subject {
+            return 0;
+        }
+        let subject_mates = self
+            .file_max_subject_counts
+            .get(&item.file)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        cluster_tier(self.cluster_edge_links(item), subject_mates)
+    }
+
+    /// Random-walk concentration tier for one row: mass from a
+    /// restart-walk (alpha 0.25 toward uniform restart, 25 iterations)
+    /// over the pooled name-link graph, tiered against the pool max.
+    #[must_use]
+    pub fn cluster_rwr_fit(&self, item: &EvidenceItem) -> u8 {
+        if self.rwr_nodes <= 1 || self.rwr_max <= 0.0 {
+            return 0;
+        }
+        let mass = self
+            .rwr_mass
+            .get(&row_identity_key(item))
+            .copied()
+            .unwrap_or(1.0 / self.rwr_nodes as f64);
+        let uniform = 1.0 / self.rwr_nodes as f64;
+        if mass >= 0.5 * self.rwr_max {
+            CLUSTER_FIT_MAX
+        } else if mass >= 0.25 * self.rwr_max {
+            CLUSTER_FIT_MAX - 1
+        } else if mass > uniform {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Leg-agreement fit: rows in files where multiple recall legs
+    /// landed at least two rows (each row itself multi-leg) earn the
+    /// top tier; a multi-leg row with one multi-leg mate earns the
+    /// middle; any multi-leg mate earns the low tier.
+    #[must_use]
+    pub fn leg_agreement_fit(&self, item: &EvidenceItem) -> u8 {
+        let self_multi = item.recall_rungs.len() >= 2;
+        let mates = self
+            .file_leg_counts
+            .get(&item.file)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(usize::from(self_multi));
+        if mates >= 2 || (self_multi && mates >= 1) {
+            2
+        } else if mates >= 1 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Id-adjacency walk tier for one row (true graph edges among
+    /// pooled rows, tiered against the pool maximum like the name-link
+    /// walk).
+    #[must_use]
+    pub fn cluster_rwr2_fit(&self, item: &EvidenceItem) -> u8 {
+        if self.rwr2_nodes <= 1 || self.rwr2_max <= 0.0 {
+            return 0;
+        }
+        let mass = self
+            .rwr2_mass
+            .get(&row_identity_key(item))
+            .copied()
+            .unwrap_or(1.0 / self.rwr2_nodes as f64);
+        let uniform = 1.0 / self.rwr2_nodes as f64;
+        if mass >= 0.5 * self.rwr2_max {
+            CLUSTER_FIT_MAX
+        } else if mass >= 0.25 * self.rwr2_max {
+            CLUSTER_FIT_MAX - 1
+        } else if mass > uniform {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Dominant-file fit for one row from this request context: highest
+    /// when the row's file dominates the pool (or no file dominates),
+    /// one less otherwise.
+    #[must_use]
+    pub fn dominant_file_fit(&self, item: &EvidenceItem) -> u8 {
+        match &self.dominant_file {
+            Some(file) if *file != item.file => DOMINANT_FILE_FIT_MAX - 1,
+            _ => DOMINANT_FILE_FIT_MAX,
+        }
     }
 
     /// Pure task-value key for one row from this request context.
     #[must_use]
     pub fn task_value_key(&self, item: &EvidenceItem) -> TaskValueKey {
         TaskValueKey::from_features(self.features(item))
+    }
+
+    /// Conceptual-demotion fit for one row under this request's shape.
+    #[must_use]
+    pub fn conceptual_demotion_fit(&self, item: &EvidenceItem) -> u8 {
+        conceptual_demotion_fit(item, &self.shape)
     }
 }
 
@@ -1084,6 +1527,45 @@ fn task_value_features_parts(
         weighted_coverage,
         target_nature_fit: target_nature_fit(item, shape),
         pool_concentration_fit: POOL_CONCENTRATION_MAX,
+        conceptual_demotion_fit: conceptual_demotion_fit(item, shape),
+        dominant_file_fit: DOMINANT_FILE_FIT_MAX,
+        cluster_fit: 0,
+    }
+}
+
+/// Maximum conceptual-demotion fit (no demotion). Test-named rows score 0,
+/// fixture/generated paths and field/parameter rows score 1.
+pub const CONCEPTUAL_DEMOTION_MAX_FIT: u8 = 2;
+
+/// Pure demotion fit for conceptual targets over existing row metadata
+/// (`path_penalty`/`is_fixture_path` plus the row kind). Non-conceptual
+/// intents and explicit test/field/parameter questions never demote.
+/// Candidate feature only: excluded from the ordered task-value key, and
+/// no producer label or confidence enters.
+#[must_use]
+pub fn conceptual_demotion_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
+    if shape.intent != Intent::Conceptual {
+        return CONCEPTUAL_DEMOTION_MAX_FIT;
+    }
+    let explicit = shape.content_terms.iter().any(|term| {
+        matches!(
+            term.to_lowercase().as_str(),
+            "test" | "tests" | "field" | "fields" | "parameter" | "parameters"
+        )
+    });
+    if explicit {
+        return CONCEPTUAL_DEMOTION_MAX_FIT;
+    }
+    let penalty = path_penalty(&item.file, &item.symbol);
+    if penalty >= 2 {
+        return 0;
+    }
+    let fixture_like = penalty == 1 || is_fixture_path(&item.file);
+    let field_like = matches!(item.kind.as_str(), "Field" | "Parameter");
+    if fixture_like || field_like {
+        1
+    } else {
+        CONCEPTUAL_DEMOTION_MAX_FIT
     }
 }
 

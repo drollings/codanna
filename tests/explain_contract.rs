@@ -324,6 +324,7 @@ fn empty_evidence() -> evidence::Evidence {
         interpreted_fresh: false,
         docs: vec![],
         card_files: vec![],
+        doc_branches: Vec::new(),
     }
 }
 
@@ -358,6 +359,7 @@ fn healthy_evidence() -> evidence::Evidence {
         interpreted_fresh: false,
         docs: vec![],
         card_files: vec![],
+        doc_branches: Vec::new(),
     }
 }
 
@@ -2624,6 +2626,7 @@ fn native_evidence_of(
         interpreted_fresh: false,
         docs: docs.to_vec(),
         card_files: Vec::new(),
+        doc_branches: Vec::new(),
     }
 }
 
@@ -3928,7 +3931,7 @@ fn legacy_task_value_feature_vectors_stay_stable_with_candidate_fields() {
 }
 
 #[test]
-fn structural_candidates_stay_disabled_after_calibration() {
+fn structural_candidates_stay_out_of_serving_order() {
     use codanna::explain::rank::{
         QueryShape, RANK_STAGES, RankStage, TaskValueKey, task_value_features,
     };
@@ -3988,7 +3991,7 @@ fn structural_candidates_stay_disabled_after_calibration() {
 }
 
 #[test]
-fn structural_witness_negative_controls_after_calibration() {
+fn structural_witness_respects_negative_controls() {
     use codanna::explain::rank::{QueryShape, task_value_features};
     use codanna::query::{Intent, Operation, is_generic_structural_term, is_generic_subject_term};
     let shape = |content: &[&str], domains: &[&str]| {
@@ -4912,4 +4915,85 @@ async fn exact_resolution_makes_zero_model_dials() {
             "exact resolution makes zero decision dials: {question}"
         );
     }
+}
+
+#[test]
+fn duplicate_symbol_documents_are_prevented_at_write_boundary() {
+    use codanna::{FileId, Range, Symbol, SymbolId, SymbolKind};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings = codanna::config::Settings::default();
+    let index = codanna::storage::DocumentIndex::new(dir.path().join("index"), &settings)
+        .expect("index opens");
+    let symbol = Symbol::new(
+        SymbolId::new(1).expect("id"),
+        "one_canonical",
+        SymbolKind::Function,
+        FileId::new(1).expect("file id"),
+        Range::new(1, 0, 1, 10),
+    )
+    .with_file_path("src/lib.rs");
+    index.start_batch().expect("batch");
+    index
+        .add_document(&symbol, "src/lib.rs")
+        .expect("first write");
+    index
+        .add_document(&symbol, "src/lib.rs")
+        .expect("duplicate id skipped");
+    index.commit_batch().expect("commit");
+    assert_eq!(
+        index.count_symbols().expect("count"),
+        1,
+        "one symbol document per id at the write boundary"
+    );
+    let found = index
+        .find_symbols_by_name("one_canonical", None)
+        .expect("lookup");
+    assert_eq!(found.len(), 1, "duplicate writes do not survive");
+}
+
+#[test]
+fn mcp_symbol_tools_expose_one_canonical_name_key_and_reject_old_aliases() {
+    use codanna::mcp::requests::{AnalyzeImpactRequest, FindCallersRequest, FindSymbolRequest};
+    for value in [
+        serde_json::json!({"name": "x"}),
+        serde_json::json!({"name": "x", "symbol_id": 7}),
+    ] {
+        let req: FindSymbolRequest = serde_json::from_value(value).expect("canonical name");
+        assert!(req.target.name.is_some());
+    }
+    assert!(serde_json::from_value::<FindCallersRequest>(serde_json::json!({"name": "f"})).is_ok());
+    assert!(
+        serde_json::from_value::<AnalyzeImpactRequest>(serde_json::json!({"name": "f"})).is_ok()
+    );
+    for rejected in [
+        serde_json::from_value::<FindSymbolRequest>(serde_json::json!({"symbol_name": "x"}))
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default(),
+        serde_json::from_value::<FindCallersRequest>(serde_json::json!({"function_name": "f"}))
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default(),
+        serde_json::from_value::<AnalyzeImpactRequest>(serde_json::json!({"symbol_name": "f"}))
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default(),
+    ] {
+        assert!(
+            rejected.contains("unknown field"),
+            "old alias fails closed as an unknown field: {rejected:?}"
+        );
+    }
+    assert_eq!(
+        codanna::mcp::service::accepted_params_line("find_symbol"),
+        "Accepted parameters for find_symbol: lang, name, symbol_id"
+    );
+    assert_eq!(
+        codanna::mcp::service::accepted_params_line("find_callers"),
+        "Accepted parameters for find_callers: name, symbol_id"
+    );
+    assert_eq!(
+        codanna::mcp::service::accepted_params_line("analyze_impact"),
+        "Accepted parameters for analyze_impact: max_depth, name, symbol_id"
+    );
 }

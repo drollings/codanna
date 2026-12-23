@@ -182,10 +182,28 @@ impl IndexStage {
     /// because a write failed.
     fn process_batch(
         &self,
-        batch: IndexBatch,
+        mut batch: IndexBatch,
         stats: &mut IndexStats,
         symbol_cache: &SymbolLookupCache,
     ) -> PipelineResult<usize> {
+        // Prevent duplicate symbol documents at the write boundary: the
+        // same symbol id or the same declaration identity is written once,
+        // preserving first occurrence order. Legacy duplicates already in an
+        // index remain covered by the explain-side collapse/accounting.
+        let mut seen_ids = HashSet::new();
+        let mut seen_content = HashSet::new();
+        batch.symbols.retain(|symbol| {
+            let content = (
+                symbol.file_path.to_string(),
+                symbol.name.to_string(),
+                symbol.range.start_line,
+                symbol.range.start_column,
+                format!("{:?}", symbol.kind),
+                symbol.signature.clone(),
+                symbol.doc_comment.clone(),
+            );
+            seen_ids.insert(symbol.id.value()) && seen_content.insert(content)
+        });
         // Symbols are written before file registrations: a file whose symbol
         // writes fail must not be registered with its content hash, or the
         // next incremental run treats it as up-to-date and the gap becomes
@@ -535,7 +553,7 @@ mod tests {
 
         // Add symbols with known names
         let sym1 = make_test_symbol(1, "process_data", 1);
-        let sym2 = make_test_symbol(2, "process_data", 1); // Duplicate name, different ID
+        let sym2 = make_test_symbol(2, "process_data", 2); // Duplicate name, different ID and file
         let sym3 = make_test_symbol(3, "validate_input", 1);
 
         batch.symbols.push(sym1);

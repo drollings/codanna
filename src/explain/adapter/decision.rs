@@ -194,20 +194,55 @@ impl DecideBackend for JudgeBackendBridge {
 
 /// Adapter judgment projection: the native wire mapping.
 ///
-/// State is the bare question (truncated to the excerpt cap), exactly
-/// what native `judge_advisory` sends; excerpts are the served record
-/// texts (already excerpt-capped at retrieval). No second prompt shape.
+/// With no analyst/context hook this is the bare question (truncated to
+/// the excerpt cap), exactly what native `judge_advisory` sends. When the
+/// live adapter supplies the request context and the governed chat
+/// analyst's validated hypothesis, the decision model receives that
+/// bounded structured state so chat and decision legs compose one question.
+/// Excerpts are the served record texts (already excerpt-capped at
+/// retrieval). No second prompt shape.
 pub struct CodannaJudgmentProjection {
     excerpt_cap: usize,
+    analysis: Option<super::analysis::AnalysisSlot>,
+    context_hint: Option<String>,
+    branches: Vec<crate::documents::tree::DocBranchContext>,
 }
 
 impl CodannaJudgmentProjection {
-    /// Build with the configured excerpt cap.
+    /// Build with the configured excerpt cap (bare-question compatible).
     #[must_use]
     pub fn new(excerpt_cap: usize) -> Self {
         Self {
             excerpt_cap: excerpt_cap.max(1),
+            analysis: None,
+            context_hint: None,
+            branches: Vec::new(),
         }
+    }
+
+    /// Attach the governed analyst slot; when a validated hypothesis is
+    /// present it frames the decision-model state.
+    #[must_use]
+    pub fn with_analysis(mut self, analysis: super::analysis::AnalysisSlot) -> Self {
+        self.analysis = Some(analysis);
+        self
+    }
+
+    /// Attach the bounded deterministic request context summary.
+    #[must_use]
+    pub fn with_context_hint(mut self, context_hint: impl Into<String>) -> Self {
+        self.context_hint = Some(context_hint.into());
+        self
+    }
+
+    /// Attach bounded document branch orientation context.
+    #[must_use]
+    pub fn with_branches(
+        mut self,
+        branches: Vec<crate::documents::tree::DocBranchContext>,
+    ) -> Self {
+        self.branches = branches;
+        self
     }
 }
 
@@ -217,7 +252,17 @@ impl JudgmentProjection for CodannaJudgmentProjection {
         query: &fluent_grounding::grounded::Query,
         _plan: &fluent_grounding::grounded::Plan,
     ) -> String {
-        truncate_excerpt(&query.text, self.excerpt_cap)
+        let report = self
+            .analysis
+            .as_ref()
+            .and_then(|slot| common_core::sync::lock(slot).clone());
+        let composed = super::analysis::compose_decision_state(
+            &query.text,
+            report.as_ref(),
+            self.context_hint.as_deref(),
+            &self.branches,
+        );
+        truncate_excerpt(&composed, self.excerpt_cap)
     }
 
     fn excerpt(&self, record: &fluent_grounding::grounded::EvidenceRecord) -> String {
@@ -243,6 +288,16 @@ pub(crate) fn judgment_stage(
     settings: &Settings,
     service: Arc<crate::explain::ExplainService>,
 ) -> Option<Arc<dyn JudgmentStage>> {
+    judgment_stage_with_context(settings, service, None, None, Vec::new())
+}
+
+pub(crate) fn judgment_stage_with_context(
+    settings: &Settings,
+    service: Arc<crate::explain::ExplainService>,
+    analysis: Option<super::analysis::AnalysisSlot>,
+    context_hint: Option<String>,
+    branches: Vec<crate::documents::tree::DocBranchContext>,
+) -> Option<Arc<dyn JudgmentStage>> {
     use fluent_grounding::grounded::JudgmentMode;
     let decision = &settings.models.decision;
     if !decision.enabled || decision.validate().is_err() {
@@ -258,6 +313,16 @@ pub(crate) fn judgment_stage(
     let fingerprint = fluent_llm::chat_transport::model_fingerprint(&model);
     let mut bridge = JudgeBackendBridge::new(backend.into_boxed(), model.clone(), spec.version);
     bridge.service = service;
+    let mut projection = CodannaJudgmentProjection::new(decision.max_excerpt_chars);
+    if let Some(analysis) = analysis {
+        projection = projection.with_analysis(analysis);
+    }
+    if let Some(context_hint) = context_hint {
+        projection = projection.with_context_hint(context_hint);
+    }
+    if !branches.is_empty() {
+        projection = projection.with_branches(branches);
+    }
     let stage = LlmJudgmentStage::new(
         spec,
         transport,
@@ -273,9 +338,7 @@ pub(crate) fn judgment_stage(
     .ok()?
     .with_candidate_limit(decision.max_candidates)
     .with_excerpt_chars(decision.max_excerpt_chars)
-    .with_projection(Arc::new(CodannaJudgmentProjection::new(
-        decision.max_excerpt_chars,
-    )));
+    .with_projection(Arc::new(projection));
     Some(Arc::new(stage) as Arc<dyn JudgmentStage>)
 }
 
@@ -323,6 +386,8 @@ pub struct CodannaChoiceStage {
     settings: Arc<Settings>,
     list_only: bool,
     analysis: Option<super::analysis::AnalysisSlot>,
+    context_hint: Option<String>,
+    branches: Vec<crate::documents::tree::DocBranchContext>,
     service: Arc<crate::explain::ExplainService>,
 }
 
@@ -336,6 +401,8 @@ impl CodannaChoiceStage {
             settings,
             list_only,
             analysis: None,
+            context_hint: None,
+            branches: Vec::new(),
             service: Arc::new(crate::explain::ExplainService::default()),
         }
     }
@@ -368,7 +435,17 @@ impl ChoiceStage for CodannaChoiceStage {
             return Box::pin(async move { ChoiceOutcome::default() });
         }
         let excerpt_cap = self.settings.models.decision.max_excerpt_chars.max(1);
-        let state = truncate_excerpt(&input.query.text, excerpt_cap);
+        let report = self
+            .analysis
+            .as_ref()
+            .and_then(|slot| common_core::sync::lock(slot).clone());
+        let composed = super::analysis::compose_decision_state(
+            &input.query.text,
+            report.as_ref(),
+            self.context_hint.as_deref(),
+            &self.branches,
+        );
+        let state = truncate_excerpt(&composed, excerpt_cap);
         let pool: Vec<_> = input
             .records
             .iter()
@@ -494,12 +571,53 @@ pub(crate) fn choice_stage(
     analysis: Option<super::analysis::AnalysisSlot>,
     service: Arc<crate::explain::ExplainService>,
 ) -> Option<Arc<dyn ChoiceStage>> {
+    choice_stage_with_context(settings, list_only, analysis, None, Vec::new(), service)
+}
+
+pub(crate) fn choice_stage_with_context(
+    settings: &Settings,
+    list_only: bool,
+    analysis: Option<super::analysis::AnalysisSlot>,
+    context_hint: Option<String>,
+    branches: Vec<crate::documents::tree::DocBranchContext>,
+    service: Arc<crate::explain::ExplainService>,
+) -> Option<Arc<dyn ChoiceStage>> {
     if !settings.models.decision.is_active() {
         return None;
     }
     let backend = backend_for(ModelRole::Decision, settings)?;
     let mut stage = CodannaChoiceStage::new(backend, Arc::new(settings.clone()), list_only);
     stage.analysis = analysis;
+    stage.context_hint = context_hint;
+    stage.branches = branches;
     stage.service = service;
     Some(Arc::new(stage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluent_grounding::grounded::{Plan, Query};
+
+    #[test]
+    fn judgment_projection_state_is_bounded_by_excerpt_cap_with_oversized_branches() {
+        let branches = (0..50)
+            .map(|i| crate::documents::DocBranchContext {
+                file: format!("docs/guide-{i}.md"),
+                title: Some("A very long heading ".repeat(40)),
+                matched: vec!["matched-heading ".repeat(30)],
+                outline: vec!["outline-entry ".repeat(30)],
+            })
+            .collect();
+        let projection = CodannaJudgmentProjection::new(256).with_branches(branches);
+        let state = projection.state(
+            &Query::new("what is multiply"),
+            &Plan::new("what is multiply", "definition"),
+        );
+        assert!(
+            state.chars().count() <= 256,
+            "composed state respects the excerpt cap: {} chars",
+            state.chars().count()
+        );
+    }
 }

@@ -95,6 +95,15 @@ impl DocumentIndex {
     pub fn add_document(&self, symbol: &crate::Symbol, file_path: &str) -> StorageResult<()> {
         let writer_lock = self.writer.read().map_err(|_| StorageError::LockPoisoned)?;
         let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
+        {
+            let mut pending = self
+                .pending_symbol_ids
+                .lock()
+                .map_err(|_| StorageError::LockPoisoned)?;
+            if !pending.insert(symbol.id.value()) {
+                return Ok(());
+            }
+        }
 
         let mut doc = Document::new();
         doc.add_text(self.schema.doc_type, "symbol");
@@ -102,7 +111,15 @@ impl DocumentIndex {
         doc.add_u64(self.schema.file_id, symbol.file_id.value() as u64);
         doc.add_text(self.schema.name, &symbol.name);
         doc.add_text(self.schema.name_text, &symbol.name); // Also add to full-text searchable field
+        doc.add_text(
+            self.schema.name_lower,
+            crate::query::normalize_search_token(&symbol.name),
+        );
+        for segment in crate::query::split_identifier_segments(&symbol.name) {
+            doc.add_text(self.schema.name_segments, &segment);
+        }
         doc.add_text(self.schema.file_path, file_path);
+        doc.add_text(self.schema.path_text, file_path);
         doc.add_u64(self.schema.line_number, symbol.range.start_line as u64);
         doc.add_u64(self.schema.column, symbol.range.start_column as u64);
         doc.add_u64(self.schema.end_line, symbol.range.end_line as u64);
@@ -123,6 +140,7 @@ impl DocumentIndex {
         // same-module verdicts.
         if let Some(module_path) = symbol.module_path.as_deref() {
             doc.add_text(self.schema.module_path, module_path);
+            doc.add_text(self.schema.module_text, module_path);
         }
         doc.add_text(self.schema.kind, format!("{:?}", symbol.kind));
         doc.add_u64(self.schema.visibility, symbol.visibility as u64);
@@ -146,7 +164,12 @@ impl DocumentIndex {
             doc.add_u64(self.schema.is_test, u64::from(is_test));
         }
 
-        writer.add_document(doc)?;
+        if let Err(error) = writer.add_document(doc) {
+            if let Ok(mut pending) = self.pending_symbol_ids.lock() {
+                pending.remove(&symbol.id.value());
+            }
+            return Err(error.into());
+        }
 
         Ok(())
     }

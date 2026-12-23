@@ -379,31 +379,14 @@ pub fn diminished_capability_notes(statuses: &[SourceStatus]) -> Vec<String> {
 /// True when a documentation-intent question may bypass the code-vector
 /// refusal because an explicitly available non-code source can serve it.
 ///
-/// Documentation intent is narrow: an explicit document path, or a
-/// procedure-frame question classified conceptual/unknown. Code questions
-/// never bypass. Availability facts here need only existence checks
-/// (read-only; nothing is created).
+/// The bare document-path route reads only that document. A broad question
+/// still requires code vectors even when documentation is available.
 #[must_use]
 pub fn documentation_bypass_eligible(settings: &crate::config::Settings, query: &str) -> bool {
-    let document_path = crate::explain::docs::document_path(query).is_some();
-    let intent = crate::query::classify(query).intent;
-    let conceptual = matches!(
-        intent,
-        crate::query::Intent::Conceptual | crate::query::Intent::Unknown
-    );
-    let procedure = conceptual && crate::query::has_howto_phrase(query);
-    if !document_path && !procedure {
-        return false;
-    }
-    let facts = AvailabilityFacts {
-        document_store_exists: settings
-            .index_path
-            .join("documents/tantivy/meta.json")
-            .exists(),
-        ..Default::default()
-    };
-    let classified = statuses(settings, &facts, false);
-    non_code_fallback_available(&classified)
+    settings.workspace_root.is_some()
+        && crate::explain::docs::document_path(query)
+            .and_then(|path| crate::explain::evidence::resolve_document_path(settings, path))
+            .is_some_and(|path| path.is_file())
 }
 
 /// True when any explicitly available non-code source can answer without

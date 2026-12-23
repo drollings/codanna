@@ -9,8 +9,8 @@
 use crate::storage::{StorageError, StorageResult};
 use tantivy::{
     TantivyDocument as Document, Term,
-    collector::TopDocs,
-    query::{BooleanQuery, Occur, TermQuery},
+    collector::{DocSetCollector, TopDocs},
+    query::{BooleanQuery, Occur, Query, TermQuery},
     schema::{IndexRecordOption, Value},
 };
 
@@ -92,42 +92,11 @@ impl DocumentIndex {
     /// purpose-document count, never total index size.
     pub fn search_purpose(&self, limit: usize) -> StorageResult<Vec<PurposeHit>> {
         let searcher = self.reader.searcher();
-        let query = TermQuery::new(
-            Term::from_field_text(self.schema.doc_type, "purpose"),
-            IndexRecordOption::Basic,
-        );
         let top = TopDocs::with_limit(limit.clamp(1, PURPOSE_RESULT_CAP)).order_by_score();
-        let addresses = searcher.search(&query, &top)?;
+        let addresses = searcher.search(&self.purpose_query(), &top)?;
         let mut hits = Vec::new();
         for (_score, address) in addresses {
-            let doc: Document = searcher.doc(address)?;
-            hits.push(PurposeHit {
-                file_path: doc
-                    .get_first(self.schema.file_path)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                name: doc
-                    .get_first(self.schema.name)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                kind: doc
-                    .get_first(self.schema.kind)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                text: doc
-                    .get_first(self.schema.doc_comment)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                context_json: doc
-                    .get_first(self.schema.context)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            });
+            hits.push(self.purpose_hit(&searcher.doc(address)?));
         }
         hits.sort_by(|a, b| {
             a.file_path
@@ -137,6 +106,61 @@ impl DocumentIndex {
         });
         hits.truncate(limit.max(1));
         Ok(hits)
+    }
+
+    /// Visit every purpose document, in unspecified order. Only purpose
+    /// postings are visited; existing indexes need no new fields.
+    pub(crate) fn for_each_purpose(&self, mut visit: impl FnMut(PurposeHit)) -> StorageResult<()> {
+        let searcher = self.reader.searcher();
+        for address in searcher.search(&self.purpose_query(), &DocSetCollector)? {
+            visit(self.purpose_hit(&searcher.doc(address)?));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn find_file_purpose(&self, label: &str) -> StorageResult<Option<PurposeHit>> {
+        let searcher = self.reader.searcher();
+        let term = |field, value| {
+            Box::new(TermQuery::new(
+                Term::from_field_text(field, value),
+                IndexRecordOption::Basic,
+            )) as Box<dyn Query>
+        };
+        let query = BooleanQuery::intersection(vec![
+            Box::new(self.purpose_query()),
+            term(self.schema.file_path, label),
+            term(self.schema.kind, "file"),
+        ]);
+        searcher
+            .search(&query, &TopDocs::with_limit(1).order_by_score())?
+            .into_iter()
+            .next()
+            .map(|(_, address)| searcher.doc(address).map(|doc| self.purpose_hit(&doc)))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn purpose_query(&self) -> TermQuery {
+        TermQuery::new(
+            Term::from_field_text(self.schema.doc_type, "purpose"),
+            IndexRecordOption::Basic,
+        )
+    }
+
+    fn purpose_hit(&self, doc: &Document) -> PurposeHit {
+        let text = |field| {
+            doc.get_first(field)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        PurposeHit {
+            file_path: text(self.schema.file_path),
+            name: text(self.schema.name),
+            kind: text(self.schema.kind),
+            text: text(self.schema.doc_comment),
+            context_json: text(self.schema.context),
+        }
     }
 }
 

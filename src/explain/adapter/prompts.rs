@@ -148,6 +148,7 @@ pub struct CodannaPromptProjection {
     intent_label: String,
     scope: String,
     domain: String,
+    branch_context: Option<String>,
 }
 
 impl CodannaPromptProjection {
@@ -159,7 +160,24 @@ impl CodannaPromptProjection {
             intent_label,
             scope,
             domain,
+            branch_context: None,
         }
+    }
+
+    /// Attach bounded branch outline context; empty input leaves prompt
+    /// bytes unchanged.
+    #[must_use]
+    pub fn with_branch_context(mut self, branch_context: impl Into<String>) -> Self {
+        let context = branch_context.into();
+        let trimmed = context.trim();
+        self.branch_context = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    /// Bounded branch outline context attached to this projection, if any.
+    #[must_use]
+    pub fn branch_context(&self) -> Option<&str> {
+        self.branch_context.as_deref()
     }
 
     /// Question text this projection was built for.
@@ -189,9 +207,13 @@ impl CodannaPromptProjection {
 
 impl fluent_grounding::grounded::ChatPromptProjection for CodannaPromptProjection {
     fn interpret_prompt(&self, context: &str) -> String {
+        let context = match &self.branch_context {
+            Some(branch) => format!("{context}\n\nBranches:\n{branch}"),
+            None => context.to_string(),
+        };
         format!(
             "{INTERPRET_SYSTEM}\n\n{}",
-            interpret_user_message(&self.query, context)
+            interpret_user_message(&self.query, &context)
         )
     }
 
@@ -234,17 +256,18 @@ impl fluent_grounding::grounded::ChatPromptProjection for CodannaPromptProjectio
     }
 
     fn synthesis_prompt(&self, evidence_text: &str, docs_text: &str) -> String {
-        format!(
-            "{SYNTHESIS_SYSTEM}\n\n{}",
-            synthesis_user_message(
-                &self.query,
-                &self.intent_label,
-                &self.scope,
-                &self.domain,
-                evidence_text,
-                docs_text,
-            )
-        )
+        let mut body = synthesis_user_message(
+            &self.query,
+            &self.intent_label,
+            &self.scope,
+            &self.domain,
+            evidence_text,
+            docs_text,
+        );
+        if let Some(branch) = &self.branch_context {
+            body.push_str(&format!("\n\nBranches:\n{branch}"));
+        }
+        format!("{SYNTHESIS_SYSTEM}\n\n{body}")
     }
 }
 

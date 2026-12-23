@@ -1377,6 +1377,21 @@ fn strip_signal_words(terms: Vec<String>) -> Vec<String> {
 /// bare verb `explain`.
 #[must_use]
 pub fn classify(query: &str) -> IntentVerdict {
+    classify_with_enabled(query, true)
+}
+
+/// Classify while honoring the explicit intent-routing control. With
+/// routing disabled, routing signals are bypassed and the query takes the
+/// legacy generic ladder path (`Unknown`) with its significant terms.
+#[must_use]
+pub fn classify_with_enabled(query: &str, intent_enabled: bool) -> IntentVerdict {
+    if !intent_enabled {
+        return IntentVerdict {
+            intent: Intent::Unknown,
+            confidence: 0.0,
+            subject: significant_terms(query.trim()),
+        };
+    }
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return IntentVerdict {

@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "notes": "Independently authored labeled positives and must-not-fire controls for the deterministic explain policies. Expectations follow the stated policy rules: prose needs documentation, one relevant row, or two usable rows and is vetoed by gate abstention; orientation fallback needs a card, zero code rows, a code subject, and no explicit card request; ambiguity steering needs a definition-shaped question and exactly one definition-kind candidate; the unanswerable cap bounds pools with no relevant row and no docs to three served rows. Control cases are inputs that must never fire the policy.",
+  "prose": [
+    {"id": "pos-one-relevant", "relevant": 1, "partial": 0, "docs": false, "abstained": false, "expected_allow": true, "control": false},
+    {"id": "pos-usable-floor", "relevant": 0, "partial": 2, "docs": false, "abstained": false, "expected_allow": true, "control": false},
+    {"id": "pos-docs-only", "relevant": 0, "partial": 0, "docs": true, "abstained": false, "expected_allow": true, "control": false},
+    {"id": "ctl-false-premise", "relevant": 0, "partial": 0, "docs": false, "abstained": false, "expected_allow": false, "control": true},
+    {"id": "ctl-below-floor", "relevant": 0, "partial": 1, "docs": false, "abstained": false, "expected_allow": false, "control": true},
+    {"id": "ctl-abstained-with-relevant", "relevant": 3, "partial": 0, "docs": false, "abstained": true, "expected_allow": false, "control": true}
+  ],
+  "orientation": [
+    {"id": "pos-code-subject-card-empty", "card": true, "code_rows": 0, "code_subject": true, "explicit": false, "expected": true, "control": false},
+    {"id": "ctl-explicit-overview", "card": true, "code_rows": 0, "code_subject": true, "explicit": true, "expected": false, "control": true},
+    {"id": "ctl-card-has-code", "card": true, "code_rows": 2, "code_subject": true, "explicit": false, "expected": false, "control": true},
+    {"id": "ctl-no-code-subject", "card": true, "code_rows": 0, "code_subject": false, "explicit": false, "expected": false, "control": true},
+    {"id": "ctl-no-card", "card": false, "code_rows": 0, "code_subject": true, "explicit": false, "expected": false, "control": true}
+  ],
+  "ambiguity": [
+    {"id": "pos-definition-sole-function", "shaped": true, "kinds": ["Variable", "Function"], "expected_index": 1, "control": false},
+    {"id": "pos-definition-sole-struct", "shaped": true, "kinds": ["Struct", "Constant", "Field"], "expected_index": 0, "control": false},
+    {"id": "ctl-conceptual-question", "shaped": false, "kinds": ["Variable", "Function"], "expected_index": null, "control": true},
+    {"id": "ctl-two-definitions", "shaped": true, "kinds": ["Function", "Method"], "expected_index": null, "control": true},
+    {"id": "ctl-no-definition", "shaped": true, "kinds": ["Variable", "Constant"], "expected_index": null, "control": true},
+    {"id": "ctl-single-candidate", "shaped": true, "kinds": ["Function"], "expected_index": null, "control": true}
+  ],
+  "unanswerable": [
+    {"id": "pos-no-relevant-many-rows", "rows": 9, "relevant": 0, "docs": false, "expected_served": 3, "control": false},
+    {"id": "ctl-relevant-present", "rows": 9, "relevant": 1, "docs": false, "expected_served": 9, "control": true},
+    {"id": "ctl-docs-present", "rows": 9, "relevant": 0, "docs": true, "expected_served": 9, "control": true},
+    {"id": "ctl-at-cap", "rows": 3, "relevant": 0, "docs": false, "expected_served": 3, "control": true},
+    {"id": "ctl-below-cap", "rows": 2, "relevant": 0, "docs": false, "expected_served": 2, "control": true}
+  ]
+}

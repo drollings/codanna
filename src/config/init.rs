@@ -219,6 +219,22 @@ impl Settings {
                 );
             } else if line.starts_with("gate = ") {
                 result.push_str("\n# Apply the deterministic grounding gate to ladder hits\n");
+            } else if line.starts_with("hybrid_search = ") {
+                result.push_str("\n# Opt-in hybrid symbol channels (segments, prefix, compound, FTS, CamelCase-infix); default false until calibrated\n");
+            } else if line.starts_with("syntax_navigation = ") {
+                result.push_str("\n# AST member/outline navigation cue (default preserves existing behavior until calibrated)\n");
+            } else if line.starts_with("prose_gate = ") {
+                result.push_str(
+                    "\n# Deterministic prose substantiation gate; default false until calibrated\n",
+                );
+            } else if line.starts_with("orientation_fallback = ") {
+                result.push_str("\n# Orientation-route fallback to code search; default false until calibrated\n");
+            } else if line.starts_with("ambiguity_steering = ") {
+                result.push_str("\n# Ambiguity steering to a sole definition candidate; default false until calibrated\n");
+            } else if line.starts_with("conceptual_demotion = ") {
+                result.push_str("\n# Conceptual-target test/fixture/field demotion; default false until calibrated\n");
+            } else if line.starts_with("unanswerable_cap = ") {
+                result.push_str("\n# Unanswerable serving cap with named envelope; default false until calibrated\n");
             } else if line.starts_with("steer_threshold = ") {
                 result.push_str(
                     "\n# Steering confidence bar; pre-registered, earned in calibration\n",
@@ -455,6 +471,8 @@ impl Settings {
                 result.push_str("# Sync-on-read opt-in (default false): true lets search_documents index moved collections under a scoped write guard; false serves the existing index and names staleness as a gap\n");
             } else if in_documents_section && line.starts_with("store_fallback = ") {
                 result.push_str("# Bounded read-only indexed-document fallback for how-to asks; never creates or syncs a store\n");
+            } else if in_documents_section && line.starts_with("tree_primary = ") {
+                result.push_str("# Prefer verified indexed document-tree branches for explain docs (default false); live grep remains the fallback and nothing is created or synced on read\n");
             } else if line.starts_with("strategy = ") {
                 result.push_str(
                     "# Chunking strategy: \"hybrid\" (paragraph-based with size constraints)\n",

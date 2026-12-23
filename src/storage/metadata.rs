@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 /// extended; a mismatch forces a full rebuild -- an incremental pass
 /// over rows from another version leaves a silent hybrid.
 ///
-/// Version 5 appends the stored `is_test` test-attribution field to symbol
-/// rows: older segments carry no such column, and extending them in place
-/// would mix attributed and unattributed rows under one stamp.
-pub const EMISSION_SEMANTICS_VERSION: u32 = 5;
+/// Version 5 appended the stored `is_test` test-attribution field to symbol
+/// rows. Version 6 appends the search-projection fields (`name_segments`,
+/// `name_lower`, `path_text`, `module_text`) to the Tantivy schema; older
+/// indexes lack those columns and must be rebuilt rather than mixed with
+/// rows carrying the new search vocabulary.
+pub const EMISSION_SEMANTICS_VERSION: u32 = 6;
 
 /// Short commit of the binary, `-dirty` when it was built from a modified
 /// tree. `None` when built without a work tree (release tarballs), which
@@ -109,6 +111,23 @@ impl IndexMetadata {
         Self::default()
     }
 
+    /// Named rebuild diagnostic when this metadata predates or diverges from
+    /// the binary's emission semantics. Pure: callers decide whether to
+    /// refuse, heal, or force a rebuild.
+    #[must_use]
+    pub fn emission_mismatch(&self) -> Option<String> {
+        if self.emission_version == Some(EMISSION_SEMANTICS_VERSION) {
+            return None;
+        }
+        let stored = self
+            .emission_version
+            .map_or_else(|| "none".to_string(), |version| format!("v{version}"));
+        Some(format!(
+            "index emission semantics changed (index: {stored}, binary: v{}); run 'codanna index --force' to rebuild",
+            EMISSION_SEMANTICS_VERSION
+        ))
+    }
+
     /// Update counts from the indexer
     pub fn update_counts(&mut self, symbol_count: u32, file_count: u32) {
         self.symbol_count = symbol_count;
@@ -186,6 +205,18 @@ impl IndexMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emission_mismatch_names_rebuild_command() {
+        let mut meta = IndexMetadata::new();
+        let mismatch = meta.emission_mismatch().expect("unstamped mismatch");
+        assert!(mismatch.contains("index: none"), "{mismatch}");
+        assert!(mismatch.contains("codanna index --force"), "{mismatch}");
+        meta.emission_version = Some(EMISSION_SEMANTICS_VERSION - 1);
+        assert!(meta.emission_mismatch().is_some());
+        meta.emission_version = Some(EMISSION_SEMANTICS_VERSION);
+        assert!(meta.emission_mismatch().is_none());
+    }
 
     #[test]
     fn emission_version_round_trips() {

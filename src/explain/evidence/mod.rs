@@ -185,28 +185,12 @@ pub struct Evidence {
     /// Documentation sections that ground the question; served beside the
     /// code rows, cited `file :: heading`.
     pub docs: Vec<DocSection>,
+    /// Branch orientation for documentation sections that came from an
+    /// indexed branch (empty for default live grep).
+    pub doc_branches: Vec<crate::documents::tree::DocBranchContext>,
     /// Files the project card was built from; the only citations an
     /// orientation answer may use.
     pub card_files: Vec<String>,
-}
-
-/// Path-only fixture signal shared by the supplement penalty and the
-/// rescue trigger: tests/examples/benches/fixtures rows are pool junk,
-/// never top-1 material. Name-based signals stay in `file_penalty`.
-pub(crate) fn is_fixture_path(file: &str) -> bool {
-    file.starts_with("tests/")
-        || file.starts_with("examples/")
-        || file.starts_with("benches/")
-        || file.split('/').any(|part| {
-            matches!(
-                part,
-                "tests" | "fixtures" | "examples" | "benches" | "generated"
-            )
-        })
-        || file
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.starts_with("test_") || name.contains("_test."))
 }
 
 /// True when the pool substantiates nothing: empty, zero usable verdicts
@@ -541,36 +525,8 @@ fn case_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Kinds that define behaviour or a type: what a question about how
-/// something works is answered by. Members, constants, and locals
-/// describe a definition rather than being one.
-#[must_use]
-pub fn is_definition_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "Function"
-            | "Method"
-            | "Struct"
-            | "Enum"
-            | "Trait"
-            | "Interface"
-            | "Class"
-            | "Module"
-            | "Macro"
-            | "TypeAlias"
-    )
-}
-
-/// Pool-junk signal: 2 for test-named rows, 1 for test/fixture paths,
-/// 0 for production code. Lower is better; ordering inverts it.
-#[must_use]
-pub fn path_penalty(file: &str, name: &str) -> u8 {
-    let lower = name.to_lowercase();
-    if lower.starts_with("test_") || lower.ends_with("_test") || lower.starts_with("tests_") {
-        return 2;
-    }
-    if is_fixture_path(file) { 1 } else { 0 }
-}
+pub(crate) use crate::query::search::is_fixture_path;
+pub use crate::query::search::{is_definition_kind, path_penalty};
 
 /// Apply a caller-provided permutation to rows and their citations in
 /// lockstep. The permutation must be an exact bijection over positions
@@ -630,6 +586,7 @@ pub(crate) fn new_evidence(query: &str) -> Evidence {
         followup_terms: Vec::new(),
         interpreted_fresh: false,
         docs: Vec::new(),
+        doc_branches: Vec::new(),
         card_files: Vec::new(),
     }
 }

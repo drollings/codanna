@@ -177,7 +177,7 @@ fn decision_enforce_recall_parity_text_json_row_sets() {
 }
 
 #[test]
-fn decision_enforce_recall_golden_twin_diff() {
+fn decision_enforce_recall_report_fields_hold_directly() {
     let hits = fixture();
     let out = enforce_ranking(
         &hits,
@@ -189,8 +189,16 @@ fn decision_enforce_recall_golden_twin_diff() {
         &[vec![], vec![], vec![], vec![]],
         true,
     );
-    let golden: &str = include_str!("../src/query/enforce_report_golden.json");
-    assert_eq!(out.stable_json(), golden.trim_end());
+    assert_eq!(out.firm, vec![0, 3]);
+    assert_eq!(out.demoted, vec![1]);
+    assert_eq!(out.dropped, vec![2]);
+    assert!(out.unjudged.is_empty());
+    assert!(!out.abstained);
+    assert!(out.reasons.is_empty());
+    assert!(!out.doctrine_abstained);
+    assert!(out.doctrine_reasons.is_empty());
+    assert_eq!(out.grounded, vec![2, 2, 0, 1]);
+    assert!(out.stable_json().contains("\"dropped\": [\n    2\n  ]"));
 }
 
 #[test]

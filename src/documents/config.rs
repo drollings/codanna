@@ -27,6 +27,19 @@ pub struct DocumentsConfig {
     #[serde(default = "default_store_fallback")]
     pub store_fallback: bool,
 
+    /// Prefer verified indexed document-tree branches over live workspace
+    /// grep for explain documentation retrieval. Opt-in and read-only: uses
+    /// an existing store only, falls back to live grep on absence or stale
+    /// misses, and never creates or syncs a store.
+    #[serde(default)]
+    pub tree_primary: bool,
+
+    /// Fallback-only indexed tree retrieval: consult the tree store
+    /// only when live grep yields no qualified section. Opt-in and
+    /// read-only like `tree_primary`.
+    #[serde(default)]
+    pub tree_fallback: bool,
+
     /// Default chunking configuration (applies to all collections unless overridden).
     #[serde(default)]
     pub defaults: ChunkingConfig,
@@ -70,6 +83,8 @@ impl Default for DocumentsConfig {
             enabled: true,
             sync_on_read: true,
             store_fallback: true,
+            tree_primary: false,
+            tree_fallback: false,
             defaults: ChunkingConfig::default(),
             search: SearchConfig::default(),
             collections: HashMap::new(),

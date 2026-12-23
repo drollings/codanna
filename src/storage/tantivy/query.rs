@@ -1,10 +1,21 @@
+use crate::query::search::{
+    HybridSearchConfig, SearchCandidate, SearchChannel, SearchFilters, SearchRequest,
+    identifier_segment_match, score_search_candidates, segment_terms,
+};
+use crate::query::vocabulary::{
+    normalize_search_token, split_identifier_segments, text_token_forms,
+};
 use crate::storage::{MetadataKey, StorageError, StorageResult};
 use crate::{FileId, RelationKind, Relationship, SymbolId, SymbolKind};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tantivy::{
     TantivyDocument as Document, Term,
     collector::{Count, DocSetCollector, TopDocs},
-    query::{BooleanQuery, FuzzyTermQuery, Occur, Query, QueryParser, TermQuery},
+    query::{
+        AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, QueryParser, RegexQuery,
+        TermQuery,
+    },
     schema::{IndexRecordOption, Value},
 };
 
@@ -192,6 +203,435 @@ impl DocumentIndex {
         self.collect_search_results(&searcher, top_docs)
     }
 
+    fn hybrid_filter_clauses(&self, filters: &SearchFilters) -> Vec<(Occur, Box<dyn Query>)> {
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.schema.doc_type, "symbol"),
+                IndexRecordOption::Basic,
+            )),
+        )];
+        if !filters.kinds.is_empty() {
+            let sub = filters
+                .kinds
+                .iter()
+                .map(|kind| {
+                    (
+                        Occur::Should,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.schema.kind, kind),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    )
+                })
+                .collect();
+            clauses.push((Occur::Must, Box::new(BooleanQuery::new(sub))));
+        }
+        if !filters.languages.is_empty() {
+            let sub = filters
+                .languages
+                .iter()
+                .map(|language| {
+                    (
+                        Occur::Should,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.schema.language, language),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    )
+                })
+                .collect();
+            clauses.push((Occur::Must, Box::new(BooleanQuery::new(sub))));
+        }
+        clauses
+    }
+
+    fn wrap_hybrid_filters(&self, filters: &SearchFilters, base: Box<dyn Query>) -> Box<dyn Query> {
+        let mut clauses = vec![(Occur::Must, base)];
+        clauses.extend(self.hybrid_filter_clauses(filters));
+        Box::new(BooleanQuery::new(clauses))
+    }
+
+    fn hybrid_candidate_from_document(
+        &self,
+        doc: &Document,
+        raw_score: f32,
+        channel: Option<SearchChannel>,
+        weight: f32,
+        bm25_scale: f32,
+    ) -> StorageResult<(SearchCandidate, SearchResult)> {
+        let result = self.search_result_from_document(doc, raw_score)?;
+        let is_test = doc
+            .get_first(self.schema.is_test)
+            .and_then(|v| v.as_u64())
+            .map(|v| v != 0);
+        let visibility = doc
+            .get_first(self.schema.visibility)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3) as u8;
+        let channels = channel.into_iter().collect();
+        let score = if channel.is_some() {
+            weight + raw_score.max(0.0) * bm25_scale
+        } else {
+            raw_score
+        };
+        let candidate = SearchCandidate {
+            symbol_id: result.symbol_id.value(),
+            name: result.name.clone(),
+            kind: format!("{:?}", result.kind),
+            file_path: result.file_path.clone(),
+            module_path: result.module_path.clone(),
+            signature: result.signature.clone().unwrap_or_default(),
+            doc: result.doc_comment.clone().unwrap_or_default(),
+            is_test,
+            visibility,
+            score,
+            channels,
+        };
+        Ok((candidate, result))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_hybrid_channel(
+        &self,
+        searcher: &tantivy::Searcher,
+        request: &SearchRequest,
+        config: &HybridSearchConfig,
+        map: &mut HashMap<u32, (SearchCandidate, SearchResult)>,
+        query: &dyn Query,
+        channel: SearchChannel,
+        weight: f32,
+        depth: usize,
+        accept: impl Fn(&SearchCandidate) -> bool,
+    ) -> StorageResult<()> {
+        let top_docs =
+            searcher.search(query, &TopDocs::with_limit(depth.max(1)).order_by_score())?;
+        for (raw_score, address) in top_docs {
+            let doc: Document = searcher.doc(address)?;
+            let (mut candidate, result) = self.hybrid_candidate_from_document(
+                &doc,
+                raw_score,
+                Some(channel),
+                weight,
+                config.bm25_scale,
+            )?;
+            if !matches_hybrid_filters(&result, &request.filters) || !accept(&candidate) {
+                continue;
+            }
+            candidate.channels.sort();
+            merge_hybrid_hit(map, candidate, result);
+        }
+        Ok(())
+    }
+
+    fn hybrid_scored(
+        &self,
+        request: &SearchRequest,
+        config: &HybridSearchConfig,
+    ) -> StorageResult<Vec<(SearchCandidate, SearchResult)>> {
+        if request.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let depth = request.limit.max(1).saturating_mul(8).clamp(
+            request.limit.max(1),
+            config.max_channel_candidates.max(request.limit.max(1)),
+        );
+        let mut map: HashMap<u32, (SearchCandidate, SearchResult)> = HashMap::new();
+        let text = request.text.trim();
+        let normalized = normalize_search_token(text);
+        let terms = segment_terms(request);
+
+        if !normalized.is_empty() && !text.chars().any(char::is_whitespace) {
+            let mut should: Vec<(Occur, Box<dyn Query>)> = vec![(
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.name_lower, &normalized),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            )];
+            if text != normalized {
+                should.push((
+                    Occur::Should,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.schema.name, text),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                ));
+            }
+            let query =
+                self.wrap_hybrid_filters(&request.filters, Box::new(BooleanQuery::new(should)));
+            self.run_hybrid_channel(
+                &searcher,
+                request,
+                config,
+                &mut map,
+                &*query,
+                SearchChannel::Exact,
+                config.exact_weight,
+                depth,
+                |_| true,
+            )?;
+        }
+
+        if normalized.chars().count() >= config.min_prefix_chars.max(1)
+            && !text.chars().any(char::is_whitespace)
+        {
+            let pattern = format!("{}.*", regex::escape(&normalized));
+            if let Ok(regex) = RegexQuery::from_pattern(&pattern, self.schema.name_lower) {
+                let query = self.wrap_hybrid_filters(&request.filters, Box::new(regex));
+                self.run_hybrid_channel(
+                    &searcher,
+                    request,
+                    config,
+                    &mut map,
+                    &*query,
+                    SearchChannel::Prefix,
+                    config.prefix_weight,
+                    depth,
+                    |_| true,
+                )?;
+            }
+        }
+
+        if !terms.is_empty() {
+            let should = terms
+                .iter()
+                .map(|term| {
+                    (
+                        Occur::Should,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.schema.name_segments, term),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    )
+                })
+                .collect();
+            let query =
+                self.wrap_hybrid_filters(&request.filters, Box::new(BooleanQuery::new(should)));
+            self.run_hybrid_channel(
+                &searcher,
+                request,
+                config,
+                &mut map,
+                &*query,
+                SearchChannel::Segment,
+                config.segment_weight,
+                depth,
+                |_| true,
+            )?;
+        }
+
+        let compound_segments = split_identifier_segments(text);
+        if compound_segments.len() >= 2 {
+            let must = compound_segments
+                .iter()
+                .map(|segment| {
+                    (
+                        Occur::Must,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.schema.name_segments, segment),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    )
+                })
+                .collect();
+            let query =
+                self.wrap_hybrid_filters(&request.filters, Box::new(BooleanQuery::new(must)));
+            self.run_hybrid_channel(
+                &searcher,
+                request,
+                config,
+                &mut map,
+                &*query,
+                SearchChannel::Compound,
+                config.compound_weight,
+                depth,
+                |_| true,
+            )?;
+        }
+
+        if !request.terms.is_empty() {
+            let fields = [
+                (self.schema.name_lower, config.fts_name_lower_boost),
+                (self.schema.name_text, config.fts_name_text_boost),
+                (self.schema.doc_comment, config.fts_doc_comment_boost),
+                (self.schema.signature, config.fts_signature_boost),
+                (self.schema.context, config.fts_context_boost),
+                (self.schema.module_text, config.fts_module_text_boost),
+            ];
+            let mut term_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for term in request.terms.iter().take(8) {
+                let mut field_should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                for (field, boost) in fields {
+                    if field == self.schema.name_text && term.chars().count() < 3 {
+                        continue;
+                    }
+                    let term_query = TermQuery::new(
+                        Term::from_field_text(field, term),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    );
+                    field_should.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(Box::new(term_query), boost)) as Box<dyn Query>,
+                    ));
+                }
+                if !field_should.is_empty() {
+                    term_clauses.push((Occur::Should, Box::new(BooleanQuery::new(field_should))));
+                }
+            }
+            if !term_clauses.is_empty() {
+                let query = self.wrap_hybrid_filters(
+                    &request.filters,
+                    Box::new(BooleanQuery::new(term_clauses)),
+                );
+                let terms_for_check = request.terms.clone();
+                self.run_hybrid_channel(
+                    &searcher,
+                    request,
+                    config,
+                    &mut map,
+                    &*query,
+                    SearchChannel::Fts,
+                    config.fts_weight,
+                    depth,
+                    |candidate| fts_accepts(candidate, &terms_for_check),
+                )?;
+            }
+        }
+
+        for term in terms.iter().take(config.max_infix_terms.max(1)) {
+            if term.chars().count() < 2 {
+                continue;
+            }
+            let pattern = format!(".*{}.*", regex::escape(term));
+            let Ok(regex) = RegexQuery::from_pattern(&pattern, self.schema.name_lower) else {
+                continue;
+            };
+            let query = self.wrap_hybrid_filters(&request.filters, Box::new(regex));
+            let term_check = term.clone();
+            self.run_hybrid_channel(
+                &searcher,
+                request,
+                config,
+                &mut map,
+                &*query,
+                SearchChannel::Infix,
+                config.infix_weight,
+                depth,
+                |candidate| identifier_segment_match(&term_check, &candidate.name),
+            )?;
+        }
+
+        if request.text.trim().is_empty()
+            && (!request.filters.kinds.is_empty()
+                || !request.filters.languages.is_empty()
+                || !request.filters.paths.is_empty()
+                || !request.filters.names.is_empty())
+        {
+            let query = self.wrap_hybrid_filters(&request.filters, Box::new(AllQuery));
+            let top_docs =
+                searcher.search(&*query, &TopDocs::with_limit(depth.max(1)).order_by_score())?;
+            for (raw_score, address) in top_docs {
+                let doc: Document = searcher.doc(address)?;
+                let (candidate, result) = self.hybrid_candidate_from_document(
+                    &doc,
+                    raw_score,
+                    None,
+                    0.0,
+                    config.bm25_scale,
+                )?;
+                if matches_hybrid_filters(&result, &request.filters) {
+                    merge_hybrid_hit(&mut map, candidate, result);
+                }
+            }
+        }
+
+        let mut pairs: Vec<(SearchCandidate, SearchResult)> = map.into_values().collect();
+        let mut candidates: Vec<SearchCandidate> = pairs
+            .iter()
+            .map(|(candidate, _)| candidate.clone())
+            .collect();
+        score_search_candidates(request, &mut candidates, config);
+        let mut results_by_id: HashMap<u32, SearchResult> = pairs
+            .drain(..)
+            .map(|(_, result)| (result.symbol_id.value(), result))
+            .collect();
+        let mut out = Vec::new();
+        for candidate in candidates {
+            if let Some(mut result) = results_by_id.remove(&candidate.symbol_id) {
+                result.score = candidate.score;
+                out.push((candidate, result));
+                if out.len() >= request.limit.max(1) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hybrid candidate acquisition returning scored identities/channels.
+    pub fn search_hybrid_candidates(
+        &self,
+        request: &SearchRequest,
+        config: &HybridSearchConfig,
+    ) -> StorageResult<Vec<SearchCandidate>> {
+        Ok(self
+            .hybrid_scored(request, config)?
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect())
+    }
+
+    /// Hybrid search with deterministic channel merge and task-value scoring.
+    pub fn search_hybrid(
+        &self,
+        request: &SearchRequest,
+        config: &HybridSearchConfig,
+    ) -> StorageResult<Vec<SearchResult>> {
+        Ok(self
+            .hybrid_scored(request, config)?
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect())
+    }
+
+    /// Query the materialized identifier-segment dictionary directly.
+    pub fn search_name_segments(
+        &self,
+        segments: &[String],
+        limit: usize,
+    ) -> StorageResult<Vec<SearchResult>> {
+        if segments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.schema.doc_type, "symbol"),
+                IndexRecordOption::Basic,
+            )),
+        )];
+        let should = segments
+            .iter()
+            .map(|segment| {
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.schema.name_segments, segment),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        clauses.push((Occur::Must, Box::new(BooleanQuery::new(should))));
+        let query = BooleanQuery::new(clauses);
+        let top_docs =
+            searcher.search(&query, &TopDocs::with_limit(limit.max(1)).order_by_score())?;
+        self.collect_search_results(&searcher, top_docs)
+    }
+
     /// Mandatory symbol row plus caller-supplied filters; one builder for all lexical rungs.
     fn symbol_filter_clauses(
         &self,
@@ -239,100 +679,101 @@ impl DocumentIndex {
         let mut results = Vec::new();
         for (score, doc_address) in top_docs {
             let doc: Document = searcher.doc(doc_address)?;
+            results.push(self.search_result_from_document(&doc, score)?);
+        }
+        Ok(results)
+    }
 
-            // Extract fields
-            let symbol_id = doc
-                .get_first(self.schema.symbol_id)
-                .and_then(|v| v.as_u64())
-                .and_then(|id| SymbolId::new(id as u32))
-                .ok_or(StorageError::InvalidFieldValue {
-                    field: "symbol_id".to_string(),
-                    reason: "not a valid u32".to_string(),
-                })?;
-
-            let name = doc
-                .get_first(self.schema.name)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let file_path = doc
-                .get_first(self.schema.file_path)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let file_path = self.to_portable_file_path(&file_path).unwrap_or(file_path);
-
-            let line = doc
-                .get_first(self.schema.line_number)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-
-            let column = doc
-                .get_first(self.schema.column)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u16;
-
-            let doc_comment = doc
-                .get_first(self.schema.doc_comment)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            let signature = doc
-                .get_first(self.schema.signature)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            let context = doc
-                .get_first(self.schema.context)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            // Extract kind from its stored Debug representation via the one
-            // kind vocabulary (SymbolKind::from_str); a partial hand-rolled
-            // map here misreported Class/Interface/Enum rows as Function.
-            let kind_str = doc
-                .get_first(self.schema.kind)
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let kind = kind_str.to_lowercase().parse::<SymbolKind>().map_err(|e| {
-                StorageError::InvalidFieldValue {
-                    field: "kind".to_string(),
-                    reason: e.to_string(),
-                }
+    /// Decode one stored symbol document into a search result with score.
+    fn search_result_from_document(
+        &self,
+        doc: &Document,
+        score: f32,
+    ) -> StorageResult<SearchResult> {
+        let symbol_id = doc
+            .get_first(self.schema.symbol_id)
+            .and_then(|v| v.as_u64())
+            .and_then(|id| SymbolId::new(id as u32))
+            .ok_or(StorageError::InvalidFieldValue {
+                field: "symbol_id".to_string(),
+                reason: "not a valid u32".to_string(),
             })?;
 
-            let module_path = doc
-                .get_first(self.schema.module_path)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+        let name = doc
+            .get_first(self.schema.name)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
 
-            let language_id = doc
-                .get_first(self.schema.language)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+        let file_path = doc
+            .get_first(self.schema.file_path)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let file_path = self.to_portable_file_path(&file_path).unwrap_or(file_path);
 
-            results.push(SearchResult {
-                symbol_id,
-                name,
-                kind,
-                file_path,
-                // Stored line_number is the 0-indexed range start; scalar
-                // line fields are 1-indexed editor coordinates.
-                line: line + 1,
-                column,
-                language_id,
-                doc_comment,
-                signature,
-                module_path,
-                score,
-                highlights: Vec::new(), // TODO: Implement highlighting
-                context,
-            });
-        }
+        let line = doc
+            .get_first(self.schema.line_number)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
 
-        Ok(results)
+        let column = doc
+            .get_first(self.schema.column)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
+
+        let doc_comment = doc
+            .get_first(self.schema.doc_comment)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let signature = doc
+            .get_first(self.schema.signature)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let context = doc
+            .get_first(self.schema.context)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let kind_str = doc
+            .get_first(self.schema.kind)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let kind = kind_str.to_lowercase().parse::<SymbolKind>().map_err(|e| {
+            StorageError::InvalidFieldValue {
+                field: "kind".to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+
+        let module_path = doc
+            .get_first(self.schema.module_path)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let language_id = doc
+            .get_first(self.schema.language)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        Ok(SearchResult {
+            symbol_id,
+            name,
+            kind,
+            file_path,
+            line: line + 1,
+            column,
+            language_id,
+            doc_comment,
+            signature,
+            module_path,
+            score,
+            highlights: Vec::new(),
+            context,
+        })
     }
 
     /// Get total number of indexed documents
@@ -626,13 +1067,174 @@ impl DocumentIndex {
     /// No ordering guarantee.
     pub fn for_each_relationship<E: From<StorageError>>(
         &self,
+        visit: impl FnMut(SymbolId, SymbolId, Relationship) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.visit_relationships(self.schema.doc_type, "relationship", visit)
+    }
+
+    pub(crate) fn for_each_scip_relationship(
+        &self,
+        mut visit: impl FnMut(SymbolId, SymbolId, Relationship),
+    ) -> StorageResult<()> {
+        self.visit_relationships(self.schema.relation_provenance, "scip", |from, to, rel| {
+            visit(from, to, rel);
+            Ok(())
+        })
+    }
+
+    /// List persisted SCIP identity records in deterministic order.
+    pub fn list_scip_records(&self) -> StorageResult<Vec<crate::indexing::scip::ScipRecord>> {
+        use crate::indexing::scip::{ScipRange, ScipRecord, ScipRecordKind};
+        let searcher = self.reader.searcher();
+        let query = TermQuery::new(
+            Term::from_field_text(self.schema.doc_type, "scip_record"),
+            IndexRecordOption::Basic,
+        );
+        let top = Self::search_all(&searcher, &query)?;
+        let mut records = Vec::new();
+        for (_score, address) in top {
+            let doc = searcher.doc::<Document>(address)?;
+            let Some(symbol) = doc
+                .get_first(self.schema.name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(kind) = doc
+                .get_first(self.schema.relation_kind)
+                .and_then(|v| v.as_str())
+                .and_then(ScipRecordKind::from_str)
+            else {
+                continue;
+            };
+            let file_path = doc
+                .get_first(self.schema.file_path)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let optional_id = |value: Option<u64>| value.filter(|id| *id > 0).map(|id| id as u32);
+            let symbol_id = optional_id(
+                doc.get_first(self.schema.import_file_id)
+                    .and_then(|v| v.as_u64()),
+            );
+            let enclosing_symbol_id = optional_id(
+                doc.get_first(self.schema.from_symbol_id)
+                    .and_then(|v| v.as_u64()),
+            );
+            let to_symbol_id = optional_id(
+                doc.get_first(self.schema.to_symbol_id)
+                    .and_then(|v| v.as_u64()),
+            );
+            let occurrence_line = doc
+                .get_first(self.schema.line_number)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let occurrence_column = doc
+                .get_first(self.schema.column)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let span = doc
+                .get_first(self.schema.end_line)
+                .and_then(|v| v.as_u64())
+                .map(|end_line| ScipRange {
+                    start_line: occurrence_line,
+                    start_column: occurrence_column,
+                    end_line: end_line as u32,
+                    end_column: doc
+                        .get_first(self.schema.end_column)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32,
+                });
+            let symbol_norm = doc
+                .get_first(self.schema.context)
+                .and_then(|v| v.as_str())
+                .unwrap_or(&symbol)
+                .to_string();
+            let package_norm = doc
+                .get_first(self.schema.module_path)
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let target_symbol = doc
+                .get_first(self.schema.signature)
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let external = doc
+                .get_first(self.schema.kind)
+                .and_then(|v| v.as_str())
+                .is_some_and(|kind| kind == "external");
+            records.push(ScipRecord {
+                symbol,
+                symbol_norm,
+                package_norm,
+                file_path,
+                symbol_id,
+                enclosing_symbol_id,
+                to_symbol_id,
+                target_symbol,
+                relation_kind: kind,
+                external,
+                span,
+                occurrence_line,
+                occurrence_column,
+                language: doc
+                    .get_first(self.schema.language)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                file_hash: doc
+                    .get_first(self.schema.file_hash)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                provenance: "scip",
+            });
+        }
+        records.sort_by(|a, b| {
+            (
+                a.file_path.as_str(),
+                a.occurrence_line,
+                a.occurrence_column,
+                a.relation_kind.as_str(),
+                a.symbol.as_str(),
+                a.symbol_id,
+            )
+                .cmp(&(
+                    b.file_path.as_str(),
+                    b.occurrence_line,
+                    b.occurrence_column,
+                    b.relation_kind.as_str(),
+                    b.symbol.as_str(),
+                    b.symbol_id,
+                ))
+        });
+        Ok(records)
+    }
+
+    fn visit_relationships<E: From<StorageError>>(
+        &self,
+        field: tantivy::schema::Field,
+        value: &str,
         mut visit: impl FnMut(SymbolId, SymbolId, Relationship) -> Result<(), E>,
     ) -> Result<(), E> {
         let searcher = self.reader.searcher();
-        let query = TermQuery::new(
-            Term::from_field_text(self.schema.doc_type, "relationship"),
-            IndexRecordOption::Basic,
-        );
+        let query = BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.doc_type, "relationship"),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ),
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, value),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ),
+        ]);
         let addresses = searcher
             .search(&query, &DocSetCollector)
             .map_err(StorageError::from)?;
@@ -1221,6 +1823,74 @@ impl DocumentIndex {
         } else {
             Ok(None)
         }
+    }
+}
+
+fn matches_hybrid_filters(result: &SearchResult, filters: &SearchFilters) -> bool {
+    if !filters.kinds.is_empty()
+        && !filters
+            .kinds
+            .iter()
+            .any(|kind| kind == &format!("{:?}", result.kind))
+    {
+        return false;
+    }
+    if !filters.languages.is_empty()
+        && !result
+            .language_id
+            .as_ref()
+            .is_some_and(|language| filters.languages.iter().any(|want| want == language))
+    {
+        return false;
+    }
+    let file_lower = result.file_path.to_lowercase();
+    if !filters.paths.is_empty()
+        && !filters
+            .paths
+            .iter()
+            .any(|path| file_lower.contains(&path.to_lowercase()))
+    {
+        return false;
+    }
+    let name_lower = result.name.to_lowercase();
+    if !filters.names.is_empty()
+        && !filters
+            .names
+            .iter()
+            .any(|name| name_lower.contains(&name.to_lowercase()))
+    {
+        return false;
+    }
+    true
+}
+
+fn fts_accepts(candidate: &SearchCandidate, terms: &[String]) -> bool {
+    let tokens = text_token_forms(&format!(
+        "{} {} {} {}",
+        candidate.name, candidate.signature, candidate.doc, candidate.module_path
+    ));
+    terms
+        .iter()
+        .any(|term| tokens.contains(term) || identifier_segment_match(term, &candidate.name))
+}
+
+fn merge_hybrid_hit(
+    map: &mut HashMap<u32, (SearchCandidate, SearchResult)>,
+    candidate: SearchCandidate,
+    result: SearchResult,
+) {
+    if let Some((existing, _)) = map.get_mut(&candidate.symbol_id) {
+        for channel in candidate.channels {
+            if !existing.channels.contains(&channel) {
+                existing.channels.push(channel);
+            }
+        }
+        existing.channels.sort();
+        if candidate.score > existing.score {
+            existing.score = candidate.score;
+        }
+    } else {
+        map.insert(candidate.symbol_id, (candidate, result));
     }
 }
 

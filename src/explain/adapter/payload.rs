@@ -126,6 +126,10 @@ pub struct DocPayload {
     pub store_verified: bool,
     /// Section was truncated.
     pub truncated: bool,
+    /// Optional indexed branch orientation; omitted when absent so default
+    /// live-document payload bytes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<crate::documents::tree::DocBranchContext>,
 }
 
 /// Purpose payload schema version (independent additive variant; the
@@ -278,6 +282,7 @@ impl CodannaPayloadCodec {
             heading_focus: section.heading_focus,
             store_verified: section.store_verified,
             truncated: section.truncated,
+            branch: section.branch.clone(),
         };
         serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null)
     }
@@ -348,6 +353,7 @@ impl CodannaPayloadCodec {
                 heading_hit: payload.heading_hit,
                 heading_focus: payload.heading_focus,
                 store_verified: payload.store_verified,
+                branch: payload.branch,
             });
         }
         let payload = Self::decode_purpose(&doc.payload)?;
@@ -363,6 +369,7 @@ impl CodannaPayloadCodec {
             heading_hit: payload.heading_hit,
             heading_focus: 0.0,
             store_verified: false,
+            branch: None,
         })
     }
 

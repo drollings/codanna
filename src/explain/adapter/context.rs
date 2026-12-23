@@ -37,6 +37,8 @@ pub struct RequestContext {
     pub recall_audit: Option<crate::query::RecallAudit>,
     /// Evidence keys fixed by recall legs.
     pub answer_keys: Vec<String>,
+    /// Branch orientation for indexed documentation candidates.
+    pub doc_branches: Vec<crate::documents::tree::DocBranchContext>,
     /// Whether `--no-chat` was passed.
     pub no_chat: bool,
     /// Whether a chat endpoint is configured and usable.
@@ -109,6 +111,7 @@ impl RequestContext {
             recall_rung: bundle.facts.recall_rung.clone(),
             recall_audit: bundle.facts.recall_audit.clone(),
             answer_keys: bundle.facts.answer_keys.clone(),
+            doc_branches: bundle.doc_branches.clone(),
             no_chat,
             chat_usable: model_identity.usable,
             model_identity,

@@ -202,8 +202,15 @@ impl PurposeRecord {
     /// archived/missing source stay labelled, never silent.
     #[must_use]
     pub fn gaps(&self, live_source_hash: Option<&str>) -> Vec<crate::query::Gap> {
+        self.gaps_for_freshness(self.freshness(live_source_hash))
+    }
+
+    pub(crate) fn gaps_for_freshness(
+        &self,
+        freshness: crate::query::Freshness,
+    ) -> Vec<crate::query::Gap> {
         let mut gaps = Vec::new();
-        match self.freshness(live_source_hash) {
+        match freshness {
             crate::query::Freshness::Stale => gaps.push(crate::query::Gap {
                 kind: crate::query::GAP_STALE_EXCERPT.to_string(),
                 detail: format!(
@@ -211,6 +218,15 @@ impl PurposeRecord {
                     self.citation()
                 ),
             }),
+            crate::query::Freshness::Unverified if !self.archived && !self.subject.is_file() => {
+                gaps.push(crate::query::Gap {
+                    kind: "purpose-unverified".to_string(),
+                    detail: format!(
+                        "purpose metadata for {} has no verified aggregate source hash",
+                        self.citation()
+                    ),
+                })
+            }
             crate::query::Freshness::Unverified => gaps.push(crate::query::Gap {
                 kind: "archived-metadata".to_string(),
                 detail: format!(
@@ -438,13 +454,14 @@ mod tests {
             crate::query::GAP_STALE_EXCERPT
         );
         assert_eq!(record.freshness(None), crate::query::Freshness::Unverified);
-        assert_eq!(record.gaps(None)[0].kind, "archived-metadata");
+        assert_eq!(record.gaps(None)[0].kind, "purpose-unverified");
 
         record.archived = true;
         assert_eq!(
             record.freshness(Some("hash-a")),
             crate::query::Freshness::Unverified
         );
+        assert_eq!(record.gaps(Some("hash-a"))[0].kind, "archived-metadata");
     }
 
     #[test]

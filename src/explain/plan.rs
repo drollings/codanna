@@ -2,7 +2,7 @@
 //!
 //! Deterministic only; the planner never dials and never judges.
 
-use crate::query::{Intent, classify};
+use crate::query::Intent;
 
 /// Planned evidence: classified intent plus serving searches.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -40,11 +40,19 @@ pub fn planned_searches(intent: Intent) -> Vec<&'static str> {
 
 /// Classify the question into a plan; blank questions are usage errors.
 pub fn plan(query_words: &[String]) -> Result<ExplainPlan, String> {
+    plan_with_intent(query_words, true)
+}
+
+/// Classify into a plan while honoring the explicit intent-routing control.
+pub fn plan_with_intent(
+    query_words: &[String],
+    intent_enabled: bool,
+) -> Result<ExplainPlan, String> {
     let query = query_words.join(" ");
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
     }
-    let verdict = classify(&query);
+    let verdict = crate::query::classify_with_enabled(&query, intent_enabled);
     // File-shaped questions list members; the search table never serves them.
     let planned = if super::docs::document_path(&query).is_some() {
         vec!["document-path".to_string()]

@@ -40,6 +40,13 @@ pub struct IndexSchema {
     pub relation_static_call: Field,
     pub relation_provenance: Field,
 
+    // Search-index projection fields (appended after every existing field so
+    // older field ids stay stable).
+    pub name_segments: Field,
+    pub name_lower: Field,
+    pub path_text: Field,
+    pub module_text: Field,
+
     // File info fields
     pub file_id: Field,
     pub file_hash: Field,
@@ -164,6 +171,13 @@ impl IndexSchema {
         // (unknown); writing it requires a rebuilt index, since the
         // stored schema of an older index has no such field id.
         let relation_provenance = builder.add_text_field("relation_provenance", STRING | STORED);
+        // Search projection fields appended after every existing field.
+        // STRING fields are exact-match term dictionaries; TEXT fields use
+        // the default tokenizer for path/module search channels.
+        let name_segments = builder.add_text_field("name_segments", STRING);
+        let name_lower = builder.add_text_field("name_lower", STRING);
+        let path_text = builder.add_text_field("path_text", text_options.clone());
+        let module_text = builder.add_text_field("module_text", text_options);
 
         let schema = builder.build();
         let index_schema = IndexSchema {
@@ -210,6 +224,10 @@ impl IndexSchema {
             import_is_type_only,
             is_test,
             relation_provenance,
+            name_segments,
+            name_lower,
+            path_text,
+            module_text,
         };
 
         (schema, index_schema)
@@ -219,6 +237,31 @@ impl IndexSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_projection_fields_are_appended_after_existing_fields() {
+        let (schema, index_schema) = IndexSchema::build();
+        for name in ["name_segments", "name_lower", "path_text", "module_text"] {
+            assert!(schema.get_field(name).is_ok(), "missing {name}");
+        }
+        let provenance_id = index_schema.relation_provenance.field_id();
+        for (name, field) in [
+            ("name_segments", index_schema.name_segments),
+            ("name_lower", index_schema.name_lower),
+            ("path_text", index_schema.path_text),
+            ("module_text", index_schema.module_text),
+        ] {
+            assert!(
+                field.field_id() > provenance_id,
+                "{name} must be appended after relation_provenance"
+            );
+        }
+        let segments = schema.get_field_entry(index_schema.name_segments);
+        assert!(segments.is_indexed(), "segments are indexed");
+        assert!(!segments.is_stored(), "segments need no stored copy");
+        let path = schema.get_field_entry(index_schema.path_text);
+        assert!(path.is_indexed() && path.is_stored());
+    }
 
     #[test]
     fn test_schema_has_language_field() {

@@ -13,8 +13,8 @@ use crate::explain::adapter::payload::CodannaPayloadCodec;
 use crate::purpose::PurposeRecord;
 use crate::query::vocabulary::{term_grounded_in_forms, text_token_forms};
 
-/// Documents scanned per lookup (storage scan is already bounded).
-const SCAN_LIMIT: usize = 64;
+/// Maximum source files verified per lookup, after matching metadata.
+const VERIFY_LIMIT: usize = 64;
 
 /// One scored purpose hit ready to serve.
 #[derive(Debug, Clone)]
@@ -58,53 +58,39 @@ impl PurposeMetadataSource {
     }
 
     fn live_hash(&self, record: &PurposeRecord) -> Option<String> {
-        match &record.subject {
-            crate::purpose::PurposeSubject::File(path) => {
-                let full = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    self.workspace_root.join(path)
-                };
-                let text = std::fs::read_to_string(&full).ok()?;
-                Some(crate::purpose::source_hash_for_text(&text))
-            }
-            crate::purpose::PurposeSubject::Directory(path) => {
-                let full = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    self.workspace_root.join(path)
-                };
-                full.is_dir().then(|| record.source_hash.clone())
-            }
-            crate::purpose::PurposeSubject::Crate(path) => {
-                let root = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    self.workspace_root.join(path)
-                };
-                let manifest = if root.ends_with("Cargo.toml") {
-                    root
-                } else {
-                    root.join("Cargo.toml")
-                };
-                manifest.is_file().then(|| record.source_hash.clone())
-            }
+        let crate::purpose::PurposeSubject::File(path) = &record.subject else {
+            // No aggregate hash recipe is stored for directory or crate subjects.
+            return None;
+        };
+        if record.archived {
+            return None;
         }
+        let text = std::fs::read_to_string(self.workspace_root.join(path)).ok()?;
+        Some(crate::purpose::source_hash_for_text(&text))
     }
 
     /// Scored, freshness-checked candidates for one query.
     #[must_use]
     pub fn candidates(&self, terms: &[String], limit: usize) -> Vec<PurposeCandidate> {
-        let Ok(hits) = self.index.search_purpose(SCAN_LIMIT) else {
-            return Vec::new();
-        };
+        self.match_candidates(terms, limit)
+            .map_or_else(|_| Vec::new(), |(rows, _)| rows)
+    }
+
+    fn match_candidates(
+        &self,
+        terms: &[String],
+        limit: usize,
+    ) -> crate::storage::StorageResult<(Vec<PurposeCandidate>, usize)> {
         let mut candidates = Vec::new();
-        for hit in hits {
+        if terms.is_empty() {
+            return Ok((candidates, 0));
+        }
+        self.index.for_each_purpose(|hit| {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&hit.context_json) else {
-                continue;
+                return;
             };
             let Some(payload) = CodannaPayloadCodec::decode_purpose(&value) else {
-                continue;
+                return;
             };
             let record = payload.to_record(&hit.text);
             let heading_forms = text_token_forms(&payload.heading);
@@ -123,15 +109,29 @@ impl PurposeMetadataSource {
                 })
                 .count();
             if coverage == 0 {
-                continue;
+                return;
             }
-            let freshness = record.freshness(self.live_hash(&record).as_deref());
             candidates.push(PurposeCandidate {
                 record,
                 coverage,
                 heading_hit,
-                freshness,
+                freshness: crate::query::Freshness::Unverified,
             });
+        })?;
+        // Only matching metadata competes for the live-read budget. Prefer
+        // full coverage before reading source; ties use stable identities.
+        candidates.sort_by(|a, b| {
+            b.coverage
+                .cmp(&a.coverage)
+                .then_with(|| reviewed_rank(&a.record).cmp(&reviewed_rank(&b.record)))
+                .then_with(|| a.record.citation().cmp(&b.record.citation()))
+        });
+        let matched = candidates.len();
+        candidates.truncate(VERIFY_LIMIT.max(limit));
+        for candidate in &mut candidates {
+            candidate.freshness = candidate
+                .record
+                .freshness(self.live_hash(&candidate.record).as_deref());
         }
         // Task-value order: coverage, then freshness, then reviewed,
         // then label. Producer confidence never participates.
@@ -143,7 +143,7 @@ impl PurposeMetadataSource {
                 .then_with(|| a.record.citation().cmp(&b.record.citation()))
         });
         candidates.truncate(limit.max(1));
-        candidates
+        Ok((candidates, matched))
     }
 
     /// Serve candidates as generic doc records plus named gaps.
@@ -156,9 +156,26 @@ impl PurposeMetadataSource {
         Vec<fluent_grounding::grounded::DocRecord>,
         Vec<crate::query::Gap>,
     ) {
-        let candidates = self.candidates(terms, limit);
         let mut docs = Vec::new();
         let mut gaps = Vec::new();
+        let (candidates, matched) = match self.match_candidates(terms, limit) {
+            Ok(result) => result,
+            Err(error) => {
+                return (
+                    docs,
+                    vec![crate::query::Gap {
+                        kind: "purpose-unavailable".into(),
+                        detail: format!("purpose metadata could not be read: {error}"),
+                    }],
+                );
+            }
+        };
+        if matched > candidates.len() {
+            gaps.push(crate::query::Gap {
+                kind: "purpose-capped".into(),
+                detail: format!("serving {} of {matched} matching purpose records; verification shortlist capped at {}", candidates.len(), VERIFY_LIMIT.max(limit)),
+            });
+        }
         for candidate in &candidates {
             let record = &candidate.record;
             let citation = fluent_grounding::grounded::Citation::new(
@@ -186,10 +203,7 @@ impl PurposeMetadataSource {
             // the maximal-topic signal admission and arbitration read.
             let direct = candidate.heading_hit || candidate.coverage >= terms.len().max(1);
             doc.payload = CodannaPayloadCodec::encode_purpose(record, candidate.coverage, direct);
-            let live = self.live_hash(record);
-            for gap in record.gaps(live.as_deref()) {
-                gaps.push(gap);
-            }
+            gaps.extend(record.gaps_for_freshness(candidate.freshness));
             docs.push(doc);
         }
         (docs, gaps)
@@ -315,6 +329,71 @@ mod tests {
         let payload =
             CodannaPayloadCodec::decode_purpose(&docs[0].payload).expect("purpose payload");
         assert_eq!(payload.origin, "comment-derived");
+    }
+
+    #[test]
+    fn aggregate_purpose_is_unverified_after_member_edit() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let member = workspace.path().join("worker.rs");
+        std::fs::write(&member, "pub fn initial() {}\n").unwrap();
+        std::fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let make = |subject| {
+            PurposeRecord::new(
+                subject,
+                "Depot roster",
+                PurposeOrigin::ReviewAnnotated,
+                PurposeReviewState::Reviewed,
+                "original-tree-hash",
+            )
+        };
+        let (_index_dir, index) = index_with(&[
+            make(PurposeSubject::Directory(PathBuf::from("."))),
+            make(PurposeSubject::Crate(PathBuf::from("Cargo.toml"))),
+        ]);
+        let source = PurposeMetadataSource::new(index, workspace.path().to_path_buf());
+        std::fs::write(&member, "pub fn changed() {}\n").unwrap();
+        let (docs, gaps) = source.collect(&["depot".into()], 5);
+        assert_eq!(docs.len(), 2);
+        for doc in docs {
+            assert_eq!(
+                doc.freshness,
+                fluent_grounding::grounded::Freshness::Unverified,
+                "{}",
+                doc.citation.key
+            );
+        }
+        assert_eq!(
+            gaps.iter()
+                .filter(|gap| gap.kind == "purpose-unverified")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn purpose_lookup_reaches_matches_beyond_the_scan_prefix() {
+        let workspace = tempfile::tempdir().unwrap();
+        let records: Vec<_> = (0..65)
+            .map(|n| {
+                PurposeRecord::new(
+                    PurposeSubject::File(PathBuf::from(format!("item{n:03}.rs"))),
+                    format!("Depot roster item{n:03}"),
+                    PurposeOrigin::ReviewAnnotated,
+                    PurposeReviewState::Reviewed,
+                    "fixture-hash",
+                )
+            })
+            .collect();
+        let (_index_dir, index) = index_with(&records);
+        let source = PurposeMetadataSource::new(index, workspace.path().to_path_buf());
+        for n in 0..65 {
+            let term = format!("item{n:03}");
+            assert_eq!(
+                source.candidates(std::slice::from_ref(&term), 1).len(),
+                1,
+                "sole matching record {term} was cut before scoring"
+            );
+        }
     }
 
     #[test]

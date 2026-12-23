@@ -78,26 +78,10 @@ pub struct ScipApplyStats {
     pub edges_added: usize,
     /// Artifact edges already present (heuristic or prior overlay).
     pub edges_existing: usize,
+    /// SCIP definition/reference identity records written.
+    pub records_written: usize,
     /// Loud named gaps (missing/malformed/stale artifacts).
     pub gaps: Vec<crate::query::Gap>,
-}
-
-/// Indexed symbols for one workspace-relative label (cached per pass).
-fn scip_symbols_for<'a>(
-    facade: &IndexFacade,
-    cache: &'a mut HashMap<String, Vec<Symbol>>,
-    root: &Path,
-    label: &str,
-) -> &'a Vec<Symbol> {
-    cache.entry(label.to_string()).or_insert_with(|| {
-        let absolute = root.join(label);
-        let file_id = facade
-            .get_file_id_for_path(label)
-            .or_else(|| facade.get_file_id_for_path(&absolute.to_string_lossy()));
-        file_id
-            .map(|id| facade.get_symbols_by_file(id))
-            .unwrap_or_default()
-    })
 }
 
 /// Outcome counts for one purpose-metadata sync pass.
@@ -957,6 +941,106 @@ impl IndexFacade {
     // Search Methods
     // =========================================================================
 
+    /// Legacy primary search rows bounded for seed-only mode, or the
+    /// full limit otherwise.
+    fn primary_limit(&self, limit: usize) -> usize {
+        if self.seed_only_active() {
+            limit
+                .saturating_sub(crate::explain::policy::HYBRID_SEED_BUDGET)
+                .max(1)
+        } else {
+            limit
+        }
+    }
+
+    /// True when hybrid hits act as seeds expanding the legacy primary
+    /// tail instead of replacing the pool.
+    fn seed_only_active(&self) -> bool {
+        self.settings.recall.hybrid_search && self.settings.recall.hybrid_seed_only
+    }
+
+    /// Convert a graph-neighbor symbol to a search row inheriting the
+    /// seed's score; expansion rows never outrank the primary pool.
+    fn search_result_from_symbol(symbol: &crate::Symbol, score: f32) -> SearchResult {
+        SearchResult {
+            symbol_id: symbol.id,
+            name: symbol.name.to_string(),
+            kind: symbol.kind,
+            file_path: symbol.file_path.to_string(),
+            line: symbol.range.start_line + 1,
+            column: symbol.range.start_column,
+            doc_comment: symbol.doc_comment.as_ref().map(|doc| doc.to_string()),
+            signature: symbol.signature.as_ref().map(|sig| sig.to_string()),
+            module_path: symbol
+                .module_path
+                .as_ref()
+                .map(|module| module.to_string())
+                .unwrap_or_default(),
+            language_id: symbol.language_id.map(|lang| lang.as_str().to_string()),
+            score,
+            highlights: Vec::new(),
+            context: None,
+        }
+    }
+
+    /// Seed-only acquisition: legacy primary rows first, then for each
+    /// top hybrid seed (in hybrid order) the seed itself when new plus
+    /// its graph neighbors (callers then callees, id order), deduped,
+    /// bounded by the caller's limit.
+    fn seeded_search(
+        &self,
+        query: &str,
+        limit: usize,
+        kind_filter: Option<SymbolKind>,
+        module_filter: Option<&str>,
+        language_filter: Option<&str>,
+    ) -> FacadeResult<Vec<SearchResult>> {
+        let primary_limit = self.primary_limit(limit);
+        let mut results = self
+            .document_index
+            .search(
+                query,
+                primary_limit,
+                kind_filter,
+                module_filter,
+                language_filter,
+            )
+            .map_err(crate::IndexError::from)?;
+        let mut seen: std::collections::HashSet<u32> =
+            results.iter().map(|hit| hit.symbol_id.value()).collect();
+        let seeds = self.search_hybrid(
+            query,
+            crate::explain::policy::HYBRID_SEED_BUDGET,
+            kind_filter,
+            module_filter,
+            language_filter,
+        )?;
+        for seed in &seeds {
+            if results.len() >= limit {
+                break;
+            }
+            if seen.insert(seed.symbol_id.value()) {
+                results.push(seed.clone());
+            }
+            let mut neighbors = self.get_calling_functions(seed.symbol_id);
+            neighbors.extend(self.get_called_functions(seed.symbol_id));
+            neighbors.sort_by_key(|symbol| symbol.id.value());
+            neighbors.dedup_by_key(|symbol| symbol.id.value());
+            for neighbor in neighbors {
+                if results.len() >= limit {
+                    break;
+                }
+                if kind_filter.is_some_and(|kind| neighbor.kind != kind) {
+                    continue;
+                }
+                if seen.insert(neighbor.id.value()) {
+                    results.push(Self::search_result_from_symbol(&neighbor, seed.score));
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Full-text search for symbols.
     pub fn search(
         &self,
@@ -966,10 +1050,15 @@ impl IndexFacade {
         module_filter: Option<&str>,
         language_filter: Option<&str>,
     ) -> FacadeResult<Vec<SearchResult>> {
-        let results = self
-            .document_index
-            .search(query, limit, kind_filter, module_filter, language_filter)
-            .map_err(Into::into);
+        let results = if self.seed_only_active() {
+            self.seeded_search(query, limit, kind_filter, module_filter, language_filter)
+        } else if self.settings.recall.hybrid_search {
+            self.search_hybrid(query, limit, kind_filter, module_filter, language_filter)
+        } else {
+            self.document_index
+                .search(query, limit, kind_filter, module_filter, language_filter)
+                .map_err(Into::into)
+        };
         if let Ok(hits) = &results {
             self.shadow_recall_search(
                 query,
@@ -981,6 +1070,53 @@ impl IndexFacade {
             );
         }
         results
+    }
+
+    /// Hybrid symbol search (identifier segments, prefix, compound, FTS,
+    /// CamelCase-infix) with deterministic task-value scoring. Explicit
+    /// opt-in API; default `search`/`search_gated` stay on the existing
+    /// path until calibration earns the default flag.
+    pub fn search_hybrid(
+        &self,
+        query: &str,
+        limit: usize,
+        kind_filter: Option<SymbolKind>,
+        module_filter: Option<&str>,
+        language_filter: Option<&str>,
+    ) -> FacadeResult<Vec<SearchResult>> {
+        let request = crate::query::SearchRequest::parse(query, limit);
+        let config = crate::query::HybridSearchConfig {
+            project_name_tokens: crate::explain::project::project_name_tokens(
+                self.settings.workspace_root.as_deref(),
+            ),
+            ..Default::default()
+        };
+        let mut results = self
+            .document_index
+            .search_hybrid(&request, &config)
+            .map_err(IndexError::from)?;
+        if let Some(kind) = kind_filter {
+            results.retain(|hit| hit.kind == kind);
+        }
+        if let Some(module) = module_filter {
+            results.retain(|hit| hit.module_path == module);
+        }
+        if let Some(language) = language_filter {
+            results.retain(|hit| hit.language_id.as_deref() == Some(language));
+        }
+        results.truncate(limit.max(1));
+        Ok(results)
+    }
+
+    /// Query materialized identifier segments directly (bounded index path).
+    pub fn search_name_segments(
+        &self,
+        segments: &[String],
+        limit: usize,
+    ) -> FacadeResult<Vec<SearchResult>> {
+        self.document_index
+            .search_name_segments(segments, limit)
+            .map_err(IndexError::from)
     }
 
     /// Shadow recall audit for the lexical path; serves nothing, changes nothing.
@@ -1228,13 +1364,18 @@ impl IndexFacade {
         module_filter: Option<&str>,
         language_filter: Option<&str>,
     ) -> FacadeResult<GatedRows<SearchResult>> {
-        let results: Vec<SearchResult> = self
-            .document_index
-            .search(query, limit, kind_filter, module_filter, language_filter)
-            .map_err(crate::IndexError::from)?;
+        let results: Vec<SearchResult> = if self.seed_only_active() {
+            self.seeded_search(query, limit, kind_filter, module_filter, language_filter)?
+        } else if self.settings.recall.hybrid_search {
+            self.search_hybrid(query, limit, kind_filter, module_filter, language_filter)?
+        } else {
+            self.document_index
+                .search(query, limit, kind_filter, module_filter, language_filter)
+                .map_err(crate::IndexError::from)?
+        };
         let cfg = &self.settings.recall;
         let debug = cfg.debug_flow;
-        if !cfg.is_enforce() || !(cfg.ladder || cfg.gate) {
+        if !cfg.is_enforce() || (!cfg.ladder && !cfg.gate) {
             crate::query::debug_emit(
                 debug,
                 "recall.gated",
@@ -1313,6 +1454,9 @@ impl IndexFacade {
                 (Vec::new(), attempted)
             }
         };
+        if !cfg.gate {
+            return Ok(GatedRows::legacy(ladder));
+        }
         Ok(self.enforce_search_rows(query, ladder, attempted))
     }
 
@@ -1335,7 +1479,7 @@ impl IndexFacade {
         };
         let cfg = &self.settings.recall;
         let debug = cfg.debug_flow;
-        if !cfg.is_enforce() || !(cfg.ladder || cfg.gate) {
+        if !cfg.is_enforce() || (!cfg.ladder && !cfg.gate) {
             crate::query::debug_emit(
                 debug,
                 "recall.gated",
@@ -1369,6 +1513,9 @@ impl IndexFacade {
                     ("precise_backing", backing.to_string()),
                 ],
             );
+        }
+        if !cfg.gate {
+            return Ok(GatedRows::legacy(results));
         }
         Ok(self.enforce_semantic_rows(query, results, vec![crate::query::Rung::Vector]))
     }
@@ -1776,7 +1923,6 @@ impl IndexFacade {
         &self,
         store: &crate::indexing::sidecar::SidecarStore,
         label: &str,
-        documented: Option<&[Symbol]>,
     ) -> Result<Option<crate::purpose::PurposeRecord>, crate::indexing::sidecar::SidecarError> {
         let rel = Path::new(label);
         if rel.is_relative()
@@ -1792,24 +1938,7 @@ impl IndexFacade {
                 ),
             ));
         }
-        let Some(symbols) = documented else {
-            return Ok(None);
-        };
-        let Some(root) = self.settings.workspace_root.as_deref() else {
-            return Ok(None);
-        };
-        let full = if rel.is_absolute() {
-            rel.to_path_buf()
-        } else {
-            root.join(rel)
-        };
-        let Ok(text) = std::fs::read_to_string(&full) else {
-            return Ok(None);
-        };
-        Ok(crate::purpose::extract_comment_purpose(
-            symbols,
-            &crate::purpose::source_hash_for_text(&text),
-        ))
+        Ok(None)
     }
 
     fn purpose_hit_matches(
@@ -1885,87 +2014,57 @@ impl IndexFacade {
         let Some(store) = self.purpose_store() else {
             return Ok(stats);
         };
-        let hits = self
-            .document_index
-            .search_purpose(usize::MAX)
-            .map_err(Into::<IndexError>::into)?;
         let mut existing: HashMap<String, (String, String)> = HashMap::new();
-        for hit in &hits {
+        self.document_index.for_each_purpose(|hit| {
             if hit.kind == "file" {
-                existing.insert(
-                    hit.file_path.clone(),
-                    (hit.text.clone(), hit.context_json.clone()),
-                );
+                existing.insert(hit.file_path, (hit.text, hit.context_json));
             }
-        }
-        let indexed_labels: HashSet<String> = self
-            .get_all_indexed_paths()
-            .iter()
-            .map(|stored| self.purpose_label_for_stored(stored))
-            .collect();
+        })?;
+        let mut indexed_labels = HashMap::new();
+        self.document_index
+            .for_each_file_path::<IndexError>(|stored| {
+                indexed_labels.insert(self.purpose_label_for_stored(Path::new(&stored)), stored);
+                Ok(())
+            })?;
 
         // Phase A: sidecar resolution per label (existence + read).
-        // Labels without a sidecar defer to derivation; the full
-        // documented-symbol scan below runs only when at least one
-        // label actually needs it.
+        // Labels without a sidecar defer to comment derivation.
         let mut resolved: HashMap<
             String,
             Result<Option<crate::purpose::PurposeRecord>, crate::indexing::sidecar::SidecarError>,
         > = HashMap::new();
         let mut pending_derivation: Vec<String> = Vec::new();
-        for label in &indexed_labels {
-            let rel = Path::new(label);
-            if !rel.is_relative() {
-                pending_derivation.push(label.clone());
-                continue;
-            }
-            match store.read(rel) {
-                Ok(Some(record)) => {
-                    if record.subject.label() == *label {
-                        resolved.insert(label.clone(), Ok(Some(record)));
-                    } else {
-                        resolved.insert(
-                            label.clone(),
-                            Err(crate::indexing::sidecar::SidecarError::SubjectMismatch(
-                                format!(
-                                    "sidecar subject {} does not match {label}",
-                                    record.subject.key()
-                                ),
-                            )),
-                        );
-                    }
-                }
+        for label in indexed_labels.keys() {
+            match self.resolve_purpose_candidate(&store, label) {
                 Ok(None) => pending_derivation.push(label.clone()),
-                Err(error) => {
-                    resolved.insert(label.clone(), Err(error));
+                candidate => {
+                    resolved.insert(label.clone(), candidate);
                 }
             }
         }
 
-        // Phase B: one documented-symbol scan, only when derivation
-        // is actually needed, then file-hash extraction per label.
+        // Receipt doc hashes let undocumented files skip symbol decoding.
+        // Older or incomplete receipts take the same per-file derivation path.
         if !pending_derivation.is_empty() {
-            let mut documented: HashMap<String, Vec<Symbol>> = HashMap::new();
-            let _ = self.for_each_symbol::<crate::storage::StorageError>(|symbol| {
-                if symbol
-                    .doc_comment
-                    .as_deref()
-                    .is_some_and(|doc| crate::purpose::purpose_text(doc).is_some())
-                {
-                    documented
-                        .entry(symbol.file_path.to_string())
-                        .or_default()
-                        .push(symbol);
-                }
-                Ok(())
-            });
-            for label in &pending_derivation {
-                let candidate = self.resolve_purpose_candidate(
-                    &store,
-                    label,
-                    documented.get(label.as_str()).map(Vec::as_slice),
-                );
-                resolved.insert(label.clone(), candidate);
+            use crate::indexing::freshness::{FreshnessStore, StoreState, doc_hash};
+            let receipts = FreshnessStore::open(&self.settings.index_path, true);
+            let empty_doc = doc_hash(None);
+            for label in pending_derivation {
+                let stored = &indexed_labels[&label];
+                let Some((file_id, hash, _)) = self.document_index.get_file_info(stored)? else {
+                    continue;
+                };
+                let undocumented = matches!(&receipts, StoreState::Clean(receipts)
+                    if receipts.file_hash(stored) == Some(&hash)
+                    && receipts.file_symbols(stored).is_some_and(|symbols| !symbols.is_empty()
+                        && symbols.iter().all(|symbol| symbol.doc_hash == empty_doc)));
+                let record = if undocumented {
+                    None
+                } else {
+                    let symbols = self.document_index.find_symbols_by_file(file_id)?;
+                    crate::purpose::extract_comment_purpose(&symbols, &hash)
+                };
+                resolved.insert(label, Ok(record));
             }
         }
 
@@ -1974,7 +2073,7 @@ impl IndexFacade {
         let mut writes: Vec<crate::purpose::PurposeRecord> = Vec::new();
         let mut deletes: Vec<String> = Vec::new();
         let mut removed_pending = 0usize;
-        for label in &indexed_labels {
+        for label in indexed_labels.keys() {
             let Some(candidate) = resolved.get(label) else {
                 continue;
             };
@@ -2010,7 +2109,7 @@ impl IndexFacade {
         }
         let mut pruned_labels: Vec<String> = Vec::new();
         for label in existing.keys() {
-            if !indexed_labels.contains(label) {
+            if !indexed_labels.contains_key(label) {
                 deletes.push(label.clone());
                 pruned_labels.push(label.clone());
             }
@@ -2021,9 +2120,42 @@ impl IndexFacade {
                 stats.indexed = writes.len();
                 stats.removed = removed_pending;
                 stats.pruned = pruned_labels.len();
-                for label in &pruned_labels {
-                    if Path::new(label).is_relative() {
-                        let _ = store.delete(Path::new(label));
+                let mut orphans: std::collections::BTreeSet<PathBuf> = pruned_labels
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_relative())
+                    .collect();
+                for entry in store.mirrored_sources() {
+                    match entry {
+                        Ok(path)
+                            if !indexed_labels
+                                .contains_key(&path.to_string_lossy().replace('\\', "/")) =>
+                        {
+                            match store.layout().workspace_root().join(&path).try_exists() {
+                                Ok(false) => {
+                                    orphans.insert(path);
+                                }
+                                Ok(true) => {}
+                                Err(error) => {
+                                    stats.errors += 1;
+                                    tracing::warn!(
+                                        "checking purpose source {}: {error}",
+                                        path.display()
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            stats.errors += 1;
+                            tracing::warn!("enumerating purpose sidecars: {error}");
+                        }
+                    }
+                }
+                for label in orphans {
+                    if let Err(error) = store.delete(&label) {
+                        stats.errors += 1;
+                        tracing::warn!("pruning purpose sidecar {}: {error}", label.display());
                     }
                 }
             }
@@ -2040,27 +2172,14 @@ impl IndexFacade {
             return Ok(stats);
         };
         let label = rel.to_string_lossy().replace('\\', "/");
-        let documented: Vec<Symbol> = self
-            .get_file_id_for_path(&label)
-            .map(|file_id| self.get_symbols_by_file(file_id))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|symbol| {
-                symbol
-                    .doc_comment
-                    .as_deref()
-                    .is_some_and(|doc| crate::purpose::purpose_text(doc).is_some())
-            })
-            .collect();
-        let existing_hit = self
-            .document_index
-            .search_purpose(512)
-            .ok()
-            .and_then(|hits| {
-                hits.into_iter()
-                    .find(|hit| hit.file_path == label && hit.kind == "file")
-            });
-        let candidate = self.resolve_purpose_candidate(&store, &label, Some(&documented));
+        let existing_hit = self.document_index.find_file_purpose(&label)?;
+        let mut candidate = self.resolve_purpose_candidate(&store, &label);
+        if matches!(candidate, Ok(None))
+            && let Some((file_id, hash, _)) = self.document_index.get_file_info(&label)?
+        {
+            let symbols = self.document_index.find_symbols_by_file(file_id)?;
+            candidate = Ok(crate::purpose::extract_comment_purpose(&symbols, &hash));
+        }
         let existing_ref = existing_hit
             .as_ref()
             .map(|hit| (hit.text.as_str(), hit.context_json.as_str()));
@@ -2083,38 +2202,35 @@ impl IndexFacade {
         let (artifacts, mut gaps) =
             crate::indexing::scip::collect_artifacts(&self.settings.indexing.scip_paths);
         let root = self.settings.workspace_root.clone().unwrap_or_default();
-        let nonempty = self.document_count().unwrap_or(0) > 0;
-        let read_store = match crate::indexing::freshness::FreshnessStore::open(
-            &self.settings.index_path,
-            nonempty,
-        ) {
-            crate::indexing::freshness::StoreState::Clean(store) => Some(store),
-            crate::indexing::freshness::StoreState::Dirty(detail) => {
-                gaps.push(crate::query::Gap {
-                    kind: "scip-stale".to_string(),
-                    detail: format!(
-                        "freshness receipts unreadable ({detail}); stale checks skipped, overlay applied with gaps"
-                    ),
-                });
-                None
-            }
-        };
-        let mut write_store =
-            crate::indexing::freshness::FreshnessStore::open_for_write(&self.settings.index_path);
-        let mut recorded_any = false;
-
-        let mut symbols_cache: HashMap<String, Vec<Symbol>> = HashMap::new();
         let mut covered: HashSet<String> = HashSet::new();
-        let mut stale_files: HashSet<String> = HashSet::new();
-        let mut definitions: HashMap<String, SymbolId> = HashMap::new();
-        // (from, to, kind) edges to add this pass.
+        let mut previous = HashMap::new();
+        let mut previous_count = 0;
+        self.document_index
+            .for_each_scip_relationship(|from, to, rel| {
+                previous_count += 1;
+                previous.insert((from, to, rel.kind), rel);
+            })?;
         let mut additions: Vec<(SymbolId, SymbolId, Relationship)> = Vec::new();
-        let mut planned: HashSet<(u32, u32, u8)> = HashSet::new();
-        let mut existing_cache: HashMap<(u32, u8), Vec<u32>> = HashMap::new();
+        let mut planned = HashSet::new();
+        let mut existing_cache = HashMap::new();
+        let mut unchanged = 0;
+        let mut records: Vec<crate::indexing::scip::ScipRecord> = Vec::new();
+        let mut previous_records = self.document_index.list_scip_records()?;
 
-        for artifact in &artifacts {
-            let bytes = match std::fs::read(artifact) {
-                Ok(bytes) => bytes,
+        'artifact: for artifact in &artifacts {
+            let loaded = (|| {
+                use std::io::Read;
+                let mut file = std::fs::File::open(artifact)?;
+                let modified = file.metadata()?.modified()?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                if file.metadata()?.modified()? != modified {
+                    return Err(std::io::Error::other("artifact changed while reading"));
+                }
+                Ok::<_, std::io::Error>((bytes, modified))
+            })();
+            let (bytes, modified) = match loaded {
+                Ok(loaded) => loaded,
                 Err(error) => {
                     gaps.push(crate::query::Gap {
                         kind: "scip-missing".to_string(),
@@ -2126,8 +2242,6 @@ impl IndexFacade {
                     continue;
                 }
             };
-            let artifact_hash =
-                crate::purpose::source_hash_for_text(&String::from_utf8_lossy(&bytes));
             let index = match crate::indexing::scip::decode_index(&bytes) {
                 Ok(index) => index,
                 Err(detail) => {
@@ -2142,72 +2256,289 @@ impl IndexFacade {
                 }
             };
 
-            // Definitions first: symbol string -> indexed definition.
+            // Verify every covered file before trusting a definition or a
+            // reference. A newer reindex cannot make an older artifact fresh.
+            let mut files = HashMap::new();
+            let mut file_hashes: HashMap<String, String> = HashMap::new();
             for document in &index.documents {
-                let label = document.relative_path.trim_start_matches("./").to_string();
-                if label.is_empty() || stale_files.contains(&label) {
+                let label = document.relative_path.trim_start_matches("./");
+                if label.is_empty() || files.contains_key(label) {
                     continue;
                 }
-                let symbols = scip_symbols_for(self, &mut symbols_cache, &root, &label).clone();
-                if symbols.is_empty() {
-                    continue;
+                let path = Path::new(label);
+                if !path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    gaps.push(crate::query::Gap {
+                        kind: "scip-malformed".into(),
+                        detail: format!(
+                            "SCIP artifact {} has invalid source path {label}",
+                            artifact.display()
+                        ),
+                    });
+                    continue 'artifact;
                 }
-                covered.insert(label.clone());
+                let source = root.join(path);
+                let file = match self.document_index.get_file_info(label)? {
+                    Some(file) => Some(file),
+                    None => self
+                        .document_index
+                        .get_file_info(&source.to_string_lossy())?,
+                };
+                let Some((file_id, indexed_hash, _)) = file else {
+                    continue;
+                };
+                let fresh = source
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|mtime| mtime <= modified)
+                    && std::fs::read_to_string(&source)
+                        .is_ok_and(|text| crate::indexing::calculate_hash(&text) == indexed_hash);
+                if !fresh {
+                    gaps.push(crate::query::Gap {
+                        kind: "scip-stale".into(),
+                        detail: format!("SCIP coverage for {label} is stale against live bytes or artifact time; heuristic resolution serving"),
+                    });
+                    continue 'artifact;
+                }
+                file_hashes.insert(label.to_string(), indexed_hash.clone());
+                files.insert(label, self.document_index.find_symbols_by_file(file_id)?);
+            }
+            covered.extend(files.keys().map(|label| (*label).to_string()));
+
+            let mut definitions = HashMap::new();
+            let mut declared = HashSet::new();
+            for document in &index.documents {
+                let symbols = files.get(document.relative_path.trim_start_matches("./"));
                 for occurrence in &document.occurrences {
-                    if occurrence.is_definition
+                    if !occurrence.is_definition {
+                        continue;
+                    }
+                    declared.insert(occurrence.symbol.as_str());
+                    if let Some(symbols) = symbols
                         && let Some(span) = occurrence.span
                         && let Some(id) = crate::indexing::scip::innermost_containing(
-                            &symbols,
+                            symbols,
                             span.start_line,
                             span.start_column,
                         )
                     {
-                        definitions.entry(occurrence.symbol.clone()).or_insert(id);
+                        definitions.entry(occurrence.symbol.as_str()).or_insert(id);
+                    }
+                }
+            }
+            let resolve_fallback = |symbol: &str| -> Option<SymbolId> {
+                if declared.contains(symbol) {
+                    return None;
+                }
+                crate::indexing::scip::symbol_short_name(symbol)
+                    .map(|name| self.find_symbols_by_name(&name, None))
+                    .map(|found| {
+                        found
+                            .into_iter()
+                            .filter(|candidate| files.contains_key(candidate.file_path.as_ref()))
+                            .collect::<Vec<_>>()
+                    })
+                    .and_then(|found| (found.len() == 1).then(|| found[0].id))
+            };
+
+            // Persist SCIP definition/reference/relationship identity in the
+            // existing index, including external/unresolved references.
+            for document in &index.documents {
+                let label = document.relative_path.trim_start_matches("./");
+                let Some(symbols) = files.get(label) else {
+                    continue;
+                };
+                let Some(file_hash) = file_hashes.get(label) else {
+                    continue;
+                };
+                for occurrence in &document.occurrences {
+                    if occurrence.symbol.is_empty() {
+                        continue;
+                    }
+                    if occurrence.is_definition {
+                        let resolved = definitions.get(occurrence.symbol.as_str()).copied();
+                        records.push(crate::indexing::scip::ScipRecord::new(
+                            &occurrence.symbol,
+                            label,
+                            crate::indexing::scip::ScipRecordKind::Definition,
+                            resolved.map(|id| id.value()),
+                            None,
+                            None,
+                            None,
+                            occurrence.span,
+                            &document.language,
+                            file_hash,
+                        ));
+                    } else {
+                        let target = definitions
+                            .get(occurrence.symbol.as_str())
+                            .copied()
+                            .or_else(|| resolve_fallback(&occurrence.symbol));
+                        let anchor = occurrence.enclosing_range.or(occurrence.span);
+                        let enclosing = anchor
+                            .and_then(|anchor| {
+                                crate::indexing::scip::innermost_containing(
+                                    symbols,
+                                    anchor.start_line,
+                                    anchor.start_column,
+                                )
+                            })
+                            .map(|id| id.value());
+                        records.push(crate::indexing::scip::ScipRecord::new(
+                            &occurrence.symbol,
+                            label,
+                            crate::indexing::scip::ScipRecordKind::Reference,
+                            target.map(|id| id.value()),
+                            enclosing,
+                            target.map(|id| id.value()),
+                            None,
+                            occurrence.span,
+                            &document.language,
+                            file_hash,
+                        ));
+                    }
+                }
+                for info in &document.symbols {
+                    if info.relationships.is_empty() {
+                        continue;
+                    }
+                    let from_id = definitions
+                        .get(info.symbol.as_str())
+                        .copied()
+                        .or_else(|| resolve_fallback(&info.symbol));
+                    let relationship_span = document
+                        .occurrences
+                        .iter()
+                        .find(|occurrence| {
+                            occurrence.is_definition && occurrence.symbol == info.symbol
+                        })
+                        .and_then(|occurrence| occurrence.span);
+                    for relationship in &info.relationships {
+                        let kind = if relationship.is_implementation {
+                            crate::indexing::scip::ScipRecordKind::Implements
+                        } else if relationship.is_type_definition {
+                            crate::indexing::scip::ScipRecordKind::Extends
+                        } else {
+                            continue;
+                        };
+                        if relationship.symbol.is_empty() {
+                            continue;
+                        }
+                        let target = definitions
+                            .get(relationship.symbol.as_str())
+                            .copied()
+                            .or_else(|| resolve_fallback(&relationship.symbol));
+                        records.push(crate::indexing::scip::ScipRecord::new(
+                            &info.symbol,
+                            label,
+                            kind,
+                            from_id.map(|id| id.value()),
+                            None,
+                            target.map(|id| id.value()),
+                            Some(relationship.symbol.clone()),
+                            relationship_span,
+                            &document.language,
+                            file_hash,
+                        ));
+                    }
+                }
+            }
+
+            // Compiler-declared implementation/type relationships become
+            // Implements/Extends edges when both endpoints map to indexed symbols.
+            for document in &index.documents {
+                for info in &document.symbols {
+                    if info.relationships.is_empty() {
+                        continue;
+                    }
+                    let Some(from_id) = definitions
+                        .get(info.symbol.as_str())
+                        .copied()
+                        .or_else(|| resolve_fallback(&info.symbol))
+                    else {
+                        continue;
+                    };
+                    for relationship in &info.relationships {
+                        let kind = if relationship.is_implementation {
+                            RelationKind::Implements
+                        } else if relationship.is_type_definition {
+                            RelationKind::Extends
+                        } else {
+                            continue;
+                        };
+                        if relationship.symbol.is_empty() {
+                            continue;
+                        }
+                        let Some(def_id) = definitions
+                            .get(relationship.symbol.as_str())
+                            .copied()
+                            .or_else(|| resolve_fallback(&relationship.symbol))
+                        else {
+                            continue;
+                        };
+                        if from_id == def_id {
+                            continue;
+                        }
+                        let key = (from_id, def_id, kind);
+                        if !planned.insert(key) {
+                            continue;
+                        }
+                        let existing = match existing_cache.entry((from_id, kind)) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                                self.document_index
+                                    .get_relationships_from(from_id, kind)?
+                                    .into_iter()
+                                    .filter(|(_, _, rel)| {
+                                        !rel.metadata.as_ref().is_some_and(|m| {
+                                            m.provenance == Some(crate::RelationProvenance::Scip)
+                                        })
+                                    })
+                                    .map(|(_, to, _)| to)
+                                    .collect::<HashSet<_>>(),
+                            ),
+                        };
+                        if existing.contains(&def_id) {
+                            stats.edges_existing += 1;
+                            continue;
+                        }
+                        let relationship = Relationship::new(kind).with_metadata(
+                            crate::relationship::RelationshipMetadata::new()
+                                .with_provenance(crate::RelationProvenance::Scip),
+                        );
+                        if previous.get(&key) == Some(&relationship) {
+                            unchanged += 1;
+                            stats.edges_existing += 1;
+                        }
+                        additions.push((from_id, def_id, relationship));
                     }
                 }
             }
 
             // References second pass over the same artifact.
             for document in &index.documents {
-                let label = document.relative_path.trim_start_matches("./").to_string();
-                if label.is_empty() || !covered.contains(&label) || stale_files.contains(&label) {
+                let Some(symbols) = files.get(document.relative_path.trim_start_matches("./"))
+                else {
                     continue;
-                }
-                // Staleness: live bytes must still match the receipt
-                // the index was built from; otherwise the artifact
-                // describes older source and must not gain authority.
-                let live_hash = std::fs::read_to_string(root.join(&label))
-                    .ok()
-                    .map(|text| crate::purpose::source_hash_for_text(&text));
-                let receipt_hash = read_store
-                    .as_ref()
-                    .and_then(|store| store.file_hash(&label).map(str::to_string));
-                if receipt_hash.is_some() && receipt_hash != live_hash {
-                    stale_files.insert(label.clone());
-                    gaps.push(crate::query::Gap {
-                        kind: "scip-stale".to_string(),
-                        detail: format!(
-                            "SCIP coverage for {label} is stale against live bytes; heuristic resolution serving"
-                        ),
-                    });
-                    continue;
-                }
-                let symbols = scip_symbols_for(self, &mut symbols_cache, &root, &label).clone();
+                };
                 for occurrence in &document.occurrences {
                     if occurrence.is_definition || occurrence.symbol.is_empty() {
                         continue;
                     }
-                    let Some(def_id) = definitions.get(&occurrence.symbol).copied().or_else(|| {
-                        crate::indexing::scip::symbol_short_name(&occurrence.symbol)
-                            .and_then(|name| Some(self.find_symbols_by_name(&name, None)))
-                            .and_then(|found| (found.len() == 1).then(|| found[0].id))
-                    }) else {
+                    let symbol = occurrence.symbol.as_str();
+                    let Some(def_id) = definitions
+                        .get(symbol)
+                        .copied()
+                        .or_else(|| resolve_fallback(symbol))
+                    else {
                         continue;
                     };
                     let anchor = occurrence.enclosing_range.or(occurrence.span);
                     let Some(anchor) = anchor else { continue };
                     let Some(from_id) = crate::indexing::scip::innermost_containing(
-                        &symbols,
+                        symbols,
                         anchor.start_line,
                         anchor.start_column,
                     ) else {
@@ -2221,59 +2552,91 @@ impl IndexFacade {
                         Some(SymbolKind::Function | SymbolKind::Method) => RelationKind::Calls,
                         _ => RelationKind::References,
                     };
-                    let key = (from_id.value(), def_id.value(), kind as u8);
-                    if planned.contains(&key) {
+                    let key = (from_id, def_id, kind);
+                    if !planned.insert(key) {
                         continue;
                     }
-                    let existing = existing_cache
-                        .entry((from_id.value(), kind as u8))
-                        .or_insert_with(|| {
+                    let existing = match existing_cache.entry((from_id, kind)) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
                             self.document_index
-                                .get_relationships_from(from_id, kind)
-                                .unwrap_or_default()
+                                .get_relationships_from(from_id, kind)?
                                 .into_iter()
-                                .map(|(_, to, _)| to.value())
-                                .collect()
-                        });
-                    if existing.contains(&def_id.value()) {
+                                .filter(|(_, _, rel)| {
+                                    !rel.metadata.as_ref().is_some_and(|m| {
+                                        m.provenance == Some(crate::RelationProvenance::Scip)
+                                    })
+                                })
+                                .map(|(_, to, _)| to)
+                                .collect::<HashSet<_>>(),
+                        ),
+                    };
+                    if existing.contains(&def_id) {
                         stats.edges_existing += 1;
-                        planned.insert(key);
                         continue;
                     }
-                    planned.insert(key);
                     let mut metadata = crate::relationship::RelationshipMetadata::new()
                         .with_provenance(crate::RelationProvenance::Scip);
                     if let Some(span) = occurrence.span {
-                        metadata.line = Some(span.start_line.saturating_add(1));
+                        metadata.line = Some(span.start_line);
                         metadata.column = Some(span.start_column as u16);
                     }
-                    additions.push((
-                        from_id,
-                        def_id,
-                        Relationship::new(kind).with_metadata(metadata),
-                    ));
-                }
-                if write_store.file_hash(&label).is_some()
-                    && write_store.file_scip_hash(&label) != Some(artifact_hash.as_str())
-                {
-                    write_store.record_scip_hash(&label, &artifact_hash);
-                    recorded_any = true;
+                    let relationship = Relationship::new(kind).with_metadata(metadata);
+                    if previous.get(&key) == Some(&relationship) {
+                        unchanged += 1;
+                        stats.edges_existing += 1;
+                    }
+                    additions.push((from_id, def_id, relationship));
                 }
             }
         }
 
-        if !additions.is_empty() {
+        let sort_records = |items: &mut Vec<crate::indexing::scip::ScipRecord>| {
+            items.sort_by(|a, b| {
+                (
+                    a.file_path.as_str(),
+                    a.occurrence_line,
+                    a.occurrence_column,
+                    a.relation_kind.as_str(),
+                    a.symbol.as_str(),
+                    a.symbol_id,
+                    a.to_symbol_id,
+                    a.external,
+                )
+                    .cmp(&(
+                        b.file_path.as_str(),
+                        b.occurrence_line,
+                        b.occurrence_column,
+                        b.relation_kind.as_str(),
+                        b.symbol.as_str(),
+                        b.symbol_id,
+                        b.to_symbol_id,
+                        b.external,
+                    ))
+            });
+            items.dedup();
+        };
+        sort_records(&mut records);
+        sort_records(&mut previous_records);
+        let records_changed = previous_records != records;
+        if unchanged != additions.len() || unchanged != previous_count || records_changed {
             self.document_index.start_batch()?;
             let staged = (|| {
+                self.document_index.delete_scip_relationships()?;
+                self.document_index.delete_scip_records()?;
                 for (from, to, rel) in &additions {
                     self.document_index.store_relationship(*from, *to, rel)?;
+                }
+                for record in &records {
+                    self.document_index.store_scip_record(record)?;
                 }
                 Ok::<(), crate::storage::StorageError>(())
             })();
             match staged {
                 Ok(()) => {
                     self.document_index.commit_batch()?;
-                    stats.edges_added = additions.len();
+                    stats.edges_added = additions.len() - unchanged;
+                    stats.records_written = if records_changed { records.len() } else { 0 };
                 }
                 Err(error) => {
                     let _ = self.document_index.rollback_batch();
@@ -2286,15 +2649,27 @@ impl IndexFacade {
                 }
             }
         }
-        if recorded_any && let Err(error) = write_store.commit() {
-            gaps.push(crate::query::Gap {
-                kind: "scip-fault".to_string(),
-                detail: format!("recording SCIP artifact hashes failed ({error})"),
-            });
-        }
         stats.files_covered = covered.len();
         stats.gaps = gaps;
         Ok(stats)
+    }
+
+    /// Read back persisted SCIP definition/reference identity records.
+    /// Read-only: never writes, syncs, or creates an index.
+    pub fn scip_records(&self) -> FacadeResult<Vec<crate::indexing::scip::ScipRecord>> {
+        Ok(self.document_index.list_scip_records()?)
+    }
+
+    /// Read persisted SCIP identity records for one source file label.
+    pub fn scip_records_for_file(
+        &self,
+        file_path: &str,
+    ) -> FacadeResult<Vec<crate::indexing::scip::ScipRecord>> {
+        Ok(self
+            .scip_records()?
+            .into_iter()
+            .filter(|record| record.file_path == file_path)
+            .collect())
     }
 
     fn run_scip_overlay_warn(&self) {
@@ -2458,6 +2833,7 @@ impl IndexFacade {
             }
         }
 
+        self.run_scip_overlay_warn();
         if stats.cached {
             Ok(crate::IndexingResult::Cached(stats.file_id))
         } else {
@@ -2685,6 +3061,7 @@ impl IndexFacade {
         if let Err(error) = self.sync_purpose_metadata() {
             tracing::warn!("purpose sync after deferred resolve: {error}");
         }
+        self.run_scip_overlay_warn();
         Ok(())
     }
 

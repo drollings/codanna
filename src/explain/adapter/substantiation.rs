@@ -131,8 +131,12 @@ impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationP
 }
 
 /// Serving requires a verified witness for narrative. The legacy policy
-/// remains available to calibration fixtures with synthetic records.
-pub(crate) struct VerifiedSubstantiation;
+/// remains available to calibration fixtures with synthetic records. The
+/// optional prose gate additionally requires the named relevant-row floor
+/// from `crate::explain::policy`; disabled reproduces legacy exactly.
+pub(crate) struct VerifiedSubstantiation {
+    pub(crate) prose_gate: bool,
+}
 
 impl fluent_grounding::grounded::SubstantiationPolicy for VerifiedSubstantiation {
     fn substantiate(
@@ -155,6 +159,30 @@ impl fluent_grounding::grounded::SubstantiationPolicy for VerifiedSubstantiation
             return Substantiation::Ungrounded {
                 reasons: input.grounding.reasons.clone(),
             };
+        }
+        if self.prose_gate {
+            use crate::explain::adapter::payload::CodannaPayloadCodec;
+            use crate::explain::policy::{ProseDecision, ProseFacts, gated_prose_decision};
+            let mut relevant = 0usize;
+            let mut partial = 0usize;
+            for record in input.records.iter() {
+                match CodannaPayloadCodec::effective_judge_label(record).as_deref() {
+                    Some("relevant") => relevant += 1,
+                    Some("partial") => partial += 1,
+                    _ => {}
+                }
+            }
+            let facts = ProseFacts {
+                relevant,
+                partial,
+                docs_present: !input.docs.is_empty(),
+                doctrine_abstained: input.grounding.abstained,
+            };
+            if let ProseDecision::Withhold { reason } = gated_prose_decision(true, &facts) {
+                return Substantiation::Ungrounded {
+                    reasons: vec![reason.to_string()],
+                };
+            }
         }
         CodannaSubstantiationPolicy.substantiate(input)
     }

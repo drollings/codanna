@@ -88,6 +88,11 @@ fn create_custom_help() -> String {
     }
     help.push_str("  -c, --config <CONFIG>  Path to project-layer settings.toml file (layered over user config)\n");
     help.push_str("      --no-user-config   Ignore ~/.config/codanna/settings.toml (reproducible single-file mode)\n");
+    help.push_str(
+        "      --no-intent        Disable intent routing (control for recall comparisons)\n",
+    );
+    help.push_str("      --no-ladder        Disable the ordered recall ladder (control for recall comparisons)\n");
+    help.push_str("      --no-gate          Disable the deterministic grounding gate (control for recall comparisons)\n");
     help.push_str("      --debug            Show detailed diagnostics (loading info plus JSONL events on stderr)\n");
     help.push_str("  -h, --help             Print help\n");
     help.push_str("  -V, --version          Print version\n\n");
@@ -193,6 +198,14 @@ pub enum Commands {
         scip: Vec<PathBuf>,
     },
 
+    /// Write a reviewed file-purpose note for the next index sync
+    Purpose {
+        /// Workspace-relative or absolute source file path
+        source: PathBuf,
+        /// Purpose text to record
+        text: String,
+    },
+
     /// Add a directory to the indexed paths list
     #[command(about = "Add a directory to be indexed")]
     AddDir {
@@ -294,6 +307,11 @@ pub enum Commands {
         /// serves. Closed decision verdicts still run when configured.
         #[arg(long)]
         chat: bool,
+
+        /// Disable the chat model stages explicitly (overrides --chat;
+        /// deterministic digest serves with zero chat dials)
+        #[arg(long)]
+        no_chat: bool,
 
         /// Include routing and judge provenance
         #[arg(long)]
@@ -419,7 +437,7 @@ pub enum Commands {
     #[command(
         about = "Execute MCP tools directly",
         long_about = "Execute MCP tools directly without spawning a server.\n\nSupports positional arguments, key=value pairs, and JSON arguments.",
-        after_help = "Tools:\n  find_symbol       <name>              Exact name lookup\n  search_symbols    query:<text>        Fuzzy text search (kind:<type> limit:<n>)\n  get_calls         <name|symbol_id:N>  What this symbol calls\n  find_callers      <name|symbol_id:N>  What calls this symbol\n  analyze_impact    <name|symbol_id:N>  Full dependency graph\n  semantic_search_docs query:<text>     Code search by meaning\n  semantic_search_with_context query:<text>  Search with relationships\n  search_documents  query:<text>        Search markdown/text docs\n  get_index_info                        Index stats\n  explain           question text         Composed cited answer in one call (plan:<bool> no_chat:<bool> limit:<n>)\n\nExamples:\n  codanna mcp find_symbol <name>\n  codanna mcp search_symbols query:<text> kind:function\n  codanna mcp get_calls <name>\n  codanna mcp get_calls symbol_id:<N>\n  codanna mcp semantic_search_docs query:\"<text>\" limit:5\n  codanna mcp search_symbols query:<text> --json | jq '.data[].symbol_id'"
+        after_help = "Tools:\n  find_symbol       <name>              Exact name lookup\n  search_symbols    query:<text>        Fuzzy text search (kind:<type> limit:<n>)\n  get_calls         <name|symbol_id:N>  What this symbol calls\n  find_callers      <name|symbol_id:N>  What calls this symbol\n  analyze_impact    <name|symbol_id:N>  Full dependency graph\n  semantic_search_docs query:<text>     Code search by meaning\n  semantic_search_with_context query:<text>  Search with relationships\n  search_documents  query:<text>        Search markdown/text docs\n  get_index_info                        Index stats\n  explain           question text         Composed cited answer in one call (plan:<bool> chat:<bool> limit:<n>)\n\nExamples:\n  codanna mcp find_symbol <name>\n  codanna mcp search_symbols query:<text> kind:function\n  codanna mcp get_calls <name>\n  codanna mcp get_calls symbol_id:<N>\n  codanna mcp semantic_search_docs query:\"<text>\" limit:5\n  codanna mcp search_symbols query:<text> --json | jq '.data[].symbol_id'"
     )]
     Mcp {
         /// Tool to call

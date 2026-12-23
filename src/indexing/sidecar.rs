@@ -235,6 +235,46 @@ impl SidecarStore {
         &self.layout
     }
 
+    /// Create or replace a reviewed note keyed to the current source bytes.
+    pub fn annotate(&self, source: &Path, purpose: &str) -> SidecarResult<PathBuf> {
+        let root = self.layout.workspace_root().canonicalize()?;
+        let full = root.join(source).canonicalize()?;
+        let relative = full.strip_prefix(&root).map_err(|_| {
+            SidecarError::EscapesRoot(format!("{} is outside the workspace", source.display()))
+        })?;
+        let purpose = purpose.trim();
+        if purpose.is_empty() || !full.is_file() {
+            return Err(SidecarError::InvalidRecord(
+                "a source file and non-empty purpose are required".into(),
+            ));
+        }
+        let body = std::fs::read_to_string(full.as_path())?;
+        let record = PurposeRecord::new(
+            PurposeSubject::File(relative.to_path_buf()),
+            purpose,
+            crate::purpose::PurposeOrigin::ReviewAnnotated,
+            crate::purpose::PurposeReviewState::Reviewed,
+            crate::purpose::source_hash_for_text(&body),
+        );
+        self.write(relative, &record)
+    }
+
+    /// Discover mirrored files independently of their index records, so a
+    /// failed cleanup can be retried by the next sync.
+    pub(crate) fn mirrored_sources(&self) -> impl Iterator<Item = SidecarResult<PathBuf>> + '_ {
+        walkdir::WalkDir::new(self.layout.index_path())
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Ok(entry) if !entry.file_type().is_dir() => {
+                    self.layout.source_rel_for_sidecar(entry.path()).map(Ok)
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(std::io::Error::from(error).into())),
+            })
+    }
+
     /// Write one file purpose record atomically. Directory/crate
     /// subjects and subject/path mismatches are refused.
     pub fn write(&self, source_rel: &Path, record: &PurposeRecord) -> SidecarResult<PathBuf> {

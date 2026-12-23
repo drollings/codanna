@@ -70,6 +70,9 @@ pub struct DocumentIndex {
     pending_symbol_counter: Mutex<Option<u32>>,
     /// Pending file counter during batch operations
     pending_file_counter: Mutex<Option<u32>>,
+    /// Symbol ids already staged in the active batch, preventing duplicate
+    /// symbol documents for one id at the write boundary.
+    pending_symbol_ids: Mutex<std::collections::HashSet<u32>>,
     /// Bases for decoding stored file paths into the emitted contract
     /// shape (relative to the containing indexed root). Stored paths keep
     /// full provenance (workspace-relative in-tree, absolute out-of-tree)
@@ -105,9 +108,34 @@ impl DocumentIndex {
 
         let (schema, index_schema) = IndexSchema::build();
 
-        // Create or open the index
-        let index = if index_path.join("meta.json").exists() {
-            Index::open_in_dir(&index_path)?
+        // Create or open the index. An existing index must carry every
+        // field this binary queries/writes; an older schema is refused with
+        // a named rebuild diagnostic instead of silently mixing field ids.
+        let existing = index_path.join("meta.json").exists();
+        let index = if existing {
+            let opened = Index::open_in_dir(&index_path)?;
+            let stored = opened.schema();
+            let missing: Vec<String> = schema
+                .fields()
+                .filter_map(|(field, _)| {
+                    let name = schema.get_field_name(field);
+                    stored.get_field(name).is_err().then(|| name.to_string())
+                })
+                .collect();
+            if !missing.is_empty() || stored.num_fields() != schema.num_fields() {
+                return Err(crate::storage::StorageError::IndexRebuildRequired {
+                    detail: format!(
+                        "Tantivy index at {} predates this binary's schema (missing fields: {}); run 'codanna index --force' to rebuild the index",
+                        index_path.display(),
+                        if missing.is_empty() {
+                            "field-count mismatch".to_string()
+                        } else {
+                            missing.join(", ")
+                        }
+                    ),
+                });
+            }
+            opened
         } else {
             let dir = MmapDirectory::open(&index_path)?;
             Index::create(dir, schema, IndexSettings::default())?
@@ -125,7 +153,7 @@ impl DocumentIndex {
             .try_into()?;
 
         // If opening existing index, reload to get latest segments
-        if index_path.join("meta.json").exists() {
+        if existing {
             reader.reload()?;
         }
 
@@ -139,6 +167,7 @@ impl DocumentIndex {
             max_retry_attempts,
             pending_symbol_counter: Mutex::new(None),
             pending_file_counter: Mutex::new(None),
+            pending_symbol_ids: Mutex::new(std::collections::HashSet::new()),
             strip_bases: Self::collect_strip_bases(settings),
         })
     }
@@ -211,6 +240,7 @@ impl DocumentIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FileId;
 
     use tempfile::TempDir;
 
@@ -233,6 +263,134 @@ mod tests {
         let debug_str = format!("{index:?}");
         assert!(debug_str.contains("DocumentIndex"));
         assert!(debug_str.contains("index_path"));
+    }
+
+    fn term_count(index: &DocumentIndex, field: tantivy::schema::Field, term: &str) -> usize {
+        use tantivy::{Term, collector::Count, query::TermQuery, schema::IndexRecordOption};
+        let searcher = index.reader.searcher();
+        let query = TermQuery::new(Term::from_field_text(field, term), IndexRecordOption::Basic);
+        searcher.search(&query, &Count).unwrap()
+    }
+
+    #[test]
+    fn search_projection_fields_populate_and_round_trip() {
+        let temp_dir = TempDir::new().unwrap();
+        let settings = crate::config::Settings::default();
+        let index = DocumentIndex::new(temp_dir.path(), &settings).unwrap();
+        index.start_batch().unwrap();
+        let http = crate::Symbol::new(
+            SymbolId::new(1).unwrap(),
+            "HTTPServer",
+            SymbolKind::Struct,
+            FileId::new(1).unwrap(),
+            crate::Range::new(1, 0, 9, 0),
+        )
+        .with_module_path("crate::http_server")
+        .with_signature("pub struct HTTPServer");
+        let resume = crate::Symbol::new(
+            SymbolId::new(2).unwrap(),
+            "RésuméLoader",
+            SymbolKind::Function,
+            FileId::new(2).unwrap(),
+            crate::Range::new(3, 0, 7, 0),
+        )
+        .with_module_path("crate::profile::loader")
+        .with_signature("pub fn resume_loader()");
+        index
+            .add_document(&http, "src/server/http_parser.rs")
+            .unwrap();
+        index
+            .add_document(&resume, "src/profile/résumé_loader.rs")
+            .unwrap();
+        index.commit_batch().unwrap();
+
+        assert_eq!(term_count(&index, index.schema.name_lower, "httpserver"), 1);
+        assert_eq!(
+            term_count(&index, index.schema.name_lower, "resumeloader"),
+            1
+        );
+        assert_eq!(term_count(&index, index.schema.name_segments, "http"), 1);
+        assert_eq!(term_count(&index, index.schema.name_segments, "server"), 1);
+        assert_eq!(term_count(&index, index.schema.name_segments, "resume"), 1);
+        assert_eq!(term_count(&index, index.schema.name_segments, "loader"), 1);
+        assert_eq!(term_count(&index, index.schema.path_text, "server"), 1);
+        assert_eq!(term_count(&index, index.schema.module_text, "http"), 1);
+        assert_eq!(term_count(&index, index.schema.module_text, "profile"), 1);
+
+        let found = index
+            .find_symbol_by_id(SymbolId::new(1).unwrap())
+            .unwrap()
+            .expect("symbol round-trips");
+        assert_eq!(found.name.as_ref(), "HTTPServer");
+        assert_eq!(found.module_path.as_deref(), Some("crate::http_server"));
+        assert_eq!(found.file_path.as_ref(), "src/server/http_parser.rs");
+        let results = index.search("HTTPServer", 10, None, None, None).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].symbol_id, SymbolId::new(1).unwrap());
+    }
+
+    #[test]
+    fn old_schema_index_is_refused_with_named_rebuild_diagnostic() {
+        use tantivy::{
+            Index, IndexSettings,
+            directory::MmapDirectory,
+            schema::{STRING, SchemaBuilder},
+        };
+        let temp_dir = TempDir::new().unwrap();
+        let mut builder = SchemaBuilder::default();
+        let _ = builder.add_text_field("doc_type", STRING);
+        let _ = builder.add_text_field("relation_provenance", STRING);
+        let dir = MmapDirectory::open(temp_dir.path()).unwrap();
+        let legacy = Index::create(dir, builder.build(), IndexSettings::default()).unwrap();
+        drop(legacy);
+        let err = DocumentIndex::new(temp_dir.path(), &crate::config::Settings::default())
+            .expect_err("old schema must refuse open");
+        match err {
+            crate::storage::StorageError::IndexRebuildRequired { detail } => {
+                assert!(detail.contains("name_segments"), "{detail}");
+                assert!(detail.contains("codanna index --force"), "{detail}");
+            }
+            other => panic!("expected rebuild diagnostic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_projection_index_size_is_measured_and_bound() {
+        fn dir_size(path: &Path) -> u64 {
+            let mut total = 0u64;
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    total += dir_size(&entry.path());
+                } else {
+                    total += meta.len();
+                }
+            }
+            total
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let settings = crate::config::Settings::default();
+        let index = DocumentIndex::new(temp_dir.path(), &settings).unwrap();
+        index.start_batch().unwrap();
+        for i in 0..200u32 {
+            let symbol = crate::Symbol::new(
+                SymbolId::new(i + 1).unwrap(),
+                format!("HttpServerHandler{i:04}"),
+                SymbolKind::Function,
+                FileId::new(1).unwrap(),
+                crate::Range::new(i, 0, i + 3, 0),
+            )
+            .with_module_path("crate::search::http_server::handler");
+            index
+                .add_document(&symbol, "src/search/http_server/handler.rs")
+                .unwrap();
+        }
+        index.commit_batch().unwrap();
+        let bytes = dir_size(temp_dir.path());
+        assert!(bytes > 0);
+        assert!(bytes < 16_000_000, "projection index grew to {bytes} bytes");
+        eprintln!("search projection fixture index bytes: {bytes}");
     }
 
     // ==================== Language Filtering Tests ====================

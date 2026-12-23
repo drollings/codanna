@@ -7,43 +7,6 @@ use serde::{Deserialize, Serialize};
 /// Checked-in golden set; the only scorer input.
 pub const GOLDENS_JSON: &str = include_str!("goldens.json");
 
-/// Frozen scorecard ratchet; baselines move only with a recorded reason.
-pub const SCORECARD_BASELINE_JSON: &str = include_str!("scorecard_baseline.json");
-
-/// Ratchet metrics over the frozen suites.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScorecardMetrics {
-    /// Fraction of frozen queries routed to their expected intent.
-    pub intent_accuracy: f32,
-    /// Frozen symbol top-1 accuracy for the capability table.
-    pub capability_symbol_top1: f32,
-    /// Frozen query top-1 accuracy for the capability table.
-    pub capability_query_top1: f32,
-    /// Control queries that reached the card plane; always zero.
-    pub control_card_fires: usize,
-}
-
-/// Reason-gated scorecard baseline with replay detection.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScorecardBaseline {
-    /// Baseline schema version.
-    pub version: u32,
-    /// Sub-MDE deltas stay diagnostic; the bar never moves silently.
-    pub tolerance: f32,
-    /// Expected hash of the frozen golden set.
-    pub goldens_sha256: String,
-    /// Expected hash of the frozen capability goldens.
-    pub capability_goldens_sha256: String,
-    /// Frozen metric values.
-    pub metrics: ScorecardMetrics,
-}
-
-/// Load and validate the checked-in scorecard baseline.
-pub fn load_scorecard_baseline() -> Result<ScorecardBaseline, String> {
-    serde_json::from_str(SCORECARD_BASELINE_JSON)
-        .map_err(|e| format!("scorecard baseline parse: {e}"))
-}
-
 /// Sub-0.05 deltas are diagnostic, never claims.
 pub const MDE: f32 = 0.05;
 
@@ -244,6 +207,42 @@ pub fn eval_report(cases: &[ScoredCase]) -> EvalReport {
         }
     }
     let latency_ms = started.elapsed().as_millis();
+    let precision = if served_total > 0 {
+        Some(served_relevant as f32 / served_total as f32)
+    } else {
+        None
+    };
+    let recall = if relevant_total > 0 {
+        Some(served_relevant as f32 / relevant_total as f32)
+    } else {
+        None
+    };
+    let fpr = if irrelevant_total > 0 {
+        Some((irrelevant_total - dropped_irrelevant) as f32 / irrelevant_total as f32)
+    } else {
+        None
+    };
+    let bars_met = bars_hold(recall, control_fires, dropped_irrelevant, BASELINE_RECALL);
+    let postmortem = if bars_met {
+        String::new()
+    } else if cases.is_empty() {
+        "no cases judged: cannot measure recall, control silence, or junk lift".to_string()
+    } else {
+        let mut reasons = Vec::new();
+        if recall.unwrap_or(0.0) < BASELINE_RECALL {
+            reasons.push(format!(
+                "recall {:.3} below baseline {BASELINE_RECALL:.3}",
+                recall.unwrap_or(0.0)
+            ));
+        }
+        if control_fires > 0 {
+            reasons.push(format!("{control_fires} control case(s) fired"));
+        }
+        if dropped_irrelevant == 0 {
+            reasons.push("no irrelevant case was withheld".to_string());
+        }
+        format!("bars not met: {}", reasons.join("; "))
+    };
     EvalReport {
         version: 1,
         judged: cases.len(),
@@ -252,24 +251,12 @@ pub fn eval_report(cases: &[ScoredCase]) -> EvalReport {
         dropped_relevant,
         dropped_irrelevant,
         control_fires,
-        precision: if served_total > 0 {
-            Some(served_relevant as f32 / served_total as f32)
-        } else {
-            None
-        },
-        recall: if relevant_total > 0 {
-            Some(served_relevant as f32 / relevant_total as f32)
-        } else {
-            None
-        },
-        fpr: if irrelevant_total > 0 {
-            Some((irrelevant_total - dropped_irrelevant) as f32 / irrelevant_total as f32)
-        } else {
-            None
-        },
+        precision,
+        recall,
+        fpr,
         baseline_recall: BASELINE_RECALL,
-        bars_met: false,
-        postmortem: "harness only: no filtering measured".to_string(),
+        bars_met,
+        postmortem,
         latency_ms,
     }
 }

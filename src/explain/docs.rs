@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::documents::tree::DocBranchContext;
 use crate::indexing::walker::walk_files;
 use crate::query::vocabulary::{term_forms, term_grounded_in_forms, text_token_forms};
 use crate::query::{GroundedHit, significant_terms, subject_coverage};
@@ -45,6 +46,14 @@ pub const EXPLAIN_DOC_ROWS: usize = 3;
 pub const EXPLAIN_DOC_SECTION_LINES: usize = 12;
 /// Chars kept per served section; truncation is labelled, never silent.
 pub const EXPLAIN_DOC_SECTION_CHARS: usize = 600;
+/// Branches summarised in model/decision context.
+pub const BRANCH_CONTEXT_BRANCHES: usize = 3;
+/// Outline lines shown per branch in bounded context.
+pub const BRANCH_CONTEXT_OUTLINE: usize = 8;
+/// Matched heading paths shown per branch in bounded context.
+pub const BRANCH_CONTEXT_MATCHED: usize = 3;
+/// Character cap for the bounded branch context summary.
+pub const BRANCH_CONTEXT_CHARS: usize = 320;
 
 pub(super) fn read_bounded_text(path: &Path) -> Option<String> {
     if !path.symlink_metadata().ok()?.is_file() {
@@ -87,6 +96,46 @@ pub struct DocSection {
     /// missed: the section was verified against live bytes and directly
     /// answers the requested action and object.
     pub store_verified: bool,
+    /// Branch orientation when the section arrived from an indexed branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<DocBranchContext>,
+}
+
+/// Render bounded branch outline context for model/decision state.
+///
+/// Empty input returns `None`, keeping default prompt and payload bytes
+/// unchanged. Output is deterministic and capped in branches, outline lines,
+/// and characters.
+#[must_use]
+pub fn branch_context_summary(branches: &[DocBranchContext]) -> Option<String> {
+    if branches.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for branch in branches.iter().take(BRANCH_CONTEXT_BRANCHES) {
+        let title = branch
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&branch.file);
+        let mut part = format!("{} ({})", branch.file, title);
+        if !branch.matched.is_empty() {
+            part.push_str("; matched: ");
+            part.push_str(
+                &branch.matched[..branch.matched.len().min(BRANCH_CONTEXT_MATCHED)].join(" | "),
+            );
+        }
+        if !branch.outline.is_empty() {
+            part.push_str("; outline: ");
+            part.push_str(
+                &branch.outline[..branch.outline.len().min(BRANCH_CONTEXT_OUTLINE)].join(" | "),
+            );
+        }
+        parts.push(part);
+    }
+    let raw = parts.join(" || ");
+    let bounded = crate::decision::truncate_excerpt(&raw, BRANCH_CONTEXT_CHARS);
+    (!bounded.trim().is_empty()).then_some(bounded)
 }
 
 impl DocSection {
@@ -97,109 +146,56 @@ impl DocSection {
     }
 }
 
-/// True when one line opens a markdown heading; returns its text.
-fn heading_of(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let rest = &trimmed[hashes..];
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let text = rest.trim().trim_end_matches('#').trim();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 /// Split one document into heading-anchored sections.
 ///
-/// Content before the first heading carries no identity and is dropped:
-/// preambles are badges, tables of contents, and licence blocks, which is
-/// exactly the noise this leg exists to avoid. Fenced code blocks are
-/// tracked so a `#` comment inside one never opens a section.
+/// Delegates to the shared markdown tree parser so live grep and the
+/// indexed document tree agree on headings, fenced code, and preambles.
+/// Content before the first heading is preserved as a level-0 preamble
+/// section headed by the document title (or file stem), making README
+/// preambles citable instead of dropped.
 #[must_use]
 pub fn sections(file: &str, body: &str) -> Vec<DocSection> {
-    let lines: Vec<&str> = body.lines().collect();
-    let mut out: Vec<DocSection> = Vec::new();
-    let mut fence = false;
-    let mut current: Option<(String, usize)> = None;
-    let mut body_lines = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = !fence;
-        }
-        let heading = if fence { None } else { heading_of(line) };
-        if let Some(text) = heading {
-            if let Some((title, start)) = current.take() {
-                if body_lines > 0 {
-                    out.push(build_section(file, &lines, title, start, index));
-                }
-            }
-            current = Some((text.to_string(), index));
-            body_lines = 0;
+    let tree = crate::documents::tree::parse_markdown(file, body);
+    let mut out = Vec::with_capacity(tree.sections.len());
+    for raw in tree.sections {
+        let lines: Vec<&str> = raw.text.lines().collect();
+        if lines.is_empty() {
             continue;
         }
-        if current.is_some() && !trimmed.is_empty() {
-            body_lines += 1;
+        let mut text = String::new();
+        let mut shown = 0usize;
+        for line in lines.iter().take(EXPLAIN_DOC_SECTION_LINES) {
+            let addition = if text.is_empty() {
+                line.len()
+            } else {
+                line.len() + 1
+            };
+            if text.len() + addition > EXPLAIN_DOC_SECTION_CHARS {
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+            shown += 1;
         }
-    }
-    if let Some((title, start)) = current.take() {
-        if body_lines > 0 {
-            out.push(build_section(file, &lines, title, start, lines.len()));
-        }
+        let total_lines = lines.len() as u32;
+        out.push(DocSection {
+            file: file.to_string(),
+            heading: raw.heading,
+            start_line: raw.start_line,
+            end_line: raw.start_line + shown.saturating_sub(1) as u32,
+            total_lines,
+            text,
+            truncated: shown < lines.len(),
+            coverage: 0,
+            heading_hit: false,
+            heading_focus: 0.0,
+            store_verified: false,
+            branch: None,
+        });
     }
     out
-}
-
-/// Cap one section to the served line and char budgets.
-fn build_section(
-    file: &str,
-    lines: &[&str],
-    heading: String,
-    start: usize,
-    end: usize,
-) -> DocSection {
-    let span = &lines[start..end.min(lines.len())];
-    // Trailing blank lines belong to the next section, not this one.
-    let mut kept = span;
-    while kept.last().is_some_and(|line| line.trim().is_empty()) {
-        kept = &kept[..kept.len() - 1];
-    }
-    let total_lines = kept.len() as u32;
-    // Take whole lines until the char cap would break: a section cut
-    // mid-word reads as corrupted text, and the flag says what was lost.
-    let mut text = String::new();
-    let mut shown = 0usize;
-    for line in kept.iter().take(EXPLAIN_DOC_SECTION_LINES) {
-        let addition = if text.is_empty() {
-            line.len()
-        } else {
-            line.len() + 1
-        };
-        if text.len() + addition > EXPLAIN_DOC_SECTION_CHARS {
-            break;
-        }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(line);
-        shown += 1;
-    }
-    DocSection {
-        file: file.to_string(),
-        heading,
-        start_line: start as u32 + 1,
-        end_line: (start + shown.saturating_sub(1)) as u32 + 1,
-        total_lines,
-        text,
-        truncated: shown < kept.len(),
-        coverage: 0,
-        heading_hit: false,
-        heading_focus: 0.0,
-        store_verified: false,
-    }
 }
 
 /// Base query atoms for document coverage before procedure-frame filtering.
@@ -372,6 +368,16 @@ pub fn frame_admitted(section: &DocSection, query: &str, terms: &[String]) -> bo
         || (crate::query::is_procedure_frame_query(query) && qualifies(section, terms))
 }
 
+fn qualifies_facts(
+    coverage: usize,
+    heading_hit: bool,
+    store_verified: bool,
+    terms: &[String],
+) -> bool {
+    let need = terms.len().max(1);
+    store_verified || (heading_hit && coverage >= need)
+}
+
 /// True when a section is a task-qualified answer: either the live
 /// heading bar holds (heading hit plus every required atom) or the
 /// indexed fallback admitted a directly answering verified section.
@@ -380,8 +386,25 @@ pub fn qualifies(section: &DocSection, terms: &[String]) -> bool {
     if section.file.is_empty() || section.heading.is_empty() {
         return false;
     }
-    let need = terms.len().max(1);
-    section.store_verified || (section.heading_hit && section.coverage >= need)
+    qualifies_facts(
+        section.coverage,
+        section.heading_hit,
+        section.store_verified,
+        terms,
+    )
+}
+
+/// Shared admission decision for a live-byte-verified indexed section.
+///
+/// Tree, chunk, and indexed fallback paths all call this owner instead of
+/// duplicating predicate combinations. Admitted sections are marked
+/// `store_verified`; declined sections keep their original facts.
+pub fn admit_verified_section(section: &mut DocSection, terms: &[String]) -> bool {
+    let admitted = admits_store_direct(section, terms) || admits(section, terms);
+    if admitted {
+        section.store_verified = true;
+    }
+    admitted
 }
 
 /// Share of a heading's significant words that name the query terms.
@@ -412,21 +435,63 @@ fn heading_focus(heading: &str, terms: &[String]) -> f32 {
     subject_coverage(terms, &refs)
 }
 
-/// Sections that earn a place through the heading bar: the heading must
-/// be about the question — at least half its significant words are query
-/// terms — and a question with two or more terms needs a section
-/// grounding two of them. A heading is how a reader scans documentation,
-/// so a section whose body merely mentions the words is a coincidence,
-/// not an answer.
-fn admits_heading(section: &DocSection, terms: &[String]) -> bool {
-    let floor = terms.len().min(2).max(1);
-    section.coverage >= floor && section.heading_focus >= HEADING_FOCUS_FLOOR
-}
-
 /// Sections that earn a place, either bar: the heading bar above, or the
 /// calibrated dense path for short and category-labelled sections.
-fn admits(section: &DocSection, terms: &[String]) -> bool {
-    admits_heading(section, terms) || admits_dense(section, terms)
+pub fn admits(section: &DocSection, terms: &[String]) -> bool {
+    admits_facts(
+        section.coverage,
+        section.heading_hit,
+        section.heading_focus,
+        section.store_verified,
+        terms,
+    )
+}
+
+/// Pure admission facts shared by live sections and generic DocRecord
+/// payloads, so the adapter cannot drift from the native heading/dense bars.
+#[must_use]
+pub fn admits_facts(
+    coverage: usize,
+    heading_hit: bool,
+    heading_focus: f32,
+    store_verified: bool,
+    terms: &[String],
+) -> bool {
+    if store_verified {
+        return true;
+    }
+    let floor = terms.len().clamp(1, 2);
+    let heading_bar = coverage >= floor && heading_focus >= HEADING_FOCUS_FLOOR;
+    let thin_body_rescue = heading_hit
+        && (DENSE_FOCUS_RESCUE_FLOOR..HEADING_FOCUS_FLOOR).contains(&heading_focus)
+        && coverage >= 1;
+    let full_body_rescue =
+        !heading_hit && terms.len() >= 2 && coverage >= 2 && coverage >= terms.len();
+    heading_bar || thin_body_rescue || full_body_rescue
+}
+
+/// Adapter admission policy over scored doc payload facts: the existing
+/// strict task-qualified bar (`heading_hit` + every required term) OR the
+/// heading-focus bar (heading names the question and grounds at least
+/// `min(terms, 2)` atoms). Unlike live `admits_dense`, a category lead whose
+/// heading names nothing query-related never becomes direct answer
+/// substantiation; callers still see it as an investigation candidate.
+#[must_use]
+pub fn admits_section_policy(
+    coverage: usize,
+    heading_hit: bool,
+    heading_focus: f32,
+    store_verified: bool,
+    terms: &[String],
+) -> bool {
+    if store_verified {
+        return true;
+    }
+    let qualified = qualifies_facts(coverage, heading_hit, false, terms);
+    let heading_floor = terms.len().clamp(1, 2);
+    let heading_focused =
+        heading_hit && coverage >= heading_floor && heading_focus >= HEADING_FOCUS_FLOOR;
+    qualified || heading_focused
 }
 
 /// Second admission path: a weak Axis B task-value proxy, not a
@@ -508,6 +573,14 @@ pub fn from_store_hit(
     from_store_hit_with_workspace(hit, allowed_roots, None, terms)
 }
 
+/// Common live-verification input from either a chunk hit or a tree hit.
+struct StoreCandidate<'a> {
+    source_path: &'a Path,
+    heading_context: &'a [String],
+    byte_range: (usize, usize),
+    content_preview: &'a str,
+}
+
 /// Same live verification as [`from_store_hit`], with an optional workspace
 /// root used only to format a workspace-relative citation label when the
 /// configured collection root is a single file or a subdirectory.
@@ -518,10 +591,54 @@ pub fn from_store_hit_with_workspace(
     workspace_root: Option<&Path>,
     terms: &[String],
 ) -> Option<DocSection> {
+    verify_store_candidate(
+        StoreCandidate {
+            source_path: &hit.source_path,
+            heading_context: &hit.heading_context,
+            byte_range: hit.byte_range,
+            content_preview: &hit.content_preview,
+        },
+        allowed_roots,
+        workspace_root,
+        terms,
+    )
+}
+
+/// Live-verify one hierarchical section-tree hit.
+///
+/// Same containment, freshness, heading-anchor, and scoring rules as the
+/// chunk path: the index supplies a candidate branch node, never a citation.
+#[must_use]
+pub fn from_tree_hit_with_workspace(
+    hit: &crate::documents::tree::TreeSectionHit,
+    allowed_roots: &[std::path::PathBuf],
+    workspace_root: Option<&Path>,
+    terms: &[String],
+) -> Option<DocSection> {
+    let preview: String = hit.text.chars().take(200).collect();
+    verify_store_candidate(
+        StoreCandidate {
+            source_path: &hit.source_path,
+            heading_context: &hit.heading_path,
+            byte_range: hit.byte_range,
+            content_preview: &preview,
+        },
+        allowed_roots,
+        workspace_root,
+        terms,
+    )
+}
+
+fn verify_store_candidate(
+    candidate: StoreCandidate<'_>,
+    allowed_roots: &[std::path::PathBuf],
+    workspace_root: Option<&Path>,
+    terms: &[String],
+) -> Option<DocSection> {
     // Resolve the candidate without widening reads outside accepted roots.
-    let raw = &hit.source_path;
+    let raw = candidate.source_path;
     let candidates = if raw.is_absolute() {
-        vec![raw.clone()]
+        vec![raw.to_path_buf()]
     } else {
         workspace_root
             .into_iter()
@@ -582,17 +699,17 @@ pub fn from_store_hit_with_workspace(
     if live.is_empty() {
         return None;
     }
-    // A stored chunk can span headings that its heading_context does not
-    // name (the context records headings before the chunk). When the live
-    // file still matches the stored chunk bytes, locate the live heading
-    // lines inside that range and pick the section that grounds the
-    // request best; equal-best headings are ambiguous and decline.
-    let (start, end) = hit.byte_range;
+    // A stored chunk or tree node can span headings that its heading_context
+    // does not name (or carry an exact section range). When the live file
+    // still matches the stored preview bytes, locate the live heading lines
+    // inside that range and pick the section that grounds the request best;
+    // equal-best headings are ambiguous and decline.
+    let (start, end) = candidate.byte_range;
     if start < end
         && end <= body.len()
         && let Some(slice) = body.get(start..end)
     {
-        let preview = strip_preview_markup(&hit.content_preview);
+        let preview = strip_preview_markup(candidate.content_preview);
         let trimmed = preview.trim();
         let trimmed = trimmed.strip_prefix("...").unwrap_or(trimmed);
         let trimmed = trimmed.strip_suffix("...").unwrap_or(trimmed);
@@ -637,7 +754,7 @@ pub fn from_store_hit_with_workspace(
         }
     }
     // Heading anchor: the stored hierarchy must name a live heading.
-    let wanted = hit.heading_context.last()?;
+    let wanted = candidate.heading_context.last()?;
     if wanted.is_empty() {
         return None;
     }
@@ -663,6 +780,137 @@ pub fn from_store_hit_with_workspace(
     best.store_verified = false;
     score(&mut best, terms);
     Some(best)
+}
+
+/// Verify hierarchical tree hits returned by a document store against live
+/// bytes. One shared owner for the tree branch path used by both the
+/// document-collection source and the bounded store fallback. Callers apply
+/// their own direct-answer admission rule to the returned candidates.
+/// Verified tree candidate set with branch orientation and match count.
+#[derive(Debug, Clone, Default)]
+pub struct TreeCandidateSet {
+    /// Verified sections, best branch/section order, capped by the caller.
+    pub sections: Vec<DocSection>,
+    /// Branch orientation for branches that yielded a verified section.
+    pub branches: Vec<DocBranchContext>,
+    /// Distinct verified sections seen before the serving cap.
+    pub total_verified: usize,
+}
+
+fn collect_tree_candidates_inner(
+    store: &crate::documents::DocumentStore,
+    collections: &[(String, Vec<std::path::PathBuf>)],
+    workspace_root: Option<&Path>,
+    query: &str,
+    terms: &[String],
+    limit: usize,
+    attach_branch: bool,
+) -> TreeCandidateSet {
+    let cap = limit.max(1);
+    let mut out = TreeCandidateSet::default();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for (collection, paths) in collections {
+        let Ok(result) = store.search_tree(&crate::documents::tree::TreeSearchQuery {
+            text: query.to_string(),
+            terms: terms.to_vec(),
+            collection: Some(collection.clone()),
+            document: None,
+            limit: cap,
+        }) else {
+            continue;
+        };
+        for branch in result.branches {
+            let matched_paths: Vec<String> = branch
+                .matched
+                .iter()
+                .map(|hit| hit.heading_path.join(" > "))
+                .collect();
+            let mut branch_ctx: Option<DocBranchContext> = None;
+            let mut added_from_branch = false;
+            for hit in &branch.matched {
+                let Some(mut section) =
+                    from_tree_hit_with_workspace(hit, paths, workspace_root, terms)
+                else {
+                    continue;
+                };
+                if !seen.insert((section.file.clone(), section.heading.clone())) {
+                    continue;
+                }
+                out.total_verified += 1;
+                if let Some(ctx) = branch_ctx.as_ref() {
+                    section.branch = Some(ctx.clone());
+                } else if attach_branch {
+                    let ctx = DocBranchContext {
+                        file: section.file.clone(),
+                        title: branch.title.clone(),
+                        outline: branch.outline.clone(),
+                        matched: matched_paths.clone(),
+                    };
+                    section.branch = Some(ctx.clone());
+                    branch_ctx = Some(ctx);
+                }
+                if out.sections.len() < cap {
+                    out.sections.push(section);
+                    added_from_branch = true;
+                }
+            }
+            if added_from_branch && attach_branch {
+                if let Some(ctx) = branch_ctx {
+                    if !out
+                        .branches
+                        .iter()
+                        .any(|existing| existing.file == ctx.file && existing.title == ctx.title)
+                    {
+                        out.branches.push(ctx);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn collect_tree_candidates(
+    store: &crate::documents::DocumentStore,
+    collections: &[(String, Vec<std::path::PathBuf>)],
+    workspace_root: Option<&Path>,
+    query: &str,
+    terms: &[String],
+    limit: usize,
+) -> Vec<DocSection> {
+    collect_tree_candidates_inner(
+        store,
+        collections,
+        workspace_root,
+        query,
+        terms,
+        limit,
+        false,
+    )
+    .sections
+}
+
+/// Like [`collect_tree_candidates`], also returning branch orientation and
+/// attaching it to each verified section for opt-in tree-first retrieval.
+#[must_use]
+pub fn collect_tree_candidates_with_branches(
+    store: &crate::documents::DocumentStore,
+    collections: &[(String, Vec<std::path::PathBuf>)],
+    workspace_root: Option<&Path>,
+    query: &str,
+    terms: &[String],
+    limit: usize,
+) -> TreeCandidateSet {
+    collect_tree_candidates_inner(
+        store,
+        collections,
+        workspace_root,
+        query,
+        terms,
+        limit,
+        true,
+    )
 }
 
 /// Strip preview highlighting (CSI color codes and text markers) so a

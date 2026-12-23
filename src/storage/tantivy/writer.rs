@@ -63,6 +63,9 @@ impl DocumentIndex {
             if let Ok(mut pending_guard) = self.pending_symbol_counter.lock() {
                 *pending_guard = Some(current + 1);
             }
+            if let Ok(mut pending_ids) = self.pending_symbol_ids.lock() {
+                pending_ids.clear();
+            }
 
             // Initialize the pending file counter for this batch
             let file_current = self.query_metadata(MetadataKey::FileCounter)?.unwrap_or(0) as u32;
@@ -93,6 +96,9 @@ impl DocumentIndex {
         }
         if let Ok(mut pending_guard) = self.pending_file_counter.lock() {
             *pending_guard = None;
+        }
+        if let Ok(mut pending_ids) = self.pending_symbol_ids.lock() {
+            pending_ids.clear();
         }
 
         Ok(())
@@ -151,6 +157,9 @@ impl DocumentIndex {
             // Clear the pending file counter after commit
             if let Ok(mut pending_guard) = self.pending_file_counter.lock() {
                 *pending_guard = None;
+            }
+            if let Ok(mut pending_ids) = self.pending_symbol_ids.lock() {
+                pending_ids.clear();
             }
         }
         Ok(())
@@ -235,6 +244,119 @@ impl DocumentIndex {
         let to_term = Term::from_field_u64(self.schema.to_symbol_id, id.0 as u64);
         writer.delete_term(to_term);
 
+        Ok(())
+    }
+
+    /// Delete the previous compiler overlay in the active batch.
+    pub(crate) fn delete_scip_relationships(&self) -> StorageResult<()> {
+        let writer_lock = common_core::sync::lock_read(&self.writer);
+        let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
+        writer.delete_term(Term::from_field_text(
+            self.schema.relation_provenance,
+            "scip",
+        ));
+        Ok(())
+    }
+
+    /// Delete every persisted SCIP identity record in the active batch.
+    pub(crate) fn delete_scip_records(&self) -> StorageResult<()> {
+        let writer_lock = common_core::sync::lock_read(&self.writer);
+        let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
+        writer.delete_term(Term::from_field_text(self.schema.doc_type, "scip_record"));
+        Ok(())
+    }
+
+    /// Delete SCIP identity records tied to one symbol outside a
+    /// relationship-only batch (file cleanup/reindex).
+    pub(crate) fn delete_scip_records_for_symbol(&self, id: SymbolId) -> StorageResult<()> {
+        let writer_lock = common_core::sync::lock_read(&self.writer);
+        let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
+        let kind = TermQuery::new(
+            Term::from_field_text(self.schema.doc_type, "scip_record"),
+            IndexRecordOption::Basic,
+        );
+        let id_query = |field: tantivy::schema::Field| {
+            TermQuery::new(
+                Term::from_field_u64(field, id.0 as u64),
+                IndexRecordOption::Basic,
+            )
+        };
+        let query = BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                Box::new(kind) as Box<dyn tantivy::query::Query>,
+            ),
+            (
+                Occur::Should,
+                Box::new(id_query(self.schema.import_file_id)) as Box<dyn tantivy::query::Query>,
+            ),
+            (
+                Occur::Should,
+                Box::new(id_query(self.schema.from_symbol_id)) as Box<dyn tantivy::query::Query>,
+            ),
+            (
+                Occur::Should,
+                Box::new(id_query(self.schema.to_symbol_id)) as Box<dyn tantivy::query::Query>,
+            ),
+        ]);
+        writer.delete_query(Box::new(query))?;
+        Ok(())
+    }
+
+    /// Persist one SCIP definition/reference identity record using existing
+    /// schema fields and the `scip_record` document type.
+    pub(crate) fn store_scip_record(
+        &self,
+        record: &crate::indexing::scip::ScipRecord,
+    ) -> StorageResult<()> {
+        let writer_lock = common_core::sync::lock_read(&self.writer);
+        let writer = writer_lock.as_ref().ok_or(StorageError::NoActiveBatch)?;
+        let mut doc = Document::new();
+        doc.add_text(self.schema.doc_type, "scip_record");
+        doc.add_text(self.schema.name, &record.symbol);
+        doc.add_text(self.schema.context, &record.symbol_norm);
+        if let Some(package) = record.package_norm.as_deref() {
+            doc.add_text(self.schema.module_path, package);
+        }
+        doc.add_text(self.schema.file_path, &record.file_path);
+        // The subject id rides import_file_id so symbol-by-id lookups that
+        // do not filter doc_type never decode a SCIP record as a symbol.
+        doc.add_u64(
+            self.schema.import_file_id,
+            record.symbol_id.unwrap_or(0) as u64,
+        );
+        doc.add_u64(
+            self.schema.from_symbol_id,
+            record.enclosing_symbol_id.unwrap_or(0) as u64,
+        );
+        doc.add_u64(
+            self.schema.to_symbol_id,
+            record.to_symbol_id.unwrap_or(0) as u64,
+        );
+        if let Some(target) = record.target_symbol.as_deref() {
+            doc.add_text(self.schema.signature, target);
+        }
+        doc.add_text(self.schema.relation_kind, record.relation_kind.as_str());
+        doc.add_text(
+            self.schema.kind,
+            if record.external {
+                "external"
+            } else {
+                "indexed"
+            },
+        );
+        doc.add_u64(self.schema.line_number, u64::from(record.occurrence_line));
+        doc.add_u64(self.schema.column, u64::from(record.occurrence_column));
+        if let Some(span) = record.span {
+            doc.add_u64(self.schema.end_line, u64::from(span.end_line));
+            doc.add_u64(self.schema.end_column, u64::from(span.end_column));
+        }
+        doc.add_u64(self.schema.is_test, 0);
+        doc.add_text(self.schema.relation_provenance, record.provenance);
+        doc.add_text(self.schema.file_hash, &record.file_hash);
+        doc.add_text(self.schema.language, &record.language);
+        doc.add_text(self.schema.meta_key, "scip_record");
+        writer.add_document(doc)?;
         Ok(())
     }
 

@@ -5,7 +5,9 @@ use std::path::Path;
 
 use crate::indexing::IndexFacade;
 use crate::indexing::walker::FileWalker;
-use crate::query::{live_bytes_for, significant_terms, tokens_with_camel_subtokens};
+use crate::query::{
+    live_bytes_for, normalize_search_token, significant_terms, tokens_with_camel_subtokens,
+};
 use crate::{Symbol, SymbolKind};
 
 use super::docs::read_bounded_text;
@@ -19,6 +21,54 @@ pub(super) struct CargoFeatureFacts {
 
 fn read_manifest(root: &Path) -> Option<toml::Value> {
     toml::from_str(&read_bounded_text(&root.join(CARGO_MANIFEST))?).ok()
+}
+
+/// Project-name tokens derived from workspace manifests and root basename.
+/// Reads only existing files; never mutates the workspace. Shared by hybrid
+/// search path scoring so the project's own name never promotes its tree.
+pub(crate) fn project_name_tokens(root: Option<&Path>) -> Vec<String> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(name) = read_manifest(root)
+        .and_then(|value| value.get("package").cloned())
+        .and_then(|package| {
+            package
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .map(str::to_string)
+        })
+    {
+        raw.push(name);
+    }
+    if let Ok(body) = std::fs::read_to_string(root.join("package.json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(name) = value.get("name").and_then(serde_json::Value::as_str)
+    {
+        raw.push(name.rsplit('/').next().unwrap_or(name).to_string());
+    }
+    if let Ok(body) = std::fs::read_to_string(root.join("go.mod"))
+        && let Some(module) = body
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("module "))
+    {
+        raw.push(module.rsplit('/').next().unwrap_or(module).to_string());
+    }
+    if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
+        raw.push(name.to_string());
+    }
+    let mut out = Vec::new();
+    for token in raw {
+        let compact: String = normalize_search_token(&token)
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        if compact.chars().count() >= 5 && !out.contains(&compact) {
+            out.push(compact);
+        }
+    }
+    out
 }
 
 /// Match explicit feature/default-build questions against declarations in the

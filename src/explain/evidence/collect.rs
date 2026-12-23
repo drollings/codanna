@@ -175,23 +175,8 @@ pub fn probe_caller_target(
             continue;
         }
         let covers = |term: &str, candidate: &str| -> bool {
-            use std::collections::HashSet;
-            let mut query_forms: Vec<String> = vec![term.to_lowercase()];
-            for stem in crate::query::stem_variants(term) {
-                if stem.len() >= 3 && !query_forms.contains(&stem) {
-                    query_forms.push(stem);
-                }
-            }
-            let mut candidate_forms: HashSet<String> = HashSet::new();
-            for token in crate::query::tokens_with_camel_subtokens(candidate) {
-                candidate_forms.insert(token.clone());
-                for stem in crate::query::stem_variants(&token) {
-                    candidate_forms.insert(stem);
-                }
-            }
-            query_forms
-                .iter()
-                .any(|form| candidate_forms.contains(form))
+            let candidate_forms = crate::query::text_token_forms(candidate);
+            crate::query::vocabulary::term_grounded_in_forms(term, &candidate_forms)
         };
         let covered = terms.iter().all(|term| {
             covers(term, &name) || verified_callers.iter().any(|caller| covers(term, caller))
@@ -259,15 +244,7 @@ pub fn supplement_names(
     let variants_of = |terms: &[String]| -> Vec<Vec<String>> {
         terms
             .iter()
-            .map(|term| {
-                let mut all = vec![term.clone()];
-                all.extend(
-                    crate::query::stem_variants(term)
-                        .into_iter()
-                        .filter(|stem| stem.len() >= 3),
-                );
-                all
-            })
+            .map(|term| crate::query::term_forms(term))
             .collect()
     };
     let query_variants = variants_of(&query_terms);
@@ -365,50 +342,76 @@ pub fn supplement_names(
             identity,
         });
     }
-    let _ = facade.for_each_symbol(
-        |symbol: crate::Symbol| -> Result<(), crate::storage::StorageError> {
-            let id = symbol.id.value();
-            if seen.contains(&id) {
-                return Ok(());
+    let mut consider = |id: u32,
+                        name: String,
+                        file: String,
+                        kind: String,
+                        start_line: u32,
+                        signature: Option<&str>,
+                        doc: Option<&str>| {
+        if seen.contains(&id) || pool.iter().any(|c| c.id == id) {
+            return;
+        }
+        let lower = name.to_lowercase();
+        let cov = query_cov(&lower) + extra_cov(&lower);
+        if cov < 2 {
+            return;
+        }
+        let case_hit = cased.iter().any(|term| name.contains(term.as_str()));
+        let identity = RowIdentity {
+            file: file.clone(),
+            symbol: name.clone(),
+            kind: kind.clone(),
+            start_line,
+            signature: truncate_excerpt(signature.unwrap_or("").trim(), EXPLAIN_ITEM_CHARS),
+            doc: truncate_excerpt(doc.unwrap_or("").trim(), EXPLAIN_ITEM_CHARS),
+        };
+        pool.push(Candidate {
+            id,
+            name,
+            file,
+            query_cov: query_cov(&lower),
+            cov,
+            case_hit,
+            kind,
+            identity,
+        });
+    };
+    if config.recall.hybrid_search {
+        let all_terms: Vec<String> = query_terms
+            .iter()
+            .chain(extra_terms.iter())
+            .cloned()
+            .collect();
+        if let Ok(hits) = facade.search_name_segments(&all_terms, 1000) {
+            for hit in hits {
+                consider(
+                    hit.symbol_id.value(),
+                    hit.name.clone(),
+                    hit.file_path.clone(),
+                    format!("{:?}", hit.kind),
+                    hit.line.saturating_sub(1),
+                    hit.signature.as_deref(),
+                    hit.doc_comment.as_deref(),
+                );
             }
-            if pool.iter().any(|c| c.id == id) {
-                return Ok(());
-            }
-            let name = symbol.name.to_string();
-            let lower = name.to_lowercase();
-            let cov = query_cov(&lower) + extra_cov(&lower);
-            if cov >= 2 {
-                let case_hit = cased.iter().any(|term| name.contains(term.as_str()));
-                let kind = format!("{:?}", symbol.kind);
-                let file = symbol.file_path.to_string();
-                let identity = RowIdentity {
-                    file: file.clone(),
-                    symbol: name.clone(),
-                    kind: kind.clone(),
-                    start_line: symbol.range.start_line,
-                    signature: truncate_excerpt(
-                        symbol.signature.as_deref().unwrap_or("").trim(),
-                        EXPLAIN_ITEM_CHARS,
-                    ),
-                    doc: truncate_excerpt(
-                        symbol.doc_comment.as_deref().unwrap_or("").trim(),
-                        EXPLAIN_ITEM_CHARS,
-                    ),
-                };
-                pool.push(Candidate {
-                    id,
-                    name,
-                    file,
-                    query_cov: query_cov(&lower),
-                    cov,
-                    case_hit,
-                    kind,
-                    identity,
-                });
-            }
-            Ok(())
-        },
-    );
+        }
+    } else {
+        let _ = facade.for_each_symbol(
+            |symbol: crate::Symbol| -> Result<(), crate::storage::StorageError> {
+                consider(
+                    symbol.id.value(),
+                    symbol.name.to_string(),
+                    symbol.file_path.to_string(),
+                    format!("{:?}", symbol.kind),
+                    symbol.range.start_line,
+                    symbol.signature.as_deref(),
+                    symbol.doc_comment.as_deref(),
+                );
+                Ok(())
+            },
+        );
+    }
     pool.sort_by(|a, b| {
         b.query_cov
             .cmp(&a.query_cov)
@@ -637,6 +640,7 @@ pub(crate) fn collect_resolved(
                         evidence,
                         candidates,
                         omitted,
+                        intent == Intent::Definition,
                     );
                     return;
                 }
@@ -728,6 +732,7 @@ pub(crate) fn collect_ambiguous(
     evidence: &mut Evidence,
     ambiguous: Vec<crate::Symbol>,
     omitted: &mut Vec<crate::Symbol>,
+    definition_shaped: bool,
 ) {
     let mut candidates = ambiguous;
     candidates.sort_by_key(|s| {
@@ -737,6 +742,63 @@ pub(crate) fn collect_ambiguous(
             s.id.value(),
         )
     });
+    if config.recall.ambiguity_steering {
+        let facts = crate::explain::policy::AmbiguityFacts {
+            definition_shaped,
+            candidate_kinds: candidates
+                .iter()
+                .map(|candidate| format!("{:?}", candidate.kind))
+                .collect(),
+        };
+        let kind_steer = crate::explain::policy::gated_ambiguity_steer_index(true, &facts);
+        // Compiler-identity tiebreak: when several candidates are
+        // definition-kind, a sole SCIP definition record decides.
+        let scip_index = if kind_steer.is_none() && definition_shaped {
+            let records = facade.scip_records().unwrap_or_default();
+            let flags: Vec<bool> = candidates
+                .iter()
+                .map(|candidate| {
+                    records.iter().any(|record| {
+                        record.symbol_id == Some(candidate.id.value())
+                            && record.relation_kind
+                                == crate::indexing::scip::ScipRecordKind::Definition
+                            && !record.external
+                    })
+                })
+                .collect();
+            crate::explain::policy::scip_definition_steer_index(true, &flags)
+        } else {
+            None
+        };
+        if let Some(index) = kind_steer.or(scip_index)
+            && let Some(chosen) = candidates.get(index)
+        {
+            let chosen = chosen.clone();
+            let total = candidates.len();
+            let basis = if kind_steer.is_some() {
+                ""
+            } else {
+                " by sole compiler definition identity"
+            };
+            evidence.gaps.push(Gap {
+                kind: "ambiguity-steered".to_string(),
+                detail: format!(
+                    "definition-shaped question steered to {} ({}){basis}; serving 1 of {total} same-named candidates",
+                    chosen.name, chosen.id.value()
+                ),
+            });
+            collect_single(
+                facade,
+                config,
+                Intent::Definition,
+                limit,
+                excerpt_cap,
+                evidence,
+                &chosen,
+            );
+            return;
+        }
+    }
     let total = candidates.len();
     // Keep the complete resolved identity set for the ambiguity gap. The
     // serving cap applies to live-source inspection and rendered rows, not
@@ -990,6 +1052,12 @@ pub fn probe_targeted_acquisition(
     let (collapsed, merged) = collapse_rows(qualified);
     let survivor_ids: HashSet<u32> = collapsed.iter().map(|(item, _)| item.symbol_id).collect();
     if merged > 0 {
+        evidence.gaps.push(Gap {
+            kind: "duplicate-rows".to_string(),
+            detail: format!(
+                "{merged} candidate(s) were the same definition under a second index id"
+            ),
+        });
         for id in qualified_ids {
             if !survivor_ids.contains(&id) {
                 omit_probe_hit(
@@ -1252,6 +1320,12 @@ pub fn collect_operation_fanout(
     );
     let (collapsed, merged) = collapsed;
     if merged > 0 {
+        evidence.gaps.push(Gap {
+            kind: "duplicate-rows".to_string(),
+            detail: format!(
+                "{merged} candidate(s) were the same definition under a second index id"
+            ),
+        });
         let survivor_ids: HashSet<u32> = collapsed.iter().map(|(item, _)| item.symbol_id).collect();
         for (_, _, symbol) in &accepted {
             if accepted_ids.contains(&symbol.id.value())

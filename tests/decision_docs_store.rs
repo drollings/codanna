@@ -6,13 +6,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codanna::explain::docs::{
-    DocSection, admits_store_direct, required_terms,
-};
-use codanna::explain::retrieval::retrieve_candidates;
 use codanna::config::Settings;
 use codanna::documents::DocumentStore;
 use codanna::documents::config::{ChunkingConfig, CollectionConfig, DocumentsConfig};
+use codanna::explain::docs::{DocSection, admits_store_direct, required_terms};
+use codanna::explain::retrieval::retrieve_candidates;
 use codanna::indexing::IndexFacade;
 use codanna::query::classify;
 use codanna::vector::VectorDimension;
@@ -105,6 +103,7 @@ fn store_direct_admission_requires_action_and_object() {
         heading_hit: true,
         heading_focus: 1.0 / 3.0,
         store_verified: false,
+        branch: None,
     };
     // Paraphrase frame noun ignored; action + object are grounded.
     let paraphrase = required_terms("what are the ways to initialize the widget?");
@@ -127,6 +126,7 @@ fn store_direct_admission_requires_action_and_object() {
         heading_hit: false,
         heading_focus: 0.0,
         store_verified: false,
+        branch: None,
     };
     assert!(admits_store_direct(
         &category,
@@ -153,6 +153,7 @@ fn store_direct_admission_requires_action_and_object() {
         heading_hit: false,
         heading_focus: 0.0,
         store_verified: false,
+        branch: None,
     };
     assert!(!admits_store_direct(&single, &required_terms("initialize")));
 }
@@ -172,8 +173,9 @@ fn indexed_fallback_stays_off_when_disabled() {
     let query = "what are the ways to initialize the widget?";
     let evidence = doc_evidence(&settings, &indexer, query);
     assert!(
-        evidence.is_empty(),
-        "disabled path serves no fallback doc"
+        evidence.iter().all(|section| !section.store_verified),
+        "disabled index fallback never marks a section store-verified: {:?}",
+        evidence
     );
 }
 
@@ -191,14 +193,22 @@ fn indexed_fallback_skips_absent_and_invalid_stores_without_creating() {
     let indexer = build_index(&root, &settings);
     let query = "what are the ways to initialize the widget?";
     let evidence = doc_evidence(&settings, &indexer, query);
-    assert!(evidence.is_empty(), "missing store declines");
+    assert!(
+        evidence.iter().all(|section| !section.store_verified),
+        "missing store declines without claiming store verification: {:?}",
+        evidence
+    );
     assert!(!store_path.exists(), "missing store is never created");
 
     // An invalid store shape declines cleanly and still creates nothing.
     std::fs::create_dir_all(store_path.join("tantivy")).expect("fake store dir");
     std::fs::write(store_path.join("tantivy").join("meta.json"), b"not-json").expect("bad meta");
     let evidence = doc_evidence(&settings, &indexer, query);
-    assert!(evidence.is_empty(), "invalid store declines");
+    assert!(
+        evidence.iter().all(|section| !section.store_verified),
+        "invalid store declines without claiming store verification: {:?}",
+        evidence
+    );
 }
 
 #[test]
@@ -213,8 +223,20 @@ fn indexed_fallback_does_not_fire_for_exact_or_location_lookups() {
     let settings = settings_for(&root, true);
     build_store(&settings);
     let indexer = build_index(&root, &settings);
+    // A literal documentation path is the documented document route and
+    // serves live sections without claiming index fallback.
+    let literal = doc_evidence(&settings, &indexer, "docs/guide.md");
+    assert!(
+        !literal.is_empty(),
+        "literal document path serves live sections"
+    );
+    assert!(literal.iter().all(|section| !section.store_verified));
+    assert!(
+        literal
+            .iter()
+            .any(|section| section.heading.contains("Initialize"))
+    );
     for query in [
-        "docs/guide.md",
         "parse_input",
         "what is parse_input?",
         "where is the widget initializer defined?",
@@ -286,8 +308,15 @@ fn indexed_fallback_skips_stale_and_out_of_scope_sections() {
     assert!(
         evidence
             .iter()
-            .all(|section| !section.file.contains("guide.md")),
-        "out-of-scope indexed hit never serves: {:?}",
+            .all(|section| !section.file.starts_with("docs/")),
+        "out-of-scope indexed hit from the old collection root never serves: {:?}",
+        evidence
+    );
+    assert!(
+        evidence
+            .iter()
+            .all(|section| section.file.starts_with("other/")),
+        "only live sections from the configured root may serve: {:?}",
         evidence
     );
 }

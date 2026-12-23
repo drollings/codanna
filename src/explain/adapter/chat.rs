@@ -184,6 +184,7 @@ struct CodannaSynthesisPresentation {
     intent_label: String,
     scope: String,
     domain: String,
+    branch_context: Option<String>,
 }
 
 impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPresentation {
@@ -214,6 +215,16 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPre
         };
         let question_capped =
             crate::decision::truncate_excerpt(&self.query, native_syn::EXPLAIN_QUESTION_CHARS);
+        let mut user = native_syn::user_message(
+            &question_capped,
+            &self.intent_label,
+            &self.scope,
+            &self.domain,
+            &combined,
+        );
+        if let Some(branch) = &self.branch_context {
+            user.push_str(&format!("\n\nBranches:\n{branch}"));
+        }
         vec![
             fluent_llm::protocol::ChatMessage {
                 role: "system".to_string(),
@@ -221,13 +232,7 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPre
             },
             fluent_llm::protocol::ChatMessage {
                 role: "user".to_string(),
-                content: native_syn::user_message(
-                    &question_capped,
-                    &self.intent_label,
-                    &self.scope,
-                    &self.domain,
-                    &combined,
-                ),
+                content: user,
             },
         ]
     }
@@ -236,6 +241,7 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPre
 struct CodannaInterpretPresentation {
     query: String,
     structured: bool,
+    branch_context: Option<String>,
 }
 
 impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPresentation {
@@ -252,6 +258,10 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPre
             .iter()
             .find(|(category, _)| *category == WitnessCategory::Context)
             .map_or("", |(_, text)| text.as_str());
+        let context = match &self.branch_context {
+            Some(branch) => format!("{context}\n\nBranches:\n{branch}"),
+            None => context.to_string(),
+        };
         vec![
             fluent_llm::protocol::ChatMessage {
                 role: "system".to_string(),
@@ -266,7 +276,7 @@ impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPre
                 role: "user".to_string(),
                 content: crate::explain::adapter::prompts::interpret_user_message(
                     &self.query,
-                    context,
+                    &context,
                 ),
             },
         ]
@@ -453,6 +463,7 @@ impl CodannaGovernedChatStage {
             intent_label,
             scope,
             domain,
+            branch_context: self.projection.branch_context().map(str::to_string),
         };
         let evidence_budget = crate::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS;
         let doc_budget = crate::explain::synthesize::EXPLAIN_DOC_BUDGET_CHARS;
@@ -627,6 +638,7 @@ impl CodannaGovernedChatStage {
         let presentation = CodannaInterpretPresentation {
             query: query_text.to_string(),
             structured: self.analysis.is_some(),
+            branch_context: self.projection.branch_context().map(str::to_string),
         };
         let prepared = self.transport.prepare_evidence_turn(
             &[fluent_llm::chat_transport::PromptUnit {

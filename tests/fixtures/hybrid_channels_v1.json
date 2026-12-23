@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "notes": "Labeled positive and must-not-fire control cases over the small hybrid channel fixture. Expectations are authored from the fixture symbols, not from recorded search output.",
+  "cases": [
+    {
+      "id": "pos-exact",
+      "query": "HTTPServer",
+      "expected": ["HTTPServer"],
+      "expected_channel": "Exact",
+      "forbidden": [],
+      "control": false
+    },
+    {
+      "id": "pos-prefix",
+      "query": "HTTP",
+      "expected": ["HTTPServer"],
+      "expected_channel": "Prefix",
+      "forbidden": [],
+      "control": false
+    },
+    {
+      "id": "pos-segment",
+      "query": "server",
+      "expected": ["HTTPServer"],
+      "expected_channel": "Segment",
+      "forbidden": ["Observer"],
+      "control": false
+    },
+    {
+      "id": "pos-compound",
+      "query": "parse_json",
+      "expected": ["parse_json"],
+      "expected_channel": "Compound",
+      "forbidden": [],
+      "control": false
+    },
+    {
+      "id": "pos-fts",
+      "query": "incoming packets",
+      "expected": ["InboundHandler"],
+      "expected_channel": "Fts",
+      "forbidden": [],
+      "control": false
+    },
+    {
+      "id": "pos-infix",
+      "query": "serv",
+      "expected": ["HTTPServer"],
+      "expected_channel": "Infix",
+      "forbidden": ["Observer"],
+      "control": false
+    },
+    {
+      "id": "pos-cjk",
+      "query": "配置",
+      "expected": ["配置"],
+      "expected_channel": null,
+      "forbidden": [],
+      "control": false
+    },
+    {
+      "id": "ctl-bound",
+      "query": "bound",
+      "expected": [],
+      "expected_channel": null,
+      "forbidden": ["InboundHandler"],
+      "control": true
+    },
+    {
+      "id": "ctl-cli",
+      "query": "cli",
+      "expected": [],
+      "expected_channel": null,
+      "forbidden": ["ClientManager"],
+      "control": true
+    },
+    {
+      "id": "ctl-ast",
+      "query": "ast",
+      "expected": [],
+      "expected_channel": null,
+      "forbidden": [],
+      "control": true
+    }
+  ]
+}

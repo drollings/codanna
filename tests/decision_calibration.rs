@@ -4,8 +4,6 @@ use codanna::decision::{
     load_goldens, run_report, should_gate_query, sweep_candidates,
 };
 
-const GOLDEN_REPORT: &str = include_str!("../src/decision/calibration_report_golden.json");
-
 struct DownBackend;
 
 impl DecideBackend for DownBackend {
@@ -108,11 +106,101 @@ fn decision_calibration_report_deterministic_sans_timings() {
     assert_eq!(a.stable_json(), b.stable_json());
 }
 
+struct ScriptedVerdicts;
+
+impl DecideBackend for ScriptedVerdicts {
+    fn judge(&self, _state: &str, excerpts: &[String]) -> Result<JudgeOutput, DecisionFault> {
+        use codanna::decision::{ScoreVerdict, model_fingerprint};
+        let verdicts = excerpts
+            .iter()
+            .map(|excerpt| match excerpt.as_str() {
+                "RELEVANT_EXCERPT" => ScoreVerdict {
+                    label: "relevant".to_string(),
+                    confidence: 0.95,
+                    distribution: vec![("relevant".to_string(), 0.95)],
+                },
+                "IRRELEVANT_EXCERPT" => ScoreVerdict {
+                    label: "irrelevant".to_string(),
+                    confidence: 0.80,
+                    distribution: vec![("irrelevant".to_string(), 0.80)],
+                },
+                other => panic!("unexpected scripted excerpt: {other:?}"),
+            })
+            .collect();
+        Ok(JudgeOutput {
+            verdicts,
+            audit: AuditRecord {
+                call_id: 1,
+                model: "decision".to_string(),
+                host: "scripted".to_string(),
+                request_bytes: 0,
+                response_bytes: 0,
+                point: "recall.relevance".to_string(),
+                spec_version: 1,
+                model_fingerprint: model_fingerprint("decision"),
+            },
+        })
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "scripted"
+    }
+}
+
 #[test]
-fn decision_calibration_golden_report_diff() {
-    let goldens = load_goldens().expect("goldens parse");
-    let report = run_report(&goldens, &DownBackend, "remote", "decision");
-    assert_eq!(report.stable_json(), GOLDEN_REPORT.trim_end());
+fn decision_calibration_report_math_selects_on_scripted_verdicts() {
+    use codanna::decision::{Control, Expected, GoldenPair, GoldenSet};
+    let goldens = GoldenSet {
+        version: 1,
+        pairs: vec![
+            GoldenPair {
+                id: "exact-control".to_string(),
+                query: "symbol_id:1".to_string(),
+                excerpt: "EXACT_CONTROL".to_string(),
+                expected: Expected::Relevant,
+                control: Some(Control::Exact),
+            },
+            GoldenPair {
+                id: "relevant".to_string(),
+                query: "where is the answer".to_string(),
+                excerpt: "RELEVANT_EXCERPT".to_string(),
+                expected: Expected::Relevant,
+                control: None,
+            },
+            GoldenPair {
+                id: "irrelevant".to_string(),
+                query: "where is the answer".to_string(),
+                excerpt: "IRRELEVANT_EXCERPT".to_string(),
+                expected: Expected::Irrelevant,
+                control: None,
+            },
+        ],
+    };
+    let report = run_report(&goldens, &ScriptedVerdicts, "scripted", "decision");
+    assert_eq!(
+        report.attempted, 2,
+        "exact control is structurally bypassed"
+    );
+    assert_eq!(report.judged, 2);
+    assert_eq!(report.candidates.len(), 9);
+    assert_eq!(report.control_drops, 0);
+    assert!(
+        report.bars_met,
+        "scripted relevant+silent control+junk drop earns"
+    );
+    let selected = report.selected.as_ref().expect("a pair selected");
+    assert!(selected.review <= selected.act);
+    let row = report
+        .candidates
+        .iter()
+        .find(|r| (r.act, r.review) == (selected.act, selected.review))
+        .expect("selected row present");
+    assert_eq!(row.precision, Some(1.0));
+    assert_eq!(row.recall, Some(1.0));
+    assert_eq!(row.dropped_irrelevant, 1);
+    assert_eq!(row.served_total, 1);
+    assert!(report.postmortem.is_empty());
+    assert_eq!(report.spec_split()["recall.relevance@v1"]["bars_met"], true);
 }
 
 #[test]

@@ -597,80 +597,98 @@ fn twin_choice_vs_score_live_on_frozen_goldens() {
     );
 }
 
-const CHOICE_GOLDENS: &str = include_str!("../src/decision/choice_goldens.json");
-
 #[test]
-#[ignore = "live choice goldens: winner must be the relevant excerpt, read-only"]
-fn choice_goldens_live_agree_with_frozen_winners() {
-    use codanna::config::Settings as LiveSettings;
-    use codanna::decision::JudgeBackend;
-    let settings = match LiveSettings::load() {
-        Ok(settings) => settings,
-        Err(e) => panic!("live twin needs repo settings.toml: {e}"),
-    };
-    let resolved = settings.models.resolved(&settings.semantic_search);
-    if !resolved.decision.enabled {
-        panic!("live twin needs an enabled [models.decision] record");
-    }
-    let golden: serde_json::Value = serde_json::from_str(CHOICE_GOLDENS).unwrap();
-    assert_eq!(golden["version"], 1);
-    let rows = golden["rows"].as_array().expect("choice goldens parse");
-    assert!(!rows.is_empty(), "golden set is never empty");
-    let backend_of = || {
-        JudgeBackend::Remote(
-            codanna::decision::DecideClient::new(
-                &resolved.decision.base_url,
-                &resolved.decision.model,
-                resolved.decision.timeout_ms,
-            )
-            .expect("choice client builds"),
-        )
-    };
-    let mut hits = 0usize;
-    let mut stable = 0usize;
-    let mut report: Vec<String> = Vec::new();
-    for row in rows {
-        let query = row["query"].as_str().unwrap();
-        let excerpts: Vec<String> = row["excerpts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect();
-        let want = row["expect"].as_u64().unwrap() as usize;
-        let first =
-            codanna::decision::judge_choice_best(&backend_of(), &settings, query, &excerpts);
-        let second =
-            codanna::decision::judge_choice_best(&backend_of(), &settings, query, &excerpts);
-        let ok = first == Some(want);
-        if ok {
-            hits += 1;
+fn decision_twin_choice_fixture_maps_rotated_winner_to_served_index() {
+    use codanna::decision::{DecideClient, JudgeBackend, judge_choice_best};
+    // Independently authored fixture pools: the marker symbol is the
+    // relevant excerpt, placed first and then second so the served-index
+    // mapping cannot rely on a positional key.
+    let pools = [
+        vec![
+            "RELEVANT_SYMBOL: validates stored password hashes".to_string(),
+            "STYLE_SYMBOL: centers the login container".to_string(),
+        ],
+        vec![
+            "STYLE_SYMBOL: centers the login container".to_string(),
+            "RELEVANT_SYMBOL: validates stored password hashes".to_string(),
+        ],
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    listener.set_nonblocking(false).expect("blocking stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.expect("stub accept");
+            let raw = read_framed_request(&mut stream);
+            let body_start = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(raw.len(), |i| i + 4);
+            let body: serde_json::Value =
+                serde_json::from_slice(&raw[body_start..]).expect("request JSON");
+            let criteria = body["questions"]["q1"]["criteria"]
+                .as_object()
+                .expect("choice criteria");
+            let chosen = criteria
+                .iter()
+                .find(|(_, value)| {
+                    value
+                        .as_str()
+                        .is_some_and(|text| text.contains("RELEVANT_SYMBOL"))
+                })
+                .map(|(key, _)| key.clone())
+                .expect("marker present in pool");
+            let mut probabilities = serde_json::Map::new();
+            for key in criteria.keys() {
+                probabilities.insert(
+                    key.clone(),
+                    serde_json::json!(if key == &chosen { 0.9 } else { 0.1 }),
+                );
+            }
+            let payload = serde_json::json!({
+                "answers": {"q1": {
+                    "type": "choice",
+                    "choice": chosen,
+                    "probabilities": probabilities,
+                    "confidence": 0.9,
+                }}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
         }
-        if first == second {
-            stable += 1;
-        }
-        report.push(format!(
-            "| {} | {:?} | {:?} | {} |",
-            row["id"].as_str().unwrap(),
-            first,
-            second,
-            ok
-        ));
-    }
-    eprintln!("\n| id | run1 | run2 | winner-is-relevant |");
-    eprintln!("|---|---|---|---|");
-    for line in &report {
-        eprintln!("{line}");
-    }
-    eprintln!(
-        "\nchoice goldens: {hits}/{} relevant-wins, {stable}/{} run-stable",
-        rows.len(),
-        rows.len()
+    });
+    let backend = JudgeBackend::Remote(
+        DecideClient::new(&format!("http://{addr}"), "probe-model", 2000).unwrap(),
+    );
+    let settings = Settings::default();
+    assert_eq!(
+        judge_choice_best(
+            &backend,
+            &settings,
+            "where are login credentials validated?",
+            &pools[0],
+        ),
+        Some(0),
+        "relevant excerpt at served index 0 wins"
     );
     assert_eq!(
-        hits,
-        rows.len(),
-        "choice floats the relevant excerpt on unambiguous pools"
+        judge_choice_best(
+            &backend,
+            &settings,
+            "where are login credentials validated?",
+            &pools[1],
+        ),
+        Some(1),
+        "relevant excerpt at served index 1 wins after rotation"
     );
-    assert_eq!(stable, rows.len(), "choice winners are run-stable");
+    assert_eq!(
+        judge_choice_best(&backend, &settings, "q", &["only".to_string()]),
+        None,
+        "a single candidate never dials or invents a choice"
+    );
+    handle.join().expect("stub finishes");
 }

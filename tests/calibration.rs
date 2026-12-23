@@ -108,6 +108,7 @@ fn native_evidence(
         interpreted_fresh: false,
         docs,
         card_files: Vec::new(),
+        doc_branches: Vec::new(),
     }
 }
 

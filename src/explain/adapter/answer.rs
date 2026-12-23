@@ -68,6 +68,7 @@ pub fn doc_section_from_record(
         heading_hit: false,
         heading_focus: 0.0,
         store_verified: false,
+        branch: None,
     }
 }
 

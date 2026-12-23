@@ -123,6 +123,21 @@ pub(super) fn default_recall_mode() -> String {
 pub(super) fn default_recall_flag() -> bool {
     true
 }
+pub(super) fn default_recall_hybrid_search() -> bool {
+    false
+}
+pub(super) fn default_recall_syntax_navigation() -> bool {
+    true
+}
+pub(super) fn default_recall_policy_gate() -> bool {
+    false
+}
+pub(super) fn default_recall_cluster_subject() -> bool {
+    true
+}
+pub(super) fn default_recall_cluster_boost() -> bool {
+    true
+}
 pub(super) fn default_recall_steer_threshold() -> f32 {
     0.7
 }

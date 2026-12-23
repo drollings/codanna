@@ -346,6 +346,32 @@ fn multi_root_sidecars_index_together() {
 }
 
 #[test]
+fn subsequent_sync_retries_failed_orphan_sidecar_delete() {
+    let ws = workspace(&[("src/gone.rs", DOCUMENTED)]);
+    write_sidecar(&ws, "src/gone.rs", DEPOT_PURPOSE);
+    let rel = Path::new("src/gone.rs");
+    let store = sidecar_store(&ws);
+    let record = store.read(rel).unwrap().unwrap();
+    ws.facade.index_purpose_metadata(&record).unwrap();
+    let sidecar = store.layout().sidecar_path(rel).unwrap();
+    let saved = std::fs::read(&sidecar).unwrap();
+    std::fs::remove_file(ws.root.join(rel)).unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    let first = ws.facade.sync_purpose_metadata().unwrap();
+
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::write(&sidecar, saved).unwrap();
+    ws.facade.sync_purpose_metadata().unwrap();
+    assert!(
+        !sidecar.exists(),
+        "orphan not retried after first pass: {first:?}"
+    );
+    assert!(first.errors > 0, "failed delete was silent: {first:?}");
+    assert!(purpose_labels(&ws).is_empty());
+}
+
+#[test]
 fn noop_purpose_sync_rewrites_nothing_and_change_rewrites_only_changed() {
     let mut ws = workspace(&[("src/depot.rs", DOCUMENTED), ("src/util.rs", UTIL)]);
     write_sidecar(&ws, "src/depot.rs", DEPOT_PURPOSE);

@@ -389,7 +389,7 @@ mod tests {
         }
     }
     #[test]
-    fn orphan_edges_are_dropped_and_counted_alongside_duplicate_ids() {
+    fn orphan_edges_are_dropped_and_duplicate_writes_prevented_at_boundary() {
         use crate::relationship::{RelationKind, Relationship};
         use crate::storage::DocumentIndex;
         use crate::{FileId, Range, Symbol, SymbolId, SymbolKind};
@@ -454,10 +454,13 @@ mod tests {
         assert_eq!(edges[0].data.as_ref().unwrap()["to"]["id"], 2);
         assert_eq!(summary.relationships, 1);
         assert_eq!(summary.orphan_edges_dropped, 1);
-        assert_eq!(summary.duplicate_symbol_ids, 1, "id 2 stored twice");
+        assert_eq!(
+            summary.duplicate_symbol_ids, 0,
+            "duplicate writes are prevented at the write boundary"
+        );
         let last = lines.last().unwrap().data.as_ref().unwrap();
         assert_eq!(last["orphan_edges_dropped"], 1);
-        assert_eq!(last["duplicate_symbol_ids"], 1);
+        assert_eq!(last["duplicate_symbol_ids"], 0);
     }
     /// Struct + method + free fn: Defines (Widget -> render) and Calls
     /// (render -> helper) in one file.

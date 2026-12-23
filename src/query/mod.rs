@@ -11,6 +11,7 @@ pub mod eval;
 pub mod gate;
 pub mod intent;
 pub mod recall;
+pub mod search;
 pub mod vocabulary;
 
 pub use capability::{
@@ -34,9 +35,8 @@ pub use debug::{emit as debug_emit, format_event as debug_format};
 pub use enforce::{DEMOTED_MARKER, DEMOTED_RELEVANCE, Enforced, enforce_ranking};
 pub use eval::{
     BASELINE_RECALL, Control, EvalReport, Expected, GOLDENS_JSON, GoldenPair, GoldenSet, MDE,
-    RecallReport, RecallSweepRow, SCORECARD_BASELINE_JSON, SWEEP_MARGIN, SWEEP_STEER,
-    ScorecardBaseline, ScorecardMetrics, ScoredCase, SweepCandidate, bars_hold, eval_report,
-    load_goldens, load_scorecard_baseline, run_recall_sweep, significant, sweep_candidates,
+    RecallReport, RecallSweepRow, SWEEP_MARGIN, SWEEP_STEER, ScoredCase, SweepCandidate, bars_hold,
+    eval_report, load_goldens, run_recall_sweep, significant, sweep_candidates,
 };
 pub use gate::{
     GateDecision, GatePolicy, GroundedHit, apply_gate, grounded_atoms, row_names_subject,
@@ -44,16 +44,24 @@ pub use gate::{
 };
 pub use intent::{
     Intent, IntentVerdict, Operation, QueryContent, STEER_THRESHOLD, StructuredInterpretation,
-    Subject, classify, interpret_structure, is_path_query, mechanism_action_target, query_content,
-    steer_is_subject, steering_target, task_shape, task_shape_with,
+    Subject, classify, classify_with_enabled, interpret_structure, is_path_query,
+    mechanism_action_target, query_content, steer_is_subject, steering_target, task_shape,
+    task_shape_with,
 };
 pub use recall::{
     DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, recall_with, rrf_fuse,
 };
+pub use search::{
+    HybridSearchConfig, SearchCandidate, SearchChannel, SearchFilters, SearchRequest,
+    identifier_segment_match, is_definition_kind, is_fixture_path, parse_search_filters,
+    path_penalty, query_segments, score_search_candidates, segment_terms,
+};
 pub use vocabulary::{
-    TERM_CAP, contains_cjk, focus_clause, focus_query, has_howto_phrase, is_cjk_char,
-    is_exact_id_query, is_filler, is_generic_structural_term, is_generic_subject_term,
-    is_procedure_frame, is_procedure_frame_query, query_term_groups, significant_terms,
-    split_camel_token, stem_variants, term_forms, term_grounded_in_forms, term_matches_token,
-    text_token_forms, token_forms, tokens_with_camel_subtokens, whole_token_match,
+    TERM_CAP, contains_cjk, extract_search_terms, focus_clause, focus_query, has_howto_phrase,
+    is_cjk_char, is_distinctive_identifier, is_exact_id_query, is_filler,
+    is_generic_structural_term, is_generic_subject_term, is_procedure_frame,
+    is_procedure_frame_query, normalize_search_token, query_term_groups, segment_lookup_variants,
+    significant_terms, split_camel_token, split_identifier_segments, stem_variants, term_forms,
+    term_grounded_in_forms, term_matches_token, text_token_forms, token_forms,
+    tokens_with_camel_subtokens, whole_token_match,
 };

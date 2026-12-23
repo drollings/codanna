@@ -190,6 +190,11 @@ fn dedupe_preserve_order(caveats: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Measured doubt when chat prose rests on documentation after code
+/// grounding abstained. Shared by Markdown/JSON caveats and the JSON body
+/// prefix so both surfaces name the same fact.
+pub const DOCS_ONLY_GROUNDING_CAVEAT: &str = "code grounding abstained for this question; the answer below rests on documentation alone, which is unconfirmed.";
+
 /// High-confidence inline caveats, in reading order. Only structural
 /// measurements qualify: ambiguity counted over distinct served
 /// locations, grounding abstention, a unanimous all-irrelevant judge
@@ -199,7 +204,7 @@ fn dedupe_preserve_order(caveats: Vec<String>) -> Vec<String> {
 /// (`judge-degraded`, `chat-*`, `rerank-ignored`, `synthesis-*`,
 /// `no-docstring`, generic budget cuts) stay in `--trace`/JSON only.
 /// Caveats qualify evidence, so an empty pool earns none.
-fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
+pub fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
     let has = |kind: &str| answer.gaps.iter().any(|gap| gap.kind == kind);
     let mut out: Vec<String> = Vec::new();
     // Expected-source degradation rides inline first, including on
@@ -211,6 +216,12 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
         .filter(|gap| gap.kind == "source-unavailable")
     {
         out.push(sentence(&gap.detail));
+    }
+    if answer.provenance.doctrine.abstained
+        && !answer.docs.is_empty()
+        && answer.provenance.body_source == "chat synthesis"
+    {
+        out.push(DOCS_ONLY_GROUNDING_CAVEAT.to_string());
     }
     if deduped.is_empty() {
         return dedupe_preserve_order(out);
@@ -289,6 +300,14 @@ fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
         out.push(sentence(detail));
     }
     dedupe_preserve_order(out)
+}
+
+/// The one answer-level caveat list shared by Markdown and JSON twins.
+#[must_use]
+pub fn answer_caveats(answer: &Answer) -> Vec<String> {
+    let deduped = dedup_evidence(&answer.evidence);
+    let deduped_refs: Vec<&EvidenceItem> = deduped.iter().map(|(item, _)| item).collect();
+    inline_caveats(answer, &deduped_refs)
 }
 
 /// Compressed rung tally in first-appearance order: `judged×3, graph×1`.
@@ -447,9 +466,15 @@ const DOC_QUOTE_CHARS: usize = 180;
 /// The prose lines of one section that carry the question, best first by
 /// term count and then in document order.
 fn quote_lines(text: &str, terms: &[String]) -> (Vec<String>, usize) {
-    let candidates: Vec<(usize, usize, String)> = text
-        .lines()
-        .skip(1) // the heading is the citation
+    let lines: Vec<&str> = text.lines().collect();
+    // A markdown heading is the citation, not prose; a preamble section has
+    // no leading heading line, so keep its first prose line.
+    let skip_heading = lines
+        .first()
+        .is_some_and(|line| crate::documents::tree::heading_of(line).is_some());
+    let candidates: Vec<(usize, usize, String)> = lines
+        .into_iter()
+        .skip(usize::from(skip_heading))
         .filter(|line| prose_line(line))
         .enumerate()
         .map(|(index, line)| (term_hits(line, terms), index, cap_line(line.trim())))
@@ -810,13 +835,11 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
         && !answer.docs.is_empty()
         && answer.provenance.body_source == "chat synthesis"
     {
-        format!(
-            "> Caveat: code grounding abstained for this question; the answer below rests on documentation alone, which is unconfirmed.\n\n{}",
-            answer.body
-        )
+        format!("> Caveat: {DOCS_ONLY_GROUNDING_CAVEAT}\n\n{}", answer.body)
     } else {
         answer.body.clone()
     };
+    let caveats = answer_caveats(answer);
     let evidence: Vec<serde_json::Value> = answer
         .evidence
         .iter()
@@ -880,6 +903,13 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
         "scope": answer.scope,
         "planned_searches": answer.planned_searches,
         "answer": body,
+        "caveats": caveats,
+        "answer_confidence": {
+            "value": serde_json::Value::Null,
+            "source": "classification_provenance",
+            "calibrated": false,
+            "contract": "No calibrated answer-level correctness probability is emitted here; the existing `confidence` field is intent/classification provenance, not a correctness score.",
+        },
         "evidence": evidence,
         "investigation": answer.investigation,
         "docs": answer

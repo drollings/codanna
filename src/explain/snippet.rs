@@ -436,6 +436,9 @@ pub fn call_sites(
     for (caller, metadata) in facade.get_calling_functions_with_metadata(symbol_id) {
         let file = caller.file_path.to_string();
         let recorded = metadata.as_ref().and_then(|meta| meta.line);
+        let compiler_resolved = metadata
+            .as_ref()
+            .is_some_and(|meta| meta.provenance == Some(crate::RelationProvenance::Scip));
         let body = live_bytes_for(root, &file);
         let lines: Vec<&str> = body
             .as_deref()
@@ -445,7 +448,7 @@ pub fn call_sites(
             Some(recorded) if !lines.is_empty() => {
                 let index = recorded as usize;
                 let exact = lines.get(index).copied().unwrap_or_default();
-                if calls(exact, callee) {
+                if calls(exact, callee) || (compiler_resolved && !exact.trim().is_empty()) {
                     (Some(recorded), exact.to_string())
                 } else {
                     // The caller's own block in live bytes is the precise

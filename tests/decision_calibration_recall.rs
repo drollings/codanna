@@ -1,8 +1,6 @@
 use codanna::config::RecallConfig;
 use codanna::query::{load_goldens, run_recall_sweep, sweep_candidates};
 
-const GOLDEN_REPORT: &str = include_str!("../src/query/recall_report_golden.json");
-
 #[test]
 fn decision_calibration_recall_sweep_brackets_defaults() {
     let pairs = sweep_candidates();
@@ -49,10 +47,70 @@ fn decision_calibration_recall_deterministic_sans_timings() {
 }
 
 #[test]
-fn decision_calibration_recall_golden_report_diff() {
+fn decision_calibration_recall_synthetic_scores_bind_bars_and_selection() {
+    use codanna::query::{BASELINE_RECALL, RecallSweepRow, bars_hold};
+    let row =
+        |recall: Option<f32>, control_drops: usize, dropped_irrelevant: usize| RecallSweepRow {
+            steer: 0.7,
+            margin: 0.2,
+            judged: 4,
+            served_relevant: 2,
+            served_total: 2,
+            dropped_relevant: 0,
+            dropped_irrelevant,
+            control_drops,
+            steered_exact: 1,
+            steered_total: 1,
+            abstained_queries: 0,
+            precision: Some(1.0),
+            recall,
+            fpr: Some(0.0),
+        };
+    assert!(bars_hold(
+        row(Some(BASELINE_RECALL), 0, 1).recall,
+        0,
+        1,
+        BASELINE_RECALL
+    ));
+    assert!(!bars_hold(
+        row(Some(0.99), 0, 1).recall,
+        0,
+        1,
+        BASELINE_RECALL
+    ));
+    assert!(!bars_hold(
+        row(Some(BASELINE_RECALL), 1, 1).recall,
+        1,
+        1,
+        BASELINE_RECALL
+    ));
+    assert!(!bars_hold(
+        row(Some(BASELINE_RECALL), 0, 0).recall,
+        0,
+        0,
+        BASELINE_RECALL
+    ));
+    assert!(!bars_hold(row(None, 0, 1).recall, 0, 1, BASELINE_RECALL));
     let goldens = load_goldens().expect("goldens parse");
     let report = run_recall_sweep(&goldens);
-    assert_eq!(report.stable_json(), GOLDEN_REPORT.trim_end());
+    let expected = report
+        .candidates
+        .iter()
+        .find(|candidate| {
+            bars_hold(
+                candidate.recall,
+                candidate.control_drops,
+                candidate.dropped_irrelevant,
+                BASELINE_RECALL,
+            )
+        })
+        .map(|candidate| (candidate.steer, candidate.margin));
+    let selected = report.selected.as_ref().map(|c| (c.steer, c.margin));
+    assert_eq!(selected, expected);
+    assert_eq!(report.bars_met, selected.is_some());
+    if !report.bars_met {
+        assert!(!report.postmortem.is_empty());
+    }
 }
 
 #[test]

@@ -224,6 +224,24 @@ fn document_question_bypasses_vector_refusal_loudly_but_code_question_refuses() 
     );
 }
 
+#[test]
+fn procedure_question_without_document_store_still_requires_vectors() {
+    let ws = fixture_workspace();
+    assert!(!ws.facade.settings().index_path.join("documents").exists());
+    let args = ExplainArgs {
+        query: vec!["what are the steps to install the worker?".into()],
+        json: true,
+        plan_only: false,
+        limit: Some(8),
+        chat: false,
+        trace: false,
+    };
+    let detail = codanna::explain::answer(&args, &ws.facade)
+        .err()
+        .expect("a how-to frame alone cannot bypass required vectors");
+    assert!(detail.contains("requires working embeddings"), "{detail}");
+}
+
 fn index_purpose(ws: &FixtureWorkspace, rel: &str, text: &str) {
     let body = std::fs::read_to_string(ws._dir.path().join(rel)).expect("source readable");
     let record = codanna::purpose::PurposeRecord::new(

@@ -51,12 +51,10 @@ impl Language {
         }
     }
 
-    /// Create Language from LanguageId (for backward compatibility)
-    ///
-    /// Returns None if the LanguageId doesn't correspond to a known Language variant.
-    /// This is a transitional method for migration.
-    pub fn from_language_id(id: super::LanguageId) -> Option<Self> {
-        match id.as_str() {
+    /// Parse a canonical language id/name (case-insensitive) into the
+    /// closed language vocabulary. Unknown values return None.
+    pub fn from_str_id(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
             "rust" => Some(Language::Rust),
             "python" => Some(Language::Python),
             "javascript" => Some(Language::JavaScript),
@@ -74,6 +72,14 @@ impl Language {
             "swift" => Some(Language::Swift),
             _ => None,
         }
+    }
+
+    /// Create Language from LanguageId (for backward compatibility)
+    ///
+    /// Returns None if the LanguageId doesn't correspond to a known Language variant.
+    /// This is a transitional method for migration.
+    pub fn from_language_id(id: super::LanguageId) -> Option<Self> {
+        Self::from_str_id(id.as_str())
     }
 
     /// Detect language from file extension

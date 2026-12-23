@@ -184,6 +184,7 @@ fn docs_citation_and_truncation_match() {
         heading_hit: true,
         heading_focus: 1.0,
         store_verified: true,
+        branch: None,
     };
     assert!(docs::admits_doc(&section, &["hello".to_string()]));
     let doc = source::to_generic_doc(&section);
@@ -206,6 +207,7 @@ fn docs_admission_twins_native_qualifies() {
         heading_hit: true,
         heading_focus: 1.0,
         store_verified: false,
+        branch: None,
     };
     let terms = vec!["foo".to_string()];
     assert!(codanna::explain::docs::qualifies(
@@ -229,6 +231,7 @@ fn docs_admission_twins_native_qualifies() {
         heading_hit: false,
         heading_focus: 0.0,
         store_verified: false,
+        branch: None,
     };
     assert!(!codanna::explain::docs::qualifies(
         &unqualified,
@@ -677,6 +680,7 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
         interpreted_fresh: false,
         docs: Vec::new(),
         card_files: Vec::new(),
+        doc_branches: Vec::new(),
     };
     assert!(codanna::explain::evidence::is_thin(
         &thin_evidence

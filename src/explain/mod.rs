@@ -11,16 +11,20 @@ pub mod evidence;
 pub mod interpret;
 pub mod investigation;
 pub mod plan;
-mod project;
+pub mod policy;
+pub(crate) mod project;
 pub mod rank;
 pub mod render;
 pub mod retrieval;
 pub mod snippet;
 pub mod source_policy;
+pub mod syntax;
 pub mod synthesize;
 pub mod vectors_gate;
 
-pub use plan::{ExplainPlan, intent_label, plan, planned_searches, render_json, render_text};
+pub use plan::{
+    ExplainPlan, intent_label, plan, plan_with_intent, planned_searches, render_json, render_text,
+};
 
 use std::sync::Arc;
 
@@ -32,7 +36,6 @@ pub use vectors_gate::{
 };
 
 use crate::indexing::IndexFacade;
-use crate::query::classify;
 
 use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence};
 use render::{render_answer_json, render_markdown};
@@ -193,13 +196,14 @@ async fn answer_generic_with_vector_check(
             }
         }
     }
-    let verdict = classify(&query);
-    let planned = plan(&args.query)?;
+    let settings = Arc::clone(indexer.settings());
+    let intent_enabled = settings.recall.intent;
+    let verdict = crate::query::classify_with_enabled(&query, intent_enabled);
+    let planned = plan_with_intent(&args.query, intent_enabled)?;
     let limit = args
         .limit
         .unwrap_or(EXPLAIN_DEFAULT_LIMIT)
         .clamp(1, EXPLAIN_MAX_ITEMS);
-    let settings = Arc::clone(indexer.settings());
     let facade_arc: Arc<IndexFacade> = Arc::new(shared_serving_facade(indexer));
     // Model legs mirror native gating: judgment runs whenever the decision
     // backend is usable (it never generates prose); chat legs run only

@@ -1,10 +1,12 @@
 //! Read-only document-collection source over an existing store.
 //!
-//! One lexical lookup over `DocumentStore::open_existing` serving
-//! live-byte-verified sections through the shared docs rules. Never
-//! creates or syncs a store, never warms providers, never writes:
-//! `sync_on_read` settings are ignored on this path by construction
-//! (only `open_existing` + `search_lexical` are called).
+//! One lookup over `DocumentStore::open_existing` serving
+//! live-byte-verified sections through the shared docs rules. The
+//! hierarchical section-tree index is queried first (branch outline +
+//! matched sections); stores from older versions fall back to the flat
+//! chunk lexical path. Never creates or syncs a store, never warms
+//! providers, never writes: `sync_on_read` settings are ignored on this
+//! path by construction (only `open_existing` + read-only search are called).
 
 use std::sync::Arc;
 
@@ -107,8 +109,35 @@ impl DocumentCollectionSource {
         };
         let workspace = crate::query::workspace_dir(self.settings.workspace_root.as_deref());
         let cap = limit.clamp(1, LOOKUP_SECTIONS);
+        let scoped: Vec<(String, Vec<std::path::PathBuf>)> =
+            roots.iter().take(LOOKUP_COLLECTIONS).cloned().collect();
         let mut sections: Vec<crate::explain::docs::DocSection> = Vec::new();
-        for (collection, paths) in roots.iter().take(LOOKUP_COLLECTIONS) {
+        for mut section in crate::explain::docs::collect_tree_candidates(
+            &store,
+            &scoped,
+            Some(&workspace),
+            &search_text,
+            terms,
+            cap,
+        ) {
+            if sections.len() >= cap {
+                break;
+            }
+            if !crate::explain::docs::admit_verified_section(&mut section, terms) {
+                continue;
+            }
+            if sections
+                .iter()
+                .any(|s| s.file == section.file && s.heading == section.heading)
+            {
+                continue;
+            }
+            sections.push(section);
+        }
+        if !sections.is_empty() {
+            return (sections, Vec::new());
+        }
+        for (collection, paths) in &scoped {
             if sections.len() >= cap {
                 break;
             }
@@ -132,13 +161,9 @@ impl DocumentCollectionSource {
                 ) else {
                     continue;
                 };
-                let need = terms.len().max(1);
-                let admitted = crate::explain::docs::admits_store_direct(&section, terms)
-                    || (section.heading_hit && section.coverage >= need);
-                if !admitted {
+                if !crate::explain::docs::admit_verified_section(&mut section, terms) {
                     continue;
                 }
-                section.store_verified = true;
                 if sections
                     .iter()
                     .any(|s| s.file == section.file && s.heading == section.heading)

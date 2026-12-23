@@ -22,6 +22,9 @@ pub enum StorageError {
     #[error("Schema error: {0}")]
     SchemaError(String),
 
+    #[error("Index rebuild required: {detail}")]
+    IndexRebuildRequired { detail: String },
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

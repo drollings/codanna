@@ -48,10 +48,11 @@ refuse-and-list on ambiguity) and `src/indexing/facade.rs` search
 companions (`search`, `search_gated`, `semantic_search_docs*`,
 `get_calling_functions`, `get_called_functions`, `get_symbol`,
 `find_symbols_by_name`, `get_dependencies`, `get_file_id_for_path`,
-`get_symbols_by_file`). Symbol-targeting tools accept every name
-spelling (`name`/`symbol_name`/`function_name`, `query`/`question` on
-`explain`) via serde aliases plus `service.rs ::normalize_tool_args`
-for the one-shot path; both spellings at once fails closed.
+`get_symbols_by_file`). Symbol-targeting tools use one canonical `name`
+key (plus `symbol_id`); dropped alias spellings (`symbol_name`,
+`function_name`) reject fail-closed as unknown fields, and `explain`
+keeps the documented `query` alias for `question` with both-spellings
+conflicts rejected.
 
 ### Explain evidence and grounding
 

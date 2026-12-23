@@ -702,3 +702,193 @@ pub fn term_matches_token(term: &str, token: &str) -> bool {
     }
     false
 }
+
+/// Minimum character length of a materialized identifier segment.
+pub const MIN_IDENTIFIER_SEGMENT_CHARS: usize = 2;
+/// Maximum character length of one identifier segment.
+pub const MAX_IDENTIFIER_SEGMENT_CHARS: usize = 32;
+/// Maximum distinct segments emitted for one symbol/file name.
+pub const MAX_IDENTIFIER_SEGMENTS: usize = 12;
+
+/// True for Unicode combining marks stripped during search normalization.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Fold common precomposed Latin diacritics to their base letter so
+/// normalization works without an external Unicode-normalization crate.
+fn fold_latin_diacritic(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ğ' => 'g',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ț' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
+/// Normalize one search token for case/diacritic-insensitive matching.
+///
+/// Applies Unicode-aware lowercasing, strips combining marks, and folds
+/// common precomposed Latin diacritics while preserving identifier
+/// separators (`_`, `-`, `.`) for exact/prefix channels. Never panics on
+/// short or multi-byte input.
+#[must_use]
+pub fn normalize_search_token(token: &str) -> String {
+    token
+        .trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !is_combining_mark(*c))
+        .map(fold_latin_diacritic)
+        .collect()
+}
+
+/// Split a symbol/file/path name into lowercased identifier segments.
+///
+/// Handles camelCase/PascalCase, acronym runs, snake/kebab/dotted/slashed
+/// names, and keeps digits glued to their word. Segments are bounded and
+/// deduplicated in first-seen order; digit-only and too-short/too-long
+/// fragments are dropped. One owner for index materialization, search,
+/// and vocabulary tests.
+#[must_use]
+pub fn split_identifier_segments(name: &str) -> Vec<String> {
+    use std::collections::HashSet;
+
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for run in name.split(|c: char| !c.is_alphanumeric()) {
+        if run.is_empty() {
+            continue;
+        }
+        for part in split_camel_token(run) {
+            let segment = normalize_search_token(&part);
+            let length = segment.chars().count();
+            if length < MIN_IDENTIFIER_SEGMENT_CHARS || length > MAX_IDENTIFIER_SEGMENT_CHARS {
+                continue;
+            }
+            if segment.chars().all(|c| c.is_numeric()) {
+                continue;
+            }
+            if seen.insert(segment.clone()) {
+                out.push(segment);
+                if out.len() >= MAX_IDENTIFIER_SEGMENTS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Candidate lookup keys for a normalized prose/identifier word.
+///
+/// The word itself is always first; light English plural folding adds the
+/// singular candidate(s). Unambiguous `-es` clusters strip two characters,
+/// ambiguous `-ches/-ses/-zes/-oes` emit both strips, and bare `-s`
+/// plurals strip one; singletons ending `-ss` never strip. Pure and
+/// bounded by the input length.
+#[must_use]
+pub fn segment_lookup_variants(word: &str) -> Vec<String> {
+    let normalized = normalize_search_token(word);
+    let chars: Vec<char> = normalized.chars().collect();
+    let length = chars.len();
+    let mut out = vec![normalized.clone()];
+    let mut push = |end: usize| {
+        let candidate: String = chars.iter().take(end).collect();
+        if !candidate.is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    if normalized.ends_with("xes")
+        || normalized.ends_with("shes")
+        || normalized.ends_with("sses")
+        || normalized.ends_with("zzes")
+    {
+        if length >= 5 {
+            push(length - 2);
+        }
+    } else if normalized.ends_with("ches")
+        || normalized.ends_with("ses")
+        || normalized.ends_with("zes")
+        || normalized.ends_with("oes")
+    {
+        if length >= 5 {
+            push(length - 2);
+        }
+        if length >= 5 {
+            push(length - 1);
+        }
+    } else if normalized.ends_with('s') && !normalized.ends_with("ss") && length >= 5 {
+        push(length - 1);
+    }
+    out
+}
+
+/// True when a token as typed looks like a deliberate code identifier
+/// (snake_case, embedded digit, or an internal/acronym uppercase) rather
+/// than a plain dictionary word. Leading-capital-only prose is not
+/// distinctive.
+#[must_use]
+pub fn is_distinctive_identifier(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first == '_' || first.is_numeric() {
+        return true;
+    }
+    chars.any(|c| c == '_' || c.is_numeric() || c.is_uppercase())
+}
+
+/// Extract bounded search terms from a natural-language/code query.
+///
+/// Preserves compound identifiers alongside camel/snake splits, filters
+/// fillers through [`is_filler`], and adds shared morphological forms via
+/// [`term_forms`]. First-seen order, deduplicated, capped by [`TERM_CAP`].
+#[must_use]
+pub fn extract_search_terms(query: &str) -> Vec<String> {
+    use std::collections::HashSet;
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for token in tokens_with_camel_subtokens(query) {
+        let normalized = normalize_search_token(&token);
+        if normalized.is_empty() || is_filler(&normalized) {
+            continue;
+        }
+        for form in term_forms(&normalized) {
+            if is_filler(&form) {
+                continue;
+            }
+            if seen.insert(form.clone()) {
+                out.push(form);
+                if out.len() >= TERM_CAP {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}

@@ -144,7 +144,7 @@ pub(crate) fn collect_recall(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        if !stems.is_empty() {
+        if config.recall.ladder && !stems.is_empty() {
             let mut seen: std::collections::HashSet<u32> = lexical_pooled
                 .iter()
                 .map(|(item, _)| item.symbol_id)

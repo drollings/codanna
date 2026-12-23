@@ -5,7 +5,13 @@
 /// `qualifies` rule so live grep and the generic admission agree.
 #[must_use]
 pub fn admits_doc(section: &crate::explain::docs::DocSection, terms: &[String]) -> bool {
-    crate::explain::docs::qualifies(section, terms)
+    crate::explain::docs::admits_section_policy(
+        section.coverage,
+        section.heading_hit,
+        section.heading_focus,
+        section.store_verified,
+        terms,
+    )
 }
 
 /// Docs admission adapter: store-verified or term-naming sections qualify.
@@ -43,8 +49,13 @@ impl fluent_grounding::grounded::DocsAdmissionPolicy for CodannaDocsAdmission {
             if self.document_path || payload.store_verified {
                 return true;
             }
-            let need = self.terms.len().max(1);
-            return payload.heading_hit && payload.coverage >= need;
+            return crate::explain::docs::admits_section_policy(
+                payload.coverage,
+                payload.heading_hit,
+                payload.heading_focus,
+                payload.store_verified,
+                &self.terms,
+            );
         }
         let Some(payload) =
             crate::explain::adapter::payload::CodannaPayloadCodec::decode_purpose(&doc.payload)

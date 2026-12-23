@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::directory::error::OpenDirectoryError;
-use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, RegexQuery, TermQuery};
 use tantivy::schema::Value;
 use tantivy::{
     Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, TantivyDocument as Document, Term,
@@ -37,6 +37,9 @@ use thiserror::Error;
 use super::chunker::{Chunker, HybridChunker, RawChunk};
 use super::config::{ChunkingConfig, CollectionConfig};
 use super::schema::DocumentSchema;
+use super::tree::{
+    DocBranch, MarkdownSection, TreeSearchQuery, TreeSearchResult, TreeSectionHit, parse_markdown,
+};
 use super::types::{ChunkId, CollectionId, FileState};
 use crate::indexing::file_info::{calculate_hash, get_utc_timestamp};
 use crate::vector::{
@@ -538,6 +541,316 @@ impl DocumentStore {
         self.build_search_results(scored, query)
     }
 
+    /// Layered lexical search over indexed document-tree nodes.
+    ///
+    /// Returns ranked file branches with their best matching sections and
+    /// full heading outline. Only reads existing `"section"` / `"preamble"`
+    /// documents; a store built by an older codanna version simply returns
+    /// no branches so callers can fall back to `search_lexical`.
+    pub fn search_tree(&self, query: &TreeSearchQuery) -> StoreResult<TreeSearchResult> {
+        use tantivy::schema::IndexRecordOption;
+        let terms: Vec<String> = if query.terms.is_empty() {
+            crate::query::significant_terms(&query.text)
+        } else {
+            query
+                .terms
+                .iter()
+                .map(|term| term.trim().to_lowercase())
+                .filter(|term| !term.is_empty())
+                .collect()
+        };
+        let mut unique_terms: Vec<String> = Vec::new();
+        for term in terms {
+            if !unique_terms.contains(&term) {
+                unique_terms.push(term);
+            }
+            if unique_terms.len() >= 16 {
+                break;
+            }
+        }
+        if unique_terms.is_empty() {
+            return Ok(TreeSearchResult::default());
+        }
+        let searcher = self.reader.searcher();
+        let mut must: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        // Only tree nodes participate; plain chunks stay on the old path.
+        let doc_types = BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.doc_type, "section"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+            (
+                Occur::Should,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.doc_type, "preamble"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+        ]);
+        must.push((Occur::Must, boxed_query(doc_types)));
+        if let Some(ref collection) = query.collection {
+            must.push((
+                Occur::Must,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.collection_name, collection),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(ref document) = query.document {
+            must.push((
+                Occur::Must,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(
+                        self.schema.source_path,
+                        document.to_string_lossy().as_ref(),
+                    ),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        let mut groups: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for term in &unique_terms {
+            let mut forms = vec![term.clone()];
+            for stem in crate::query::term_forms(term) {
+                if stem.len() >= 3 && !forms.contains(&stem) {
+                    forms.push(stem);
+                }
+            }
+            let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for (form_index, form) in forms.iter().enumerate() {
+                let exact_boost = if form_index == 0 { 2.0 } else { 0.8 };
+                for (field, field_weight) in [
+                    (self.schema.heading_context, 2.5_f32),
+                    (self.schema.content, 1.0_f32),
+                ] {
+                    let term_query = TermQuery::new(
+                        Term::from_field_text(field, form),
+                        IndexRecordOption::WithFreqs,
+                    );
+                    field_clauses.push((
+                        Occur::Should,
+                        boxed_query(BoostQuery::new(
+                            boxed_query(term_query),
+                            exact_boost * field_weight,
+                        )),
+                    ));
+                    if form.chars().count() >= 4
+                        && let Ok(regex) =
+                            RegexQuery::from_pattern(&format!("{}.*", regex_escape(form)), field)
+                    {
+                        field_clauses.push((
+                            Occur::Should,
+                            boxed_query(BoostQuery::new(
+                                boxed_query(regex),
+                                exact_boost * field_weight * 0.35,
+                            )),
+                        ));
+                    }
+                }
+            }
+            groups.push((Occur::Should, boxed_query(BooleanQuery::new(field_clauses))));
+        }
+        must.push((Occur::Must, boxed_query(BooleanQuery::new(groups))));
+        let final_query = BooleanQuery::new(must);
+        let fetch_limit = query.limit.max(1).saturating_mul(8).clamp(8, 64);
+        let top = searcher.search(
+            &final_query,
+            &TopDocs::with_limit(fetch_limit).order_by_score(),
+        )?;
+        let mut branches: std::collections::BTreeMap<
+            String,
+            (String, PathBuf, Vec<TreeSectionHit>),
+        > = std::collections::BTreeMap::new();
+        for (score, address) in top {
+            let Ok(doc) = searcher.doc::<Document>(address) else {
+                continue;
+            };
+            let collection = doc
+                .get_first(self.schema.collection_name)
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            let source_path = doc
+                .get_first(self.schema.source_path)
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let heading_path: Vec<String> = doc
+                .get_first(self.schema.heading_context)
+                .and_then(|value| value.as_str())
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let text = doc
+                .get_first(self.schema.content)
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            let heading = heading_path
+                .last()
+                .cloned()
+                .or_else(|| {
+                    source_path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "preamble".to_string());
+            let byte_start = doc
+                .get_first(self.schema.byte_start)
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as usize;
+            let byte_end = doc
+                .get_first(self.schema.byte_end)
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as usize;
+            let preamble = doc
+                .get_first(self.schema.doc_type)
+                .and_then(|value| value.as_str())
+                .is_some_and(|kind| kind == "preamble");
+            let hit = TreeSectionHit {
+                collection: collection.clone(),
+                source_path: source_path.clone(),
+                heading,
+                heading_path,
+                byte_range: (byte_start, byte_end),
+                text,
+                score,
+                preamble,
+            };
+            let key = format!("{collection}|{}", source_path.to_string_lossy());
+            let entry = branches
+                .entry(key)
+                .or_insert_with(|| (collection, source_path, Vec::new()));
+            if !entry.2.iter().any(|existing| {
+                existing.heading_path == hit.heading_path && existing.byte_range == hit.byte_range
+            }) {
+                entry.2.push(hit);
+            }
+        }
+        let mut ranked: Vec<DocBranch> = branches
+            .into_values()
+            .map(|(collection, source_path, mut matched)| {
+                matched.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.heading_path.cmp(&b.heading_path))
+                        .then_with(|| a.byte_range.cmp(&b.byte_range))
+                });
+                matched.truncate(4);
+                let score = matched.first().map_or(0.0, |hit| hit.score);
+                let (title, outline) = self
+                    .branch_outline(
+                        &searcher,
+                        &collection,
+                        source_path.to_string_lossy().as_ref(),
+                    )
+                    .unwrap_or((None, Vec::new()));
+                DocBranch {
+                    collection,
+                    source_path,
+                    title,
+                    score,
+                    matched,
+                    outline,
+                }
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.collection.cmp(&b.collection))
+                .then_with(|| a.source_path.cmp(&b.source_path))
+        });
+        ranked.truncate(query.limit.max(1));
+        Ok(TreeSearchResult { branches: ranked })
+    }
+
+    fn branch_outline(
+        &self,
+        searcher: &tantivy::Searcher,
+        collection: &str,
+        source_path: &str,
+    ) -> StoreResult<(Option<String>, Vec<String>)> {
+        use tantivy::schema::IndexRecordOption;
+        let doc_types = BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.doc_type, "section"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+            (
+                Occur::Should,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.doc_type, "preamble"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+        ]);
+        let filter = BooleanQuery::new(vec![
+            (Occur::Must, boxed_query(doc_types)),
+            (
+                Occur::Must,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.collection_name, collection),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+            (
+                Occur::Must,
+                boxed_query(TermQuery::new(
+                    Term::from_field_text(self.schema.source_path, source_path),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+        ]);
+        let top = searcher.search(&filter, &TopDocs::with_limit(512).order_by_score())?;
+        let mut rows: Vec<(usize, bool, String, Vec<String>)> = Vec::new();
+        for (_score, address) in top {
+            let Ok(doc) = searcher.doc::<Document>(address) else {
+                continue;
+            };
+            let heading_path: Vec<String> = doc
+                .get_first(self.schema.heading_context)
+                .and_then(|value| value.as_str())
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            if heading_path.is_empty() {
+                continue;
+            }
+            let byte_start = doc
+                .get_first(self.schema.byte_start)
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as usize;
+            let preamble = doc
+                .get_first(self.schema.doc_type)
+                .and_then(|value| value.as_str())
+                .is_some_and(|kind| kind == "preamble");
+            rows.push((byte_start, preamble, heading_path.join(" > "), heading_path));
+        }
+        rows.sort_by_key(|(byte_start, preamble, _, _)| (*byte_start, !*preamble));
+        let title = rows
+            .iter()
+            .find(|(_, preamble, _, _)| *preamble)
+            .and_then(|(_, _, _, path)| path.last().cloned())
+            .or_else(|| {
+                rows.first()
+                    .and_then(|(_, _, _, path)| path.last().cloned())
+            });
+        let mut outline = Vec::new();
+        for (_, _, line, _) in rows {
+            if !line.is_empty() && !outline.contains(&line) {
+                outline.push(line);
+            }
+        }
+        Ok((title, outline))
+    }
+
     /// Enable embedding generation for semantic search.
     pub fn with_embeddings(mut self, generator: Box<dyn EmbeddingGenerator>) -> StoreResult<Self> {
         // Initialize vector storage
@@ -635,10 +948,15 @@ impl DocumentStore {
 
         // Remove chunks from deleted/changed files
         for path in removed.iter().chain(changed.iter()) {
-            if let Some(state) = self.file_states.get(path) {
-                let chunk_count = state.chunk_ids.len();
-                stats.chunks_removed += chunk_count;
-                self.delete_chunks_by_file(path, name)?;
+            let chunk_count = self
+                .file_states
+                .get(path)
+                .map_or(0, |state| state.chunk_ids.len());
+            stats.chunks_removed += chunk_count;
+            // Delete unconditionally: force-reindex clears file states, but
+            // old chunks and tree nodes for the path must still be replaced.
+            self.delete_chunks_by_file(path, name)?;
+            if chunk_count > 0 {
                 tracing::info!(
                     target: "rag",
                     "deleted {} chunks from {}",
@@ -677,6 +995,11 @@ impl DocumentStore {
 
                 stats.chunks_created += 1;
             }
+
+            // Index the shared markdown tree (preamble + heading sections)
+            // beside the embedding chunks so tree search and live citation
+            // extraction agree on structure.
+            self.index_tree_for_file(name, path, &content)?;
 
             // Update file state
             let file_state = FileState {
@@ -761,6 +1084,7 @@ impl DocumentStore {
             // Queue for embedding
             pending_embeddings.push((chunk_id, raw_chunk.content.clone()));
         }
+        self.index_tree_for_file(&collection, path, &content)?;
 
         // Commit tantivy changes
         self.commit()?;
@@ -882,12 +1206,26 @@ impl DocumentStore {
     pub fn delete_collection(&mut self, name: &str) -> StoreResult<usize> {
         let searcher = self.reader.searcher();
 
-        // Find all chunks in collection
-        let term = Term::from_field_text(self.schema.collection_name, name);
-        let query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(100_000).order_by_score())?;
-        let count = top_docs.len();
+        // Count chunks in the collection (tree nodes are deleted with the
+        // same collection term below but are not reported as chunks).
+        let collection_term = Term::from_field_text(self.schema.collection_name, name);
+        let count_query = BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    collection_term,
+                    tantivy::schema::IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ),
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.doc_type, "chunk"),
+                    tantivy::schema::IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ),
+        ]);
+        let count = searcher.search(&count_query, &tantivy::collector::Count)?;
 
         // Delete from tantivy
         {
@@ -925,10 +1263,25 @@ impl DocumentStore {
     pub fn collection_stats(&self, name: &str) -> StoreResult<CollectionStats> {
         let searcher = self.reader.searcher();
 
-        let term = Term::from_field_text(self.schema.collection_name, name);
-        let query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-
-        let count = searcher.search(&query, &tantivy::collector::Count)?;
+        let count = searcher.search(
+            &BooleanQuery::new(vec![
+                (
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.schema.collection_name, name),
+                        tantivy::schema::IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                ),
+                (
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.schema.doc_type, "chunk"),
+                        tantivy::schema::IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                ),
+            ]),
+            &tantivy::collector::Count,
+        )?;
 
         let file_count = self
             .file_states
@@ -1128,6 +1481,62 @@ impl DocumentStore {
 
         writer.add_document(doc)?;
 
+        Ok(())
+    }
+
+    fn index_tree_for_file(
+        &mut self,
+        collection: &str,
+        path: &Path,
+        content: &str,
+    ) -> StoreResult<usize> {
+        let file = path.to_string_lossy().replace('\\', "/");
+        let tree = parse_markdown(&file, content);
+        let mut written = 0usize;
+        for section in &tree.sections {
+            let node_id = self.allocate_chunk_id();
+            self.store_tree_node(node_id, collection, path, section)?;
+            written += 1;
+        }
+        Ok(written)
+    }
+
+    fn store_tree_node(
+        &mut self,
+        node_id: ChunkId,
+        collection: &str,
+        source_path: &Path,
+        section: &MarkdownSection,
+    ) -> StoreResult<()> {
+        let mut writer_guard = self
+            .writer
+            .lock()
+            .map_err(|_| DocumentStoreError::LockPoisoned)?;
+        let writer = self.ensure_writer(&mut writer_guard)?;
+        let mut doc = Document::new();
+        let doc_type = if section.preamble {
+            "preamble"
+        } else {
+            "section"
+        };
+        doc.add_text(self.schema.doc_type, doc_type);
+        doc.add_u64(self.schema.chunk_id, node_id.get() as u64);
+        doc.add_text(self.schema.collection_name, collection);
+        doc.add_text(
+            self.schema.source_path,
+            source_path.to_string_lossy().as_ref(),
+        );
+        let heading_json =
+            serde_json::to_string(&section.heading_path).unwrap_or_else(|_| "[]".to_string());
+        doc.add_text(self.schema.heading_context, &heading_json);
+        doc.add_text(self.schema.content, &section.text);
+        let preview: String = section.text.chars().take(200).collect();
+        doc.add_text(self.schema.content_preview, &preview);
+        doc.add_u64(self.schema.byte_start, section.byte_range.0 as u64);
+        doc.add_u64(self.schema.byte_end, section.byte_range.1 as u64);
+        doc.add_u64(self.schema.char_count, section.text.chars().count() as u64);
+        doc.add_u64(self.schema.indexed_at, get_utc_timestamp());
+        writer.add_document(doc)?;
         Ok(())
     }
 
@@ -1574,6 +1983,21 @@ fn longest_first(chunks: &[(ChunkId, String)]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..chunks.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(chunks[i].1.len()));
     order
+}
+
+fn boxed_query<Q: Query + 'static>(query: Q) -> Box<dyn Query> {
+    Box::new(query)
+}
+
+fn regex_escape(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() + 2);
+    for ch in token.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

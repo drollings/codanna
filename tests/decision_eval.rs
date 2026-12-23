@@ -2,8 +2,6 @@ use codanna::query::{
     BASELINE_RECALL, Expected, ScoredCase, bars_hold, eval_report, load_goldens, significant,
 };
 
-const GOLDEN_REPORT: &str = include_str!("../src/query/eval_report_golden.json");
-
 fn class_count(class: &str) -> usize {
     load_goldens()
         .expect("goldens parse")
@@ -99,27 +97,54 @@ fn decision_eval_report_deterministic_sans_timings() {
 }
 
 #[test]
-fn decision_eval_golden_report_diff() {
-    let goldens = load_goldens().expect("goldens parse");
-    let mut cases = Vec::new();
-    for pair in &goldens.pairs {
-        for _ in &pair.relevant {
-            cases.push(ScoredCase {
-                expected: Expected::Relevant,
-                control: pair.control.is_some(),
-                kept: true,
-            });
-        }
-        for _ in &pair.irrelevant {
-            cases.push(ScoredCase {
-                expected: Expected::Irrelevant,
-                control: false,
-                kept: true,
-            });
-        }
-    }
-    let report = eval_report(&cases);
-    assert_eq!(report.stable_json(), GOLDEN_REPORT.trim_end());
+fn decision_eval_report_arithmetic_and_honest_postmortem() {
+    let relevant = |kept, control| ScoredCase {
+        expected: Expected::Relevant,
+        control,
+        kept,
+    };
+    let irrelevant = |kept, control| ScoredCase {
+        expected: Expected::Irrelevant,
+        control,
+        kept,
+    };
+    let good = eval_report(&[relevant(true, false), irrelevant(false, false)]);
+    assert_eq!(good.judged, 2);
+    assert_eq!(good.served_relevant, 1);
+    assert_eq!(good.served_total, 1);
+    assert_eq!(good.dropped_relevant, 0);
+    assert_eq!(good.dropped_irrelevant, 1);
+    assert_eq!(good.control_fires, 0);
+    assert_eq!(good.precision, Some(1.0));
+    assert_eq!(good.recall, Some(1.0));
+    assert_eq!(good.fpr, Some(0.0));
+    assert!(good.bars_met);
+    assert!(good.postmortem.is_empty());
+
+    let control_fire = eval_report(&[relevant(true, false), irrelevant(false, true)]);
+    assert_eq!(control_fire.control_fires, 1);
+    assert_eq!(control_fire.recall, Some(1.0));
+    assert!(!control_fire.bars_met);
+    assert!(control_fire.postmortem.contains("control"));
+
+    let recall_miss = eval_report(&[relevant(false, false), irrelevant(false, false)]);
+    assert_eq!(recall_miss.recall, Some(0.0));
+    assert_eq!(recall_miss.precision, None);
+    assert!(!recall_miss.bars_met);
+    assert!(recall_miss.postmortem.contains("recall"));
+
+    let no_junk = eval_report(&[relevant(true, false)]);
+    assert_eq!(no_junk.fpr, None);
+    assert!(!no_junk.bars_met);
+    assert!(no_junk.postmortem.contains("irrelevant"));
+
+    let empty = eval_report(&[]);
+    assert_eq!(empty.judged, 0);
+    assert_eq!(empty.precision, None);
+    assert_eq!(empty.recall, None);
+    assert_eq!(empty.fpr, None);
+    assert!(!empty.bars_met);
+    assert!(empty.postmortem.contains("no cases"));
 }
 
 #[test]

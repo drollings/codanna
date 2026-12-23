@@ -430,6 +430,116 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_flag")]
     pub gate: bool,
 
+    /// Opt-in hybrid symbol search channels (identifier segments, prefix,
+    /// compound, FTS, CamelCase-infix) with deterministic task-value scoring
+    #[serde(default = "default_recall_hybrid_search")]
+    pub hybrid_search: bool,
+
+    /// AST member/outline navigation cue. Default preserves existing
+    /// working-tree behavior; calibration may narrow or disable it.
+    #[serde(default = "default_recall_syntax_navigation")]
+    pub syntax_navigation: bool,
+
+    /// Deterministic prose substantiation gate (relevant-row floor);
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub prose_gate: bool,
+
+    /// Orientation-route fallback to code search; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub orientation_fallback: bool,
+
+    /// Ambiguity steering to a sole definition candidate; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub ambiguity_steering: bool,
+
+    /// Conceptual-target test/fixture/field demotion feature; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub conceptual_demotion: bool,
+
+    /// Unanswerable/no-relevant serving cap with named envelope; default
+    /// off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub unanswerable_cap: bool,
+
+    /// Hybrid hits act as seeds only (legacy primary first, graph
+    /// neighbors expand the tail); requires `hybrid_search`. Default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub hybrid_seed_only: bool,
+
+    /// Dominant-file late rank stage for conceptual pools; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub dominant_file_boost: bool,
+
+    /// Per-file serving cap (20% of rows) with named gap; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub per_file_cap: bool,
+
+    /// Plain cluster-concentration late stage, appended after the
+    /// subject-max stage when both are on (two-stage ordering).
+    /// Calibrated net-positive at 192 cells (Top1 gain, one sub-score
+    /// regression question); disable to roll back to subject-only.
+    #[serde(default = "default_recall_cluster_boost")]
+    pub cluster_boost: bool,
+
+    /// Cluster-concentration prefix rank stage ahead of task-value
+    /// stages; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub cluster_prefix: bool,
+
+    /// Cluster late stage counting only query-grounded file mates;
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub cluster_grounded: bool,
+
+    /// Cluster late stage withheld from rows with no query grounding;
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub cluster_guarded: bool,
+
+    /// Random-walk-with-restart concentration tier over the pooled
+    /// name-link graph, late stage; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub cluster_rwr: bool,
+
+    /// Cluster fit inserted mid-key (after grounded-atoms stage);
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub cluster_mid: bool,
+
+    /// Subject-cluster late stage: credit only rows tied at the
+    /// pool-maximum structured subject-match count, with mates counted
+    /// at the same bar. Calibrated zero-regression (192-cell A/B);
+    /// disable with `cluster_subject = false` to roll back.
+    #[serde(default = "default_recall_cluster_subject")]
+    pub cluster_subject: bool,
+
+    /// Wire the bounded targeted-acquisition probe for eligible thin
+    /// conceptual/unknown pools; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub targeted_acquisition: bool,
+
+    /// Leg-agreement concentration late stage (files where multiple
+    /// recall legs landed rows); default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub leg_agreement: bool,
+
+    /// Random-walk tier over true investigation adjacency ids, late
+    /// stage; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub cluster_rwr2: bool,
+
+    /// Hybrid seed rescue for pools still thin after targeted
+    /// acquisition (top hybrid seeds served via collect_single);
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub hybrid_rescue: bool,
+
     /// Steering confidence bar; pre-registered, earned in calibration
     #[serde(default = "default_recall_steer_threshold")]
     pub steer_threshold: f32,
@@ -576,6 +686,27 @@ impl Default for RecallConfig {
             intent: default_recall_flag(),
             ladder: default_recall_flag(),
             gate: default_recall_flag(),
+            hybrid_search: default_recall_hybrid_search(),
+            syntax_navigation: default_recall_syntax_navigation(),
+            prose_gate: default_recall_policy_gate(),
+            orientation_fallback: default_recall_policy_gate(),
+            ambiguity_steering: default_recall_policy_gate(),
+            conceptual_demotion: default_recall_policy_gate(),
+            unanswerable_cap: default_recall_policy_gate(),
+            hybrid_seed_only: default_recall_policy_gate(),
+            dominant_file_boost: default_recall_policy_gate(),
+            per_file_cap: default_recall_policy_gate(),
+            cluster_boost: default_recall_cluster_boost(),
+            cluster_prefix: default_recall_policy_gate(),
+            cluster_grounded: default_recall_policy_gate(),
+            cluster_guarded: default_recall_policy_gate(),
+            cluster_rwr: default_recall_policy_gate(),
+            cluster_mid: default_recall_policy_gate(),
+            cluster_subject: default_recall_cluster_subject(),
+            targeted_acquisition: default_recall_policy_gate(),
+            leg_agreement: default_recall_policy_gate(),
+            cluster_rwr2: default_recall_policy_gate(),
+            hybrid_rescue: default_recall_policy_gate(),
             steer_threshold: default_recall_steer_threshold(),
             vector_margin: default_recall_vector_margin(),
             max_candidates: default_recall_max_candidates(),
@@ -1561,6 +1692,7 @@ max_chunk_chars = 2500
         assert!(settings.documents.enabled);
         assert!(settings.documents.sync_on_read);
         assert!(settings.documents.store_fallback);
+        assert!(!settings.documents.tree_primary);
         assert_eq!(settings.documents.defaults.min_chunk_chars, 200);
         assert_eq!(settings.documents.defaults.max_chunk_chars, 1500);
         assert_eq!(settings.documents.defaults.overlap_chars, 100);

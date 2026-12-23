@@ -4,12 +4,14 @@
 //! - Document chunking with configurable strategies
 //! - Vector embeddings for document chunks
 //! - Collection-based organization and filtering
+//! - Hierarchical section/preamble tree indexing and layered branch search
 //! - Semantic search within document collections
 
 pub mod chunker;
 pub mod config;
 pub mod schema;
 pub mod store;
+pub mod tree;
 pub mod types;
 
 pub use chunker::{Chunker, HybridChunker, RawChunk};
@@ -18,6 +20,10 @@ pub use config::{
 };
 pub use schema::DocumentSchema;
 pub use store::{CollectionStats, DocumentStore, IndexProgress, SearchQuery, SearchResult};
+pub use tree::{
+    DocBranch, DocBranchContext, MarkdownDoc, MarkdownSection, TreeSearchQuery, TreeSearchResult,
+    TreeSectionHit, parse_markdown,
+};
 pub use types::{ChunkId, CollectionId, DocumentChunk, FileState};
 
 use crate::config::Settings;

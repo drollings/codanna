@@ -63,8 +63,16 @@ impl IndexPersistence {
         settings: Arc<Settings>,
         load_semantic: bool,
     ) -> IndexResult<IndexFacade> {
-        // Load metadata to understand data sources
+        // Load metadata to understand data sources. The emission gate
+        // covers real indexes only: an absent index.meta is a manufactured
+        // skeleton (empty, not stale), mirroring the startup gate in main.
         let metadata = IndexMetadata::load(&self.base_path).ok();
+        if IndexMetadata::exists(&self.base_path)
+            && let Some(meta) = metadata.as_ref()
+            && let Some(reason) = meta.emission_mismatch()
+        {
+            return Err(IndexError::IndexCorrupted { reason });
+        }
 
         // Check if Tantivy index exists
         let tantivy_path = self.base_path.join("tantivy");
