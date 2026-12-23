@@ -501,9 +501,11 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub cluster_rwr: bool,
 
-    /// Cluster fit inserted mid-key (after grounded-atoms stage);
-    /// default off until calibrated.
-    #[serde(default = "default_recall_policy_gate")]
+    /// Cluster fit inserted mid-key (after grounded-atoms stage).
+    /// Calibrated net-positive on top of the subject/plain late
+    /// stages (192-cell A/B: Top1 gain, one sub-score regression
+    /// question); disable to roll back to late-only ordering.
+    #[serde(default = "default_recall_cluster_mid")]
     pub cluster_mid: bool,
 
     /// Subject-cluster late stage: credit only rows tied at the
@@ -710,7 +712,7 @@ impl Default for RecallConfig {
             cluster_grounded: default_recall_policy_gate(),
             cluster_guarded: default_recall_policy_gate(),
             cluster_rwr: default_recall_policy_gate(),
-            cluster_mid: default_recall_policy_gate(),
+            cluster_mid: default_recall_cluster_mid(),
             cluster_subject: default_recall_cluster_subject(),
             targeted_acquisition: default_recall_policy_gate(),
             leg_agreement: default_recall_policy_gate(),

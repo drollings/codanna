@@ -144,23 +144,20 @@ impl RankPolicy for InvestigationRank {
             key.push(i64::from(fit));
         }
         // Late cluster ordering: subject-max first (when gated), then
-        // plain concentration (when gated) as a secondary tie-break;
-        // single-variant gates append their selected value only when
-        // neither stage above fired.
-        let mut appended_cluster = false;
+        // plain concentration (when gated) as a secondary tie-break.
+        // Variant gates (grounded/guarded/RWR) occupy the secondary
+        // slot only when plain concentration is off, so they measure
+        // as second-stage alternatives rather than being shadowed by
+        // the subject stage.
         if self.cluster_subject {
             key.push(subject_fit);
-            appended_cluster = true;
         }
         if self.cluster_boost {
             key.push(plain_fit);
-            appended_cluster = true;
-        }
-        if !appended_cluster
-            && (self.cluster_grounded
-                || self.cluster_guarded
-                || self.cluster_rwr
-                || self.cluster_rwr2)
+        } else if self.cluster_grounded
+            || self.cluster_guarded
+            || self.cluster_rwr
+            || self.cluster_rwr2
         {
             key.push(cluster_fit);
         }

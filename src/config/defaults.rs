@@ -141,6 +141,9 @@ pub(super) fn default_recall_cluster_boost() -> bool {
 pub(super) fn default_recall_domain_funnel() -> bool {
     true
 }
+pub(super) fn default_recall_cluster_mid() -> bool {
+    true
+}
 pub(super) fn default_recall_steer_threshold() -> f32 {
     0.7
 }

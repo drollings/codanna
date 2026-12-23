@@ -847,8 +847,8 @@ fn refined_cluster_gates_default_off() {
         !recall.cluster_grounded
             && !recall.cluster_guarded
             && !recall.cluster_rwr
-            && !recall.cluster_mid,
-        "refined cluster gates default off: {recall:?}"
+            && recall.cluster_mid,
+        "variant gates off; mid placement on after calibration: {recall:?}"
     );
 }
 
