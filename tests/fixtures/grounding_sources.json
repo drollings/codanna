@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Grounding-source fixture cases: code, live documentation, document collections, purpose metadata, archived metadata, degraded capability, and no-chat routes. Queries are hermetic; expected routes describe current serving shapes, not goals.",
+  "description": "Grounding-source fixture cases: code, live documentation, document collections, purpose metadata, archived metadata, degraded capability, and chat-off routes. Queries are hermetic; expected routes describe current serving shapes, not goals.",
   "fixtures": {
     "code": "tests/fixtures/grounding/worker.rs",
     "docs": "tests/fixtures/grounding/guide.md",
@@ -11,37 +11,32 @@
       "id": "code-definition",
       "route": "code",
       "query": "what does worker_step do",
-      "expect_citation_contains": "worker.rs :: worker_step",
-      "no_chat": true
+      "expect_citation_contains": "worker.rs :: worker_step"
     },
     {
       "id": "docs-document-path",
       "route": "docs",
       "query": "guide.md",
       "expect_scope": "document",
-      "expect_doc_citation_contains": "guide.md :: Scheduling contract",
-      "no_chat": true
+      "expect_doc_citation_contains": "guide.md :: Scheduling contract"
     },
     {
       "id": "docs-only-concept",
       "route": "docs-only",
       "query": "Explain the scheduling contract",
-      "expect_doc_citation_contains": "guide.md :: Scheduling contract",
-      "no_chat": true
+      "expect_doc_citation_contains": "guide.md :: Scheduling contract"
     },
     {
-      "id": "no-chat-code",
-      "route": "no-chat",
+      "id": "chat-off-code",
+      "route": "chat-off",
       "query": "what does worker_step do",
-      "expect_citation_contains": "worker.rs :: worker_step",
-      "no_chat": true
+      "expect_citation_contains": "worker.rs :: worker_step"
     },
     {
       "id": "unavailable-source",
       "route": "unavailable-source",
       "query": "what does a symbol that does not exist anywhere do",
-      "expect_no_evidence_citation": "worker.rs :: worker_step",
-      "no_chat": true
+      "expect_no_evidence_citation": "worker.rs :: worker_step"
     }
   ]
 }

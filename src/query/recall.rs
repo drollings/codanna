@@ -1,6 +1,9 @@
-//! Ordered recall ladder with a single RRF kernel, shadow-first.
+//! Shared recall rung vocabulary and RRF fusion kernels.
 //!
-//! First non-empty rung wins; later rungs never execute once one fires.
+//! Serving fuses lexical and vector pools in
+//! `explain/evidence/recall.rs :: fuse_pools`; this module owns the shared
+//! rung labels and rank-fusion helpers used by the gate, evidence, and
+//! evaluation paths.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -21,15 +24,6 @@ pub enum Rung {
     Phrase,
     /// Vector similarity fallback.
     Vector,
-}
-
-/// One ranked hit; id comparison is exact, never fuzzy.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecallHit {
-    /// Stable symbol identity.
-    pub id: String,
-    /// Ranking score in rung units.
-    pub score: f32,
 }
 
 /// Which rungs ran, which one fired, which never executed.
@@ -98,94 +92,10 @@ pub(crate) fn rank_floor_ids<'a, Id: Eq + Hash>(
         })
 }
 
-/// First-non-empty-wins; later rungs never execute once one fires.
-/// Selection rides the shared ordered walk so the short-circuit rule
-/// lives in one place; the audit still names every attempted rung.
-pub fn recall_with(
-    precise: Vec<RecallHit>,
-    phrase: impl FnOnce() -> Vec<RecallHit>,
-    vector: impl FnOnce() -> Vec<RecallHit>,
-) -> (Vec<RecallHit>, RecallAudit) {
-    use fluent_wvr::ladder::first_some_in_order_sync;
-    let mut phrase = Some(phrase);
-    let mut vector = Some(vector);
-    let fired: Option<(Rung, Vec<RecallHit>)> = first_some_in_order_sync(
-        [Rung::Precise, Rung::Phrase, Rung::Vector],
-        |rung| match rung {
-            Rung::Precise => {
-                if precise.is_empty() {
-                    None
-                } else {
-                    Some((Rung::Precise, precise.clone()))
-                }
-            }
-            Rung::Phrase => {
-                let hits = phrase.take().map(|f| f()).unwrap_or_default();
-                if hits.is_empty() {
-                    None
-                } else {
-                    Some((Rung::Phrase, hits))
-                }
-            }
-            Rung::Vector => {
-                let hits = vector.take().map(|f| f()).unwrap_or_default();
-                if hits.is_empty() {
-                    None
-                } else {
-                    Some((Rung::Vector, hits))
-                }
-            }
-        },
-    );
-    match fired {
-        Some((rung, hits)) => match rung {
-            Rung::Precise => (
-                hits,
-                RecallAudit {
-                    attempted: vec![Rung::Precise],
-                    fired: Some(Rung::Precise),
-                    suppressed: vec![Rung::Phrase, Rung::Vector],
-                },
-            ),
-            Rung::Phrase => (
-                hits,
-                RecallAudit {
-                    attempted: vec![Rung::Precise, Rung::Phrase],
-                    fired: Some(Rung::Phrase),
-                    suppressed: vec![Rung::Vector],
-                },
-            ),
-            Rung::Vector => (
-                hits,
-                RecallAudit {
-                    attempted: vec![Rung::Precise, Rung::Phrase, Rung::Vector],
-                    fired: Some(Rung::Vector),
-                    suppressed: Vec::new(),
-                },
-            ),
-        },
-        None => (
-            Vec::new(),
-            RecallAudit {
-                attempted: vec![Rung::Precise, Rung::Phrase, Rung::Vector],
-                fired: None,
-                suppressed: Vec::new(),
-            },
-        ),
-    }
-}
-
 #[cfg(test)]
 mod characterization {
     use super::*;
     use std::collections::HashSet;
-
-    fn hit(id: &str) -> RecallHit {
-        RecallHit {
-            id: id.to_string(),
-            score: 1.0,
-        }
-    }
 
     #[test]
     fn fuse_empty_single_and_repeated_votes() {
@@ -239,42 +149,6 @@ mod characterization {
         assert_eq!(common_core::string::truncate_chars("hello", 0), "");
         assert_eq!(common_core::string::truncate_chars("héllo", 2), "hé");
         assert_eq!(common_core::string::truncate_chars("hi", 10), "hi");
-    }
-
-    #[test]
-    fn later_rungs_run_only_when_reached() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let phrase_runs = Arc::new(AtomicUsize::new(0));
-        let vector_runs = Arc::new(AtomicUsize::new(0));
-        let phrase_c = Arc::clone(&phrase_runs);
-        let vector_c = Arc::clone(&vector_runs);
-        let (hits, audit) = recall_with(
-            vec![hit("p1")],
-            move || {
-                phrase_c.fetch_add(1, Ordering::SeqCst);
-                vec![hit("q1")]
-            },
-            move || {
-                vector_c.fetch_add(1, Ordering::SeqCst);
-                vec![hit("v1")]
-            },
-        );
-        assert_eq!(hits.len(), 1);
-        assert_eq!(audit.fired, Some(Rung::Precise));
-        assert_eq!(phrase_runs.load(Ordering::SeqCst), 0);
-        assert_eq!(vector_runs.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn failed_vector_rung_records_attempt_without_hits() {
-        let (hits, audit) = recall_with(Vec::new(), Vec::new, Vec::new);
-        assert!(hits.is_empty());
-        assert_eq!(
-            audit.attempted,
-            vec![Rung::Precise, Rung::Phrase, Rung::Vector]
-        );
-        assert_eq!(audit.fired, None);
     }
 
     #[test]

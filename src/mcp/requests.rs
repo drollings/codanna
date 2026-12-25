@@ -163,8 +163,9 @@ pub struct ExplainRequest {
     /// Plan only: classify and report searches without collecting evidence
     #[serde(default)]
     pub plan: bool,
-    /// Enable the chat model stages when configured; off by default —
-    /// the deterministic digest serves
+    /// Force the chat stages on for this request when configured; when
+    /// false, CLI/MCP callers resolve the default from `[models.chat]`
+    /// configuration (true when configured, else false).
     #[serde(default)]
     pub chat: bool,
     /// Include routing and judge provenance in the Markdown rendering

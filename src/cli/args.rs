@@ -277,7 +277,7 @@ pub enum Commands {
     /// Explain a codebase question through intent-routed searches (read-only)
     #[command(
         about = "Explain a codebase question with cited evidence (read-only)",
-        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Without a question, introduce the project from a root README snippet, key documentation files, and drill-down terms. With a question, include documentation only after processing its hits and finding specific relevant references. A bounded read-only drill-down loop is off by default; --rounds and --round-chars opt in and bound follow-up rounds. Never writes, never persists.",
+        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Chat stages follow configured [models.chat] availability by default (off when unconfigured); --chat enables them explicitly. Without a question, introduce the project from a root README snippet, key documentation files, and drill-down terms. With a question, include documentation only after processing its hits and finding specific relevant references. A bounded read-only drill-down loop is off by default; --rounds and --round-chars opt in and bound follow-up rounds. Never writes, never persists.",
         after_help = "Examples:\n  codanna explain\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --chat --trace\n  codanna explain \"how does indexing work\" --rounds 3 --round-chars 2500"
     )]
     Explain {
@@ -297,16 +297,12 @@ pub enum Commands {
         #[arg(long)]
         limit: Option<usize>,
 
-        /// Enable the chat model stages (synthesis, interpretation/rescue,
-        /// analyst) when configured; off by default — deterministic digest
-        /// serves. Closed decision verdicts still run when configured.
+        /// Chat model stages (synthesis, interpretation/rescue, analyst).
+        /// Enabled by default when `[models.chat]` is configured and usable,
+        /// otherwise off; pass `--chat` to request it explicitly. Closed
+        /// decision verdicts still run when configured.
         #[arg(long)]
         chat: bool,
-
-        /// Disable the chat model stages explicitly (overrides --chat;
-        /// deterministic digest serves with zero chat dials)
-        #[arg(long)]
-        no_chat: bool,
 
         /// Include routing, judge provenance, and internal explain accounting (also enabled by --debug)
         #[arg(long)]

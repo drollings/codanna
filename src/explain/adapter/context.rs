@@ -39,8 +39,8 @@ pub struct RequestContext {
     pub answer_keys: Vec<String>,
     /// Branch orientation for indexed documentation candidates.
     pub doc_branches: Vec<crate::documents::tree::DocBranchContext>,
-    /// Whether `--no-chat` was passed.
-    pub no_chat: bool,
+    /// Whether chat stages are enabled for this request.
+    pub chat_enabled: bool,
     /// Whether a chat endpoint is configured and usable.
     pub chat_usable: bool,
     /// Configured model identity, retained even when synthesis falls back.
@@ -81,18 +81,18 @@ pub fn deterministic_auth_label(
 impl RequestContext {
     /// Build from the native plan, the shared retrieval bundle, and the
     /// deterministic auth label. Single retrieval: the bundle is built
-    /// once per query and shared by every source. `no_chat` travels with
-    /// the context so fallback wording matches native gating exactly.
+    /// once per query and shared by every source. `chat_enabled` travels
+    /// with the context so fallback wording matches native gating exactly.
     #[must_use]
     pub fn from_plan_and_bundle(
         planned: &crate::explain::plan::ExplainPlan,
         bundle: &crate::explain::retrieval::RetrievalBundle,
         settings: &crate::config::Settings,
-        no_chat: bool,
+        chat_enabled: bool,
     ) -> Self {
         let intent = crate::query::classify(&planned.query).intent;
         let model_identity =
-            crate::explain::synthesize::ModelIdentity::from_settings(settings, !no_chat);
+            crate::explain::synthesize::ModelIdentity::from_settings(settings, chat_enabled);
         Self {
             query: planned.query.clone(),
             intent,
@@ -112,7 +112,7 @@ impl RequestContext {
             recall_audit: bundle.facts.recall_audit.clone(),
             answer_keys: bundle.facts.answer_keys.clone(),
             doc_branches: bundle.doc_branches.clone(),
-            no_chat,
+            chat_enabled,
             chat_usable: model_identity.usable,
             model_identity,
             auth: deterministic_auth_label(

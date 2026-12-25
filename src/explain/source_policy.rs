@@ -166,13 +166,13 @@ fn status(
 ///
 /// Pure: same inputs always yield the same statuses in declaration order
 /// (code, live docs, document collection, purpose metadata, archived
-/// metadata, chat, decision). `--no-chat` (`no_chat`) skips chat
+/// metadata, chat, decision). `chat_enabled` false skips chat
 /// expectations only; decision expectations are preserved.
 #[must_use]
 pub fn statuses(
     settings: &crate::config::Settings,
     facts: &AvailabilityFacts,
-    no_chat: bool,
+    chat_enabled: bool,
 ) -> Vec<SourceStatus> {
     let mut out = Vec::with_capacity(7);
 
@@ -264,16 +264,16 @@ pub fn statuses(
         });
     }
 
-    // Chat model: skipped entirely under --no-chat; otherwise an enabled
-    // but unusable endpoint is expected-unavailable, a disabled record
-    // stays optional/disabled.
+    // Chat model: skipped when chat stages are disabled; otherwise an
+    // enabled but unusable endpoint is expected-unavailable, a disabled
+    // record stays optional/disabled.
     let chat = &settings.models.chat;
-    out.push(if no_chat {
+    out.push(if !chat_enabled {
         status(
             DeclaredCapability::Capability(CapabilityKind::ChatModel),
             SourceExpectation::Optional,
             SourceAvailability::Disabled,
-            "chat skipped by request",
+            "chat disabled",
         )
     } else if facts.chat_usable {
         status(
@@ -298,8 +298,9 @@ pub fn statuses(
         )
     });
 
-    // Decision model: --no-chat never skips it. Enabled-but-invalid or
-    // backend-less records are expected-unavailable; disabled is optional.
+    // Decision model: chat enablement never skips it. Enabled-but-invalid
+    // or backend-less records are expected-unavailable; disabled is
+    // optional.
     let decision = &settings.models.decision;
     let decision_configured = decision.enabled;
     out.push(if facts.decision_usable {
@@ -398,7 +399,7 @@ pub fn non_code_fallback_available(statuses: &[SourceStatus]) -> bool {
 mod tests {
     use super::*;
 
-    fn find<'a>(statuses: &'a [SourceStatus], capability: DeclaredCapability) -> &'a SourceStatus {
+    fn find(statuses: &[SourceStatus], capability: DeclaredCapability) -> &SourceStatus {
         statuses
             .iter()
             .find(|status| status.capability == capability)
@@ -408,7 +409,7 @@ mod tests {
     #[test]
     fn default_settings_classify_disabled_models_as_optional() {
         let settings = crate::config::Settings::default();
-        let statuses = statuses(&settings, &AvailabilityFacts::default(), false);
+        let statuses = statuses(&settings, &AvailabilityFacts::default(), true);
         let chat = find(
             &statuses,
             DeclaredCapability::Capability(CapabilityKind::ChatModel),
@@ -434,7 +435,7 @@ mod tests {
         let mut settings = crate::config::Settings::default();
         settings.models.chat.enabled = true;
         settings.models.decision.enabled = true;
-        let statuses = statuses(&settings, &AvailabilityFacts::default(), false);
+        let statuses = statuses(&settings, &AvailabilityFacts::default(), true);
         for kind in [CapabilityKind::ChatModel, CapabilityKind::DecisionModel] {
             let status = find(&statuses, DeclaredCapability::Capability(kind));
             assert_eq!(status.expectation, SourceExpectation::Expected, "{kind:?}");
@@ -460,11 +461,11 @@ mod tests {
     }
 
     #[test]
-    fn no_chat_skips_chat_expectation_but_keeps_decision() {
+    fn disabled_chat_skips_chat_expectation_but_keeps_decision() {
         let mut settings = crate::config::Settings::default();
         settings.models.chat.enabled = true;
         settings.models.decision.enabled = true;
-        let statuses = statuses(&settings, &AvailabilityFacts::default(), true);
+        let statuses = statuses(&settings, &AvailabilityFacts::default(), false);
         let chat = find(
             &statuses,
             DeclaredCapability::Capability(CapabilityKind::ChatModel),
@@ -485,7 +486,7 @@ mod tests {
             "guide".to_string(),
             crate::documents::CollectionConfig::default(),
         );
-        let missing = statuses(&settings, &AvailabilityFacts::default(), false);
+        let missing = statuses(&settings, &AvailabilityFacts::default(), true);
         let collection = find(
             &missing,
             DeclaredCapability::Source(SourceKind::DocumentCollection),
@@ -498,7 +499,7 @@ mod tests {
             document_store_exists: true,
             ..Default::default()
         };
-        let present = statuses(&settings, &facts, false);
+        let present = statuses(&settings, &facts, true);
         let collection = find(
             &present,
             DeclaredCapability::Source(SourceKind::DocumentCollection),
@@ -526,9 +527,9 @@ mod tests {
         let settings = crate::config::Settings::default();
         let facts = AvailabilityFacts::default();
         assert_eq!(
-            statuses(&settings, &facts, false),
-            statuses(&settings, &facts, false)
+            statuses(&settings, &facts, true),
+            statuses(&settings, &facts, true)
         );
-        assert_eq!(statuses(&settings, &facts, false).len(), 7);
+        assert_eq!(statuses(&settings, &facts, true).len(), 7);
     }
 }

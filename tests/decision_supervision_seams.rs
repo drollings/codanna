@@ -9,17 +9,17 @@ fn governed_stage_for_stub(
     stub_url: &str,
     query: &str,
 ) -> codanna::explain::adapter::chat::CodannaGovernedChatStage {
-    use codanna::explain::adapter::prompts::CodannaPromptProjection;
+    use codanna::explain::adapter::prompts::PromptFacts;
     let transport = fluent_llm::chat_transport::ChatTransport::new(stub_url, "test-model");
-    let projection = Arc::new(CodannaPromptProjection::new(
+    let facts = PromptFacts::new(
         query.to_string(),
         "definition".to_string(),
         "multi-symbol".to_string(),
         "general".to_string(),
-    ));
+    );
     codanna::explain::adapter::chat::CodannaGovernedChatStage::new(
         transport,
-        projection,
+        facts,
         codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
         codanna::explain::synthesize::EXPLAIN_DOC_BUDGET_CHARS,
     )
@@ -27,7 +27,7 @@ fn governed_stage_for_stub(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn structured_analyst_prompt_and_probes_follow_the_explicit_mode() {
+async fn structured_analyst_prompt_and_probes_follow_the_structured_protocol() {
     use fluent_grounding::grounded::ChatInterpreter;
 
     let reply = r#"{"nature":"callable","operation":"mechanism","question":"relevance","probes":["alpha_engine"]}"#;
@@ -37,7 +37,7 @@ async fn structured_analyst_prompt_and_probes_follow_the_explicit_mode() {
     let stage =
         governed_stage_for_stub(&stub.url, "how does alpha work").with_analysis(Arc::clone(&slot));
     let abort = fluent_concurrency::stream::StreamAbort::new();
-    let (outcome, _audit) = stage
+    let (outcome, audit) = stage
         .interpret("alpha_engine runs the alpha step for requests", abort)
         .await;
     assert!(
@@ -48,11 +48,12 @@ async fn structured_analyst_prompt_and_probes_follow_the_explicit_mode() {
         "validated probe grounds a term: {:?}",
         outcome.grounded_terms
     );
+    assert!(audit.is_some(), "structured analyst records metadata audit");
     let bodies = stub.received();
     assert!(!bodies.is_empty(), "interpret dialed once");
     assert!(
         bodies[0].contains("at most four exact symbol names"),
-        "structured prompt shape when mode is on: {}",
+        "structured prompt shape is the only protocol: {}",
         bodies[0]
     );
     let stored = common_core::sync::lock(&slot).clone();
@@ -60,23 +61,34 @@ async fn structured_analyst_prompt_and_probes_follow_the_explicit_mode() {
     assert_eq!(report.probes, vec!["alpha_engine".to_string()]);
     assert!(report.hypothesis.is_some());
 
-    // Same slot, mode explicitly off: freeform prompt shape returns,
-    // while the slot still stores the parsed report (value vs mode).
+    // Direct stage callers attach an analysis slot too; the structured
+    // protocol is the only prompt shape and the legacy two-section
+    // prompt is retired.
     let stub2 =
         common::ChatStub::canned(Box::leak(reply.to_string().into_boxed_str()) as &'static str);
     let slot2 = Arc::new(std::sync::Mutex::new(None));
     let stage2 = governed_stage_for_stub(&stub2.url, "how does alpha work")
-        .with_analysis(Arc::clone(&slot2))
-        .with_structured_analyst(false);
+        .with_analysis(Arc::clone(&slot2));
     let abort2 = fluent_concurrency::stream::StreamAbort::new();
-    let _ = stage2
+    let (outcome2, audit2) = stage2
         .interpret("alpha_engine runs the alpha step for requests", abort2)
         .await;
+    assert!(audit2.is_some());
+    assert_eq!(outcome2.grounded_terms, vec!["alpha_engine".to_string()]);
+    assert!(
+        common_core::sync::lock(&slot2).is_some(),
+        "attached analysis slot records the structured report"
+    );
     let bodies2 = stub2.received();
     assert!(!bodies2.is_empty());
     assert!(
-        !bodies2[0].contains("at most four exact symbol names"),
-        "freeform prompt shape when mode is off: {}",
+        bodies2[0].contains("at most four exact symbol names"),
+        "structured protocol is the only interpretation prompt: {}",
+        bodies2[0]
+    );
+    assert!(
+        !bodies2[0].contains("EXACTLY two labeled sections"),
+        "legacy two-section prompt is retired: {}",
         bodies2[0]
     );
 }

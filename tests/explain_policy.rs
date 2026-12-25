@@ -1731,8 +1731,8 @@ fn docs_precedence_uses_structural_facts_and_ignores_judge_labels() {
         list_only: false,
     };
     assert!(docs_precedence_decision(&facts).clear_docs);
-    assert_eq!(gated_docs_precedence_decision(false, true, &facts), true);
-    assert_eq!(gated_docs_precedence_decision(false, false, &facts), false);
+    assert!(gated_docs_precedence_decision(false, true, &facts));
+    assert!(!gated_docs_precedence_decision(false, false, &facts));
     for changed in [
         DocsPrecedenceFacts {
             fresh_grounded_code_rows: 0,

@@ -1,28 +1,106 @@
-//! Shared Codanna prompt wording and projection.
+//! Codanna prompt wording, presentation facts, and message composition.
 //!
-//! Single home for the native prompt bytes: system prompts, rerank
-//! listing, two-section interpret parsing/grounding, and the evidence
-//! row renderer. Native wrappers (`synthesize`, `interpret`) call these
-//! builders so serving bytes cannot drift; the adapter
-//! [`CodannaPromptProjection`] serves the same wording through the
-//! generic [`ChatPromptProjection`] seam (normalized to the generic
-//! single-message envelope — same sentences, one message).
-//!
-//! Packing, digest, transport, citation audit, and reply guards stay with
-//! the shared kernels; this module owns wording only.
+//! Single home for the native prompt bytes: system prompts, per-request
+//! [`PromptFacts`], synthesis/interpretation presentations, evidence/doc
+//! unit builders, rerank listing, and weak-row rescue context. Packing,
+//! transport, citation audit, and reply guards stay with the shared
+//! kernels; this module owns wording and message composition only.
 
 use crate::explain::docs::DocSection;
 use crate::explain::evidence::EvidenceItem;
-use crate::explain::synthesize::{EXPLAIN_DOC_BUDGET_CHARS, EXPLAIN_EVIDENCE_BUDGET_CHARS};
+use crate::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS;
+
+/// Lines of a row's own source shown to the model.
+pub const EXPLAIN_PROMPT_SNIPPET_LINES: usize = 14;
+/// Char cap for that source head.
+pub const EXPLAIN_PROMPT_SNIPPET_CHARS: usize = 800;
+/// Question display cap for one prompt; the model sees the capped question,
+/// the full question stays in provenance.
+pub const EXPLAIN_QUESTION_CHARS: usize = 500;
 
 /// System prompt for synthesis: evidence-only cited prose.
 pub const SYNTHESIS_SYSTEM: &str = "You explain code from the shown evidence only. Reply in Markdown only: the direct answer in one or two sentences, then at most three bullets that add facts the lead did not. Never restate the lead in a bullet. Omit rows that do not answer the question. Every claim ends with the bracketed evidence key it rests on, exactly as shown in the evidence (for example `[src/foo.rs :: bar]` or `[README.md :: Heading]`); a reply with no such key is discarded. Never add a line about what the evidence lacks — the caller reports gaps itself. Never invent names, APIs, or behavior. Never emit tool calls, bracket commands, bash, or function-call syntax.";
 
-/// System prompt for keep-all rerank: positions only.
-pub const RERANK_SYSTEM: &str = "You rank code search results. Reply with ONLY a comma-separated list of the given numbers, most relevant first. No other text.";
+/// Render one evidence row for the synthesis prompt.
+///
+/// The citation identity heads the row; judge, signature, doc head, source
+/// snippet, and named edges follow when present. Shared by the live prompt
+/// composition and the legacy packing/rendering helpers during transition.
+#[must_use]
+pub fn item_prompt_text(item: &EvidenceItem) -> String {
+    let mut out = format!(
+        "[{} :: {}] ({}, {})",
+        item.file,
+        item.symbol,
+        item.kind,
+        item.freshness.as_str()
+    );
+    if let Some(mark) = &item.judge {
+        out.push_str(&format!("\njudge: {} ({})", mark.label, mark.rung));
+    }
+    if !item.signature.is_empty() {
+        out.push('\n');
+        out.push_str(&item.signature);
+    }
+    if !item.doc.is_empty() {
+        let head: Vec<&str> = item.doc.lines().take(3).collect();
+        out.push('\n');
+        out.push_str(&head.join("\n"));
+    }
+    if let Some(snippet) = &item.snippet {
+        let head: Vec<&str> = snippet
+            .text
+            .lines()
+            .take(EXPLAIN_PROMPT_SNIPPET_LINES)
+            .collect();
+        out.push_str("\nsource:\n");
+        out.push_str(&crate::decision::truncate_excerpt(
+            &head.join("\n"),
+            EXPLAIN_PROMPT_SNIPPET_CHARS,
+        ));
+    }
+    // Edge direction is named, not implied: a flat name list is what makes
+    // a model report callees as callers.
+    if !item.callers.is_empty() {
+        out.push_str(&format!(
+            "\ncalled by (these symbols call this one): {}",
+            item.callers.join(", ")
+        ));
+    }
+    if !item.callees.is_empty() {
+        out.push_str(&format!(
+            "\ncalls (this symbol calls these): {}",
+            item.callees.join(", ")
+        ));
+    }
+    if !item.usage.is_empty() {
+        for site in &item.usage {
+            out.push_str(&format!(
+                "\ncall site: {} line {}: {}",
+                crate::query::citation_label(&site.file, &site.symbol),
+                site.line,
+                site.text
+            ));
+        }
+    }
+    out
+}
 
-/// System prompt for interpretation rescue: two labeled verbatim sections.
-pub const INTERPRET_SYSTEM: &str = "You expand a failed code search. Reply with EXACTLY two labeled sections and no other text. Section IDENTIFIERS: a comma-separated list of single code identifiers drawn VERBATIM from the Code context below. Section PHRASES: a comma-separated list of short phrases drawn VERBATIM from the Project context below. Ledger lines orient the choice and must never be emitted as terms. Example:\nIDENTIFIERS: foo_bar, BazQux\nPHRASES: hot reload, index watcher";
+/// Build the synthesis user message without truncation. Compose guarantees
+/// the inputs already fit jointly under the transport budget with whole
+/// records only; this assembly never cuts.
+#[must_use]
+pub fn user_message(
+    query: &str,
+    intent_label: &str,
+    scope: &str,
+    domain: &str,
+    evidence_text: &str,
+) -> String {
+    format!(
+        "Question: {query}\nIntent: {intent_label}\nScope: {scope}\nDomain: {domain}\n\nEvidence:\n{evidence_text}\n\nAnswer in Markdown: the direct answer first, then at most three bullets that add new facts, each ending with its bracketed evidence key."
+    )
+}
 
 /// Weak-row listing for rescue context: native follow-up shape (no
 /// index, no freshness), so orientation terms ground verbatim.
@@ -58,56 +136,6 @@ pub fn weak_rows_listing(items: &[EvidenceItem]) -> String {
     out
 }
 
-/// Rerank listing over served rows: positions with citation identity and
-/// deterministic signals (judge label, rung, freshness) so the model
-/// orchestrates them instead of guessing from names alone.
-#[must_use]
-pub fn rerank_listing(items: &[EvidenceItem]) -> String {
-    let mut listing = String::new();
-    for (index, item) in items.iter().enumerate() {
-        let head = item
-            .signature
-            .lines()
-            .next()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::trim)
-            .unwrap_or_else(|| {
-                item.doc
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .unwrap_or("(no summary indexed)")
-            });
-        let (label, rung) = match &item.judge {
-            Some(mark) => (mark.label.as_str(), mark.rung.as_str()),
-            None => ("unjudged", "deterministic"),
-        };
-        listing.push_str(&format!(
-            "{}. `{} :: {}` — {} [judge: {}, rung: {}, {}]\n",
-            index + 1,
-            item.file,
-            item.symbol,
-            head,
-            label,
-            rung,
-            item.freshness.as_str()
-        ));
-    }
-    listing
-}
-
-/// Rerank user message: intent-scoped relevance over the listing, capped
-/// to the evidence budget like serving.
-#[must_use]
-pub fn rerank_user_message(query: &str, intent_label: &str, listing: &str) -> String {
-    crate::decision::truncate_excerpt(
-        &format!(
-            "Question: {query}\nIntent: {intent_label}\nResults:\n{listing}\nRank all numbers by relevance to the intent."
-        ),
-        EXPLAIN_EVIDENCE_BUDGET_CHARS,
-    )
-}
-
 /// Interpret user message: question plus context, capped like serving.
 #[must_use]
 pub fn interpret_user_message(query: &str, context: &str) -> String {
@@ -117,33 +145,11 @@ pub fn interpret_user_message(query: &str, context: &str) -> String {
     )
 }
 
-/// User message over packed evidence and docs blocks.
-#[must_use]
-pub fn synthesis_user_message(
-    query: &str,
-    intent_label: &str,
-    scope: &str,
-    domain: &str,
-    evidence_text: &str,
-    docs_text: &str,
-) -> String {
-    let mut body =
-        crate::explain::synthesize::user_message(query, intent_label, scope, domain, evidence_text);
-    if !docs_text.is_empty() {
-        body.push_str(&format!("\n\nDocs:\n{docs_text}"));
-    }
-    body
-}
-
-/// Docs budget for governed chat packing (mirrors serving).
-pub const DOC_BUDGET_CHARS: usize = EXPLAIN_DOC_BUDGET_CHARS;
-
-/// Adapter prompt projection: native wording through the generic seam.
-///
-/// Built per request (query/intent/scope/domain travel with it); the
-/// engine holds it behind `Arc`. Envelope is the generic single-message
-/// shape; every sentence comes from the shared builders above.
-pub struct CodannaPromptProjection {
+/// Per-request presentation facts shared by the live chat stage and its
+/// prompt presentations. Branch context is trimmed; empty input leaves
+/// prompt bytes unchanged.
+#[derive(Debug, Clone)]
+pub struct PromptFacts {
     query: String,
     intent_label: String,
     scope: String,
@@ -151,15 +157,20 @@ pub struct CodannaPromptProjection {
     branch_context: Option<String>,
 }
 
-impl CodannaPromptProjection {
+impl PromptFacts {
     /// Build for one request from its presentation facts.
     #[must_use]
-    pub fn new(query: String, intent_label: String, scope: String, domain: String) -> Self {
+    pub fn new(
+        query: impl Into<String>,
+        intent_label: impl Into<String>,
+        scope: impl Into<String>,
+        domain: impl Into<String>,
+    ) -> Self {
         Self {
-            query,
-            intent_label,
-            scope,
-            domain,
+            query: query.into(),
+            intent_label: intent_label.into(),
+            scope: scope.into(),
+            domain: domain.into(),
             branch_context: None,
         }
     }
@@ -174,135 +185,353 @@ impl CodannaPromptProjection {
         self
     }
 
-    /// Bounded branch outline context attached to this projection, if any.
+    /// Bounded branch outline context attached to this request, if any.
     #[must_use]
     pub fn branch_context(&self) -> Option<&str> {
         self.branch_context.as_deref()
     }
 
-    /// Question text this projection was built for.
+    /// Question text this request was built for.
     #[must_use]
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    /// Intent label this projection was built for.
+    /// Intent label this request was built for.
     #[must_use]
     pub fn intent_label(&self) -> &str {
         &self.intent_label
     }
 
-    /// Serving scope label this projection was built for.
+    /// Serving scope label this request was built for.
     #[must_use]
     pub fn scope(&self) -> &str {
         &self.scope
     }
 
-    /// Query domain this projection was built for.
+    /// Query domain this request was built for.
     #[must_use]
     pub fn domain(&self) -> &str {
         &self.domain
     }
+
+    /// Synthesis presentation over these facts.
+    #[must_use]
+    pub fn synthesis_presentation(&self) -> CodannaSynthesisPresentation {
+        self.synthesis_presentation_for(self.query.clone())
+    }
+
+    /// Synthesis presentation with an explicit per-call question (context-
+    /// aware calls travel their own query).
+    #[must_use]
+    pub fn synthesis_presentation_for(&self, query: String) -> CodannaSynthesisPresentation {
+        CodannaSynthesisPresentation {
+            query,
+            intent_label: self.intent_label.clone(),
+            scope: self.scope.clone(),
+            domain: self.domain.clone(),
+            branch_context: self.branch_context.clone(),
+        }
+    }
+
+    /// Interpretation presentation over these facts.
+    #[must_use]
+    pub fn interpret_presentation(&self) -> CodannaInterpretPresentation {
+        self.interpret_presentation_for(self.query.clone())
+    }
+
+    /// Interpretation presentation with an explicit per-call question.
+    #[must_use]
+    pub fn interpret_presentation_for(
+        &self,
+        query: impl Into<String>,
+    ) -> CodannaInterpretPresentation {
+        CodannaInterpretPresentation {
+            query: query.into(),
+            branch_context: self.branch_context.clone(),
+        }
+    }
 }
 
-impl fluent_grounding::grounded::ChatPromptProjection for CodannaPromptProjection {
-    fn interpret_prompt(&self, context: &str) -> String {
+/// Synthesis prompt presentation: one system message plus one user message
+/// with evidence, `Documentation:` docs, and branch context.
+pub struct CodannaSynthesisPresentation {
+    query: String,
+    intent_label: String,
+    scope: String,
+    domain: String,
+    branch_context: Option<String>,
+}
+
+impl fluent_llm::chat_transport::AttributionPresentation for CodannaSynthesisPresentation {
+    fn render_unit(&self, unit: &fluent_llm::chat_transport::PromptUnit) -> String {
+        unit.text.clone()
+    }
+
+    fn compose(
+        &self,
+        sections: &[(fluent_llm::chat_transport::WitnessCategory, String)],
+    ) -> Vec<fluent_llm::protocol::ChatMessage> {
+        use fluent_llm::chat_transport::WitnessCategory;
+        let evidence = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Evidence)
+            .map_or("", |(_, text)| text.as_str());
+        let docs = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Docs)
+            .map_or("", |(_, text)| text.as_str());
+        let combined = if docs.is_empty() {
+            evidence.to_string()
+        } else if evidence.is_empty() {
+            format!("Documentation:\n{docs}")
+        } else {
+            format!("{evidence}\nDocumentation:\n{docs}")
+        };
+        let question_capped =
+            crate::decision::truncate_excerpt(&self.query, EXPLAIN_QUESTION_CHARS);
+        let mut user = user_message(
+            &question_capped,
+            &self.intent_label,
+            &self.scope,
+            &self.domain,
+            &combined,
+        );
+        if let Some(branch) = &self.branch_context {
+            user.push_str(&format!("\n\nBranches:\n{branch}"));
+        }
+        vec![
+            fluent_llm::protocol::ChatMessage {
+                role: "system".to_string(),
+                content: SYNTHESIS_SYSTEM.to_string(),
+            },
+            fluent_llm::protocol::ChatMessage {
+                role: "user".to_string(),
+                content: user,
+            },
+        ]
+    }
+}
+
+/// Interpretation prompt presentation: the structured analyst prompt
+/// shared by live rescue and shadow telemetry.
+pub struct CodannaInterpretPresentation {
+    query: String,
+    branch_context: Option<String>,
+}
+
+impl fluent_llm::chat_transport::AttributionPresentation for CodannaInterpretPresentation {
+    fn render_unit(&self, unit: &fluent_llm::chat_transport::PromptUnit) -> String {
+        unit.text.clone()
+    }
+
+    fn compose(
+        &self,
+        sections: &[(fluent_llm::chat_transport::WitnessCategory, String)],
+    ) -> Vec<fluent_llm::protocol::ChatMessage> {
+        use fluent_llm::chat_transport::WitnessCategory;
+        let context = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Context)
+            .map_or("", |(_, text)| text.as_str());
         let context = match &self.branch_context {
             Some(branch) => format!("{context}\n\nBranches:\n{branch}"),
             None => context.to_string(),
         };
-        format!(
-            "{INTERPRET_SYSTEM}\n\n{}",
-            interpret_user_message(&self.query, &context)
-        )
+        vec![
+            fluent_llm::protocol::ChatMessage {
+                role: "system".to_string(),
+                content: super::analysis::SYSTEM.to_string(),
+            },
+            fluent_llm::protocol::ChatMessage {
+                role: "user".to_string(),
+                content: interpret_user_message(&self.query, &context),
+            },
+        ]
+    }
+}
+
+/// Shadow-probe prompt presentation: the same bounded user envelope as
+/// the shadow analyst lane (question/context/branches, evidence, optional
+/// documentation, and the closed JSON instruction) with the structured
+/// analyst system prompt. The shared transport owns redaction and caps.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodannaShadowProbePresentation;
+
+impl fluent_llm::chat_transport::AttributionPresentation for CodannaShadowProbePresentation {
+    fn render_unit(&self, unit: &fluent_llm::chat_transport::PromptUnit) -> String {
+        unit.text.clone()
     }
 
-    fn rerank_prompt(&self, records: &[fluent_grounding::grounded::EvidenceRecord]) -> String {
-        let items: Vec<EvidenceItem> = records
-            .iter()
-            .map(|record| {
-                crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record)
-            })
-            .collect();
-        format!(
-            "{RERANK_SYSTEM}\n\n{}",
-            rerank_user_message(&self.query, &self.intent_label, &rerank_listing(&items))
-        )
-    }
-
-    fn parse_rerank_reply(&self, reply: &str, len: usize) -> Option<Vec<usize>> {
-        // Codanna listings are 1-based and the native parsers define
-        // the reply dialect (full permutation, then shape-pure partial
-        // with tail extension) — the same code the native rerank path
-        // uses, so generic-served replies parse exactly like native.
-        crate::explain::synthesize::parse_ranking(reply, len)
-            .or_else(|| crate::explain::synthesize::parse_ranking_partial(reply, len))
-    }
-
-    fn evidence_view(
+    fn compose(
         &self,
-        record: &fluent_grounding::grounded::EvidenceRecord,
-    ) -> (String, String, String) {
-        let item = crate::explain::adapter::payload::CodannaPayloadCodec::item_for_rank(record);
-        (
-            record.id.0.clone(),
-            record.citation.key.clone(),
-            crate::explain::synthesize::item_prompt_text(&item),
+        sections: &[(fluent_llm::chat_transport::WitnessCategory, String)],
+    ) -> Vec<fluent_llm::protocol::ChatMessage> {
+        use fluent_llm::chat_transport::WitnessCategory;
+        let context = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Context)
+            .map_or("", |(_, text)| text.as_str());
+        let evidence = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Evidence)
+            .map_or("", |(_, text)| text.as_str());
+        let docs = sections
+            .iter()
+            .find(|(category, _)| *category == WitnessCategory::Docs)
+            .map_or("", |(_, text)| text.as_str());
+        let mut user = context.to_string();
+        user.push_str("Evidence:\n");
+        user.push_str(evidence);
+        if !docs.is_empty() {
+            user.push_str("\nDocumentation:\n");
+            user.push_str(docs);
+        }
+        user.push_str("\nReturn the closed JSON object only.");
+        vec![
+            fluent_llm::protocol::ChatMessage {
+                role: "system".to_string(),
+                content: super::analysis::SYSTEM.to_string(),
+            },
+            fluent_llm::protocol::ChatMessage {
+                role: "user".to_string(),
+                content: user,
+            },
+        ]
+    }
+}
+
+/// Native rendering unit for one evidence item.
+#[must_use]
+pub fn evidence_prompt_unit(
+    record: &fluent_grounding::grounded::EvidenceRecord,
+    item: &EvidenceItem,
+) -> fluent_llm::chat_transport::PromptUnit {
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
+    fluent_llm::chat_transport::PromptUnit {
+        category: fluent_llm::chat_transport::WitnessCategory::Evidence,
+        pool: "evidence".to_string(),
+        id: record.id.0.clone(),
+        citation: Some(citation),
+        text: item_prompt_text(item),
+    }
+}
+
+/// Native rendering unit for one documentation section.
+#[must_use]
+pub fn doc_prompt_unit(
+    record: &fluent_grounding::grounded::DocRecord,
+    section: &DocSection,
+) -> fluent_llm::chat_transport::PromptUnit {
+    let citation = section.citation();
+    fluent_llm::chat_transport::PromptUnit {
+        category: fluent_llm::chat_transport::WitnessCategory::Docs,
+        pool: "docs".to_string(),
+        id: record.id.0.clone(),
+        citation: Some(citation.clone()),
+        text: format!("[{citation}]\n{}\n", section.text),
+    }
+}
+
+/// Bounded shadow-probe prompt units sent to the shared structured
+/// analyst runner. Construction only prepares units; shared transport
+/// preparation owns redaction, per-category budgets, and bounding.
+#[derive(Debug, Clone)]
+pub struct ShadowProbePrompt {
+    /// Existing closed-schema system instruction (evidence is data).
+    pub system: String,
+    /// Per-request prompt units (context, evidence, docs) before shared
+    /// redaction, packing, and bounding.
+    pub units: Vec<fluent_llm::chat_transport::PromptUnit>,
+    /// Per-category char budgets consumed by the shared packer.
+    pub budgets: Vec<(fluent_llm::chat_transport::WitnessCategory, usize)>,
+    /// Total turn budget enforced by the shared transport.
+    pub total_budget_chars: usize,
+    /// Presentation composing the shadow user envelope and system message.
+    pub presentation: CodannaShadowProbePresentation,
+}
+
+impl ShadowProbePrompt {
+    /// Prepare the attributed turn through the shared transport kernel.
+    pub fn prepare(
+        &self,
+        transport: &fluent_llm::chat_transport::ChatTransport,
+    ) -> Result<
+        fluent_llm::chat_transport::PreparedEvidenceTurn,
+        fluent_llm::chat_transport::ChatFault,
+    > {
+        transport.prepare_evidence_turn(
+            &self.units,
+            &self.budgets,
+            &self.presentation,
+            self.total_budget_chars,
         )
     }
+}
 
-    fn doc_view(&self, doc: &fluent_grounding::grounded::DocRecord) -> (String, String, String) {
-        (doc.id.0.clone(), doc.citation.key.clone(), doc.text.clone())
+/// Build bounded shadow-probe prompt units from deterministic context
+/// pieces; shared transport owns redaction and budgeting.
+#[must_use]
+pub fn build_shadow_probe_prompt(
+    query: &str,
+    context_hint: &str,
+    branches: &[crate::documents::tree::DocBranchContext],
+    evidence: &[EvidenceItem],
+    docs: &[DocSection],
+) -> ShadowProbePrompt {
+    use crate::explain::shadow_probe::{
+        SHADOW_PROBE_CONTEXT_HINT_CHARS, SHADOW_PROBE_DOC_CHARS, SHADOW_PROBE_EVIDENCE_CHARS,
+        SHADOW_PROBE_QUESTION_CHARS, SHADOW_PROBE_TOTAL_CHARS,
+    };
+    use fluent_llm::chat_transport::{PromptUnit, WitnessCategory};
+    let question = crate::decision::truncate_excerpt(query.trim(), SHADOW_PROBE_QUESTION_CHARS);
+    let hint =
+        crate::decision::truncate_excerpt(context_hint.trim(), SHADOW_PROBE_CONTEXT_HINT_CHARS);
+    let branch = crate::explain::docs::branch_context_summary(branches).unwrap_or_default();
+    let mut context = format!("Question: {question}\n");
+    if !hint.is_empty() {
+        context.push_str(&format!("Context: {hint}\n"));
     }
-
-    fn synthesis_prompt(&self, evidence_text: &str, docs_text: &str) -> String {
-        let mut body = synthesis_user_message(
-            &self.query,
-            &self.intent_label,
-            &self.scope,
-            &self.domain,
-            evidence_text,
-            docs_text,
-        );
-        if let Some(branch) = &self.branch_context {
-            body.push_str(&format!("\n\nBranches:\n{branch}"));
-        }
-        format!("{SYNTHESIS_SYSTEM}\n\n{body}")
+    if !branch.is_empty() {
+        context.push_str(&format!("Branches: {branch}\n"));
     }
-}
-
-/// Split a two-section interpretation reply into `(identifiers, phrases)`.
-/// Shared section codec: native `interpret_live` and adapter consumers
-/// read the same sections.
-#[must_use]
-pub fn split_reply_sections(reply: &str) -> (String, String) {
-    crate::explain::synthesize::split_sections(reply)
-}
-
-/// Ground identifier terms verbatim against a code corpus.
-/// Shared verbatim rule: native rescue and adapter interpretation ground
-/// through this one helper.
-#[must_use]
-pub fn ground_identifiers(reply_section: &str, code_context: &str) -> Vec<String> {
-    crate::explain::interpret::ground_terms(reply_section, code_context)
-}
-
-/// Ground phrase terms verbatim against a docs corpus. Shared with native
-/// rescue; same helper, same cap.
-#[must_use]
-pub fn ground_doc_phrases(reply_section: &str, docs_context: &str) -> Vec<String> {
-    crate::explain::interpret::ground_phrases(reply_section, docs_context)
-}
-
-/// Render one evidence row for the prompt. Shared with native packing so
-/// the adapter can never describe a row the native path would not show.
-#[must_use]
-pub fn render_evidence_row(item: &EvidenceItem) -> String {
-    crate::explain::synthesize::item_prompt_text(item)
-}
-
-/// Render one doc section for the prompt (citation identity first).
-#[must_use]
-pub fn render_doc_view(doc: &DocSection) -> String {
-    format!("{}\n{}", doc.citation(), doc.text)
+    let mut units = Vec::with_capacity(1 + evidence.len() + docs.len());
+    units.push(PromptUnit {
+        category: WitnessCategory::Context,
+        pool: "context".to_string(),
+        id: "context".to_string(),
+        citation: None,
+        text: context,
+    });
+    for item in evidence {
+        let citation = crate::query::citation_label(&item.file, &item.symbol);
+        units.push(PromptUnit {
+            category: WitnessCategory::Evidence,
+            pool: "evidence".to_string(),
+            id: item.symbol.clone(),
+            citation: Some(citation),
+            text: item_prompt_text(item),
+        });
+    }
+    for section in docs {
+        let citation = section.citation();
+        units.push(PromptUnit {
+            category: WitnessCategory::Docs,
+            pool: "docs".to_string(),
+            id: citation.clone(),
+            citation: Some(citation.clone()),
+            text: format!("[{citation}]\n{}\n", section.text),
+        });
+    }
+    ShadowProbePrompt {
+        system: super::analysis::SYSTEM.to_string(),
+        units,
+        budgets: vec![
+            (WitnessCategory::Context, SHADOW_PROBE_TOTAL_CHARS),
+            (WitnessCategory::Evidence, SHADOW_PROBE_EVIDENCE_CHARS),
+            (WitnessCategory::Docs, SHADOW_PROBE_DOC_CHARS),
+        ],
+        total_budget_chars: SHADOW_PROBE_TOTAL_CHARS,
+        presentation: CodannaShadowProbePresentation,
+    }
 }

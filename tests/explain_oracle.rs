@@ -177,7 +177,7 @@ fn explain_oracle_fixture_is_tree_verified_and_balanced() {
         }
         if expect.open_set {
             assert!(
-                question.scored_on != "rows" || expect.rows.len() >= 1,
+                question.scored_on != "rows" || !expect.rows.is_empty(),
                 "{}",
                 question.id
             );

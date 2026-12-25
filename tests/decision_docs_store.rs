@@ -614,7 +614,7 @@ fn explain_section_expansion_gate_adds_bounded_sibling_alternatives() {
         grep_scoped_with_gate(root.path(), None, query, EXPLAIN_DOC_ROWS, true),
         "expansion order is deterministic"
     );
-    assert!(EXPLAIN_DOC_SIBLING_LIMIT < EXPLAIN_DOC_ROWS);
+    assert!(std::hint::black_box(EXPLAIN_DOC_SIBLING_LIMIT) < EXPLAIN_DOC_ROWS);
 }
 
 #[test]

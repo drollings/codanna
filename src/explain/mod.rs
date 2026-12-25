@@ -9,12 +9,12 @@ pub mod admission;
 pub mod docs;
 pub mod drill;
 pub mod evidence;
-pub mod interpret;
 pub mod investigation;
 pub mod plan;
 pub mod policy;
 pub(crate) mod project;
 pub mod project_intro;
+pub mod prose;
 pub mod rank;
 pub mod render;
 pub mod retrieval;
@@ -58,8 +58,10 @@ pub struct ExplainArgs {
     pub plan_only: bool,
     /// Maximum evidence items served.
     pub limit: Option<usize>,
-    /// Enable the chat model stages (synthesis, interpretation/rescue,
-    /// analyst) when configured; off by default — the digest serves.
+    /// Enable the chat model stages when configured; callers resolve the
+    /// default from configured `[models.chat]` availability (true when
+    /// configured, false otherwise). Closed decision verdicts still run
+    /// when configured.
     pub chat: bool,
     /// Include routing and judge provenance.
     pub trace: bool,
@@ -82,6 +84,15 @@ pub enum ExplainBody {
 pub struct ExplainOutput {
     pub body: ExplainBody,
     pub notes: Vec<String>,
+}
+
+/// Default chat-stage availability from configuration: true only when a
+/// usable `[models.chat]` endpoint is configured. CLI and MCP callers
+/// resolve this before constructing `ExplainArgs` so `--chat` can be the
+/// only flag.
+#[must_use]
+pub fn chat_configured(settings: &crate::config::Settings) -> bool {
+    crate::explain::synthesize::chat_usable(settings)
 }
 
 /// Answer a question without printing: the shared pipeline behind the CLI
@@ -251,7 +262,6 @@ async fn answer_generic_with_vector_check(
             facade_arc,
             Arc::clone(&settings),
             limit,
-            !args.chat,
             with_judgment,
             with_chat,
             service,
@@ -277,7 +287,7 @@ async fn answer_generic_with_vector_check(
         &settings,
         judgment_degraded,
         declined,
-        !args.chat,
+        with_chat,
     );
     if docs_only_bypass {
         let facts = crate::explain::source_policy::AvailabilityFacts {
@@ -287,7 +297,7 @@ async fn answer_generic_with_vector_check(
                 .exists(),
             ..Default::default()
         };
-        let classified = crate::explain::source_policy::statuses(&settings, &facts, !args.chat);
+        let classified = crate::explain::source_policy::statuses(&settings, &facts, with_chat);
         notes.extend(crate::explain::source_policy::diminished_capability_notes(
             &classified,
         ));

@@ -104,7 +104,6 @@ async fn decision_state_carries_deterministic_route_context() {
         facade,
         Arc::clone(&settings),
         8,
-        false,
         true,
         false,
     )
@@ -144,7 +143,6 @@ async fn analyst_hypothesis_frames_post_rescue_decision_judgment() {
         facade,
         Arc::clone(&settings),
         8,
-        false,
         true,
         true,
     )
@@ -190,7 +188,6 @@ async fn decision_state_carries_bounded_branch_context_without_extra_dials() {
         facade,
         Arc::clone(&settings),
         8,
-        false,
         true,
         false,
     )
@@ -219,7 +216,7 @@ async fn decision_state_carries_bounded_branch_context_without_extra_dials() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn branch_context_does_not_dial_models_when_disabled_or_no_chat() {
+async fn branch_context_does_not_dial_models_when_disabled_or_chat_off() {
     let chat_stub = common::ChatStub::canned("unused");
     let (_dir, settings, facade) = branch_workspace();
     let mut settings = (*settings).clone();
@@ -238,13 +235,12 @@ async fn branch_context_does_not_dial_models_when_disabled_or_no_chat() {
         facade,
         Arc::clone(&settings),
         8,
-        true,
         false,
-        true,
+        false,
     )
     .await
     .expect("live answer");
-    assert_eq!(chat_stub.dials(), 0, "--no-chat stays zero-dial");
+    assert_eq!(chat_stub.dials(), 0, "chat off stays zero-dial");
     assert!(
         !native.docs.is_empty(),
         "tree docs still serve without models"

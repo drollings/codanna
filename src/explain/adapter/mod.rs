@@ -28,6 +28,7 @@ pub mod purpose_source;
 pub mod rank;
 pub mod refine;
 pub mod render;
+pub mod rerank;
 pub mod rescue;
 pub mod source;
 pub mod substantiation;

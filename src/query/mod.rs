@@ -51,9 +51,7 @@ pub use intent::{
     orientation_artifact_guard, query_content, query_content_with_gates, steer_is_subject,
     steering_target, task_shape, task_shape_with,
 };
-pub use recall::{
-    DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, RecallHit, Rung, recall_with, rrf_fuse,
-};
+pub use recall::{DEFAULT_VECTOR_RANK_FLOOR, RRF_K, RecallAudit, Rung, rrf_fuse};
 pub use resolve::{
     LenientId, SymbolResolution, SymbolTarget, TargetRef, find_dotted_members,
     parse_symbol_id_text, resolve_symbol_or_id,

@@ -1180,18 +1180,18 @@ async fn main() {
             plan,
             limit,
             chat,
-            no_chat,
             trace,
             rounds,
             round_chars,
         } => {
+            let chat = chat || codanna::explain::chat_configured(&config);
             let code = codanna::cli::commands::explain::run(
                 codanna::explain::ExplainArgs {
                     query,
                     json,
                     plan_only: plan,
                     limit,
-                    chat: chat && !no_chat,
+                    chat,
                     trace: trace || cli.debug,
                     rounds,
                     round_chars,

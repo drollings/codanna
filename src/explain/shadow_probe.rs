@@ -17,6 +17,7 @@ use crate::explain::evidence::EvidenceItem;
 use crate::explain::retrieval::CandidateBudgets;
 use crate::indexing::IndexFacade;
 use crate::query::{Gap, Intent};
+use fluent_llm::chat_transport::{ChatFault, ChatTransport, WitnessCategory};
 
 /// Maximum probes executed per shadow analyst turn.
 pub const SHADOW_PROBE_MAX_PROBES: usize = 4;
@@ -34,21 +35,8 @@ pub const SHADOW_PROBE_QUESTION_CHARS: usize = 500;
 pub const SHADOW_PROBE_CONTEXT_HINT_CHARS: usize = 320;
 /// Citation identities kept per executed probe for telemetry.
 pub const SHADOW_PROBE_CITATION_CAP: usize = 2;
-
-/// Metadata-only audit of the governed shadow chat turn.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct ShadowProbeAudit {
-    /// Model sent to the endpoint.
-    pub model: String,
-    /// Endpoint host.
-    pub host: String,
-    /// Stable model fingerprint.
-    pub model_fingerprint: String,
-    /// Redacted, capped chars sent.
-    pub sent_chars: usize,
-    /// Whether redaction ran before sending.
-    pub redacted: bool,
-}
+/// Total character cap for the shadow analyst prompt turn.
+pub const SHADOW_PROBE_TOTAL_CHARS: usize = 4_000;
 
 /// Metadata-only result of executing one validated shadow probe.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -75,115 +63,22 @@ pub struct ShadowProbeReport {
     /// Bounded deterministic reads executed for validated probes.
     pub hits: Vec<ShadowProbeHit>,
     /// Metadata-only chat audit when a turn returned.
-    pub audit: Option<ShadowProbeAudit>,
+    pub audit: Option<fluent_grounding::grounded::ModelAudit>,
     /// Named advisory diagnostics; never part of served answer gaps.
     pub gaps: Vec<Gap>,
 }
 
-/// Bounded prompt sent to the analyst model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShadowProbePrompt {
-    /// Existing closed-schema system instruction (evidence is data).
-    pub system: String,
-    /// Redacted, bounded user context.
-    pub user: String,
-}
+const PROBE_CATEGORIES: &[WitnessCategory] = &[
+    WitnessCategory::Evidence,
+    WitnessCategory::Docs,
+    WitnessCategory::Context,
+];
 
 fn advisory(kind: &str, detail: impl Into<String>) -> Gap {
     Gap {
         kind: kind.to_string(),
         detail: crate::decision::truncate_excerpt(&detail.into(), 240),
     }
-}
-
-/// Build the bounded shadow analyst prompt from the existing deterministic
-/// context pieces. Excerpts pass through the single anonymize hook inside
-/// the shared evidence/doc packers.
-#[must_use]
-pub fn build_shadow_probe_prompt(
-    query: &str,
-    context_hint: &str,
-    branches: &[DocBranchContext],
-    evidence: &[EvidenceItem],
-    docs: &[DocSection],
-) -> ShadowProbePrompt {
-    let question = crate::decision::truncate_excerpt(query.trim(), SHADOW_PROBE_QUESTION_CHARS);
-    let hint =
-        crate::decision::truncate_excerpt(context_hint.trim(), SHADOW_PROBE_CONTEXT_HINT_CHARS);
-    let branch = crate::explain::docs::branch_context_summary(branches).unwrap_or_default();
-    let (evidence_text, _dropped, _ids) = crate::explain::synthesize::pack_evidence_with_budget(
-        evidence,
-        SHADOW_PROBE_EVIDENCE_CHARS,
-    );
-    let (docs_text, _cut, _doc_ids) =
-        crate::explain::synthesize::pack_docs(docs, SHADOW_PROBE_DOC_CHARS);
-    let mut user = format!("Question: {question}\n");
-    if !hint.is_empty() {
-        user.push_str(&format!("Context: {hint}\n"));
-    }
-    if !branch.is_empty() {
-        user.push_str(&format!("Branches: {branch}\n"));
-    }
-    user.push_str("Evidence:\n");
-    user.push_str(&evidence_text);
-    if !docs_text.is_empty() {
-        user.push('\n');
-        user.push_str(&docs_text);
-    }
-    user.push_str("\nReturn the closed JSON object only.");
-    let hook = fluent_decision::decision::anonymize_hook();
-    ShadowProbePrompt {
-        system: crate::explain::adapter::analysis::SYSTEM.to_string(),
-        user: hook(&user),
-    }
-}
-
-fn probe_grounded(probe: &str, retained_context: &str) -> bool {
-    if !crate::explain::interpret::ground_terms(probe, retained_context).is_empty()
-        || !crate::explain::interpret::ground_phrases(probe, retained_context).is_empty()
-    {
-        return true;
-    }
-    if let Some((path, symbol)) = probe.split_once(" :: ") {
-        let lower = retained_context.to_lowercase();
-        return [path.trim(), symbol.trim()].iter().all(|part| {
-            !part.is_empty()
-                && (lower.contains(&part.to_lowercase())
-                    || !crate::explain::interpret::ground_terms(part, retained_context).is_empty()
-                    || !crate::explain::interpret::ground_phrases(part, retained_context)
-                        .is_empty())
-        });
-    }
-    false
-}
-
-/// Keep only probes that appear verbatim in `retained_context` and pass
-/// shared vocabulary grounding; order preserved and capped.
-#[must_use]
-pub fn validate_probes(probes: &[String], retained_context: &str) -> Vec<String> {
-    let lower = retained_context.to_lowercase();
-    let mut validated = Vec::new();
-    for probe in probes {
-        let trimmed = probe.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 96
-            || !lower.contains(&trimmed.to_lowercase())
-            || !probe_grounded(trimmed, retained_context)
-        {
-            continue;
-        }
-        if validated
-            .iter()
-            .any(|seen: &String| seen.eq_ignore_ascii_case(trimmed))
-        {
-            continue;
-        }
-        validated.push(trimmed.to_string());
-        if validated.len() >= SHADOW_PROBE_MAX_PROBES {
-            break;
-        }
-    }
-    validated
 }
 
 fn execute_shadow_probe(
@@ -301,13 +196,11 @@ enum LaneError {
 }
 
 async fn run_turn(
-    service: &ExplainService,
-    settings: Arc<Settings>,
-    system: String,
-    user: String,
+    transport: &ChatTransport,
+    prompt: &crate::explain::adapter::prompts::ShadowProbePrompt,
     deadline: Instant,
     abort: &fluent_concurrency::stream::StreamAbort,
-) -> Result<crate::explain::synthesize::ShadowTurn, LaneError> {
+) -> Result<crate::explain::adapter::analysis::StructuredAnalystResult, LaneError> {
     if abort.is_cancelled() {
         return Err(LaneError::Aborted);
     }
@@ -315,20 +208,34 @@ async fn run_turn(
     if remaining.is_zero() {
         return Err(LaneError::Deadline);
     }
-    let work = move || crate::explain::synthesize::shadow_analyst_turn(&settings, &system, &user);
     let joined = async {
-        match tokio::time::timeout(remaining, service.run_blocking(work)).await {
-            Ok(Ok(Ok(turn))) => Ok(turn),
-            Ok(Ok(Err(fault))) => Err(LaneError::Fault(fault.detail().to_string())),
-            Ok(Err(error)) => Err(LaneError::Fault(format!("admission fault: {error}"))),
+        match tokio::time::timeout(
+            remaining,
+            crate::explain::adapter::analysis::run_structured_analyst(
+                transport,
+                &prompt.units,
+                &prompt.budgets,
+                &prompt.presentation,
+                prompt.total_budget_chars,
+                PROBE_CATEGORIES,
+                abort.clone(),
+            ),
+        )
+        .await
+        {
+            Ok(result) => Ok(result),
             Err(_) => Err(LaneError::Deadline),
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         () = abort.cancelled() => Err(LaneError::Aborted),
         result = joined => result,
+    }?;
+    if abort.is_cancelled() && result.fault.is_some() {
+        return Err(LaneError::Aborted);
     }
+    Ok(result)
 }
 
 /// Run the bounded shadow analyst-probe lane. One governed chat turn max;
@@ -387,13 +294,13 @@ async fn run_shadow_probe_lane_inner(
     calls: Arc<AtomicUsize>,
 ) -> ShadowProbeReport {
     let mut report = ShadowProbeReport::default();
-    if !crate::explain::synthesize::shadow_analyst_configured(&settings) {
+    let Some(transport) = crate::explain::adapter::chat::governed_chat_transport(&settings) else {
         report.gaps.push(advisory(
             "analyst-shadow-unavailable",
             "chat transport not configured; shadow analyst probes skipped",
         ));
         return report;
-    }
+    };
     if abort.is_cancelled() {
         report.gaps.push(advisory(
             "analyst-shadow-aborted",
@@ -408,20 +315,16 @@ async fn run_shadow_probe_lane_inner(
         ));
         return report;
     }
-    let prompt = build_shadow_probe_prompt(query, context_hint, branches, evidence, docs);
-    let retained_context = prompt.user.clone();
+    let prompt = crate::explain::adapter::prompts::build_shadow_probe_prompt(
+        query,
+        context_hint,
+        branches,
+        evidence,
+        docs,
+    );
     report.dialed = true;
-    let turn = match run_turn(
-        &service,
-        Arc::clone(&settings),
-        prompt.system,
-        prompt.user,
-        deadline,
-        &abort,
-    )
-    .await
-    {
-        Ok(turn) => turn,
+    let result = match run_turn(&transport, &prompt, deadline, &abort).await {
+        Ok(result) => result,
         Err(LaneError::Aborted) => {
             report.gaps.push(advisory(
                 "analyst-shadow-aborted",
@@ -437,48 +340,59 @@ async fn run_shadow_probe_lane_inner(
             return report;
         }
         Err(LaneError::Fault(detail)) => {
-            let kind = if detail.contains("timed out") || detail.contains("timeout") {
-                "analyst-shadow-timeout"
-            } else {
-                "analyst-shadow-fault"
-            };
             report.gaps.push(advisory(
-                kind,
+                "analyst-shadow-fault",
                 format!("shadow analyst transport failed: {detail}"),
             ));
             return report;
         }
     };
-    report.audit = Some(ShadowProbeAudit {
-        model: turn.audit.model,
-        host: turn.audit.host,
-        model_fingerprint: turn.audit.model_fingerprint,
-        sent_chars: turn.audit.sent_chars,
-        redacted: turn.audit.redacted,
-    });
-    let reply = turn.reply;
-    if reply.trim().is_empty() {
+    if let Some(fault) = result.fault {
+        use crate::explain::adapter::analysis::AnalystFault;
+        match fault {
+            AnalystFault::Prepare => {
+                report.gaps.push(advisory(
+                    "analyst-shadow-fault",
+                    "shadow analyst prompt could not be prepared",
+                ));
+            }
+            AnalystFault::Transport(fault) => {
+                let kind = if matches!(fault, ChatFault::Timeout(_)) {
+                    "analyst-shadow-timeout"
+                } else {
+                    "analyst-shadow-fault"
+                };
+                report.gaps.push(advisory(
+                    kind,
+                    format!("shadow analyst transport failed: {fault}"),
+                ));
+            }
+        }
+        return report;
+    }
+    let Some(report_body) = result.report else {
         report.gaps.push(advisory(
             "analyst-shadow-empty",
             "shadow analyst returned an empty reply",
         ));
         return report;
-    }
-    let Some((_hypothesis, probes)) = crate::explain::adapter::analysis::parse(reply.trim()) else {
+    };
+    report.audit = Some(report_body.audit.clone());
+    if report_body.hypothesis.is_none() {
         report.gaps.push(advisory(
             "analyst-shadow-invalid",
             "shadow analyst reply did not match the closed hypothesis schema",
         ));
         return report;
-    };
-    report.proposed_probes = probes.len();
-    report.validated_probes = validate_probes(&probes, &retained_context);
+    }
+    report.proposed_probes = report_body.probes.len();
+    report.validated_probes = result.outcome.grounded_terms;
     if report.validated_probes.is_empty() {
         report.gaps.push(advisory(
             "analyst-shadow-ungrounded",
             format!(
                 "{} proposed probe(s) did not match retained context verbatim",
-                probes.len()
+                report.proposed_probes
             ),
         ));
         return report;

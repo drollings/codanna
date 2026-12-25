@@ -252,9 +252,9 @@ pub fn capability_notes(
     config: &crate::config::Settings,
     judgment_degraded: bool,
     choice_declined: bool,
-    no_chat: bool,
+    chat_enabled: bool,
 ) -> Vec<String> {
-    if no_chat {
+    if !chat_enabled {
         return Vec::new();
     }
     let chat_usable = crate::explain::synthesize::chat_usable(config);
@@ -296,9 +296,9 @@ pub fn capability_notes(
 /// docs-carry abstention line, unanswered refusal line, else the
 /// deterministic digest. Emits `synthesis-withheld` when chat was
 /// available but the pool is unsubstantiated, and `chat-unconfigured`
-/// when chat is unavailable on an eligible route — exactly the native
-/// synthesis gate outcomes. Presentation facts (scope, list, card,
-/// no-chat) are owned per request; no dials, no retrieval.
+/// when chat is enabled on an eligible route but unavailable — exactly
+/// the native synthesis gate outcomes. Presentation facts (scope, list,
+/// card, chat-enabled) are owned per request; no dials, no retrieval.
 pub struct CodannaFallbackBodyPolicy {
     /// Serving scope label at retrieval time.
     pub scope: String,
@@ -306,8 +306,8 @@ pub struct CodannaFallbackBodyPolicy {
     pub list_only: bool,
     /// Rendered project card for orientation answers.
     pub card_text: Option<String>,
-    /// Whether `--no-chat` was passed.
-    pub no_chat: bool,
+    /// Whether chat stages are enabled for this request.
+    pub chat_enabled: bool,
 }
 
 impl CodannaFallbackBodyPolicy {
@@ -318,7 +318,7 @@ impl CodannaFallbackBodyPolicy {
             scope: context.scope.clone(),
             list_only: context.list_only,
             card_text: context.card_text.clone(),
-            no_chat: context.no_chat,
+            chat_enabled: context.chat_enabled,
         }
     }
 }
@@ -546,7 +546,7 @@ impl fluent_grounding::grounded::FallbackBodyPolicy for CodannaFallbackBodyPolic
         let eligible = !self.list_only
             && self.scope != "file"
             && input.plan.route.as_str() != crate::query::Intent::CallerSeeking.label();
-        if !input.chat_available && !self.no_chat && eligible {
+        if !input.chat_available && self.chat_enabled && eligible {
             gaps.push(fluent_grounding::grounded::Gap::new(
                 fluent_grounding::grounded::GapKind::new("chat-unconfigured"),
                 "no [models.chat] endpoint; answering from deterministic digest",

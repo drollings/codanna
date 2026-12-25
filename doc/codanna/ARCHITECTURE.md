@@ -71,9 +71,10 @@ trigger one bounded round of schema-validated chat analysis and evidence-backed
 lookups. `render_markdown` and `render_answer_json` share the resulting evidence.
 
 The CLI and MCP use `answer_generic_with_service`. `--plan` previews routing
-without retrieval, chat is explicit opt-in (`--chat`; default digest serves),
-`--limit` sets the serving budget (default 8, maximum 32), and `--trace` shows
-the investigation, judgments, and gaps.
+without retrieval; chat stages follow configured `[models.chat]` availability
+by default (off when unconfigured), and `--chat` can request them explicitly;
+otherwise the deterministic digest serves. `--limit` sets the serving budget
+(default 8, maximum 32), and `--trace` shows the investigation, judgments, and gaps.
 Answering requires a usable embedding backend: `vectors_gate`
 refuses otherwise (plan-only exempt) on both the CLI and the MCP
 `explain` tool (`src/mcp/tools/explain.rs`, read-only over
@@ -103,9 +104,11 @@ never raw internal keys.
 **Shadow supervision and optional doc synthesis.** Both stay default off
 until a warm-model same-index calibration earns them.
 `recall.analyst_probes_shadow` runs one bounded, redacted governed chat turn
-through `synthesize.rs` (the single chat transport caller), validates proposed
-probes verbatim against retained context via `interpret::ground_terms`/
-`ground_phrases`, executes only validated probes through
+through the shared `ChatTransport` and the structured analyst runner in
+`adapter/analysis.rs` (with its own shadow budgets and isolated report),
+validates proposed probes against the exact-sent `WitnessLedger` via
+`validate_probes_against_ledger` (ledger retention plus vocabulary/path/case
+grounding), executes only validated probes through
 `retrieve::lookup_symbols_core` / `retrieval::retrieve_candidates_with_budgets`
 with `CandidateBudgets::bounded_probe`, charges the acquisition counter, and
 emits metadata-only `analyst.probes.shadow` debug telemetry. It never changes
@@ -113,7 +116,8 @@ served rows, order, citations, gaps, budgets, or bytes; unavailable/fault/
 malformed/empty/ungrounded/cancelled/deadline cases fail open with named
 report/trace-only diagnostics. `recall.doc_synthesis` extends the existing
 evidence-only composer to live-verified documentation answers (including
-document-path scope) only when `--chat` is explicit; uncited/invented prose
+document-path scope) only when chat stages are enabled (configured
+`[models.chat]` availability or explicit `--chat`); uncited/invented prose
 falls back to the deterministic digest with the existing named gaps. No model
 confidence, margin, or label may authorize serving decisions.
 
@@ -123,10 +127,12 @@ Indexed document hits are leads and must still match live bytes within the
 configured paths. `snippet.rs ::source_snippet` serves the
 declaration plus the window grounding the most query terms when a
 body is longer than twice the cap, marking the elided span in place.
-Model prose passes `synthesize.rs ::tidy_prose` (reasoning tags,
-filler, repeats) and `audit_citations`, which expands short paths,
-collapses a heading invented on a card file, and refuses the reply
-when a citation names nothing that was served.
+Model prose passes `prose.rs ::tidy_prose` (reasoning tags, filler,
+repeats, citation-only lines) and the presentation dialect
+`CodannaCitationDialect`: `normalize_citation_references` expands unique
+short paths, collapses a heading invented on a card file, and preserves
+served documentation headings, while the shared witness-ledger audit
+refuses the reply when a citation names nothing that was served.
 
 ## 3. Module inventory: decision plane
 
@@ -142,7 +148,7 @@ when a citation names nothing that was served.
 | `src/decision/cache.rs` | Never-cache-degraded wrapper | `VerdictCache`, `cache_key`, `should_store`, `to_decision/from_decision` over shared `DecisionCache`/`DecisionBreaker` |
 | `src/decision/registry.rs` | Promotion mechanics | `registry_path` (beside the index), `promote_entry` (fail-closed), `load_registry`, `authorize_point` (pinned triple-key → `Authorized`/`Shadow`), `effective_config`, `probe_canary`, `goldens_hash` |
 | `src/decision/fluent.rs` | Adapter over shared backend | `FluentBackend` over `SystemOneBackend` + `DecisionTransport` (redact-on-every-send); the twin's second leg |
-| `src/decision/chat.rs` | Governed chat transport | `ChatClient::{new,for_settings,send}` (capped, redacted, audited, timeout-propagated, retry-once on timeout), `ChatAudit` (metadata only), `ChatFault::{Unavailable,Rejected,Timeout}`; serving allowlist names `explain/synthesize.rs` only |
+| `src/decision/chat.rs` | Governed chat transport | `ChatClient::{new,for_settings,send}` (capped, redacted, audited, timeout-propagated, retry-once on timeout), `ChatAudit` (metadata only), `ChatFault::{Unavailable,Rejected,Timeout}`; used only by `benchmark --chat-probe` (explain chat stages use the shared `ChatTransport` via `adapter/chat.rs`) |
 | `src/decision/local.rs` | ONNX stub backend | `LocalDecideBackend` (degrades open until the tokenizer pin lands), `pack_rows` (≤16 questions/row) |
 | `src/decision/calibration.rs` | Sweep + bars + postmortem | `run_report`, `bars_hold`, `ThresholdPair`, golden battery with must-not-fire controls; report drives `--decision-report [--by-spec] [--promote]` |
 | `src/decision/*.json` | Frozen corpora | `goldens.json` (17 judge pairs), `prompt_goldens.json` (rendered prompts + compat wire), `point_baseline.json` (scorecard ratchet), `calibration_report_golden.json` |
@@ -160,14 +166,14 @@ when a citation names nothing that was served.
 | `src/query/cite.rs` | Verified citations | `citation_label`/`citation_key`/`symbol_citation` (single `file :: label` display owner), `verify_excerpt`, `cite_row/cite_symbol/cite_live`, `rollup`, `ambiguity_gap`, `collision_entries`, `citation_line/gap_line`, gap-kind constants |
 | `src/query/{eval,recall_report,scorecard_baseline}.json` + `eval.rs` | Frozen NL goldens + scorecard | Per-class precision/recall/FPR/control-silence with MDE rule; ratchet test replays them |
 | `src/query/{enforce,debug}.rs` | Enforce composition + trace | `enforce_ranking` (firm/demoted/unjudged, suppression off), `debug_emit/debug_format` |
-| `src/explain/` | Shared domain and orchestration | `plan.rs` (routing table, `--plan` renders), `evidence/` (`mod.rs` types/predicates/term-ordering, `collect.rs` (`collect_file`/`collect_resolved`/`collect_single`/`collect_ambiguous`, `supplement_names`, probe targets), `recall.rs` (`collect_recall` / `fuse_pools`, `collect_card`), `docs_store.rs` (tree-first/store fallback, `collect_docs`, `docs_should_clear`, deterministic precedence), `collapse.rs` (`RowIdentity`, `collapse_rows`); `Evidence{items,citations,gaps,scope,domain,rungs,auth,docs,card_files}`), `docs.rs` (`DocSection`, `doc_identity_key`/`decode_doc_identity_key`, `sections`, `grep`, heading-focus admission, bounded sibling expansion), `snippet.rs` (`source_snippet` with focus window + `spans`, `call_sites`, `fence_language`), `interpret.rs` (verbatim docs-grounded terms), `shadow_probe.rs` (bounded shadow analyst turn, verbatim probe validation, capped core reads, metadata telemetry), `synthesize.rs` (`synthesize`, `rerank` + `parse_ranking`, `tidy_prose`, `audit_citations` / `CitationAudit`, `prompt_docs`, `pack_evidence_with_budget`, deterministic digest, budgets 2500/1200, governed shadow analyst turn), `render.rs` (`Answer`, `Provenance`, `PresentationPolicy`, trace-aware Markdown + compact-audit JSON twins, docs diagnostics, docs-lead Related suppression), `retrieval.rs` (shared read-only candidate assembly, `CandidateBudgets::bounded_probe`), `project.rs` (live manifest and workspace facts; crate-private), `admission.rs` (`ExplainService`, bounded shared admission), `vectors_gate.rs` (fail-closed embeddings gate; distinct from `query::gate`), `adapter/` (Codanna vocabulary over the generic `fluent-grounding` spine: `live.rs` engine wiring, `payload.rs` typed codec, `planner`/`projection`/`grounding`/`rank`/`decision`/`chat`/`prompts` policy adapters, `answer`/`gaps` projection back to native twins), `mod.rs` (shared request/answer contract and generic-engine composition) |
+| `src/explain/` | Shared domain and orchestration | `plan.rs` (routing table, `--plan` renders), `evidence/` (`mod.rs` types/predicates/term-ordering, `collect.rs` (`collect_file`/`collect_resolved`/`collect_single`/`collect_ambiguous`, `supplement_names`, probe targets), `recall.rs` (`collect_recall` / `fuse_pools`, `collect_card`), `docs_store.rs` (tree-first/store fallback, `collect_docs`, `docs_should_clear`, deterministic precedence), `collapse.rs` (`RowIdentity`, `collapse_rows`); `Evidence{items,citations,gaps,scope,domain,rungs,auth,docs,card_files}`), `docs.rs` (`DocSection`, `doc_identity_key`/`decode_doc_identity_key`, `sections`, `grep`, heading-focus admission, bounded sibling expansion), `snippet.rs` (`source_snippet` with focus window + `spans`, `call_sites`, `fence_language`), `prose.rs` (claim units, tidy/refusal/tool-call guards, citation scanning/normalization, witness resolution), `shadow_probe.rs` (bounded shadow analyst lane execution, capped core reads, metadata telemetry), `synthesize.rs` (deterministic digest/file listing, dedup, `ModelIdentity`/`ModelAudit`, `chat_usable`, prompt budgets 2500/1200), `render.rs` (`Answer`, `Provenance`, `PresentationPolicy`, trace-aware Markdown + compact-audit JSON twins, docs diagnostics, docs-lead Related suppression), `retrieval.rs` (shared read-only candidate assembly, `CandidateBudgets::bounded_probe`), `project.rs` (live manifest and workspace facts; crate-private), `admission.rs` (`ExplainService`, bounded shared admission), `vectors_gate.rs` (fail-closed embeddings gate; distinct from `query::gate`), `adapter/` (Codanna vocabulary over the generic `fluent-grounding` spine: `live.rs` engine wiring, `payload.rs` typed codec, `planner`/`projection`/`grounding`/`rank`/`decision`/`chat.rs` governed chat stage + `CodannaCitationDialect`, `prompts.rs` prompt facts/presentations/unit builders, `analysis.rs` structured analyst schema/parse/runner/validator, `rerank.rs` dormant rerank seam + gate, `answer`/`gaps` projection back to native twins), `mod.rs` (shared request/answer contract and generic-engine composition) |
 | `src/cli/commands/explain.rs` | CLI adapter | `run` prints the shared response; the CLI shell does not own explain retrieval or policy |
 | `src/cli/commands/check.rs`, `fix.rs` | Siblings | `CheckArgs/resolve_scope` (dirty set from freshness receipts), `FixArgs` (waves/journal/revert); `fix` builds its judge via `backend_for_selection` + `FluentBackend` twin |
 | `src/dead_code/` + `src/cli/commands/prune.rs` | `prune --deadcode` (read-only dead-code report) | `Severity/Candidate/Report` over `&IndexFacade` (facade verbs only); canonical-identity join over sidecar rows + live-scan fallback, A-side alias map; text + JSON twins from one list, `check`-mirrored exit; config `[dead-code]` (`dependents`, `crate-name` override) |
 | `src/maintain/` | Fix execution | `waves.rs ::run_fix_waves`, `triage.rs ::triage_residual/triage_hold` (authorize-gated; unregistered triples hold without dialing), `journal.rs` reverts, `gates.rs`, `suggest.rs`, `breaker.rs`, `toolchain.rs` |
 | `src/config/models.rs` | `[models]` table | `DecisionModelConfig{enabled,backend,base_url,local_model,model,timeout_ms,mode,threshold_act,threshold_review,max_candidates,max_excerpt_chars}` (the single decision home — no `[decision]` table), `ModelEndpoint{...}` for chat/embedding, `ModelsConfig{chat,decision,embedding,points}`, `PointThresholds`, shared loopback-or-https validator, warn-once legacy aliases (embedding remote keys only), `CI_MODELS__*` env nesting |
 | `src/indexing/freshness.rs` | Receipts + dirty set | Five-bucket diff, triple-hash receipts, generation guard, 2s settle quantum; backs `check`/`fix` scope and `explain --plan`-adjacent flows |
-| `tests/decision_*.rs` (32 suites) | Per-area gates | Twin agreement, ladder/cache/breaker, registry authorize/promote/canary, points/prompts goldens, wire bodies + decode faults, endpoints/selection, chat redaction/timeout/cap/no-serving-caller pin (allowlist: `explain/synthesize.rs` serves; `src/main.rs` only probes configurability), budgets, calibration + recall batteries, parity + ratchet, cite/cards/freshness/debug, doctrine single-home pin, `explain_pipeline` (routing corpus, evidence, synthesis, rerank, file-scope) |
+| `tests/decision_*.rs` (32 suites) | Per-area gates | Twin agreement, ladder/cache/breaker, registry authorize/promote/canary, points/prompts goldens, wire bodies + decode faults, endpoints/selection, chat redaction/timeout/cap/no-serving-caller pin (allowlist: `decision::ChatClient` is used only by `benchmark --chat-probe`; explain stages use the shared `ChatTransport`), budgets, calibration + recall batteries, parity + ratchet, cite/cards/freshness/debug, doctrine single-home pin, `explain_pipeline` (routing corpus, evidence, synthesis, rerank, file-scope) |
 | `tests/fixtures/explain_corpus.json` | Explain routing corpus | `{id,question,intent,searches}` goldens; extend per new intent route |
 | `tests/fixtures/agent_corpus.json` + `tests/decision_battery.rs` | Agent-natural battery (ignored live) | 60 questions (30 newcomer + 30 Rust-verifiable, 23 blind) with paraphrases; runs each through `collect` vs deterministic arms (`search`/`symbol`/`callers`/`implementations`/`semantic`), reports hit-rate comparison + per-leg/oracle/adaptive columns + blind-slice bootstrap widths + paraphrase stability; green guardrail bars |
 

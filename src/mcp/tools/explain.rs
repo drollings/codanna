@@ -12,7 +12,7 @@ use crate::mcp::server::CodeIntelligenceServer;
 #[tool_router(router = explain_router, vis = "pub(crate)")]
 impl CodeIntelligenceServer {
     #[tool(
-        description = "Ask a natural-language question about the codebase and get a composed, cited answer in one call. Intent-routed retrieval with judged relevance: rows are cited (file :: symbol), gaps are named, abstention is explicit. Read-only. Use plan=true to preview the search plan without collecting evidence; chat=true (default false) enables model prose stages when configured."
+        description = "Ask a natural-language question about the codebase and get a composed, cited answer in one call. Intent-routed retrieval with judged relevance: rows are cited (file :: symbol), gaps are named, abstention is explicit. Read-only. Use plan=true to preview the search plan without collecting evidence; chat defaults to configured [models.chat] availability (true when configured, false otherwise) and chat=true requests model prose stages explicitly."
     )]
     pub async fn explain(
         &self,
@@ -92,12 +92,13 @@ impl CodeIntelligenceServer {
             }
         }
         let indexer = self.facade.read().await;
+        let chat = req.chat || crate::explain::chat_configured(indexer.settings());
         let args = crate::explain::ExplainArgs {
             query: vec![req.question],
             json: matches!(req.format, ExplainFormat::Json),
             plan_only: req.plan,
             limit: req.limit.map(|l| l as usize),
-            chat: req.chat,
+            chat,
             trace: req.trace,
             rounds: req.rounds.map(|n| n as usize),
             round_chars: req.round_chars.map(|n| n as usize),

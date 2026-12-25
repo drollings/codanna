@@ -162,7 +162,6 @@ fn parse_search_filters_handles_quotes_aliases_and_unknown_fields() {
     assert_eq!(request.filters.kinds, vec!["Function".to_string()]);
     assert_eq!(request.text, "parse JSON");
     assert!(request.terms.iter().any(|term| term == "parse"));
-    assert!(!SearchRequest::parse("   ", 5).is_empty() == false);
     assert!(SearchRequest::parse("   ", 5).is_empty());
 }
 

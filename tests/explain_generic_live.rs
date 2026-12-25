@@ -1,7 +1,7 @@
 //! Full live test: `explain` running exclusively on the generic engine.
 //!
 //! Hermetic by default: temp workspace (simple.rs+mechanism.rs+README.md),
-//! lexical only, no embeddings/network/model dials (`no_chat=true`,
+//! lexical only, no embeddings/network/model dials (`chat=false`,
 //! judgment/chat stages absent). Compares native vs generic-backed answers
 //! on the same live index: route/terms/lookups, order, citations, freshness,
 //! rungs, gap kinds, docs, JSON twins, cost (1 call/lookup, 0 dials).
@@ -1632,8 +1632,10 @@ fn targeted_acquisition_probe_respects_route_exclusions_and_read_only() {
         doc_evidence,
         codanna::explain::investigation::Investigation::default(),
     );
-    let mut doc_investigation = codanna::explain::investigation::Investigation::default();
-    doc_investigation.document_candidates = vec![partial];
+    let doc_investigation = codanna::explain::investigation::Investigation {
+        document_candidates: vec![partial],
+        ..Default::default()
+    };
     check_excluded(
         "partial doc lead candidate",
         codanna::query::Intent::Conceptual,
@@ -1830,8 +1832,10 @@ fn targeted_acquisition_probe_acquires_missing_witness_without_partial_doc_lead(
     assert!(doc_evidence.items.is_empty());
     assert!(doc_investigation.omitted_candidates.is_empty());
     let mut lead_evidence = probe_evidence(query);
-    let mut lead_investigation = codanna::explain::investigation::Investigation::default();
-    lead_investigation.document_candidates = vec![partial];
+    let mut lead_investigation = codanna::explain::investigation::Investigation {
+        document_candidates: vec![partial],
+        ..Default::default()
+    };
     let added_from_lead = codanna::explain::evidence::probe_targeted_acquisition(
         &facade,
         &settings,
@@ -1864,8 +1868,7 @@ fn retrieval_keeps_targeted_acquisition_probe_disabled() {
         !bundle
             .investigation
             .rounds
-            .iter()
-            .any(|round| *round == "targeted-acquisition"),
+            .contains(&"targeted-acquisition"),
         "retrieval does not call the probe before calibration"
     );
     assert!(
@@ -2206,12 +2209,7 @@ fn operation_fanout_collector_caps_accounts_and_preserves_seed() {
         assert_eq!(candidate.freshness, "unverified");
         assert!(candidate.citation.contains(" :: "));
     }
-    assert!(
-        investigation
-            .rounds
-            .iter()
-            .any(|round| *round == "operation-fanout")
-    );
+    assert!(investigation.rounds.contains(&"operation-fanout"));
     let (added_again, evidence_again, investigation_again) = run();
     assert_eq!(added, added_again);
     let first_rows: Vec<_> = evidence
@@ -2478,11 +2476,7 @@ fn operation_fanout_collector_respects_route_exclusions_and_stays_disabled() {
         8,
     );
     assert!(
-        !bundle
-            .investigation
-            .rounds
-            .iter()
-            .any(|round| *round == "operation-fanout"),
+        !bundle.investigation.rounds.contains(&"operation-fanout"),
         "retrieval does not call fan-out before calibration"
     );
     assert!(

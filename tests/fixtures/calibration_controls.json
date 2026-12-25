@@ -28,7 +28,7 @@
   },
   "rerank_eligibility": {
     "controls_zero_dials": [
-      {"id": "no-chat", "reason": "--no-chat skips chat legs"},
+      {"id": "chat-off", "reason": "chat off skips chat legs"},
       {"id": "plan-only", "reason": "plan-only never dials"},
       {"id": "empty-pool", "reason": "nothing to permute"},
       {"id": "single-row", "reason": "one row needs no permutation"},

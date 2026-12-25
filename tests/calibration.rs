@@ -484,9 +484,9 @@ impl fluent_grounding::grounded::ChatSynthesizer for CountingChat {
 #[tokio::test(flavor = "multi_thread")]
 async fn calibrate_rerank_eligibility() {
     use fluent_grounding::grounded::RerankGate;
-    // (name, no_chat, recall_rung, list_only, rows, expect_dial)
+    // (name, disabled, recall_rung, list_only, rows, expect_dial)
     let matrix: Vec<(&str, bool, bool, bool, usize, bool)> = vec![
-        ("no-chat-zero", true, true, false, 3, false),
+        ("disabled-zero", true, true, false, 3, false),
         ("plan-only-zero", true, true, false, 3, false),
         ("empty-zero", false, true, false, 0, false),
         ("single-zero", false, true, false, 1, false),
@@ -504,12 +504,12 @@ async fn calibrate_rerank_eligibility() {
         positives: 0,
         positive_hits: 0,
     };
-    for (name, no_chat, recall, list_only, len, expect_dial) in matrix {
+    for (name, disabled, recall, list_only, len, expect_dial) in matrix {
         // Native condition mirrored from `finish_prepared`.
-        let native = !no_chat && (recall || list_only) && len > 1;
+        let native = !disabled && (recall || list_only) && len > 1;
         assert_eq!(native, expect_dial, "matrix pins native intent: {name}");
-        let gate = codanna::explain::adapter::chat::CodannaRerankGate::new(
-            no_chat,
+        let gate = codanna::explain::adapter::rerank::CodannaRerankGate::new(
+            disabled,
             recall.then_some("lexical".to_string()),
             list_only,
         );
@@ -547,8 +547,8 @@ async fn calibrate_rerank_eligibility() {
             })
                 as Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
             .rerank_gate(
-                Arc::new(codanna::explain::adapter::chat::CodannaRerankGate::new(
-                    no_chat,
+                Arc::new(codanna::explain::adapter::rerank::CodannaRerankGate::new(
+                    disabled,
                     recall.then_some("lexical".to_string()),
                     list_only,
                 )) as Arc<dyn fluent_grounding::grounded::RerankGate>,
@@ -867,7 +867,6 @@ async fn calibrate_no_cache_writes_with_all_legs() {
             facade,
             std::sync::Arc::clone(&settings),
             8,
-            false,
             true,
             true,
         )

@@ -32,7 +32,13 @@ fn fixture_cases_cover_every_route_with_unique_ids() {
         );
         routes.insert(case["route"].as_str().expect("case route").to_string());
     }
-    for required in ["code", "docs", "docs-only", "no-chat", "unavailable-source"] {
+    for required in [
+        "code",
+        "docs",
+        "docs-only",
+        "chat-off",
+        "unavailable-source",
+    ] {
         assert!(
             routes.contains(required),
             "fixture corpus must cover route {required}"

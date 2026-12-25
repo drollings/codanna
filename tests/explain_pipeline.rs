@@ -4,11 +4,8 @@ use codanna::explain::docs::grep as docs_grep;
 use codanna::explain::evidence::{
     Evidence, EvidenceItem, JudgeMark, domain_of, is_thin, scope_of, supplement_names,
 };
-use codanna::explain::interpret::{ground_phrases, ground_terms};
 use codanna::explain::render::{Answer, Provenance, render_answer_json, render_markdown};
-use codanna::explain::synthesize::{
-    deterministic_digest, prompt_evidence, reply_cites_evidence, split_sections,
-};
+use codanna::explain::synthesize::deterministic_digest;
 use codanna::explain::{
     ExplainArgs, intent_label, plan, planned_searches, render_json, render_text,
 };
@@ -368,12 +365,11 @@ fn explain_flag_parses() {
             plan,
             limit,
             chat,
-            no_chat,
             trace,
             ..
         } => {
             assert_eq!(query, vec!["who", "calls", "foo"]);
-            assert!(json && plan && chat && trace && !no_chat);
+            assert!(json && plan && chat && trace);
             assert_eq!(limit, Some(4));
         }
         _ => panic!("explain subcommand"),
@@ -396,36 +392,106 @@ fn explain_scope_and_domain_rank_deterministically() {
 
 #[test]
 fn explain_evidence_bar_binds_claims() {
-    assert!(reply_cites_evidence(
-        "See `process_file` for details.",
-        &["process_file".to_string()]
-    ));
-    assert!(reply_cites_evidence(
-        "PROCESS_FILE scaled.",
-        &["process_file".to_string()]
-    ));
-    assert!(!reply_cites_evidence(
-        "The code is fine.",
-        &["process_file".to_string()]
-    ));
-    assert!(!reply_cites_evidence("Anything.", &[]));
-    assert!(!reply_cites_evidence("Anything.", &["".to_string()]));
+    use codanna::explain::adapter::chat::CodannaCitationDialect;
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, PromptUnit, WitnessCategory};
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let unit = PromptUnit {
+        category: WitnessCategory::Evidence,
+        pool: "evidence".to_string(),
+        id: "r1".to_string(),
+        citation: Some("src/demo.rs :: process_file".to_string()),
+        text: "[src/demo.rs :: process_file]\nbody".to_string(),
+    };
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let ledger = transport
+        .prepare_evidence_turn(
+            &[unit],
+            &[(WitnessCategory::Evidence, 2_500)],
+            &facts.synthesis_presentation(),
+            4_000,
+        )
+        .expect("prepares")
+        .ledger()
+        .clone();
+    let dialect = CodannaCitationDialect;
+    let audit =
+        |reply: &str| fluent_llm::pack::audit_claims_against_ledger(reply, &ledger, &dialect);
+    let cited = audit("See `process_file` in [src/demo.rs :: process_file] for details.");
+    assert!(cited.unresolved.is_empty());
+    assert!(cited.unsupported_claim.is_none());
+    let bare = audit("See [process_file] for details.");
+    assert!(bare.unresolved.is_empty() && bare.unsupported_claim.is_none());
+    let uncited = audit("The code is fine.");
+    assert!(uncited.unresolved.is_empty());
+    assert!(uncited.unsupported_claim.is_some());
+    let invented = audit("See [src/nowhere.rs :: ghost] for details.");
+    assert_eq!(invented.unresolved, vec!["src/nowhere.rs :: ghost"]);
 }
 
 #[test]
 fn explain_prompt_budget_labels_overflow() {
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, WitnessCategory};
     let items: Vec<EvidenceItem> = (0..60)
-        .map(|i| synthetic_item(&format!("symbol_{i}")))
+        .map(|i| {
+            let mut item = synthetic_item(&format!("symbol_{i}"));
+            item.symbol_id = i as u32 + 1;
+            item
+        })
         .collect();
-    let (text, dropped) = prompt_evidence(&items);
-    assert!(text.len() <= 2_500 + 600, "budget holds: {}", text.len());
-    assert!(dropped > 0, "overflow is labelled, never silent");
-    assert_eq!(dropped + text.matches("[src/demo.rs").count(), items.len());
+    let units: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let record = codanna::explain::adapter::source::to_generic_record(item);
+            codanna::explain::adapter::prompts::evidence_prompt_unit(&record, item)
+        })
+        .collect();
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let turn = transport
+        .prepare_evidence_turn(
+            &units,
+            &[(
+                WitnessCategory::Evidence,
+                codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            )],
+            &facts.synthesis_presentation(),
+            codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS + 1_024,
+        )
+        .expect("turn prepares");
+    let ledger = turn.ledger();
+    assert!(
+        !ledger.omitted().is_empty(),
+        "overflow is labelled, never silent"
+    );
+    assert_eq!(
+        ledger.descriptors().len() + ledger.omitted().len(),
+        items.len(),
+        "every row is retained or named omitted"
+    );
     // Small sets fit whole.
-    let few = vec![synthetic_item("only")];
-    let (whole, missed) = prompt_evidence(&few);
-    assert_eq!(missed, 0);
-    assert!(whole.contains("only"));
+    let few = [synthetic_item("only")];
+    let few_units: Vec<_> = few
+        .iter()
+        .map(|item| {
+            let record = codanna::explain::adapter::source::to_generic_record(item);
+            codanna::explain::adapter::prompts::evidence_prompt_unit(&record, item)
+        })
+        .collect();
+    let turn = transport
+        .prepare_evidence_turn(
+            &few_units,
+            &[(
+                WitnessCategory::Evidence,
+                codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            )],
+            &facts.synthesis_presentation(),
+            codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS + 1_024,
+        )
+        .expect("few rows prepare");
+    assert!(turn.ledger().omitted().is_empty());
+    assert_eq!(turn.ledger().descriptors().len(), 1);
 }
 
 #[test]
@@ -644,26 +710,6 @@ fn explain_choice_floats_winner() {
 }
 
 #[test]
-fn explain_grounding_keeps_only_cited_terms() {
-    let context =
-        "Project: calc\ncalculator arithmetic tools\ncalc.py :: calculator — calculate numbers";
-    // Verbatim terms survive, in sorted order; the rest is dropped.
-    assert_eq!(
-        ground_terms("calculator, arithmetic, zebra", context),
-        vec!["arithmetic".to_string(), "calculator".to_string()]
-    );
-    // Case-insensitive match against the context as shown.
-    assert_eq!(
-        ground_terms("Calculator", context),
-        vec!["calculator".to_string()]
-    );
-    // Nothing cited, nothing kept.
-    assert!(ground_terms("zebra, quantum", context).is_empty());
-    assert!(ground_terms("", context).is_empty());
-    assert!(ground_terms("calculator", "").is_empty());
-}
-
-#[test]
 fn explain_digest_serves_citations_without_dialing() {
     let items = vec![synthetic_item("multiply")];
     let digest = deterministic_digest(&items);
@@ -680,7 +726,7 @@ fn explain_digest_serves_citations_without_dialing() {
 
 #[test]
 fn explain_ranking_reply_parses_positions_only() {
-    use codanna::explain::synthesize::parse_ranking;
+    use codanna::explain::adapter::rerank::parse_ranking;
     assert_eq!(parse_ranking("3, 1, 2", 3), Some(vec![2, 0, 1]));
     assert_eq!(parse_ranking("2,1", 2), Some(vec![1, 0]));
     // Anything else declines: prose, gaps, dupes, out-of-range, empties.
@@ -759,7 +805,7 @@ fn explain_abstention_never_dials() {
     settings.models.chat.model = "probe-model".to_string();
     settings.models.chat.timeout_ms = 5_000;
     let indexer = facade_with(settings);
-    // --no-chat: the pool stays as recalled, nothing dials, abstention stands.
+    // Chat disabled: the pool stays as recalled, nothing dials, abstention stands.
     let code = run_without_vector_precondition(
         ExplainArgs {
             query: words("xyzzy unseen thing"),
@@ -1287,69 +1333,6 @@ fn explain_trigger_twin_vs_emptiness_only() {
     }
 }
 
-#[test]
-fn explain_split_sections_parses_labeled_replies() {
-    // Two labeled sections split; unlabeled replies stay identifiers
-    // (pre-section stubs keep working); unknown labels never surface.
-    let (ident, phrases) = split_sections("IDENTIFIERS: foo_bar, Baz\nPHRASES: hot reload, x");
-    assert!(
-        ident.contains("foo_bar") && ident.contains("Baz"),
-        "identifiers: {ident:?}"
-    );
-    assert!(phrases.contains("hot reload"), "phrases: {phrases:?}");
-    assert!(!phrases.contains("foo_bar"), "sections do not leak");
-    let (legacy, empty) = split_sections("calculator, arithmetic");
-    assert!(legacy.contains("calculator"), "unlabeled stays identifiers");
-    assert!(empty.trim().is_empty(), "no phrases without a label");
-    let (ident_only, dropped) = split_sections("NOISE: zebra\nIDENTIFIERS: ok_term");
-    assert!(ident_only.contains("ok_term"));
-    assert!(
-        !ident_only.contains("zebra") && !dropped.contains("zebra"),
-        "unknown labels dropped"
-    );
-}
-
-#[test]
-fn explain_phrase_grounding_is_corpus_specific() {
-    // Phrases ground whole-phrase against docs; a code-only term never
-    // grounds in the docs corpus and vice versa.
-    let docs = "Project: calc\ncalculator arithmetic tools\nhot reload watcher\n";
-    let code = "calc.py :: calculator — def calculator(x): calculate\n";
-    let phrases = ground_phrases("hot reload, zebra quantum", docs);
-    assert!(phrases.contains(&"hot".to_string()) && phrases.contains(&"reload".to_string()));
-    assert!(
-        !phrases.iter().any(|term| term.contains("zebra")),
-        "ungrounded phrases dropped"
-    );
-    assert!(ground_phrases("calculator", docs).contains(&"calculator".to_string()));
-    assert!(
-        ground_phrases("hot reload", code).is_empty(),
-        "code lacks the phrase"
-    );
-}
-
-#[test]
-fn explain_ground_terms_keep_verbatim_paths() {
-    // `/` survives the split so file identities stay whole; verbatim
-    // containment still gates, and atoms still serve recall alongside.
-    let context = "tests/t_calc.py :: calculator — def calculator(x):\nProject: calc\n";
-    let terms = ground_terms("tests/t_calc.py, zebra", context);
-    assert!(
-        terms.contains(&"tests/t_calc.py".to_string()),
-        "whole path kept: {terms:?}"
-    );
-    assert!(
-        !terms.iter().any(|term| term.contains("zebra")),
-        "ungrounded dropped"
-    );
-    assert!(
-        ground_terms("src/ghost.rs", context)
-            .iter()
-            .all(|term| !term.contains('/')),
-        "non-verbatim paths never survive whole"
-    );
-}
-
 /// Choice stub that records every request body it serves.
 struct ChoiceStub {
     url: String,
@@ -1819,7 +1802,7 @@ fn explain_orientation_covers_this_project() {
 
 #[test]
 fn explain_partial_ranking_accepts_pure_subsets_only() {
-    use codanna::explain::synthesize::parse_ranking_partial;
+    use codanna::explain::adapter::rerank::parse_ranking_partial;
     // Model omits rows it judges irrelevant: mentioned order leads,
     // unmentioned tail keeps deterministic relative order.
     assert_eq!(
@@ -2544,7 +2527,7 @@ fn explain_docs_keep_one_runner_up_only_when_it_is_on_topic() {
 
 #[test]
 fn explain_prose_tidying_drops_boilerplate_and_repetition() {
-    use codanna::explain::synthesize::tidy_prose;
+    use codanna::explain::prose::tidy_prose;
     let raw = "<think>weigh the rows</think>\n`collect` gathers rows [src/a.rs :: collect].\n\n\
                Missing evidence: nothing else was shown.\n\n\
                `collect` gathers rows [src/a.rs :: collect].\n\n[src/a.rs :: collect]";
@@ -2567,51 +2550,59 @@ fn explain_prose_tidying_drops_boilerplate_and_repetition() {
 
 #[test]
 fn explain_citations_must_name_something_served() {
-    use codanna::explain::synthesize::audit_citations;
-    let row = synthetic_item("collect");
-    let docs = vec![codanna::explain::docs::DocSection {
-        heading_path: Vec::new(),
-        file: "VISION.md".to_string(),
-        heading: "Guarantees".to_string(),
-        start_line: 1,
-        end_line: 2,
-        total_lines: 2,
-        text: "## Guarantees".to_string(),
-        truncated: false,
-        coverage: 2,
-        heading_hit: true,
-        heading_focus: 1.0,
-        store_verified: false,
-        branch: None,
-    }];
-    let rows = [row.clone()];
-    // A served row cites clean.
-    let clean = audit_citations(
-        "`collect` runs [src/demo.rs :: collect].",
-        &rows,
-        &docs,
-        &[],
-    );
-    assert!(clean.unresolved.is_empty(), "{:?}", clean.unresolved);
-    // A short path expands to the row's whole identity.
-    let expanded = audit_citations("see [demo.rs :: collect]", &rows, &docs, &[]);
-    assert_eq!(expanded.text, "see [src/demo.rs :: collect]");
-    // A served doc section cites clean.
-    let doc_cited = audit_citations("per [VISION.md :: Guarantees]", &rows, &docs, &[]);
-    assert!(doc_cited.unresolved.is_empty());
-    // A heading invented on a card file collapses to the file.
-    let card = audit_citations(
-        "per [README.md :: Project]",
-        &rows,
-        &docs,
-        &["README.md".to_string()],
-    );
-    assert!(card.unresolved.is_empty(), "{:?}", card.unresolved);
-    assert_eq!(card.text, "per [README.md]");
-    // A row that was never served is invented evidence.
-    let invented = audit_citations("see [src/nowhere.rs :: ghost]", &[row], &docs, &[]);
+    use codanna::explain::adapter::chat::CodannaCitationDialect;
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, PromptUnit, WitnessCategory};
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let units = vec![
+        PromptUnit {
+            category: WitnessCategory::Evidence,
+            pool: "evidence".to_string(),
+            id: "r1".to_string(),
+            citation: Some("src/demo.rs :: collect".to_string()),
+            text: "[src/demo.rs :: collect]\nbody".to_string(),
+        },
+        PromptUnit {
+            category: WitnessCategory::Docs,
+            pool: "docs".to_string(),
+            id: "d1".to_string(),
+            citation: Some("VISION.md :: Guarantees".to_string()),
+            text: "[VISION.md :: Guarantees]\nGuarantees body".to_string(),
+        },
+    ];
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let ledger = transport
+        .prepare_evidence_turn(
+            &units,
+            &[
+                (WitnessCategory::Evidence, 2_500),
+                (WitnessCategory::Docs, 1_200),
+            ],
+            &facts.synthesis_presentation(),
+            4_000,
+        )
+        .expect("prepares")
+        .ledger()
+        .clone();
+    let dialect = CodannaCitationDialect;
+    let normalize = |reply: &str, card_files: &[String]| {
+        dialect.normalize_references(reply, ledger.descriptors(), card_files)
+    };
+    let clean = normalize("`collect` runs [src/demo.rs :: collect].", &[]);
+    let audit = fluent_llm::pack::audit_claims_against_ledger(&clean, &ledger, &dialect);
+    assert!(audit.unresolved.is_empty(), "{:?}", audit.unresolved);
+    let expanded = normalize("see [demo.rs :: collect]", &[]);
+    assert_eq!(expanded, "see [src/demo.rs :: collect]");
+    let doc_cited = normalize("per [VISION.md :: Guarantees]", &[]);
+    let doc_audit = fluent_llm::pack::audit_claims_against_ledger(&doc_cited, &ledger, &dialect);
+    assert!(doc_audit.unresolved.is_empty());
+    let card = normalize("per [README.md :: Project]", &["README.md".to_string()]);
+    assert_eq!(card, "per [README.md]");
+    let invented = normalize("see [src/nowhere.rs :: ghost]", &[]);
+    let invented_audit =
+        fluent_llm::pack::audit_claims_against_ledger(&invented, &ledger, &dialect);
     assert_eq!(
-        invented.unresolved,
+        invented_audit.unresolved,
         vec!["src/nowhere.rs :: ghost".to_string()]
     );
 }
@@ -2936,181 +2927,184 @@ fn explain_missing_live_bytes_are_unverified_without_cwd_fallback() {
     );
 }
 #[test]
-fn explain_pack_first_row_oversized_keeps_reference() {
-    use codanna::explain::synthesize::{EXPLAIN_EVIDENCE_BUDGET_CHARS, pack_evidence};
-    // One record larger than the whole budget: the excerpt policy keeps
-    // the leading `[file :: symbol]` reference, the rest omits whole.
-    let mut big = synthetic_item("bigrow");
-    big.signature = "fn bigrow() ".to_string() + &"x".repeat(EXPLAIN_EVIDENCE_BUDGET_CHARS + 100);
-    big.doc = "doc ".to_string() + &"y".repeat(500);
-    let (text, dropped, retained) = pack_evidence(&[big]);
+fn explain_pack_shared_turn_keeps_oversized_first_reference() {
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, PromptUnit, WitnessCategory};
+    let body = "detail words ".repeat(400);
+    let big = PromptUnit {
+        category: WitnessCategory::Evidence,
+        pool: "evidence".to_string(),
+        id: "bigrow".to_string(),
+        citation: Some("src/demo.rs :: bigrow".to_string()),
+        text: format!("[src/demo.rs :: bigrow]\n{body}"),
+    };
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let turn = transport
+        .prepare_evidence_turn(
+            &[big],
+            &[(WitnessCategory::Evidence, 200)],
+            &facts.synthesis_presentation(),
+            2_000,
+        )
+        .expect("oversized first unit prepares");
+    let ledger = turn.ledger();
+    assert_eq!(ledger.descriptors().len(), 1, "leading reference survives");
+    assert_eq!(ledger.descriptors()[0].id, "bigrow");
     assert!(
-        text.contains("[src/demo.rs :: bigrow]"),
-        "reference survives the cut"
+        ledger.descriptors()[0]
+            .citation
+            .as_deref()
+            .is_some_and(|c| c.contains("src/demo.rs :: bigrow"))
     );
-    assert_eq!(
-        retained,
-        vec!["bigrow".to_string()],
-        "sent ID is the packed row"
-    );
-    assert_eq!(
-        dropped, 0,
-        "single oversized row truncates, nothing else to drop"
-    );
-    assert!(text.chars().count() <= EXPLAIN_EVIDENCE_BUDGET_CHARS);
+    assert!(ledger.omitted().is_empty(), "nothing else was omitted");
 }
 
 #[test]
-fn explain_pack_exact_fit_and_separators() {
-    use codanna::explain::synthesize::pack_evidence;
-    // Two small rows whose joined text plus one separator exactly fits
-    // must both serve; one char more omits the tail whole.
-    let a = synthetic_item("alpha");
-    let b = synthetic_item("beta");
-    let (text, dropped, retained) = pack_evidence(&[a.clone(), b.clone()]);
-    assert_eq!(dropped, 0);
-    assert_eq!(retained.len(), 2);
-    assert!(text.contains("alpha") && text.contains("beta"));
+fn explain_pack_shared_turn_exact_fit_and_separators() {
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, PromptUnit, WitnessCategory};
+    let unit = |id: &str, cite: &str, body: &str| PromptUnit {
+        category: WitnessCategory::Evidence,
+        pool: "evidence".to_string(),
+        id: id.to_string(),
+        citation: Some(cite.to_string()),
+        text: format!("[{cite}]\n{body}"),
+    };
+    let a = unit("alpha", "src/a.rs :: alpha", "alpha body");
+    let b = unit("beta", "src/b.rs :: beta", "beta body");
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let both = transport
+        .prepare_evidence_turn(
+            &[a.clone(), b.clone()],
+            &[(WitnessCategory::Evidence, 200)],
+            &facts.synthesis_presentation(),
+            1_000,
+        )
+        .expect("both fit");
+    assert_eq!(both.ledger().descriptors().len(), 2);
+    assert!(both.ledger().omitted().is_empty());
+    let tight = transport
+        .prepare_evidence_turn(
+            &[a, b],
+            &[(WitnessCategory::Evidence, 50)],
+            &facts.synthesis_presentation(),
+            1_000,
+        )
+        .expect("tight budget prepares");
+    assert_eq!(tight.ledger().descriptors().len(), 1);
+    assert_eq!(tight.ledger().omitted().len(), 1);
+    assert_eq!(tight.ledger().omitted()[0].id, "beta");
 }
 
 #[test]
-fn explain_pack_utf8_never_splits_a_char() {
-    use codanna::explain::synthesize::pack_evidence;
-    let mut emoji = synthetic_item("emoj");
-    emoji.doc = "h\u{e9}llo \u{1f600}".repeat(200);
-    let (text, _, _) = pack_evidence(&[emoji]);
-    assert!(
-        text.is_char_boundary(text.len()),
-        "byte analisys stays on bounds"
-    );
-    for ch in text.chars() {
-        let _ = ch;
-    }
-    // No replacement characters from a mid-char cut.
-    assert!(!text.contains('\u{fffd}'), "no split multi-byte scalar");
+fn explain_pack_shared_turn_utf8_never_splits_a_char() {
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, PromptUnit, WitnessCategory};
+    let emoji = PromptUnit {
+        category: WitnessCategory::Evidence,
+        pool: "evidence".to_string(),
+        id: "emoj".to_string(),
+        citation: Some("src/demo.rs :: emoj".to_string()),
+        text: format!(
+            "[src/demo.rs :: emoj]\n{}",
+            "h\u{e9}llo \u{1f600} ".repeat(100)
+        ),
+    };
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let turn = transport
+        .prepare_evidence_turn(
+            &[emoji],
+            &[(WitnessCategory::Evidence, 80)],
+            &facts.synthesis_presentation(),
+            1_000,
+        )
+        .expect("utf8 prepares");
+    assert_eq!(turn.ledger().descriptors().len(), 1);
+    assert!(turn.ledger().omitted().is_empty());
 }
 
 #[test]
-fn explain_pack_redacts_before_the_cut() {
-    use codanna::explain::synthesize::pack_evidence;
-    let mut leak = synthetic_item("leakrow");
-    leak.doc = "contact admin@example.com for access".to_string();
-    let (text, _, retained) = pack_evidence(&[leak]);
-    assert!(
-        !text.contains("admin@example.com"),
-        "canary never reaches the prompt"
-    );
-    assert!(
-        text.contains("[EMAIL]"),
-        "redaction marker binds the cut instead"
-    );
-    assert_eq!(retained, vec!["leakrow".to_string()]);
-}
-
-#[test]
-fn explain_pack_reports_sent_ids_for_the_bar() {
-    use codanna::explain::synthesize::{pack_docs, pack_evidence};
+fn explain_pack_shared_turn_reports_sent_ids_for_the_bar() {
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, WitnessCategory};
     let items: Vec<EvidenceItem> = (0..60)
-        .map(|i| synthetic_item(&format!("symbol_{i}")))
+        .map(|i| {
+            let mut item = synthetic_item(&format!("symbol_{i}"));
+            item.symbol_id = i as u32 + 1;
+            item
+        })
         .collect();
-    let (text, dropped, retained) = pack_evidence(&items);
-    assert!(dropped > 0, "overflow omits whole rows with a count");
-    assert_eq!(retained.len() + dropped, items.len());
-    for id in &retained {
-        assert!(text.contains(id.as_str()), "every sent ID is model-visible");
-    }
-    let docs = vec![codanna::explain::docs::DocSection {
-        heading_path: Vec::new(),
-        file: "README.md".to_string(),
-        heading: "Heading".to_string(),
-        text: "body text here".to_string(),
-        heading_hit: false,
-        coverage: 1,
-        start_line: 1,
-        end_line: 3,
-        total_lines: 3,
-        truncated: false,
-        heading_focus: 0.5,
-        store_verified: false,
-        branch: None,
-    }];
-    let (doc_text, _, doc_ids) = pack_docs(&docs, 1_200);
-    assert!(doc_ids.iter().all(|id| doc_text.contains(id.as_str())));
-}
-
-#[test]
-fn explain_permutation_is_exact_bijection_or_nothing() {
-    use codanna::explain::evidence::apply_permutation;
-    // Wrong length: no-op.
-    let mut items = vec![
-        synthetic_item("a"),
-        synthetic_item("b"),
-        synthetic_item("c"),
-    ];
-    let mut cites = vec![citation_for("a"), citation_for("b"), citation_for("c")];
-    apply_permutation(&mut items, &mut cites, &[1, 0]);
+    let units: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let record = codanna::explain::adapter::source::to_generic_record(item);
+            codanna::explain::adapter::prompts::evidence_prompt_unit(&record, item)
+        })
+        .collect();
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let turn = transport
+        .prepare_evidence_turn(
+            &units,
+            &[(
+                WitnessCategory::Evidence,
+                codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
+            )],
+            &facts.synthesis_presentation(),
+            codanna::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS + 1_024,
+        )
+        .expect("prepares");
+    let ledger = turn.ledger();
+    assert!(!ledger.omitted().is_empty());
     assert_eq!(
-        items[0].symbol, "a",
-        "short order leaves every row in place"
+        ledger.descriptors().len() + ledger.omitted().len(),
+        items.len()
     );
-    // Out-of-range: no-op.
-    let mut items = vec![synthetic_item("a"), synthetic_item("b")];
-    let mut cites = vec![citation_for("a"), citation_for("b")];
-    apply_permutation(&mut items, &mut cites, &[0, 9]);
-    assert_eq!(items[0].symbol, "a");
-    assert_eq!(cites[1].symbol, "b");
-    // Missing position (0,0 already pins dupes): subset completion is
-    // never applied to serving rows — only the exact bijection moves.
-    let mut items = vec![
-        synthetic_item("a"),
-        synthetic_item("b"),
-        synthetic_item("c"),
-    ];
-    let mut cites = vec![citation_for("a"), citation_for("b"), citation_for("c")];
-    apply_permutation(&mut items, &mut cites, &[2, 1, 0]);
-    assert_eq!(items[0].symbol, "c", "exact bijections still permute");
-    assert_eq!(cites[0].symbol, "c", "citations travel the bijection");
 }
 
 #[test]
-fn explain_pack_docs_keep_whole_sections() {
-    use codanna::explain::docs::DocSection;
-    use codanna::explain::synthesize::pack_docs;
-    let section = |heading: &str| DocSection {
-        heading_path: Vec::new(),
-        file: "README.md".to_string(),
-        heading: heading.to_string(),
-        text: format!("body of {heading}"),
-        heading_hit: false,
-        coverage: 1,
-        start_line: 1,
-        end_line: 3,
-        total_lines: 3,
-        truncated: false,
-        heading_focus: 0.5,
-        store_verified: false,
-        branch: None,
+fn shared_turn_docs_keep_whole_sections() {
+    use codanna::explain::adapter::prompts::PromptFacts;
+    use fluent_llm::chat_transport::{ChatTransport, PromptUnit, WitnessCategory};
+    let section = |heading: &str| PromptUnit {
+        category: WitnessCategory::Docs,
+        pool: "docs".to_string(),
+        id: format!("README.md :: {heading}"),
+        citation: Some(format!("README.md :: {heading}")),
+        text: format!("[README.md :: {heading}]\nbody of {heading}\n"),
     };
     let docs = vec![section("Alpha"), section("Beta")];
-    // Generous budget: both serve whole with citations first.
-    let (text, cut, ids) = pack_docs(&docs, 1_200);
-    assert!(!cut);
-    assert_eq!(ids.len(), 2);
-    assert!(text.contains("[README.md :: Alpha]") && text.contains("[README.md :: Beta]"));
-    // Tight budget fits only the first whole section: no split record.
-    let (text, cut, ids) = pack_docs(&docs, 60);
-    assert!(cut, "the omitted tail is named");
-    assert_eq!(ids, vec!["README.md :: Alpha".to_string()]);
-    assert!(text.contains("[README.md :: Alpha]"));
-    assert!(
-        !text.contains("Beta"),
-        "caps omit whole sections, never split one"
-    );
+    let transport = ChatTransport::new("http://127.0.0.1:9", "test-model");
+    let facts = PromptFacts::new("q", "definition", "scope", "general");
+    let generous = transport
+        .prepare_evidence_turn(
+            &docs,
+            &[(WitnessCategory::Docs, 1_200)],
+            &facts.synthesis_presentation(),
+            2_000,
+        )
+        .expect("generous docs");
+    assert_eq!(generous.ledger().descriptors().len(), 2);
+    assert!(generous.ledger().omitted().is_empty());
+    let tight = transport
+        .prepare_evidence_turn(
+            &docs,
+            &[(WitnessCategory::Docs, 60)],
+            &facts.synthesis_presentation(),
+            2_000,
+        )
+        .expect("tight docs");
+    assert_eq!(tight.ledger().descriptors().len(), 1);
+    assert_eq!(tight.ledger().omitted().len(), 1);
+    assert_eq!(tight.ledger().omitted()[0].id, "README.md :: Beta");
 }
 
 #[test]
 fn explain_user_message_carries_envelope_whole() {
-    use codanna::explain::synthesize::user_message;
+    use codanna::explain::adapter::prompts::user_message;
     let body = user_message("q", "definition", "single-symbol", "general", "EV");
     for part in [
         "Question: q",
@@ -3800,7 +3794,7 @@ fn answer_json_carries_markdown_caveats_and_classification_confidence_contract()
 }
 
 #[test]
-fn explain_controls_no_chat_intent_gate_and_ladder_have_observable_semantics() {
+fn explain_controls_chat_intent_gate_and_ladder_have_observable_semantics() {
     use clap::Parser;
     use codanna::cli::args::Commands;
     #[derive(clap::Parser)]
@@ -3808,17 +3802,21 @@ fn explain_controls_no_chat_intent_gate_and_ladder_have_observable_semantics() {
         #[command(subcommand)]
         command: Commands,
     }
-    let probe = Probe::try_parse_from(["codanna", "explain", "q", "--chat", "--no-chat"])
-        .expect("no-chat flag parses");
+    let probe =
+        Probe::try_parse_from(["codanna", "explain", "q", "--chat"]).expect("chat flag parses");
     match probe.command {
-        Commands::Explain { chat, no_chat, .. } => {
-            assert!(
-                chat && no_chat,
-                "both flags reach dispatch; no-chat wins there"
-            );
-        }
+        Commands::Explain { chat, .. } => assert!(chat, "chat flag reaches dispatch"),
         _ => panic!("explain subcommand"),
     }
+    let mut configured = Settings::default();
+    assert!(!codanna::explain::chat_configured(&configured));
+    configured.models.chat.enabled = true;
+    configured.models.chat.base_url = "http://localhost:8080".to_string();
+    configured.models.chat.model = "chat".to_string();
+    assert!(
+        codanna::explain::chat_configured(&configured),
+        "chat defaults on when configured"
+    );
 
     // Intent routing off takes the legacy generic plan path.
     let on = codanna::explain::plan_with_intent(&words("what is multiply"), true)

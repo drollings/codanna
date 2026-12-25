@@ -594,7 +594,6 @@ struct CodannaDomainAdapter {
     judgment: Option<Arc<dyn fluent_grounding::grounded::JudgmentStage>>,
     choice: Option<Arc<dyn fluent_grounding::grounded::ChoiceStage>>,
     chat: Option<Arc<dyn fluent_grounding::grounded::GovernedChatStage>>,
-    rerank_gate: Option<Arc<dyn fluent_grounding::grounded::RerankGate>>,
     rescue: Option<fluent_grounding::grounded::RescueConfig>,
     rescue_context: Option<Arc<dyn fluent_grounding::grounded::RescueContext>>,
     post_rescue_judgment: bool,
@@ -713,10 +712,6 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
         self.chat.clone()
     }
 
-    fn rerank_gate(&self) -> Option<Arc<dyn fluent_grounding::grounded::RerankGate>> {
-        self.rerank_gate.clone()
-    }
-
     fn rescue(&self) -> Option<fluent_grounding::grounded::RescueConfig> {
         self.rescue.clone()
     }
@@ -735,7 +730,7 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
 /// Flow: vector gate (same as native) → one shared retrieval → request
 /// context → generic engine (plan/rank/grounding/arbitration/
 /// substantiation/fallback + optional judgment/chat) → answer projection
-/// twins. `allow_model=false` + `no_chat` + no stages gives a
+/// twins. `allow_model=false` + no chat + no stages gives a
 /// deterministic zero-dial live test; enabling stages adds governed dials.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_live_generic(
@@ -745,7 +740,6 @@ pub async fn answer_live_generic(
     facade: Arc<crate::indexing::IndexFacade>,
     settings: Arc<crate::config::Settings>,
     limit: usize,
-    no_chat: bool,
     with_judgment: bool,
     with_chat: bool,
 ) -> Result<
@@ -764,7 +758,6 @@ pub async fn answer_live_generic(
         facade,
         settings,
         limit,
-        no_chat,
         with_judgment,
         with_chat,
         Arc::new(crate::explain::ExplainService::default()),
@@ -781,7 +774,6 @@ pub async fn answer_live_generic_with_service(
     facade: Arc<crate::indexing::IndexFacade>,
     settings: Arc<crate::config::Settings>,
     limit: usize,
-    no_chat: bool,
     with_judgment: bool,
     with_chat: bool,
     service: Arc<crate::explain::ExplainService>,
@@ -801,7 +793,6 @@ pub async fn answer_live_generic_with_service(
         facade,
         settings,
         limit,
-        no_chat,
         with_judgment,
         with_chat,
         service,
@@ -820,7 +811,6 @@ pub async fn answer_live_generic_with_service_and_loop(
     facade: Arc<crate::indexing::IndexFacade>,
     settings: Arc<crate::config::Settings>,
     limit: usize,
-    no_chat: bool,
     with_judgment: bool,
     with_chat: bool,
     service: Arc<crate::explain::ExplainService>,
@@ -905,7 +895,7 @@ pub async fn answer_live_generic_with_service_and_loop(
             calls.fetch_add(1, Ordering::SeqCst);
             let frozen = frozen_rank_context(&base_bundle, &generic_plan.query, &settings);
             let eval_context =
-                RequestContext::from_plan_and_bundle(planned, &base_bundle, &settings, no_chat);
+                RequestContext::from_plan_and_bundle(planned, &base_bundle, &settings, with_chat);
             let evaluator = ModelFreeLoopEvaluator::new(
                 Arc::clone(&settings),
                 eval_context,
@@ -974,7 +964,7 @@ pub async fn answer_live_generic_with_service_and_loop(
         Some(outcome) => Arc::clone(&outcome.frozen_context),
         None => frozen_rank_context(&bundle, &generic_plan.query, &settings),
     };
-    let context = RequestContext::from_plan_and_bundle(planned, &bundle, &settings, no_chat);
+    let context = RequestContext::from_plan_and_bundle(planned, &bundle, &settings, with_chat);
     let branch_context = crate::explain::docs::branch_context_summary(&context.doc_branches);
     let anchored = !bundle.investigation.targets.is_empty();
     let literal_lookup =
@@ -1030,10 +1020,9 @@ pub async fn answer_live_generic_with_service_and_loop(
         && ((context.scope != "document"
             && (!anchored || matches!(intent, crate::query::Intent::Conceptual)))
             || doc_synthesis_eligible);
-    let (chat_stage, rerank_gate) = if chat_eligible {
-        let stage = configured_chat_stage(
+    let chat_stage = if chat_eligible {
+        configured_chat_stage(
             &settings,
-            no_chat,
             query,
             &planned.intent,
             &context.scope,
@@ -1046,15 +1035,9 @@ pub async fn answer_live_generic_with_service_and_loop(
         .map(|stage| {
             Arc::new(stage.with_analysis(Arc::clone(&analysis)))
                 as Arc<dyn fluent_grounding::grounded::GovernedChatStage>
-        });
-        // Keep the serving order deterministic until a calibration earns
-        // model reranking. Choice still records a closed advisory vote.
-        let gate = Arc::new(crate::explain::adapter::chat::CodannaRerankGate::new(
-            true, None, false,
-        )) as Arc<dyn fluent_grounding::grounded::RerankGate>;
-        (stage, Some(gate))
+        })
     } else {
-        (None, None)
+        None
     };
     let rescue_enabled = !anchored && chat_stage.is_some() && !bundle.head_complete;
     let mut sources: Vec<(String, Arc<dyn EvidenceSource>)> = vec![(
@@ -1144,7 +1127,6 @@ pub async fn answer_live_generic_with_service_and_loop(
         judgment: judgment_stage,
         choice: choice_stage,
         chat: chat_stage,
-        rerank_gate,
         rescue,
         rescue_context,
         post_rescue_judgment,
@@ -1189,7 +1171,6 @@ pub async fn answer_live_generic_with_service_and_loop(
             adapter.judgment = None;
             adapter.choice = None;
             adapter.chat = None;
-            adapter.rerank_gate = None;
             adapter.rescue = None;
             adapter.rescue_context = None;
             adapter.post_rescue_judgment = false;
@@ -1460,7 +1441,6 @@ pub(crate) async fn evaluate_deterministic_bundle(
         judgment: None,
         choice: None,
         chat: None,
-        rerank_gate: None,
         rescue: None,
         rescue_context: None,
         post_rescue_judgment: false,
@@ -1549,6 +1529,7 @@ fn build_engine(
 ) -> Result<GroundedEngine, String> {
     GroundedEngine::builder()
         .adapter(Arc::new(adapter))
+        .without_chat_reranker()
         .consistent_round(true)
         .lookup_timeout_ms(Some(3_000))
         .config(config)
@@ -1556,20 +1537,19 @@ fn build_engine(
         .map_err(|error| error.to_string())
 }
 
-/// Live chat stage over the real chat transport, if usable and allowed.
+/// Live chat stage over the real chat transport, if usable.
 ///
-/// Returns `None` when `no_chat`, when no `[models.chat]` endpoint is
-/// configured, or when transport construction fails (zero dials).
-/// Otherwise builds the production governed stage: native prompt wording
-/// through the shared projection, transport constructed exactly like the
-/// decision crate's chat client constructor (endpoint validation, timeouts,
-/// redaction-before-cap, retry-once on timeouts), and the existing
-/// serving budgets. Single-message envelope is the documented generic
+/// Returns `None` when no `[models.chat]` endpoint is configured or
+/// transport construction fails (zero dials). Otherwise builds the
+/// production governed stage: native prompt wording through the shared
+/// projection, transport constructed exactly like the decision crate's
+/// chat client constructor (endpoint validation, timeouts,
+/// redaction-before-cap, retry-once on timeouts), and the existing serving
+/// budgets. Single-message envelope is the documented generic
 /// normalization; wording matches serving bytes.
 #[must_use]
 pub fn live_chat_stage(
     settings: &crate::config::Settings,
-    no_chat: bool,
     query: &str,
     intent_label: &str,
     scope: &str,
@@ -1579,7 +1559,6 @@ pub fn live_chat_stage(
 ) -> Option<Arc<dyn fluent_grounding::grounded::GovernedChatStage>> {
     live_chat_stage_with_card(
         settings,
-        no_chat,
         query,
         intent_label,
         scope,
@@ -1595,7 +1574,6 @@ pub fn live_chat_stage(
 #[must_use]
 pub fn live_chat_stage_with_card(
     settings: &crate::config::Settings,
-    no_chat: bool,
     query: &str,
     intent_label: &str,
     scope: &str,
@@ -1606,7 +1584,6 @@ pub fn live_chat_stage_with_card(
 ) -> Option<Arc<dyn fluent_grounding::grounded::GovernedChatStage>> {
     configured_chat_stage(
         settings,
-        no_chat,
         query,
         intent_label,
         scope,
@@ -1622,7 +1599,6 @@ pub fn live_chat_stage_with_card(
 #[allow(clippy::too_many_arguments)]
 fn configured_chat_stage(
     settings: &crate::config::Settings,
-    no_chat: bool,
     query: &str,
     intent_label: &str,
     scope: &str,
@@ -1632,44 +1608,22 @@ fn configured_chat_stage(
     card_present: bool,
     branch_context: Option<&str>,
 ) -> Option<super::chat::CodannaGovernedChatStage> {
-    if no_chat {
-        return None;
-    }
-    let record = &settings.models.chat;
-    if !record.enabled || record.base_url.trim().is_empty() {
-        return None;
-    }
     // Same construction as the decision crate's chat client constructor:
     // validated endpoint, configured timeout, redaction and retry owned
     // by the governed send.
-    common_core::http::ensure_tls_provider();
-    if crate::config::models::check_endpoint_base_url(&record.base_url).is_err() {
-        return None;
-    }
-    // Honor the configured per-attempt budget; the whole-answer deadline
-    // and abort token still bound the turn (including the shared
-    // transport's single cold-start retry).
-    let timeout = std::time::Duration::from_millis(record.timeout_ms.max(1));
-    let config = fluent_llm::LlmConfig::new()
-        .api_url(record.base_url.clone())
-        .model(record.model.clone())
-        .timeout(timeout)
-        .build();
-    let transport =
-        fluent_llm::chat_transport::ChatTransport::with_config(config).with_allow_remote(true);
-    let mut projection = crate::explain::adapter::prompts::CodannaPromptProjection::new(
+    let transport = crate::explain::adapter::chat::governed_chat_transport(settings)?;
+    let mut facts = crate::explain::adapter::prompts::PromptFacts::new(
         query.to_string(),
         intent_label.to_string(),
         scope.to_string(),
         domain.to_string(),
     );
     if let Some(branch) = branch_context {
-        projection = projection.with_branch_context(branch);
+        facts = facts.with_branch_context(branch);
     }
-    let projection = Arc::new(projection);
     let stage = crate::explain::adapter::chat::CodannaGovernedChatStage::new(
         transport,
-        projection,
+        facts,
         crate::explain::synthesize::EXPLAIN_EVIDENCE_BUDGET_CHARS,
         crate::explain::synthesize::EXPLAIN_DOC_BUDGET_CHARS,
     )
@@ -1822,7 +1776,6 @@ mod loop_evaluation_tests {
             Arc::clone(&fixture.facade),
             Arc::clone(&fixture.settings),
             8,
-            true,
             false,
             false,
             Arc::new(crate::explain::ExplainService::default()),

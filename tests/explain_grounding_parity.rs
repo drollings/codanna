@@ -1272,11 +1272,11 @@ async fn chat_rerank_keep_all_full_partial_invalid() {
     assert_eq!(fluent_llm::pack::parse_permutation("prose reply", 3), None);
     // Native parser twins the same discipline (1-based positions).
     assert_eq!(
-        codanna::explain::synthesize::parse_ranking("3, 1, 2", 3),
+        codanna::explain::adapter::rerank::parse_ranking("3, 1, 2", 3),
         Some(vec![2, 0, 1])
     );
     assert_eq!(
-        codanna::explain::synthesize::parse_ranking("the first one", 2),
+        codanna::explain::adapter::rerank::parse_ranking("the first one", 2),
         None
     );
     // Keep-all rerank via engine chat stage with a stub reply.
@@ -1718,7 +1718,7 @@ fn invariants_reuse_shared_kernels_and_no_codanna_nouns() {
     // behaviorally by the parity batteries (plan/recall/decision/chat
     // twins) and the generic pack/judgment/chat suites.
     for required in [
-        "LlmChatStage",
+        "ChatTransport",
         "DecisionTransport",
         "DecisionCache",
         "DecisionBreaker",

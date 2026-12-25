@@ -132,14 +132,10 @@ pub struct EvidenceItem {
     /// lane (an implementer no query can name). Advisory ordering input
     /// only — deterministic provenance, never a model verdict.
     pub implements_arrival: bool,
-    /// Retrieval standing: rank-normalized position in the fused pool
-    /// (u16::MAX for the top fused row, descending; u16::MAX also for
-    /// exact-match arrivals — resolved symbols and name supplements —
-    /// which outrank ranking by construction; 0 for rows that never
-    /// entered a ranked pool — graph arrivals, rescue rounds, fallback
-    /// appends). Ordering only, never a filter. Lets the deterministic
-    /// rank respect what retrieval measured instead of re-sorting purely
-    /// by structure.
+    /// Retrieval standing retained as audit/payload compatibility data
+    /// (rank-normalized position in the fused pool; u16::MAX for exact/name
+    /// arrivals; 0 for rows that never entered a ranked pool). Ranking keys
+    /// do not consume it (see `adapter/rank.rs`).
     pub fused_standing: u16,
     /// The row's own source, read from live bytes. Filled only for the
     /// rows that serve it; absent rows keep their signature and doc.
@@ -183,8 +179,8 @@ pub struct Evidence {
     pub card_text: Option<String>,
     /// Which recall rung served rows: lexical or semantic.
     pub recall_rung: Option<String>,
-    /// Which recall legs ran and which fired; serving still follows
-    /// first-non-empty-wins, so the audit never steers.
+    /// Which recall legs ran and which contributed; the audit records
+    /// retrieval provenance only and never steers served order.
     pub recall_audit: Option<RecallAudit>,
     /// Evidence keys the composed prose must cite.
     pub answer_keys: Vec<String>,

@@ -2841,10 +2841,40 @@ impl IndexFacade {
         Ok(stats)
     }
 
-    /// Remove all files from a directory.
-    fn remove_directory_files(&self, _dir: &Path) -> FacadeResult<()> {
-        // TODO: Implement using CleanupStage
-        // For now, this is a placeholder
+    /// Remove all indexed files under a removed directory.
+    fn remove_directory_files(&self, dir: &Path) -> FacadeResult<()> {
+        let target = Self::canonical_or_raw(dir);
+        let root = self
+            .settings
+            .workspace_root
+            .as_deref()
+            .map(Self::canonical_or_raw);
+        let mut files: Vec<PathBuf> = Vec::new();
+        self.document_index
+            .for_each_file_path::<IndexError>(|stored| {
+                let path = PathBuf::from(&stored);
+                let full = match &root {
+                    Some(root) if path.is_relative() => root.join(&path),
+                    _ => path.clone(),
+                };
+                let canonical = Self::canonical_or_raw(&full);
+                if canonical == target || canonical.starts_with(&target) {
+                    files.push(path);
+                }
+                Ok(())
+            })?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let semantic_path = self.settings.index_path.join("semantic");
+        use crate::indexing::pipeline::stages::CleanupStage;
+        let cleanup_stage = if let Some(ref sem) = self.semantic_search {
+            CleanupStage::new(Arc::clone(&self.document_index), &semantic_path)
+                .with_semantic(Arc::clone(sem))
+        } else {
+            CleanupStage::new(Arc::clone(&self.document_index), &semantic_path)
+        };
+        cleanup_stage.cleanup_files(&files)?;
         Ok(())
     }
 }
@@ -5903,6 +5933,23 @@ mod tests {
             )
             .unwrap();
         assert_cross_root_edge(&facade, "sync-added root");
+    }
+
+    #[test]
+    fn sync_removed_directory_removes_indexed_files_and_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, tests) = write_two_root_python_fixture(dir.path());
+        let src = src.canonicalize().unwrap();
+        let mut facade = two_root_facade(dir.path(), &src, &tests);
+        facade.index_directory(&src, false).unwrap();
+        assert!(facade.symbol_count() > 0, "fixture symbols indexed");
+
+        let stats = facade
+            .sync_with_config(Some(vec![src]), &[], false)
+            .unwrap();
+        assert_eq!(stats.removed_dirs, 1);
+        assert_eq!(facade.symbol_count(), 0, "removed directory rows are gone");
+        assert_eq!(facade.file_count(), 0, "removed file rows are gone");
     }
 
     // A root indexed outside the CLI (serve's settings reload) is absent

@@ -74,8 +74,9 @@ Absolute verdicts (scores, thresholds, drop lists) stay shadow
 telemetry until bars pass; confidence is displayed as self-doubt,
 never spent as correctness. Every model contact is capped,
 redacted before it leaves the machine, audited with metadata only,
-and bypassable with a flag (`--no-chat` skips the chat model;
-closed verdicts keep judging because they never generate).
+and controlled by `--chat` (chat stages default to configured
+`[models.chat]` availability and are off when unconfigured; closed
+verdicts keep judging because they never generate).
 Calibration is a standing practice, not a phase: new points arrive
 unregistered and advisory, goldens grow with every regression, and
 canary failures close the gate loudly.
@@ -156,13 +157,16 @@ not asserted.
   so there is no degraded mode for it.
 - **Bounded cost.** Prompt budgets, candidate caps, one chat turn
   per stage at most, retry-once only for cold-start timeouts;
-  `--no-chat` removes the generative leg entirely.[^chat-caller]
+  `--chat` controls the generative leg, which is on by default only
+  when a chat endpoint is configured and otherwise absent.[^chat-caller]
 
-[^chat-caller]: The serving chat caller is `explain/synthesize.rs` only.
-  `benchmark --chat-probe` is the sole documented non-serving exception:
-  a one-turn calibration probe with the same caps and redaction, audited
-  metadata-only (never prompt or reply bytes), never routing through
-  `synthesize` and never serving answers.
+[^chat-caller]: Serving chat callers are the explain governed chat stages
+  (`adapter/chat.rs` over the shared `ChatTransport`): evidence-only
+  synthesis, structured analyst interpretation, and opt-in shadow-probe
+  telemetry. `benchmark --chat-probe` is the sole documented non-serving
+  exception: a one-turn calibration probe with the same caps and redaction,
+  audited metadata-only (never prompt or reply bytes), never routing through
+  the explain stages and never serving answers.
 
 ## Refusals
 

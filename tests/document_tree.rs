@@ -7,7 +7,7 @@ use codanna::config::Settings;
 use codanna::documents::config::{ChunkingConfig, CollectionConfig, DocumentsConfig};
 use codanna::documents::{DocumentStore, TreeSearchQuery, parse_markdown};
 use codanna::explain::adapter::payload::CodannaPayloadCodec;
-use codanna::explain::adapter::prompts::CodannaPromptProjection;
+use codanna::explain::adapter::prompts::PromptFacts;
 use codanna::explain::docs::{
     DocSection, admit_verified_section, admits, admits_section_policy, branch_context_summary,
     collect_tree_candidates, frame_admitted, from_tree_hit_with_workspace, grep_scoped, qualifies,
@@ -15,7 +15,6 @@ use codanna::explain::docs::{
 };
 use codanna::query::classify;
 use codanna::vector::VectorDimension;
-use fluent_grounding::grounded::ChatPromptProjection;
 use tempfile::TempDir;
 
 fn docs_tree_fixture() -> TempDir {
@@ -909,7 +908,7 @@ fn branch_context_round_trips_payload_and_prompt_additively() {
     let decoded = CodannaPayloadCodec::decode_doc(&encoded).expect("decode branched");
     assert_eq!(decoded.branch.as_ref(), Some(&branch));
 
-    let summary = branch_context_summary(&[branch.clone()]).expect("summary");
+    let summary = branch_context_summary(std::slice::from_ref(&branch)).expect("summary");
     assert!(summary.contains("docs/guide.md"));
     assert!(summary.contains("Widget Guide > Initialize Widget"));
     assert!(branch_context_summary(&[]).is_none());
@@ -921,26 +920,40 @@ fn branch_context_round_trips_payload_and_prompt_additively() {
         "summary is bounded: {bounded}"
     );
 
-    let make_projection = || {
-        CodannaPromptProjection::new(
+    use fluent_llm::chat_transport::{AttributionPresentation, WitnessCategory};
+    let make_facts = || {
+        PromptFacts::new(
             "q".to_string(),
             "conceptual".to_string(),
             "none".to_string(),
             "general".to_string(),
         )
     };
-    let baseline = make_projection().synthesis_prompt("evidence", "doc");
-    let empty_projection = make_projection().with_branch_context("   ");
+    let synthesis_user = |facts: &PromptFacts| -> String {
+        let messages = facts.synthesis_presentation().compose(&[
+            (WitnessCategory::Evidence, "evidence".to_string()),
+            (WitnessCategory::Docs, "doc".to_string()),
+        ]);
+        messages[1].content.clone()
+    };
+    let interpret_user = |facts: &PromptFacts| -> String {
+        let messages = facts
+            .interpret_presentation()
+            .compose(&[(WitnessCategory::Context, "ctx".to_string())]);
+        messages[1].content.clone()
+    };
+    let baseline = synthesis_user(&make_facts());
+    let empty_facts = make_facts().with_branch_context("   ");
     assert_eq!(
         baseline,
-        empty_projection.synthesis_prompt("evidence", "doc"),
+        synthesis_user(&empty_facts),
         "empty branch context leaves prompt bytes unchanged"
     );
-    let projection = make_projection().with_branch_context(summary.clone());
-    let prompt = projection.synthesis_prompt("evidence", "doc");
+    let facts = make_facts().with_branch_context(summary.clone());
+    let prompt = synthesis_user(&facts);
     assert!(prompt.contains("Branches:"));
     assert!(prompt.contains("Widget Guide > Initialize Widget"));
-    assert!(projection.interpret_prompt("ctx").contains("Branches:"));
+    assert!(interpret_user(&facts).contains("Branches:"));
 }
 
 #[test]
