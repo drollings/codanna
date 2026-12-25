@@ -648,6 +648,7 @@ async fn ambiguous_cap_preserves_all_resolved_identities() {
 
     let mut args = args_for("How does `worker_step` process a request?");
     args.limit = Some(1);
+    args.trace = true;
     let out = codanna::explain::answer_generic_without_vector_precondition(&args, &live.facade)
         .await
         .expect("answers a capped ambiguity");
@@ -694,6 +695,7 @@ async fn ambiguous_cap_preserves_all_resolved_identities() {
 
     let mut bare_args = args_for("worker_step");
     bare_args.limit = Some(1);
+    bare_args.trace = true;
     let bare_out =
         codanna::explain::answer_generic_without_vector_precondition(&bare_args, &live.facade)
             .await
@@ -936,7 +938,7 @@ async fn generic_engine_live_sources_cost_one_call_per_lookup() {
 }
 
 // ---------------------------------------------------------------------------
-// M14.1 — full parity battery: native vs generic serving twins.
+// Full parity battery: native vs generic serving twins.
 // ---------------------------------------------------------------------------
 
 /// Rich hermetic workspace exercising every serving route: resolved
@@ -1320,6 +1322,7 @@ fn probe_search_hit_ids(facade: &codanna::indexing::IndexFacade, query: &str) ->
 fn partial_config_doc(query: &str) -> codanna::explain::docs::DocSection {
     let terms = codanna::query::significant_terms(query);
     let section = codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Configuration notes".to_string(),
         start_line: 1,

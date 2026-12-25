@@ -10,7 +10,7 @@ use crate::storage::{StorageError, StorageResult};
 use tantivy::{
     TantivyDocument as Document, Term,
     collector::{DocSetCollector, TopDocs},
-    query::{BooleanQuery, Occur, Query, TermQuery},
+    query::{BooleanQuery, Occur, Query, QueryParser, TermQuery},
     schema::{IndexRecordOption, Value},
 };
 
@@ -108,6 +108,40 @@ impl DocumentIndex {
         Ok(hits)
     }
 
+    /// Bounded read-only purpose search over the existing purpose fields
+    /// (`doc_type="purpose"` plus `doc_comment`/`name`/`name_text`).
+    pub fn search_purpose_terms(
+        &self,
+        terms: &[String],
+        limit: usize,
+    ) -> StorageResult<Vec<PurposeHit>> {
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let query = self.purpose_text_query(terms)?;
+        let top = TopDocs::with_limit(limit.clamp(1, PURPOSE_RESULT_CAP)).order_by_score();
+        let addresses = searcher.search(&query, &top)?;
+        let mut hits = Vec::new();
+        for (_score, address) in addresses {
+            let hit = self.purpose_hit(&searcher.doc(address)?);
+            if !hits.iter().any(|existing: &PurposeHit| {
+                existing.file_path == hit.file_path
+                    && existing.name == hit.name
+                    && existing.kind == hit.kind
+            }) {
+                hits.push(hit);
+            }
+        }
+        hits.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        Ok(hits)
+    }
+
     /// Visit every purpose document, in unspecified order. Only purpose
     /// postings are visited; existing indexes need no new fields.
     pub(crate) fn for_each_purpose(&self, mut visit: impl FnMut(PurposeHit)) -> StorageResult<()> {
@@ -145,6 +179,48 @@ impl DocumentIndex {
             Term::from_field_text(self.schema.doc_type, "purpose"),
             IndexRecordOption::Basic,
         )
+    }
+
+    fn purpose_text_query(&self, terms: &[String]) -> StorageResult<Box<dyn Query>> {
+        let discriminator: Box<dyn Query> = Box::new(self.purpose_query());
+        let parser = QueryParser::for_index(
+            &self.index,
+            vec![
+                self.schema.doc_comment,
+                self.schema.name_text,
+                self.schema.name,
+            ],
+        );
+        let text_query: Box<dyn Query> = match parser.parse_query(&terms.join(" ")) {
+            Ok(query) => query,
+            Err(_) => {
+                let shoulds: Vec<(Occur, Box<dyn Query>)> = terms
+                    .iter()
+                    .flat_map(|term| {
+                        [
+                            self.schema.doc_comment,
+                            self.schema.name_text,
+                            self.schema.name,
+                        ]
+                        .into_iter()
+                        .map(move |field| {
+                            (
+                                Occur::Should,
+                                Box::new(TermQuery::new(
+                                    Term::from_field_text(field, term),
+                                    IndexRecordOption::Basic,
+                                )) as Box<dyn Query>,
+                            )
+                        })
+                    })
+                    .collect();
+                Box::new(BooleanQuery::new(shoulds))
+            }
+        };
+        Ok(Box::new(BooleanQuery::new(vec![
+            (Occur::Must, discriminator),
+            (Occur::Must, text_query),
+        ])))
     }
 
     fn purpose_hit(&self, doc: &Document) -> PurposeHit {

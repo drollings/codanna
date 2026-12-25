@@ -39,15 +39,34 @@ pub fn budget_for(intent: Intent) -> usize {
 
 #[must_use]
 pub fn apply_budget(text: &str, intent: Intent) -> (String, Option<Gap>) {
+    apply_budget_with_fences(text, intent, false)
+}
+
+/// Budget application with optional fence repair: truncated cards close any
+/// still-open fenced code block within the same character budget.
+#[must_use]
+pub fn apply_budget_with_fences(
+    text: &str,
+    intent: Intent,
+    close_fences: bool,
+) -> (String, Option<Gap>) {
     let cap = budget_for(intent);
-    let cut = crate::decision::truncate_excerpt(text, cap);
+    let mut cut = crate::decision::truncate_excerpt(text, cap);
     // Truncation is a cost control; the cut is labelled, never silent.
     if cut.chars().count() < text.chars().count() {
+        if close_fences {
+            cut = crate::documents::tree::close_open_fences(&cut, Some(cap));
+        }
         let gap = Gap {
             kind: GAP_TRUNCATED.to_string(),
             detail: format!("output capped at {cap} chars for {:?}", intent),
         };
         (cut, Some(gap))
+    } else if close_fences {
+        (
+            crate::documents::tree::close_open_fences(text, Some(cap)),
+            None,
+        )
     } else {
         (text.to_string(), None)
     }
@@ -70,7 +89,8 @@ pub fn should_serve_card(cfg: &RecallConfig, query: &str) -> bool {
     if super::vocabulary::is_exact_id_query(query) {
         return false;
     }
-    let verdict = classify(query);
+    let verdict =
+        super::intent::classify_with_gates(query, cfg.intent, cfg.orientation_artifact_guard);
     verdict.intent == Intent::Orientation && verdict.confidence >= cfg.steer_threshold
 }
 
@@ -273,6 +293,13 @@ pub fn finalize_output(output: String, query: &str) -> String {
 
 #[must_use]
 pub fn render_card(card: &ProjectCard) -> (String, Vec<Gap>) {
+    render_card_with_fences(card, false)
+}
+
+/// Render a project card, optionally closing fences left open by README
+/// truncation or incomplete source fences while honoring the same budget.
+#[must_use]
+pub fn render_card_with_fences(card: &ProjectCard, close_fences: bool) -> (String, Vec<Gap>) {
     let mut out = String::new();
     out.push_str(&format!("Project: {}", card.name));
     if let Some(version) = card.version.as_deref() {
@@ -303,7 +330,7 @@ pub fn render_card(card: &ProjectCard) -> (String, Vec<Gap>) {
         out.push_str(&format!("{}\n", gap_line(gap)));
     }
     // One cap for the whole card; overflow is labelled, never dropped quietly.
-    let (capped, extra) = apply_budget(&out, Intent::Orientation);
+    let (capped, extra) = apply_budget_with_fences(&out, Intent::Orientation, close_fences);
     let mut gaps = card.gaps.clone();
     if let Some(gap) = extra {
         gaps.push(gap);

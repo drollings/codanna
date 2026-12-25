@@ -352,7 +352,7 @@ mod tests {
     use crate::types::FileId;
     use std::collections::HashSet;
 
-    // --- M1: error taxonomy ---
+    // --- error taxonomy ---
 
     #[test]
     fn audit_error_display_matches_legacy_prefixes() {
@@ -397,7 +397,7 @@ mod tests {
         assert!(err.source().is_some());
     }
 
-    // --- M2: result / discovery / report core ---
+    // --- result / discovery / report core ---
 
     fn go_like_config() -> AuditConfig {
         AuditConfig {
@@ -504,7 +504,7 @@ mod tests {
         assert!(registry.contains_key("package_clause"));
     }
 
-    // --- M3: generic runner + trait ---
+    // --- generic runner + trait ---
 
     struct FakeParser {
         state: crate::parsing::parser::NodeTrackingState,

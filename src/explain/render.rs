@@ -6,12 +6,13 @@
 //! Markdown is the token-efficient view: the body carries cited rows,
 //! `Code` shows the primary row's own source and the places that call it,
 //! `Related` lists only rows the body never cited and the evidence
-//! supports, and high-confidence quality caveats ride inline at the head
-//! of the answer. Internal accounting and grounding-abstention prose stay
-//! behind `--debug`/`--trace`, along with full gap kinds, routing, and
-//! judge metadata. A section that carries nothing new does not render, and
-//! rows left out of a section are counted where the reader can see them.
-//! The JSON twin stays complete for machines.
+//! supports, and the shared caveat list rides inline at the head of the
+//! answer — exactly `answer_caveats`, identical to the JSON twin in
+//! default and trace modes alike. Internal accounting (full gap kinds,
+//! routing, judge metadata) stays behind `--trace`. A section that
+//! carries nothing new does not render, and rows left out of a section
+//! are counted where the reader can see them. The JSON twin stays
+//! complete for machines.
 
 use crate::query::{GAP_AMBIGUITY, GAP_NO_DEFINITION, GAP_TRUNCATED, Gap};
 
@@ -24,17 +25,138 @@ use crate::symbol::context::SymbolContext;
 /// order, scoring, and JSON completeness never change here. Bounds are
 /// task-value presentation constants (calibrated in the concision
 /// gate), never producer-confidence thresholds.
-struct PresentationPolicy {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentationPolicy {
+    /// Whether the concise shapes apply (legacy reproduces history).
+    pub concise: bool,
     /// Relationship neighbors listed per target before an omitted count.
-    max_neighbors: usize,
+    pub max_neighbors: usize,
     /// Verified call sites listed per target before an omitted count.
-    max_call_sites: usize,
+    pub max_call_sites: usize,
+    /// Doc sections carried in the concise docs form.
+    pub max_doc_sections: usize,
+    /// Chars per quoted doc line in the concise docs form.
+    pub concise_doc_quote_chars: usize,
+    /// Usage call sites listed under the code window.
+    pub max_usage_sites: usize,
+    /// Lines before a snippet earns a code section.
+    pub code_section_min_lines: usize,
+    /// Mechanism-window line cap (concise, non-card rows).
+    pub mechanism_code_max_lines: usize,
+    /// Mechanism-window char cap (concise, non-card rows).
+    pub mechanism_code_max_chars: usize,
+    /// Signature/doc caps per row style (concise compact rows).
+    pub lookup_sig_chars: usize,
+    pub lookup_doc_chars: usize,
+    pub caller_sig_chars: usize,
+    pub caller_doc_chars: usize,
+    pub mechanism_sig_chars: usize,
+    pub mechanism_doc_chars: usize,
+    pub orientation_sig_chars: usize,
+    pub orientation_doc_chars: usize,
+    /// Relationship items per kind before an omitted count (concise).
+    pub max_relation_items: usize,
+    /// Hard char cap applied when a single token exceeds the row cap.
+    pub token_hard_max_chars: usize,
+    /// Trace-only cap on listed unserved document leads per answer.
+    pub max_capability_branches_trace: usize,
+    /// Inline bounded caveats for unresolved references, missing
+    /// definitions without a qualifying answer, and absent/premise gaps.
+    pub inline_absence_gap: bool,
+    /// Append actionable symbol_id plus kind/signature distinguishers on
+    /// ambiguity candidate lines.
+    pub ambiguous_identity: bool,
+    /// Compact default JSON audit projection (aggregated judgments, capped
+    /// omitted candidates with counts, deduped trimmed ids); full under trace.
+    pub compact_audit_json: bool,
+    /// Add docs admission diagnostics (`heading_hit`, `heading_focus`) to
+    /// JSON documentation sections.
+    pub docs_admission_diagnostics: bool,
+    /// Concise Markdown suppresses judge-irrelevant Related code rows when
+    /// documentation leads and maximally qualifies; JSON keeps every row.
+    pub docs_lead_suppresses_related: bool,
 }
 
-const PRESENTATION: PresentationPolicy = PresentationPolicy {
+/// Historical presentation: byte-identical to the pre-policy render.
+pub const PRESENTATION_LEGACY: PresentationPolicy = PresentationPolicy {
+    concise: false,
     max_neighbors: 4,
     max_call_sites: 4,
+    max_doc_sections: 3,
+    concise_doc_quote_chars: 160,
+    max_usage_sites: 5,
+    code_section_min_lines: CODE_SECTION_MIN_LINES,
+    mechanism_code_max_lines: usize::MAX,
+    mechanism_code_max_chars: usize::MAX,
+    lookup_sig_chars: 96,
+    lookup_doc_chars: 110,
+    caller_sig_chars: 88,
+    caller_doc_chars: 100,
+    mechanism_sig_chars: 104,
+    mechanism_doc_chars: 100,
+    orientation_sig_chars: 96,
+    orientation_doc_chars: 96,
+    max_relation_items: usize::MAX,
+    token_hard_max_chars: 160,
+    max_capability_branches_trace: usize::MAX,
+    inline_absence_gap: false,
+    ambiguous_identity: false,
+    compact_audit_json: false,
+    docs_admission_diagnostics: false,
+    docs_lead_suppresses_related: false,
 };
+
+/// Concise presentation: emphasized primary row, clean joined parts,
+/// bounded code/docs/relationships with explicit overflow counts.
+pub const PRESENTATION_CONCISE: PresentationPolicy = PresentationPolicy {
+    concise: true,
+    max_neighbors: 4,
+    max_call_sites: 4,
+    max_doc_sections: 3,
+    concise_doc_quote_chars: 160,
+    max_usage_sites: 5,
+    code_section_min_lines: CODE_SECTION_MIN_LINES,
+    // Uncapped: a displayed struct/function serves its whole block (cited
+    // by beginning/ending lines), never a limited set of lines.
+    mechanism_code_max_lines: usize::MAX,
+    mechanism_code_max_chars: usize::MAX,
+    lookup_sig_chars: 64,
+    lookup_doc_chars: 64,
+    caller_sig_chars: 64,
+    caller_doc_chars: 64,
+    mechanism_sig_chars: 64,
+    mechanism_doc_chars: 64,
+    orientation_sig_chars: 64,
+    orientation_doc_chars: 64,
+    max_relation_items: 8,
+    token_hard_max_chars: 160,
+    max_capability_branches_trace: 3,
+    inline_absence_gap: false,
+    ambiguous_identity: false,
+    compact_audit_json: false,
+    docs_admission_diagnostics: false,
+    docs_lead_suppresses_related: false,
+};
+
+/// Resolve the effective presentation policy from the concise toggle and
+/// gated presentation config. Disabled gates leave the historical bytes.
+#[must_use]
+pub fn presentation_policy(
+    concise: bool,
+    config: &crate::config::PresentationConfig,
+) -> PresentationPolicy {
+    let mut policy = if concise {
+        PRESENTATION_CONCISE
+    } else {
+        PRESENTATION_LEGACY
+    };
+    policy.inline_absence_gap = config.inline_absence_gap;
+    policy.ambiguous_identity = config.ambiguous_identity;
+    policy.compact_audit_json = config.compact_audit_json;
+    policy.docs_admission_diagnostics = config.docs_admission_diagnostics;
+    policy.docs_lead_suppresses_related = config.docs_lead_suppresses_related;
+    policy
+}
 
 /// True for purpose-metadata headings (`file purpose` and kin).
 fn is_purpose_heading(heading: &str) -> bool {
@@ -164,7 +286,7 @@ pub struct Answer {
 /// (deduped) rows — a bare name shared by several locations cites none
 /// of them confidently.
 fn body_cites(body: &str, item: &EvidenceItem, unique_symbol: bool) -> bool {
-    if body.contains(&format!("{} :: {}", item.file, item.symbol)) {
+    if body.contains(&crate::query::citation_label(&item.file, &item.symbol)) {
         return true;
     }
     unique_symbol && body.contains(&format!("`{}`", item.symbol))
@@ -197,22 +319,10 @@ fn dedupe_preserve_order(caveats: Vec<String>) -> Vec<String> {
 /// prefix so both surfaces name the same fact.
 pub const DOCS_ONLY_GROUNDING_CAVEAT: &str = "code grounding abstained for this question; the answer below rests on documentation alone, which is unconfirmed.";
 
-/// Internal grounding-abstention caveat: kept in JSON and verbose
-/// (`--debug`/`--trace`) Markdown, hidden from the default concise view.
+/// Grounding-abstention caveat: carried identically by both twins in
+/// every mode — measured doubt is never hidden from the default view.
 pub const GROUNDING_ABSTAIN_CAVEAT: &str =
     "Grounding abstained: the rows are recall candidates, not confirmed matches.";
-
-/// True for caveats that are internal accounting rather than answer-quality
-/// guidance; default Markdown hides them, verbose Markdown and JSON keep them.
-fn is_debug_only_caveat(caveat: &str) -> bool {
-    caveat == GROUNDING_ABSTAIN_CAVEAT
-}
-
-/// True for deterministic digest preambles that only restate internal
-/// grounding state; default Markdown hides them, verbose Markdown keeps them.
-fn is_debug_only_lead(lead: &str) -> bool {
-    lead.starts_with("Grounding did not substantiate the question")
-}
 
 /// High-confidence inline caveats, in reading order. Only structural
 /// measurements qualify: ambiguity counted over distinct served
@@ -224,6 +334,32 @@ fn is_debug_only_lead(lead: &str) -> bool {
 /// `no-docstring`, generic budget cuts) stay in `--trace`/JSON only.
 /// Caveats qualify evidence, so an empty pool earns none.
 pub fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String> {
+    inline_caveats_with_policy(answer, deduped, &PRESENTATION_LEGACY)
+}
+
+fn item_answers_subject(answer: &Answer, item: &EvidenceItem) -> bool {
+    let terms: Vec<&String> = answer
+        .subject
+        .iter()
+        .filter(|term| !crate::query::is_generic_subject_term(term))
+        .collect();
+    if terms.is_empty() {
+        return false;
+    }
+    let tokens =
+        crate::query::text_token_forms(&format!("{} {} {}", item.symbol, item.signature, item.doc));
+    terms
+        .iter()
+        .any(|term| crate::query::term_grounded_in_forms(term, &tokens))
+}
+
+/// Shared caveat projection under an explicit presentation policy. Both
+/// Markdown and JSON call this one owner so gated caveats stay identical.
+pub fn inline_caveats_with_policy(
+    answer: &Answer,
+    deduped: &[&EvidenceItem],
+    policy: &PresentationPolicy,
+) -> Vec<String> {
     let has = |kind: &str| answer.gaps.iter().any(|gap| gap.kind == kind);
     let mut out: Vec<String> = Vec::new();
     // Expected-source degradation rides inline first, including on
@@ -315,15 +451,39 @@ pub fn inline_caveats(answer: &Answer, deduped: &[&EvidenceItem]) -> Vec<String>
     {
         out.push(sentence(detail));
     }
+    if policy.inline_absence_gap {
+        if let Some(detail) = first("unresolved-reference") {
+            out.push(format!("Unresolved reference: {}", sentence(detail)));
+        }
+        if let Some(detail) = first(GAP_NO_DEFINITION)
+            && !deduped
+                .iter()
+                .any(|item| item_answers_subject(answer, item))
+        {
+            out.push(format!("Not found: {}", sentence(detail)));
+        }
+        if let Some(detail) = first("absent-subject-capped") {
+            out.push(sentence(detail));
+        }
+        if let Some(detail) = first("premise-unavailable") {
+            out.push(sentence(detail));
+        }
+    }
     dedupe_preserve_order(out)
 }
 
 /// The one answer-level caveat list shared by Markdown and JSON twins.
 #[must_use]
 pub fn answer_caveats(answer: &Answer) -> Vec<String> {
+    answer_caveats_with_policy(answer, &PRESENTATION_LEGACY)
+}
+
+/// Shared answer-level caveats under an explicit presentation policy.
+#[must_use]
+pub fn answer_caveats_with_policy(answer: &Answer, policy: &PresentationPolicy) -> Vec<String> {
     let deduped = dedup_evidence(&answer.evidence);
     let deduped_refs: Vec<&EvidenceItem> = deduped.iter().map(|(item, _)| item).collect();
-    inline_caveats(answer, &deduped_refs)
+    inline_caveats_with_policy(answer, &deduped_refs, policy)
 }
 
 /// Compressed rung tally in first-appearance order: `judged×3, graph×1`.
@@ -399,9 +559,13 @@ fn docs_section(docs: &[DocSection], terms: &[String]) -> Option<String> {
 const CODE_SECTION_MIN_LINES: usize = 6;
 
 pub(crate) fn shows_code(item: &EvidenceItem) -> bool {
-    item.snippet.as_ref().is_some_and(|snippet| {
-        snippet.text.lines().count() >= CODE_SECTION_MIN_LINES || !item.usage.is_empty()
-    })
+    shows_code_min(item, CODE_SECTION_MIN_LINES)
+}
+
+fn shows_code_min(item: &EvidenceItem, min_lines: usize) -> bool {
+    item.snippet
+        .as_ref()
+        .is_some_and(|snippet| snippet.text.lines().count() >= min_lines || !item.usage.is_empty())
 }
 
 /// Presentation style chosen from the routed intent. Lookup-style answers
@@ -486,7 +650,7 @@ fn doc_head(doc: &str, cap: usize) -> String {
 /// One compact presentation line for a row. Never more than one line, even
 /// when the underlying signature is multi-line.
 fn compact_row_line(item: &EvidenceItem, count: usize, style: RowStyle, primary: bool) -> String {
-    let citation = format!("{} :: {}", item.file, item.symbol);
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
     let cite = if primary {
         format!("**`{citation}`**")
     } else {
@@ -549,6 +713,175 @@ fn compact_row_line(item: &EvidenceItem, count: usize, style: RowStyle, primary:
         line.push_str(&format!(" [×{count} identical rows merged]"));
     }
     line
+}
+
+/// Token-safe trim for concise rows: cut only at a delimiter/whitespace
+/// boundary inside the cap; a single overlong token is hard-cut at the
+/// cap with an explicit ellipsis, never silently shortened.
+fn trim_tokens_concise(text: &str, cap: usize, policy: &PresentationPolicy) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= cap {
+        return collapsed;
+    }
+    let cap = cap.max(1);
+    let chars: Vec<char> = collapsed.chars().collect();
+    let is_boundary = |c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '{' | '}' | '[' | ']')
+    };
+    let mut end = cap.min(chars.len());
+    while end > 0 && !is_boundary(chars[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        end = cap.min(policy.token_hard_max_chars.max(1)).min(chars.len());
+    }
+    let head: String = chars[..end].iter().collect();
+    format!("{}…", head.trim_end())
+}
+
+/// Strip a leading Rust visibility prefix, including `pub(in path)`.
+fn strip_visibility(signature: &str) -> String {
+    let collapsed = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(rest) = collapsed.strip_prefix("pub(") {
+        if let Some(close) = rest.find(") ") {
+            return rest[close + 2..].trim_start().to_string();
+        }
+        return collapsed;
+    }
+    for prefix in ["pub(crate) ", "pub(super) ", "pub(self) ", "pub "] {
+        if let Some(rest) = collapsed.strip_prefix(prefix) {
+            return rest.trim_start().to_string();
+        }
+    }
+    collapsed
+}
+
+fn compact_signature_concise(signature: &str, cap: usize, policy: &PresentationPolicy) -> String {
+    trim_tokens_concise(&strip_visibility(signature), cap, policy)
+}
+
+/// Concise one-line row: joined non-empty parts only (no dangling
+/// separators), primary emphasis with kind, freshness tags, bounded
+/// caller/callee suffix, merged-duplicate count.
+fn compact_row_line_concise(
+    item: &EvidenceItem,
+    count: usize,
+    style: RowStyle,
+    primary: bool,
+    policy: &PresentationPolicy,
+) -> String {
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
+    let cite = if primary {
+        format!("**`{citation}`**")
+    } else {
+        format!("`{citation}`")
+    };
+    let (sig_cap, doc_cap) = match style {
+        RowStyle::Lookup => (policy.lookup_sig_chars, policy.lookup_doc_chars),
+        RowStyle::Caller => (policy.caller_sig_chars, policy.caller_doc_chars),
+        RowStyle::Mechanism => (policy.mechanism_sig_chars, policy.mechanism_doc_chars),
+        RowStyle::Orientation => (policy.orientation_sig_chars, policy.orientation_doc_chars),
+    };
+    let sig = compact_signature_concise(&item.signature, sig_cap, policy);
+    let doc = trim_tokens_concise(
+        item.doc
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or(""),
+        doc_cap,
+        policy,
+    );
+    // doc_head semantics for the concise form: first sentence of the
+    // first non-empty line.
+    let doc = {
+        let sentence = doc
+            .split_once(". ")
+            .map(|(head, _)| format!("{head}."))
+            .unwrap_or_else(|| doc.clone());
+        trim_tokens_concise(&sentence, doc_cap, policy)
+    };
+    let kind_sig = [
+        primary.then_some(item.kind.as_str()),
+        (!sig.is_empty()).then_some(sig.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let mut line = format!("- {cite}");
+    if !kind_sig.is_empty() {
+        line.push_str(&format!(" — {kind_sig}"));
+    }
+    if !doc.is_empty() {
+        line.push_str(&format!(" — {doc}"));
+    }
+    match item.freshness.as_str() {
+        "stale" => line.push_str(" [stale excerpt]"),
+        "unverified" => line.push_str(" [unverified excerpt]"),
+        _ => {}
+    }
+    match style {
+        RowStyle::Caller if primary && !item.callers.is_empty() => {
+            let callers: Vec<&str> = item.callers.iter().take(3).map(String::as_str).collect();
+            let suffix = if item.callers.len() > callers.len() {
+                format!(", +{}", item.callers.len() - callers.len())
+            } else {
+                String::new()
+            };
+            line.push_str(&format!(" [callers: {}{suffix}]", callers.join(", ")));
+        }
+        RowStyle::Mechanism if primary && !item.callees.is_empty() => {
+            let callees: Vec<&str> = item.callees.iter().take(3).map(String::as_str).collect();
+            let suffix = if item.callees.len() > callees.len() {
+                format!(", +{}", item.callees.len() - callees.len())
+            } else {
+                String::new()
+            };
+            line.push_str(&format!(" → calls: {}{suffix}", callees.join(", ")));
+        }
+        _ => {}
+    }
+    if count > 1 {
+        line.push_str(&format!(" [×{count} identical rows merged]"));
+    }
+    line
+}
+
+fn compact_row_line_with_policy(
+    item: &EvidenceItem,
+    count: usize,
+    style: RowStyle,
+    primary: bool,
+    policy: &PresentationPolicy,
+    show_identity: bool,
+) -> String {
+    let mut line = if policy.concise {
+        compact_row_line_concise(item, count, style, primary, policy)
+    } else {
+        compact_row_line(item, count, style, primary)
+    };
+    if show_identity && policy.ambiguous_identity {
+        line.push_str(&ambiguity_identity_suffix(item, policy));
+    }
+    line
+}
+
+/// One ambiguity-candidate identity suffix: stable symbol_id plus a
+/// kind/signature distinguisher, never a line number.
+fn ambiguity_identity_suffix(item: &EvidenceItem, policy: &PresentationPolicy) -> String {
+    let signature = if policy.concise {
+        compact_signature_concise(&item.signature, policy.lookup_sig_chars, policy)
+    } else {
+        compact_signature(&item.signature, 96)
+    };
+    if signature.is_empty() {
+        format!(" · symbol_id:{} · {}", item.symbol_id, item.kind)
+    } else {
+        format!(
+            " · symbol_id:{} · {} · {}",
+            item.symbol_id, item.kind, signature
+        )
+    }
 }
 
 /// Leading prose already present in a deterministic digest body (for
@@ -617,16 +950,17 @@ fn concise_docs_section(docs: &[DocSection], terms: &[String]) -> Option<String>
     Some(out)
 }
 
-/// Concise symbol code window: bounded to the default 80-line function
-/// window, with the live line span and usage call sites named visibly.
+/// Symbol code window: the whole declaration block, headed by its
+/// citation and beginning/ending live lines, with usage call sites named
+/// visibly. No line cap is applied to a displayed struct/function.
 fn concise_code_section(item: &EvidenceItem) -> Option<String> {
     const MAX_USAGE: usize = 5;
     let snippet = item.snippet.as_ref()?;
-    let max_lines = super::evidence::EXPLAIN_SNIPPET_LINES;
     let mut out = String::from("\n## Code\n\n");
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
     let mut head = format!(
-        "`{} :: {}` · lines {}-{}",
-        item.file, item.symbol, snippet.start_line, snippet.end_line
+        "`{citation}` · lines {}-{}",
+        snippet.start_line, snippet.end_line
     );
     if item.freshness.as_str() != "fresh" {
         head.push_str(&format!(" · {}", item.freshness.as_str()));
@@ -634,13 +968,13 @@ fn concise_code_section(item: &EvidenceItem) -> Option<String> {
     out.push_str(&head);
     out.push('\n');
     let all_lines: Vec<&str> = snippet.text.lines().collect();
-    let lines: Vec<&str> = all_lines.iter().take(max_lines).copied().collect();
+    let lines: Vec<&str> = all_lines.clone();
     let body = lines.join("\n");
     let fence = fence_language(&item.file);
     out.push_str(&format!("```{fence}\n{body}\n```\n"));
     let shown_lines = lines.len();
     let total_lines = snippet.total_lines.max(all_lines.len() as u32);
-    if snippet.focused || snippet.truncated || all_lines.len() > max_lines {
+    if snippet.focused || snippet.truncated {
         out.push_str(&format!(
             "Showing {shown_lines} of {total_lines} lines; open the file for the rest.\n"
         ));
@@ -654,8 +988,9 @@ fn concise_code_section(item: &EvidenceItem) -> Option<String> {
                 format!(" — `{}`", trim_tokens(&site.text, 120))
             };
             out.push_str(&format!(
-                "- `{} :: {}` (line {}){text}\n",
-                site.file, site.symbol, site.line
+                "- `{}` (line {}){text}\n",
+                crate::query::citation_label(&site.file, &site.symbol),
+                site.line
             ));
         }
         if item.usage.len() > MAX_USAGE {
@@ -668,19 +1003,187 @@ fn concise_code_section(item: &EvidenceItem) -> Option<String> {
     Some(out)
 }
 
+/// Policy-parameterized code window. Legacy delegates to the historical
+/// form byte-for-byte; concise shows the whole block (policy code caps
+/// are uncapped) headed by its citation and beginning/ending lines, and
+/// labels re-anchored/multi-span snippets. The truthful-count note only
+/// fires for a manually constructed truncated snippet.
+fn concise_code_section_with_policy(
+    item: &EvidenceItem,
+    policy: &PresentationPolicy,
+    single_card: bool,
+) -> Option<String> {
+    if !policy.concise {
+        return concise_code_section(item);
+    }
+    let snippet = item.snippet.as_ref()?;
+    let max_lines = if single_card {
+        super::evidence::EXPLAIN_SNIPPET_LINES
+    } else {
+        policy.mechanism_code_max_lines
+    };
+    let char_cap = if single_card {
+        usize::MAX
+    } else {
+        policy.mechanism_code_max_chars
+    };
+    let mut out = String::from("\n## Code\n\n");
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
+    let mut head = format!(
+        "`{citation}` · lines {}-{}",
+        snippet.start_line, snippet.end_line
+    );
+    if item.freshness.as_str() != "fresh" {
+        head.push_str(&format!(" · {}", item.freshness.as_str()));
+    }
+    if snippet.reanchored {
+        head.push_str(" · reanchored");
+    }
+    if snippet.spans.len() > 1 {
+        head.push_str(&format!(" · {} spans", snippet.spans.len()));
+    }
+    out.push_str(&head);
+    out.push('\n');
+    let all_lines: Vec<&str> = snippet.text.lines().collect();
+    let mut shown: Vec<&str> = Vec::new();
+    let mut used_chars = 0usize;
+    for line in &all_lines {
+        if shown.len() >= max_lines {
+            break;
+        }
+        let cost = line.len() + 1;
+        if !shown.is_empty() && used_chars + cost > char_cap {
+            break;
+        }
+        used_chars += cost;
+        shown.push(line);
+    }
+    let body = shown.join("\n");
+    let fence = fence_language(&item.file);
+    out.push_str(&format!("```{fence}\n{body}\n```\n"));
+    let total_lines = snippet.total_lines.max(all_lines.len() as u32);
+    if (shown.len() as u32) < total_lines || snippet.truncated {
+        out.push_str(&format!(
+            "Showing {} of {} source lines; full excerpt in JSON.\n",
+            shown.len(),
+            total_lines
+        ));
+    }
+    if !item.usage.is_empty() {
+        out.push_str("Used by:\n");
+        for site in item.usage.iter().take(policy.max_usage_sites) {
+            let text = if site.text.is_empty() {
+                String::new()
+            } else {
+                format!(" — `{}`", trim_tokens(&site.text, 120))
+            };
+            out.push_str(&format!(
+                "- `{}` (line {}){text}\n",
+                crate::query::citation_label(&site.file, &site.symbol),
+                site.line
+            ));
+        }
+        if item.usage.len() > policy.max_usage_sites {
+            out.push_str(&format!(
+                "> {} more call site(s) in JSON.\n",
+                item.usage.len() - policy.max_usage_sites
+            ));
+        }
+    }
+    Some(out)
+}
+
+/// Best concise docs quote: the prose line grounding the most distinct
+/// query terms through the shared whole-word tokenizer (ties go to the
+/// earliest line), plus the count of prose lines not chosen.
+fn best_doc_quote(text: &str, terms: &[String]) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let skip_heading = lines
+        .first()
+        .is_some_and(|line| crate::documents::tree::heading_of(line).is_some());
+    let candidates: Vec<&str> = lines
+        .into_iter()
+        .skip(usize::from(skip_heading))
+        .filter(|line| prose_line(line))
+        .collect();
+    if candidates.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut best_index = 0usize;
+    let mut best_hits = 0usize;
+    for (index, line) in candidates.iter().enumerate() {
+        let tokens = crate::query::text_token_forms(line);
+        let hits = terms
+            .iter()
+            .filter(|term| crate::query::term_grounded_in_forms(term, &tokens))
+            .count();
+        if hits > best_hits {
+            best_hits = hits;
+            best_index = index;
+        }
+    }
+    (
+        candidates[best_index].trim().to_string(),
+        candidates.len().saturating_sub(1),
+    )
+}
+
+/// Policy-parameterized concise docs: one bounded line per section with
+/// the best whole-word quote and truthful omitted-prose counts.
+fn concise_docs_section_with_policy(
+    docs: &[DocSection],
+    terms: &[String],
+    policy: &PresentationPolicy,
+) -> Option<String> {
+    if !policy.concise {
+        return concise_docs_section(docs, terms);
+    }
+    if docs.is_empty() {
+        return None;
+    }
+    let max_docs = policy.max_doc_sections;
+    let mut out = String::from("\n## Docs\n\n");
+    for doc in docs.iter().take(max_docs) {
+        let (quote, omitted) = best_doc_quote(&doc.text, terms);
+        let quote = trim_tokens_concise(&quote, policy.concise_doc_quote_chars, policy);
+        let mut line = if is_purpose_heading(&doc.heading) {
+            format!("- `{}`", doc.citation())
+        } else {
+            format!(
+                "- `{}` · lines {}-{}",
+                doc.citation(),
+                doc.start_line,
+                doc.end_line
+            )
+        };
+        if !quote.is_empty() {
+            line.push_str(&format!(" — {quote}"));
+        }
+        if omitted > 0 {
+            line.push_str(&format!(" (+{omitted} prose lines in JSON)"));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if docs.len() > max_docs {
+        out.push_str(&format!(
+            "\n> {} more documentation section(s) in JSON.\n",
+            docs.len() - max_docs
+        ));
+    }
+    Some(out)
+}
+
 fn relationship_citation(symbol: &crate::Symbol) -> String {
-    format!("{} :: {}", symbol.file_path, symbol.name)
+    crate::query::citation_label(&symbol.file_path, &symbol.name)
 }
 
 fn relation_entries(symbols: &[crate::Symbol], include_signature: bool) -> String {
     symbols
         .iter()
         .map(|symbol| {
-            let mut entry = format!(
-                "`{}` ({})",
-                relationship_citation(symbol),
-                format!("{:?}", symbol.kind)
-            );
+            let kind = format!("{:?}", symbol.kind);
+            let mut entry = format!("`{}` ({kind})", relationship_citation(symbol));
             if include_signature
                 && let Some(signature) = symbol.signature.as_deref()
                 && !signature.trim().is_empty()
@@ -703,11 +1206,8 @@ fn call_relation_entries(
     edges
         .iter()
         .map(|(symbol, metadata)| {
-            let mut entry = format!(
-                "`{}` ({})",
-                relationship_citation(symbol),
-                format!("{:?}", symbol.kind)
-            );
+            let kind = format!("{:?}", symbol.kind);
+            let mut entry = format!("`{}` ({kind})", relationship_citation(symbol));
             if let Some(line) = metadata.as_ref().and_then(|meta| meta.line) {
                 entry.push_str(&format!(
                     " (called at {}:{})",
@@ -721,22 +1221,40 @@ fn call_relation_entries(
         .join(", ")
 }
 
-/// Full single-symbol relationship lists shared with `retrieve describe`.
-fn symbol_relationships_section(context: &SymbolContext) -> Option<String> {
+/// Relationship lists under a presentation policy: concise caps items
+/// per kind with an explicit `+N more in JSON` overflow; legacy keeps
+/// the historical uncapped lists byte-for-byte.
+fn symbol_relationships_section_with_policy(
+    context: &SymbolContext,
+    policy: &PresentationPolicy,
+) -> Option<String> {
+    let cap = if policy.concise {
+        policy.max_relation_items
+    } else {
+        usize::MAX
+    };
+    let overflow = |total: usize| -> String {
+        if total > cap {
+            format!(", +{} more in JSON", total - cap)
+        } else {
+            String::new()
+        }
+    };
     let rel = &context.relationships;
     let mut lines: Vec<String> = Vec::new();
     if let Some(defines) = rel.defines.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Defines ({}):** {}",
             defines.len(),
-            relation_entries(defines, true)
+            relation_entries(&defines[..cap.min(defines.len())], true) + &overflow(defines.len())
         ));
     }
     if let Some(implements) = rel.implements.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Implements ({}):** {}",
             implements.len(),
-            relation_entries(implements, false)
+            relation_entries(&implements[..cap.min(implements.len())], false)
+                + &overflow(implements.len())
         ));
     }
     if let Some(implemented_by) = rel
@@ -747,53 +1265,54 @@ fn symbol_relationships_section(context: &SymbolContext) -> Option<String> {
         lines.push(format!(
             "- **Implemented by ({}):** {}",
             implemented_by.len(),
-            relation_entries(implemented_by, false)
+            relation_entries(&implemented_by[..cap.min(implemented_by.len())], false)
+                + &overflow(implemented_by.len())
         ));
     }
     if let Some(extends) = rel.extends.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Extends ({}):** {}",
             extends.len(),
-            relation_entries(extends, false)
+            relation_entries(&extends[..cap.min(extends.len())], false) + &overflow(extends.len())
         ));
     }
     if let Some(extended_by) = rel.extended_by.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Extended by ({}):** {}",
             extended_by.len(),
-            relation_entries(extended_by, false)
+            relation_entries(&extended_by[..cap.min(extended_by.len())], false)
+                + &overflow(extended_by.len())
         ));
     }
     if let Some(uses) = rel.uses.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Uses ({}):** {}",
             uses.len(),
-            relation_entries(uses, false)
+            relation_entries(&uses[..cap.min(uses.len())], false) + &overflow(uses.len())
         ));
     }
     if let Some(used_by) = rel.used_by.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Used by ({}):** {}",
             used_by.len(),
-            relation_entries(used_by, false)
+            relation_entries(&used_by[..cap.min(used_by.len())], false) + &overflow(used_by.len())
         ));
     }
     if let Some(calls) = rel.calls.as_deref().filter(|list| !list.is_empty()) {
         lines.push(format!(
             "- **Calls ({}):** {}",
             calls.len(),
-            call_relation_entries(calls, &context.file_path)
+            call_relation_entries(&calls[..cap.min(calls.len())], &context.file_path)
+                + &overflow(calls.len())
         ));
     }
     if let Some(called_by) = rel.called_by.as_deref().filter(|list| !list.is_empty()) {
         let entries = called_by
             .iter()
+            .take(cap)
             .map(|(symbol, metadata)| {
-                let mut entry = format!(
-                    "`{}` ({})",
-                    relationship_citation(symbol),
-                    format!("{:?}", symbol.kind)
-                );
+                let kind = format!("{:?}", symbol.kind);
+                let mut entry = format!("`{}` ({kind})", relationship_citation(symbol));
                 if let Some(line) = metadata.as_ref().and_then(|meta| meta.line) {
                     entry.push_str(&format!(
                         " (at {}:{})",
@@ -805,7 +1324,11 @@ fn symbol_relationships_section(context: &SymbolContext) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(format!("- **Called by ({}):** {entries}", called_by.len()));
+        lines.push(format!(
+            "- **Called by ({}):** {entries}{}",
+            called_by.len(),
+            overflow(called_by.len())
+        ));
     }
     if lines.is_empty() {
         None
@@ -895,15 +1418,26 @@ fn cap_line(line: &str) -> String {
     format!("{}…", head.trim_end())
 }
 
-/// Markdown render: answer (with inline high-confidence quality caveats),
+/// Markdown render: answer (with the shared caveat list verbatim),
 /// the primary row's source, the rows the body never cited, optional
-/// provenance. Default output omits internal grounding-abstention prose and
-/// candidate/relationship accounting; `--debug`/`--trace` restores them.
-/// Sections appear only when they carry new information; there is no Gaps
-/// section — caveats ride inline and every other gap kind stays in
-/// `--debug`/`--trace`/JSON.
+/// provenance. Default output omits candidate/relationship accounting;
+/// `--trace` restores it. Sections appear only when they carry new
+/// information; there is no Gaps section — caveats ride inline and
+/// every other gap kind stays in `--trace`/JSON.
 #[must_use]
 pub fn render_markdown(answer: &Answer, trace: bool) -> String {
+    render_markdown_with_policy(answer, trace, &PRESENTATION_LEGACY)
+}
+
+/// Markdown render under an explicit presentation policy. The legacy
+/// policy reproduces the historical bytes; the concise policy applies
+/// the bounded shapes. Caveats and served citations are policy-invariant.
+#[must_use]
+pub fn render_markdown_with_policy(
+    answer: &Answer,
+    trace: bool,
+    policy: &PresentationPolicy,
+) -> String {
     let mut out = String::new();
     let deduped = dedup_evidence(&answer.evidence);
     let title = if answer.query.trim().is_empty() {
@@ -913,16 +1447,9 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     };
     out.push_str(&format!("# explain: {title}\n"));
     out.push_str("\n## Answer\n\n");
-    let deduped_refs: Vec<&EvidenceItem> = deduped.iter().map(|(item, _)| item).collect();
-    let all_caveats = inline_caveats(answer, &deduped_refs);
-    let caveats: Vec<String> = if trace {
-        all_caveats
-    } else {
-        all_caveats
-            .into_iter()
-            .filter(|caveat| !is_debug_only_caveat(caveat))
-            .collect()
-    };
+    // Exact twin parity: the one shared caveat owner feeds both twins,
+    // unfiltered, in default and trace modes alike.
+    let caveats = answer_caveats_with_policy(answer, policy);
     for caveat in &caveats {
         out.push_str(&format!("> Caveat: {caveat}\n"));
     }
@@ -938,18 +1465,34 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         .symbol_context
         .as_ref()
         .filter(|_| single_symbol_lookup);
+    let mut seen_citations: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::new();
+    let repeated_citation = deduped
+        .iter()
+        .any(|(item, _)| !seen_citations.insert((item.file.as_str(), item.symbol.as_str())));
+    let ambiguity_identity = answer.scope == "multi-symbol"
+        && (repeated_citation
+            || answer
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == crate::query::GAP_AMBIGUITY));
     if digest {
         let raw_lead = digest_lead(&answer.body);
-        let lead = raw_lead
-            .as_ref()
-            .filter(|lead| trace || !is_debug_only_lead(lead));
+        let lead = raw_lead.as_ref();
         if let Some(lead) = lead {
             out.push_str(lead);
             out.push_str("\n\n");
         }
         let mut rows = String::new();
         for (index, (item, count)) in deduped.iter().enumerate() {
-            rows.push_str(&compact_row_line(item, *count, style, index == 0));
+            rows.push_str(&compact_row_line_with_policy(
+                item,
+                *count,
+                style,
+                index == 0,
+                policy,
+                ambiguity_identity,
+            ));
             rows.push('\n');
         }
         if !rows.is_empty() {
@@ -960,10 +1503,7 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
                     out.push_str(&format!("  - {metadata}\n"));
                 }
             }
-        } else if lead.is_none()
-            && !answer.body.trim().is_empty()
-            && (trace || !is_debug_only_lead(answer.body.trim()))
-        {
+        } else if lead.is_none() && !answer.body.trim().is_empty() {
             out.push_str(answer.body.trim());
             out.push('\n');
         }
@@ -980,9 +1520,23 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         .cloned()
         .collect();
     let docs_rendered = if trace {
-        docs_section(&uncited_docs, &answer.terms)
+        if policy.concise {
+            let shown = &uncited_docs[..uncited_docs.len().min(policy.max_doc_sections)];
+            let mut section = docs_section(shown, &answer.terms);
+            if uncited_docs.len() > shown.len()
+                && let Some(text) = section.as_mut()
+            {
+                text.push_str(&format!(
+                    "\n> {} more documentation section(s) in JSON.\n",
+                    uncited_docs.len() - shown.len()
+                ));
+            }
+            section
+        } else {
+            docs_section(&uncited_docs, &answer.terms)
+        }
     } else {
-        concise_docs_section(&uncited_docs, &answer.terms)
+        concise_docs_section_with_policy(&uncited_docs, &answer.terms, policy)
     };
     if let Some(section) = docs_rendered {
         out.push_str(&section);
@@ -998,14 +1552,24 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         item.snippet.is_some()
             && !primary_dismissed
             && !doc_led
-            && match style {
-                RowStyle::Lookup => single_symbol_lookup || shows_code(item),
-                RowStyle::Mechanism => single_symbol_lookup || shows_code(item),
-                RowStyle::Caller | RowStyle::Orientation => false,
+            && if policy.concise {
+                // Concise rule: the single-symbol card or a mechanism
+                // window; multi-row lookup drops the code block (the
+                // snippet stays complete in JSON evidence).
+                single_symbol_lookup
+                    || (matches!(style, RowStyle::Mechanism)
+                        && shows_code_min(item, policy.code_section_min_lines))
+            } else {
+                match style {
+                    RowStyle::Lookup => single_symbol_lookup || shows_code(item),
+                    RowStyle::Mechanism => single_symbol_lookup || shows_code(item),
+                    RowStyle::Caller | RowStyle::Orientation => false,
+                }
             }
     });
     let code = if show_code {
-        primary.and_then(concise_code_section)
+        primary
+            .and_then(|item| concise_code_section_with_policy(item, policy, single_symbol_lookup))
     } else {
         None
     };
@@ -1013,15 +1577,29 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
         out.push_str(section);
     }
     if let Some(context) = symbol_card
-        && let Some(section) = symbol_relationships_section(context)
+        && let Some(section) = symbol_relationships_section_with_policy(context, policy)
     {
         out.push_str(&section);
     }
     if !digest {
         let primary_id = primary.map(|item| item.symbol_id);
+        let docs_terms = crate::explain::docs::required_terms(&answer.query);
+        let docs_maximally_qualified = answer
+            .docs
+            .iter()
+            .any(|doc| crate::explain::docs::qualifies(doc, &docs_terms));
+        let suppress_irrelevant_related = policy.concise
+            && policy.docs_lead_suppresses_related
+            && doc_led
+            && docs_maximally_qualified;
         let mut related: Vec<&(EvidenceItem, usize)> = Vec::new();
         for entry in &deduped {
             let (item, _) = entry;
+            if suppress_irrelevant_related
+                && matches!(&item.judge, Some(mark) if mark.label == "irrelevant")
+            {
+                continue;
+            }
             let unique_symbol = deduped
                 .iter()
                 .filter(|(other, _)| other.symbol == item.symbol)
@@ -1041,7 +1619,14 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
             out.push_str("\n## Related\n\n");
             for (item, count) in &related {
                 let primary_row = Some(item.symbol_id) == primary_id && !related.is_empty();
-                out.push_str(&compact_row_line(item, *count, style, primary_row));
+                out.push_str(&compact_row_line_with_policy(
+                    item,
+                    *count,
+                    style,
+                    primary_row,
+                    policy,
+                    ambiguity_identity,
+                ));
                 out.push('\n');
             }
         }
@@ -1069,18 +1654,14 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
                 heading = true;
             }
             out.push_str(&format!("- `{}`:\n", target.citation));
-            for neighbor in target.neighbors.iter().take(PRESENTATION.max_neighbors) {
+            for neighbor in target.neighbors.iter().take(policy.max_neighbors) {
                 out.push_str(&format!(
                     "  - {:?}: `{}`\n",
                     neighbor.relation, neighbor.citation
                 ));
                 shown_neighbors += 1;
             }
-            let shown_sites = target
-                .call_sites
-                .iter()
-                .take(PRESENTATION.max_call_sites)
-                .count();
+            let shown_sites = target.call_sites.iter().take(policy.max_call_sites).count();
             for site in target.call_sites.iter().take(shown_sites) {
                 out.push_str(&format!(
                     "  - Verified call site: `{}` (line {}) — `{}`\n",
@@ -1168,17 +1749,29 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
                     candidate.reason
                 ));
             }
+            let mut leads_shown = 0usize;
+            let mut leads_omitted = 0usize;
             for candidate in &investigation.document_candidates {
                 if !answer
                     .docs
                     .iter()
                     .any(|doc| doc.file == candidate.file && doc.heading == candidate.heading)
                 {
-                    out.push_str(&format!(
-                        "- document lead not served: `{}`\n",
-                        candidate.citation()
-                    ));
+                    if leads_shown < policy.max_capability_branches_trace {
+                        out.push_str(&format!(
+                            "- document lead not served: `{}`\n",
+                            candidate.citation()
+                        ));
+                        leads_shown += 1;
+                    } else {
+                        leads_omitted += 1;
+                    }
                 }
+            }
+            if leads_omitted > 0 {
+                out.push_str(&format!(
+                    "- document leads not listed: {leads_omitted} (see JSON)\n"
+                ));
             }
         }
         if let Some(loop_report) = &investigation.loop_report {
@@ -1190,6 +1783,27 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
                 loop_report.max_rounds,
                 loop_report.chars_per_round
             ));
+            if !loop_report.rounds.is_empty() {
+                let summary: Vec<String> = loop_report
+                    .rounds
+                    .iter()
+                    .map(|round| {
+                        format!(
+                            "r{}[{}]+{}r/+{}d",
+                            round.round,
+                            round
+                                .actions
+                                .iter()
+                                .map(|action| action.as_str())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            round.rows_added,
+                            round.docs_added
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("- loop rounds: {}\n", summary.join(" ")));
+            }
         }
         out.push_str(&format!("- body: {}\n", provenance.body_source));
         out.push_str(&format!("- judge: {}\n", provenance.auth));
@@ -1258,9 +1872,152 @@ pub fn render_markdown(answer: &Answer, trace: bool) -> String {
     out
 }
 
+/// Maximum omitted-candidate identities kept in the compact default JSON
+/// audit; `omitted_summary` carries the full total and reason counts while
+/// `--trace` restores every entry.
+pub const EXPLAIN_JSON_OMITTED_CAP: usize = 8;
+
+/// Aggregate duplicate judgment audits by their identity tuple, keeping
+/// first-appearance order and an explicit count per group.
+fn aggregate_judgment_audits(
+    audits: &[fluent_grounding::grounded::JudgmentAudit],
+) -> Vec<serde_json::Value> {
+    let mut groups: Vec<(serde_json::Value, usize)> = Vec::new();
+    for audit in audits {
+        let key = serde_json::json!({
+            "point": audit.point,
+            "version": audit.version,
+            "model": audit.model,
+            "fingerprint": audit.fingerprint,
+            "rung": audit.rung,
+            "degraded": audit.degraded,
+        });
+        if let Some((_, count)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+            *count += 1;
+        } else {
+            groups.push((key, 1));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(mut key, count)| {
+            if let Some(object) = key.as_object_mut() {
+                object.insert("count".to_string(), serde_json::json!(count));
+            }
+            key
+        })
+        .collect()
+}
+
+/// Compact investigation projection: bounded omitted candidates with an
+/// explicit total/reason summary, aggregated judgment audits, and deduped
+/// selection id lists. Served evidence/docs/gaps/provenance are untouched;
+/// `--trace` bypasses this and emits the full audit.
+fn compact_investigation_json(answer: &Answer) -> serde_json::Value {
+    let investigation = &answer.investigation;
+    let mut value = serde_json::to_value(investigation).unwrap_or(serde_json::Value::Null);
+    let Some(object) = value.as_object_mut() else {
+        return value;
+    };
+    object.insert(
+        "judgments".to_string(),
+        serde_json::Value::Array(aggregate_judgment_audits(&investigation.judgments)),
+    );
+    let omitted = &investigation.omitted_candidates;
+    let shown = &omitted[..omitted.len().min(EXPLAIN_JSON_OMITTED_CAP)];
+    let mut by_reason: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for candidate in omitted {
+        *by_reason.entry(candidate.reason).or_insert(0) += 1;
+    }
+    object.insert(
+        "omitted_candidates".to_string(),
+        serde_json::to_value(shown).unwrap_or(serde_json::Value::Null),
+    );
+    object.insert(
+        "omitted_summary".to_string(),
+        serde_json::json!({
+            "total": omitted.len(),
+            "shown": shown.len(),
+            "cap": EXPLAIN_JSON_OMITTED_CAP,
+            "by_reason": by_reason,
+        }),
+    );
+    let omitted_ids: std::collections::HashSet<&str> = omitted
+        .iter()
+        .map(|candidate| candidate.evidence_id.as_str())
+        .collect();
+    if let Some(selection) = object
+        .get_mut("selection")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let deduped = |ids: &[fluent_grounding::grounded::EvidenceId], drop_omitted: bool| {
+            let mut seen = std::collections::HashSet::new();
+            ids.iter()
+                .filter_map(|id| {
+                    let id = id.as_str();
+                    if (drop_omitted && omitted_ids.contains(id)) || !seen.insert(id.to_string()) {
+                        None
+                    } else {
+                        Some(id.to_string())
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        selection.insert(
+            "trimmed_record_ids".to_string(),
+            serde_json::to_value(deduped(&investigation.selection.trimmed_record_ids, true))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        selection.insert(
+            "trimmed_doc_ids".to_string(),
+            serde_json::to_value(deduped(&investigation.selection.trimmed_doc_ids, false))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        selection.insert(
+            "dropped_record_ids".to_string(),
+            serde_json::to_value(deduped(&investigation.selection.dropped_record_ids, false))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        selection.insert(
+            "dropped_doc_ids".to_string(),
+            serde_json::to_value(deduped(&investigation.selection.dropped_doc_ids, false))
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    value
+}
+
 /// JSON render of the answer; same rows as the Markdown twin.
 #[must_use]
 pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
+    render_answer_json_with_policy_and_trace(answer, &PRESENTATION_LEGACY, false)
+}
+
+/// JSON render with an explicit trace flag under the legacy policy.
+#[must_use]
+pub fn render_answer_json_with_trace(answer: &Answer, trace: bool) -> serde_json::Value {
+    render_answer_json_with_policy_and_trace(answer, &PRESENTATION_LEGACY, trace)
+}
+
+/// JSON render under an explicit presentation policy; caveats share the
+/// Markdown twin's one owner.
+#[must_use]
+pub fn render_answer_json_with_policy(
+    answer: &Answer,
+    policy: &PresentationPolicy,
+) -> serde_json::Value {
+    render_answer_json_with_policy_and_trace(answer, policy, false)
+}
+
+/// Trace-aware JSON render under an explicit presentation policy. The
+/// compact audit projection applies only to non-trace default output;
+/// `--trace` and every gate-off policy preserve the full audit bytes.
+#[must_use]
+pub fn render_answer_json_with_policy_and_trace(
+    answer: &Answer,
+    policy: &PresentationPolicy,
+    trace: bool,
+) -> serde_json::Value {
     // Round at the choke point: f32 widens to nine digits in JSON.
     let confidence = (f64::from(answer.confidence) * 100.0).round() / 100.0;
     // A JSON consumer never sees the Markdown caveats, and the gaps array
@@ -1278,7 +2035,7 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
     } else {
         answer.body.clone()
     };
-    let caveats = answer_caveats(answer);
+    let caveats = answer_caveats_with_policy(answer, policy);
     let evidence: Vec<serde_json::Value> = answer
         .evidence
         .iter()
@@ -1295,7 +2052,7 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
                 "symbol": item.symbol,
                 "symbol_id": item.symbol_id,
                 "kind": item.kind,
-                "citation": format!("{} :: {}", item.file, item.symbol),
+                "citation": crate::query::citation_label(&item.file, &item.symbol),
                 "signature": item.signature,
                 "docstring": item.doc,
                 "freshness": item.freshness.as_str(),
@@ -1332,6 +2089,11 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             all_gaps.push(serde_json::json!({"kind": gap.kind, "detail": gap.detail}));
         }
     }
+    let investigation = if policy.compact_audit_json && !trace {
+        compact_investigation_json(answer)
+    } else {
+        serde_json::to_value(&answer.investigation).unwrap_or(serde_json::Value::Null)
+    };
     serde_json::json!({
         "query": answer.query,
         "intent": answer.intent,
@@ -1350,21 +2112,44 @@ pub fn render_answer_json(answer: &Answer) -> serde_json::Value {
             "contract": "No calibrated answer-level correctness probability is emitted here; the existing `confidence` field is intent/classification provenance, not a correctness score.",
         },
         "evidence": evidence,
-        "investigation": answer.investigation,
+        "investigation": investigation,
         "docs": answer
             .docs
             .iter()
-            .map(|doc| serde_json::json!({
-                "file": doc.file,
-                "heading": doc.heading,
-                "citation": doc.citation(),
-                "start_line": doc.start_line,
-                "end_line": doc.end_line,
-                "total_lines": doc.total_lines,
-                "truncated": doc.truncated,
-                "coverage": doc.coverage,
-                "text": doc.text,
-            }))
+            .map(|doc| {
+                let mut value = serde_json::json!({
+                    "file": doc.file,
+                    "heading": doc.heading,
+                    "heading_path": doc.heading_path,
+                    "citation": doc.citation(),
+                    "start_line": doc.start_line,
+                    "end_line": doc.end_line,
+                    "total_lines": doc.total_lines,
+                    "truncated": doc.truncated,
+                    "coverage": doc.coverage,
+                    "store_verified": doc.store_verified,
+                    "text": doc.text,
+                });
+                if let Some(object) = value.as_object_mut() {
+                    if policy.docs_admission_diagnostics {
+                        object.insert(
+                            "heading_hit".to_string(),
+                            serde_json::json!(doc.heading_hit),
+                        );
+                        object.insert(
+                            "heading_focus".to_string(),
+                            serde_json::json!(doc.heading_focus),
+                        );
+                    }
+                    if let Some(branch) = &doc.branch {
+                        object.insert(
+                            "branch".to_string(),
+                            serde_json::to_value(branch).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                }
+                value
+            })
             .collect::<Vec<_>>(),
         "gaps": all_gaps,
         "provenance": {

@@ -22,7 +22,7 @@ pub use schema::DocumentSchema;
 pub use store::{CollectionStats, DocumentStore, IndexProgress, SearchQuery, SearchResult};
 pub use tree::{
     DocBranch, DocBranchContext, MarkdownDoc, MarkdownSection, TreeSearchQuery, TreeSearchResult,
-    TreeSectionHit, parse_markdown,
+    TreeSectionHit, close_open_fences, fence_marker_for_line, open_fence_marker, parse_markdown,
 };
 pub use types::{ChunkId, CollectionId, DocumentChunk, FileState};
 

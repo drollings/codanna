@@ -69,6 +69,25 @@ pub fn fuse_pools(
     fused_rows
 }
 
+/// Merge one recall leg's doctrine verdict into an accumulated verdict:
+/// abstention is OR, reasons accumulate in first-seen order without
+/// duplicates. The one doctrine-merge owner for every recall-leg join.
+#[must_use]
+pub fn merge_leg_doctrine(
+    abstained: bool,
+    reasons: &[String],
+    next_abstained: bool,
+    next_reasons: &[String],
+) -> (bool, Vec<String>) {
+    let mut merged = reasons.to_vec();
+    for reason in next_reasons {
+        if !merged.contains(reason) {
+            merged.push(reason.clone());
+        }
+    }
+    (abstained || next_abstained, merged)
+}
+
 pub(crate) fn collect_recall(
     facade: &IndexFacade,
     query: &str,
@@ -76,6 +95,44 @@ pub(crate) fn collect_recall(
     excerpt_cap: usize,
     config: &Settings,
     evidence: &mut Evidence,
+) {
+    collect_recall_with_depth(
+        facade,
+        query,
+        limit,
+        excerpt_cap,
+        config,
+        evidence,
+        EXPLAIN_RECALL_DEPTH,
+    );
+}
+
+/// Requested per-probe recall depth: gated probe-depth budget decoupled from
+/// judge `max_candidates`; disabled reproduces the legacy expression.
+#[must_use]
+pub fn explain_recall_requested_depth(
+    max_candidates: usize,
+    limit: usize,
+    explain_probe_depth: bool,
+) -> usize {
+    if explain_probe_depth {
+        EXPLAIN_RECALL_PROBE_DEPTH.max(limit).max(1)
+    } else {
+        max_candidates.max(limit).max(1)
+    }
+}
+
+/// Depth-aware recall collection; the default depth cap reproduces the
+/// historical `collect_recall` behavior exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_recall_with_depth(
+    facade: &IndexFacade,
+    query: &str,
+    limit: usize,
+    excerpt_cap: usize,
+    config: &Settings,
+    evidence: &mut Evidence,
+    depth_cap: usize,
 ) {
     let retrieval = query;
     if retrieval != query {
@@ -90,8 +147,12 @@ pub(crate) fn collect_recall(
             ],
         );
     }
-    let requested_depth = config.recall.max_candidates.max(limit).max(1);
-    let depth = requested_depth.min(EXPLAIN_RECALL_DEPTH);
+    let requested_depth = explain_recall_requested_depth(
+        config.recall.max_candidates,
+        limit,
+        config.recall.explain_probe_depth,
+    );
+    let depth = requested_depth.min(depth_cap.max(1));
     if depth < requested_depth {
         evidence.gaps.push(Gap {
             kind: "recall-depth-cap".into(),
@@ -315,7 +376,13 @@ pub(crate) fn collect_recall(
                 lexical_pooled
                     .iter()
                     .take(8)
-                    .map(|(item, _)| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
+                    .map(|(item, _)| {
+                        format!(
+                            "{}#{}",
+                            crate::query::citation_label(&item.file, &item.symbol),
+                            item.symbol_id
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(","),
             ),
@@ -324,7 +391,13 @@ pub(crate) fn collect_recall(
                 semantic_pooled
                     .iter()
                     .take(8)
-                    .map(|(item, _)| format!("{} :: {}#{}", item.file, item.symbol, item.symbol_id))
+                    .map(|(item, _)| {
+                        format!(
+                            "{}#{}",
+                            crate::query::citation_label(&item.file, &item.symbol),
+                            item.symbol_id
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(","),
             ),
@@ -360,20 +433,24 @@ pub(crate) fn collect_recall(
         // Doctrine accumulates across legs, never overwrites: both legs
         // ran, both verdicts stay visible.
         if let Some((abstained, reasons)) = lexical_doctrine.clone() {
-            evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
-            for reason in reasons {
-                if !evidence.doctrine_reasons.contains(&reason) {
-                    evidence.doctrine_reasons.push(reason);
-                }
-            }
+            let merged = merge_leg_doctrine(
+                evidence.doctrine_abstained,
+                &evidence.doctrine_reasons,
+                abstained,
+                &reasons,
+            );
+            evidence.doctrine_abstained = merged.0;
+            evidence.doctrine_reasons = merged.1;
         }
         if let Some((abstained, reasons)) = semantic_doctrine.clone() {
-            evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
-            for reason in reasons {
-                if !evidence.doctrine_reasons.contains(&reason) {
-                    evidence.doctrine_reasons.push(reason);
-                }
-            }
+            let merged = merge_leg_doctrine(
+                evidence.doctrine_abstained,
+                &evidence.doctrine_reasons,
+                abstained,
+                &reasons,
+            );
+            evidence.doctrine_abstained = merged.0;
+            evidence.doctrine_reasons = merged.1;
         }
         // Fuse: the semantic attempt stops being record-only — every
         // row from either leg joins the pool, RRF-ordered, deduped by
@@ -385,20 +462,24 @@ pub(crate) fn collect_recall(
         return;
     }
     if let Some((abstained, reasons)) = lexical_doctrine {
-        evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
-        for reason in reasons {
-            if !evidence.doctrine_reasons.contains(&reason) {
-                evidence.doctrine_reasons.push(reason);
-            }
-        }
+        let merged = merge_leg_doctrine(
+            evidence.doctrine_abstained,
+            &evidence.doctrine_reasons,
+            abstained,
+            &reasons,
+        );
+        evidence.doctrine_abstained = merged.0;
+        evidence.doctrine_reasons = merged.1;
     }
     if let Some((abstained, reasons)) = semantic_doctrine {
-        evidence.doctrine_abstained = evidence.doctrine_abstained || abstained;
-        for reason in reasons {
-            if !evidence.doctrine_reasons.contains(&reason) {
-                evidence.doctrine_reasons.push(reason);
-            }
-        }
+        let merged = merge_leg_doctrine(
+            evidence.doctrine_abstained,
+            &evidence.doctrine_reasons,
+            abstained,
+            &reasons,
+        );
+        evidence.doctrine_abstained = merged.0;
+        evidence.doctrine_reasons = merged.1;
     }
     if let Some(detail) = semantic_err {
         // Lexical ran dry, so the semantic outcome (even a failure)
@@ -440,7 +521,7 @@ pub(crate) fn item_from_search(
         hit.signature.as_deref(),
         hit.doc_comment.as_deref(),
         &[],
-        &format!("{file} :: {}", hit.name),
+        &crate::query::citation_label(&file, &hit.name),
         excerpt_cap,
     );
     let item = EvidenceItem {
@@ -451,6 +532,9 @@ pub(crate) fn item_from_search(
         kind,
         signature: truncate_excerpt(hit.signature.as_deref().unwrap_or(""), EXPLAIN_ITEM_CHARS),
         doc: truncate_excerpt(hit.doc_comment.as_deref().unwrap_or(""), EXPLAIN_ITEM_CHARS),
+        is_test: hit.is_test,
+        visibility: hit.visibility,
+        language_id: hit.language_id.clone(),
         callers: Vec::new(),
         callees: Vec::new(),
         gaps,
@@ -490,6 +574,7 @@ pub(crate) fn collect_card(config: &Settings, evidence: &mut Evidence) {
             detail: "project card differs from live files".to_string(),
         });
     }
-    let (text, _) = render_card(&card);
+    let (text, _) =
+        crate::query::render_card_with_fences(&card, config.presentation.card_closed_fences);
     evidence.card_text = Some(text);
 }

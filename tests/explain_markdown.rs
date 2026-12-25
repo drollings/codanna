@@ -6,12 +6,15 @@ use codanna::explain::docs::DocSection;
 use codanna::explain::evidence::EvidenceItem;
 use codanna::explain::investigation::Candidate;
 use codanna::explain::render::{
-    Answer, DoctrineProvenance, Provenance, Substantiation, answer_caveats, render_answer_json,
-    render_markdown,
+    Answer, DoctrineProvenance, PRESENTATION_CONCISE, PRESENTATION_LEGACY, Provenance,
+    Substantiation, answer_caveats, render_answer_json, render_answer_json_with_policy,
+    render_markdown, render_markdown_with_policy,
 };
 use codanna::explain::snippet::{CallSite, SourceSnippet};
 use codanna::explain::synthesize::ModelIdentity;
-use codanna::query::{Freshness, Gap};
+use codanna::query::{
+    Freshness, Gap, apply_budget_with_fences, build_card, render_card, render_card_with_fences,
+};
 
 fn item(symbol: &str, file: &str, kind: &str) -> EvidenceItem {
     EvidenceItem {
@@ -24,6 +27,9 @@ fn item(symbol: &str, file: &str, kind: &str) -> EvidenceItem {
         kind: kind.to_string(),
         signature: format!("pub fn {symbol}() -> u32"),
         doc: format!("Does {symbol} work."),
+        is_test: None,
+        visibility: None,
+        language_id: None,
         callers: vec!["caller_one".to_string()],
         callees: vec!["callee_one".to_string()],
         gaps: Vec::new(),
@@ -108,6 +114,69 @@ fn assert_caveat_twin(answer: &Answer, markdown: &str) -> serde_json::Value {
         "JSON caveats use the one shared owner"
     );
     json
+}
+
+#[test]
+fn card_budget_fence_repair_closes_open_blocks_only_behind_gate() {
+    use codanna::documents::tree::open_fence_marker;
+    use codanna::query::Intent;
+    assert!(!Settings::default().presentation.card_closed_fences);
+    let over = format!(
+        "# Demo\n```rust\n{}\n",
+        "let long_line = \"still inside a fenced code block\";\n".repeat(400)
+    );
+    let legacy_text = "```rust\nlet x = 1;\n";
+    let (legacy_short, legacy_gap) =
+        apply_budget_with_fences(legacy_text, Intent::Orientation, false);
+    assert!(legacy_gap.is_none());
+    assert_eq!(legacy_short, legacy_text, "gate off leaves bytes unchanged");
+    assert!(open_fence_marker(&legacy_short).is_some());
+
+    let (closed_short, _) = apply_budget_with_fences(legacy_text, Intent::Orientation, true);
+    assert!(
+        open_fence_marker(&closed_short).is_none(),
+        "open fence closed: {closed_short}"
+    );
+    assert!(closed_short.trim_end().ends_with("```"));
+
+    let (off_over, off_gap) = apply_budget_with_fences(&over, Intent::Orientation, false);
+    assert!(off_gap.is_some(), "overflow labelled");
+    assert!(
+        open_fence_marker(&off_over).is_some(),
+        "gate off keeps legacy cut"
+    );
+    let (on_over, on_gap) = apply_budget_with_fences(&over, Intent::Orientation, true);
+    assert!(on_gap.is_some(), "overflow still labelled");
+    assert!(
+        open_fence_marker(&on_over).is_none(),
+        "gate on closes truncated fence"
+    );
+    assert!(
+        on_over.chars().count() <= codanna::query::budget_for(Intent::Orientation),
+        "closed fence stays within the card budget"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"fence-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Fence demo\n\n```rust\nlet unfinished = 1;\n",
+    )
+    .expect("readme");
+    let card = build_card(dir.path());
+    let (legacy_card, _) = render_card(&card);
+    let (off_card, _) = render_card_with_fences(&card, false);
+    assert_eq!(legacy_card, off_card, "gate-off card bytes unchanged");
+    assert!(open_fence_marker(&legacy_card).is_some());
+    let (on_card, _) = render_card_with_fences(&card, true);
+    assert!(
+        open_fence_marker(&on_card).is_none(),
+        "card README fence closed: {on_card}"
+    );
 }
 
 #[test]
@@ -305,6 +374,7 @@ fn mechanism_markdown_is_progressive_and_bounded() {
         items.push(row);
     }
     let docs = vec![DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Indexing pipeline".to_string(),
         start_line: 10,
@@ -389,7 +459,7 @@ fn served_limit_and_descriptions_are_kept_in_the_citation_list() {
 }
 
 #[test]
-fn function_body_default_window_is_80_lines() {
+fn function_body_serves_the_whole_block() {
     let mut row = item("long_function", "src/demo.rs", "Function");
     row.signature = "pub fn long_function() {".to_string();
     row.doc = "Long function.".to_string();
@@ -416,18 +486,21 @@ fn function_body_default_window_is_80_lines() {
     let markdown = render_markdown(&answer, false);
     assert!(markdown.contains("## Code"));
     assert!(
-        markdown.contains("step_80();"),
-        "80 lines are shown:\n{markdown}"
+        markdown.contains("step_100();"),
+        "the whole block is shown, past any former 80-line window:\n{markdown}"
     );
     assert!(
-        !markdown.contains("step_81();"),
-        "default line limit is 80:\n{markdown}"
+        markdown.contains("lines 1-100"),
+        "the citation names the beginning/ending lines:\n{markdown}"
     );
-    assert!(markdown.contains("Showing 80 of 100 lines"));
+    assert!(
+        !markdown.contains("Showing"),
+        "nothing is withheld, so no truncation note:\n{markdown}"
+    );
 }
 
 #[test]
-fn internal_grounding_and_accounting_lines_are_debug_only() {
+fn grounding_doubt_is_visible_in_default_markdown_and_trace() {
     let mut answer = answer(
         "conceptual",
         "Grounding did not substantiate the question; the indexed rows below are leads.\n\n### heading\n",
@@ -457,17 +530,36 @@ fn internal_grounding_and_accounting_lines_are_debug_only() {
         default.contains("`src/alpha.rs :: alpha_worker`"),
         "answer row remains:\n{default}"
     );
-    for hidden in [
-        "Grounding abstained",
-        "Grounding did not substantiate",
-        "ranked candidate",
-        "acquisition cap",
-    ] {
+    // Exact twin parity: grounding doubt (caveat + digest lead) is
+    // visible in default Markdown exactly as JSON carries it; only
+    // candidate accounting stays trace-only.
+    for shown in ["Grounding abstained", "Grounding did not substantiate"] {
         assert!(
-            !default.contains(hidden),
-            "default output hides {hidden:?}:\n{default}"
+            default.contains(shown),
+            "default output shows {shown:?}:\n{default}"
         );
     }
+    for hidden in ["ranked candidate", "acquisition cap"] {
+        assert!(
+            !default.contains(hidden),
+            "default output hides accounting {hidden:?}:\n{default}"
+        );
+    }
+    let default_caveats: Vec<&str> = default
+        .lines()
+        .filter_map(|line| line.strip_prefix("> Caveat: "))
+        .collect();
+    assert_eq!(
+        default_caveats,
+        answer_caveats(&answer),
+        "default markdown caveat lines equal the shared owner in order"
+    );
+    assert!(
+        default.contains(
+            "Grounding did not substantiate the question; the indexed rows below are leads."
+        ),
+        "digest lead parity in default mode:\n{default}"
+    );
 
     let verbose = render_markdown(&answer, true);
     for shown in [
@@ -481,6 +573,15 @@ fn internal_grounding_and_accounting_lines_are_debug_only() {
             "verbose output restores {shown:?}:\n{verbose}"
         );
     }
+    let trace_caveats: Vec<&str> = verbose
+        .lines()
+        .filter_map(|line| line.strip_prefix("> Caveat: "))
+        .collect();
+    assert_eq!(
+        trace_caveats,
+        answer_caveats(&answer),
+        "trace never removes caveats"
+    );
 
     let json = render_answer_json(&answer);
     assert!(
@@ -543,4 +644,414 @@ fn json_twin_keeps_complete_fields_when_markdown_omits_view_rows() {
         );
     }
     assert!(markdown.contains("[stale excerpt]"));
+}
+
+fn gated_policy(
+    inline_absence_gap: bool,
+    ambiguous_identity: bool,
+) -> codanna::explain::render::PresentationPolicy {
+    let mut policy = PRESENTATION_CONCISE;
+    policy.inline_absence_gap = inline_absence_gap;
+    policy.ambiguous_identity = ambiguous_identity;
+    policy
+}
+
+#[test]
+fn inline_absence_premise_caveats_are_gated_and_twin_parity() {
+    let row = item("alpha", "src/lib.rs", "Function");
+    let mut answer = answer(
+        "conceptual",
+        "body prose",
+        vec![row],
+        Vec::new(),
+        vec![
+            Gap {
+                kind: "unresolved-reference".to_string(),
+                detail: "'DependencyGraph' did not resolve in the indexed workspace".to_string(),
+            },
+            Gap {
+                kind: "no-definition".to_string(),
+                detail: "'MissingThing' matches no indexed symbol".to_string(),
+            },
+            Gap {
+                kind: "absent-subject-capped".to_string(),
+                detail: "serving 3 of 5 rows; unresolved reference has no subject-matching witness or qualified documentation".to_string(),
+            },
+            Gap {
+                kind: "premise-unavailable".to_string(),
+                detail: "serving 0 of 0 rows; no served row or qualified documentation grounds the named entity/technology premise (graph database)".to_string(),
+            },
+        ],
+    );
+    answer.subject = vec!["missingthing".to_string()];
+    answer.terms = vec!["missingthing".to_string()];
+    let off_md = render_markdown_with_policy(&answer, false, &PRESENTATION_LEGACY);
+    let off_json = render_answer_json_with_policy(&answer, &PRESENTATION_LEGACY);
+    let legacy_md = render_markdown(&answer, false);
+    let legacy_json = render_answer_json(&answer);
+    assert_eq!(off_md, legacy_md, "gate-off Markdown bytes unchanged");
+    assert_eq!(off_json, legacy_json, "gate-off JSON bytes unchanged");
+    assert!(!off_md.contains("Unresolved reference:"));
+    assert!(!off_md.contains("absent-subject"));
+    assert!(!off_md.contains("premise-unavailable"));
+
+    let policy = gated_policy(true, false);
+    let md = render_markdown_with_policy(&answer, false, &policy);
+    let json = render_answer_json_with_policy(&answer, &policy);
+    let caveats: Vec<String> = json["caveats"]
+        .as_array()
+        .expect("caveats")
+        .iter()
+        .map(|value| value.as_str().expect("caveat").to_string())
+        .collect();
+    assert!(
+        caveats.iter().any(|c| c.contains("Unresolved reference:")),
+        "{caveats:?}"
+    );
+    assert!(
+        caveats.iter().any(|c| c.contains("Not found:")),
+        "{caveats:?}"
+    );
+    assert!(
+        caveats.iter().any(|c| c.starts_with("serving 3 of 5")),
+        "{caveats:?}"
+    );
+    assert!(
+        caveats.iter().any(|c| c.starts_with("serving 0 of 0")),
+        "{caveats:?}"
+    );
+    for caveat in &caveats {
+        assert!(md.contains(&format!("> Caveat: {caveat}")), "{caveat}");
+        assert!(caveat.len() <= 240, "bounded caveat: {caveat}");
+    }
+    assert_eq!(
+        md.lines()
+            .filter_map(|line| line.strip_prefix("> Caveat: "))
+            .collect::<Vec<_>>(),
+        caveats.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    // JSON evidence/citations stay identical across the presentation gate.
+    assert_eq!(
+        render_answer_json_with_policy(&answer, &PRESENTATION_LEGACY)["evidence"],
+        json["evidence"]
+    );
+}
+
+#[test]
+fn ambiguity_identity_adds_symbol_id_and_distinguisher_only_behind_gate() {
+    let mut first = item("collect", "src/a.rs", "Function");
+    first.symbol_id = 11;
+    first.signature = "pub fn collect(items: &[u32]) -> u32".to_string();
+    let mut second = item("collect", "src/b.rs", "Struct");
+    second.symbol_id = 22;
+    second.signature = "pub struct collect".to_string();
+    let ambiguous = answer(
+        "definition",
+        "body prose",
+        vec![first, second],
+        Vec::new(),
+        vec![Gap {
+            kind: "ambiguity".to_string(),
+            detail: "'collect' matches 2 symbol(s): symbol_id:11, symbol_id:22".to_string(),
+        }],
+    );
+    let mut policy = gated_policy(false, false);
+    policy.ambiguous_identity = true;
+    let legacy = render_markdown_with_policy(&ambiguous, false, &PRESENTATION_LEGACY);
+    assert!(
+        !legacy.contains("symbol_id:"),
+        "gate off hides identity:\n{legacy}"
+    );
+    let gated = render_markdown_with_policy(&ambiguous, false, &policy);
+    assert!(gated.contains("symbol_id:11"), "{gated}");
+    assert!(gated.contains("symbol_id:22"), "{gated}");
+    assert!(
+        gated.contains("Function") && gated.contains("Struct"),
+        "{gated}"
+    );
+    assert!(
+        gated.contains("fn collect("),
+        "signature distinguisher rides: {gated}"
+    );
+    assert!(
+        !gated.contains("src/a.rs:") && !gated.contains("src/b.rs:"),
+        "no line numbers in citations: {gated}"
+    );
+    assert_eq!(
+        render_answer_json_with_policy(&ambiguous, &policy)["evidence"],
+        render_answer_json_with_policy(&ambiguous, &PRESENTATION_LEGACY)["evidence"],
+        "JSON evidence is unchanged by a Markdown identity suffix"
+    );
+
+    // Control: unique unambiguous rows get no identity suffix even with gate on.
+    let unique = answer(
+        "definition",
+        "body prose",
+        vec![item("alpha", "src/a.rs", "Function")],
+        Vec::new(),
+        Vec::new(),
+    );
+    let unique_md = render_markdown_with_policy(&unique, false, &policy);
+    assert!(!unique_md.contains("symbol_id:"));
+}
+
+#[test]
+fn citation_label_is_the_single_display_formatter() {
+    assert_eq!(
+        codanna::query::citation_label("src/lib.rs", "alpha"),
+        "src/lib.rs :: alpha"
+    );
+    // Same canonical delimiter as the ambiguity/markdown shape: no symbol id
+    // or line number leaks into display citations.
+    assert_eq!(
+        codanna::query::citation_label("src/lib.rs", "alpha"),
+        "src/lib.rs :: alpha"
+    );
+    let citation = codanna::query::Citation {
+        file: "src/lib.rs".to_string(),
+        symbol: "alpha".to_string(),
+        symbol_id: 9,
+        kind: "Function".to_string(),
+        freshness: Freshness::Fresh,
+    };
+    assert_eq!(
+        codanna::query::citation_key(&citation),
+        codanna::query::citation_label("src/lib.rs", "alpha")
+    );
+}
+
+#[test]
+fn compact_audit_json_bounds_audit_without_dropping_served_twin() {
+    use codanna::explain::investigation::Candidate;
+    use codanna::explain::render::{
+        EXPLAIN_JSON_OMITTED_CAP, render_answer_json, render_answer_json_with_policy,
+        render_answer_json_with_policy_and_trace, render_answer_json_with_trace,
+    };
+    use fluent_grounding::grounded::{EvidenceId, JudgmentAudit, SelectionReport};
+
+    let audit = |rung: &str, degraded: bool| JudgmentAudit {
+        point: "recall.relevance".to_string(),
+        version: 1,
+        model: "model".to_string(),
+        fingerprint: "fp".to_string(),
+        rung: rung.to_string(),
+        degraded,
+    };
+    let mut answer = answer(
+        "definition",
+        "body prose",
+        vec![item("alpha", "src/lib.rs", "Function")],
+        Vec::new(),
+        vec![Gap {
+            kind: "recall-capped".to_string(),
+            detail: "lexical pool reached depth 8".to_string(),
+        }],
+    );
+    answer.investigation.judgments = vec![
+        audit("judged", false),
+        audit("judged", false),
+        audit("fallback", true),
+    ];
+    let omitted: Vec<Candidate> = (0..(EXPLAIN_JSON_OMITTED_CAP + 4))
+        .map(|index| Candidate {
+            evidence_id: format!("src/f{index}.rs:{index:010}"),
+            citation: format!("src/f{index}.rs :: sym{index}"),
+            symbol_id: index as u32 + 1,
+            kind: "Function".to_string(),
+            freshness: "fresh",
+            phase: "rank-trim",
+            reason: if index % 2 == 0 {
+                "serving-limit"
+            } else {
+                "acquisition-cap"
+            },
+        })
+        .collect();
+    answer.investigation.omitted_candidates = omitted.clone();
+    answer.investigation.selection = SelectionReport {
+        record_limit: 1,
+        doc_limit: 3,
+        retained_records: 1,
+        retained_docs: 0,
+        trimmed_record_ids: omitted
+            .iter()
+            .map(|candidate| EvidenceId::new(candidate.evidence_id.clone()))
+            .chain(std::iter::once(EvidenceId::new("unrelated:symbol")))
+            .collect(),
+        trimmed_doc_ids: vec![
+            EvidenceId::new("doc-identity"),
+            EvidenceId::new("doc-identity"),
+        ],
+        dropped_record_ids: Vec::new(),
+        dropped_doc_ids: Vec::new(),
+    };
+
+    let legacy = render_answer_json(&answer);
+    let mut compact_policy = PRESENTATION_LEGACY;
+    compact_policy.compact_audit_json = true;
+    let compact = render_answer_json_with_policy(&answer, &compact_policy);
+    for key in [
+        "evidence",
+        "docs",
+        "gaps",
+        "provenance",
+        "caveats",
+        "answer",
+        "query",
+        "intent",
+        "confidence",
+        "scope",
+    ] {
+        assert_eq!(
+            compact[key], legacy[key],
+            "compact audit keeps served twin field {key}"
+        );
+    }
+    let judgments = compact["investigation"]["judgments"]
+        .as_array()
+        .expect("judgments");
+    assert_eq!(
+        judgments.len(),
+        2,
+        "duplicate audits aggregate: {judgments:?}"
+    );
+    let counts: usize = judgments
+        .iter()
+        .map(|audit| audit["count"].as_u64().expect("count") as usize)
+        .sum();
+    assert_eq!(counts, 3, "aggregate counts cover every audit");
+    assert_eq!(judgments[0]["count"], serde_json::json!(2));
+    assert_eq!(judgments[0]["point"], serde_json::json!("recall.relevance"));
+    assert_eq!(judgments[1]["degraded"], serde_json::json!(true));
+    let capped = compact["investigation"]["omitted_candidates"]
+        .as_array()
+        .expect("omitted candidates");
+    assert_eq!(capped.len(), EXPLAIN_JSON_OMITTED_CAP);
+    let summary = &compact["investigation"]["omitted_summary"];
+    assert_eq!(summary["total"], serde_json::json!(omitted.len()));
+    assert_eq!(
+        summary["shown"],
+        serde_json::json!(EXPLAIN_JSON_OMITTED_CAP)
+    );
+    assert_eq!(summary["cap"], serde_json::json!(EXPLAIN_JSON_OMITTED_CAP));
+    assert_eq!(
+        summary["by_reason"]["serving-limit"],
+        serde_json::json!(omitted.len().div_ceil(2))
+    );
+    assert_eq!(
+        summary["by_reason"]["acquisition-cap"],
+        serde_json::json!(omitted.len() / 2)
+    );
+    assert_eq!(
+        compact["investigation"]["selection"]["trimmed_record_ids"],
+        serde_json::json!(["unrelated:symbol"]),
+        "trimmed ids already represented by omitted candidates dedupe away"
+    );
+    assert_eq!(
+        compact["investigation"]["selection"]["trimmed_doc_ids"],
+        serde_json::json!(["doc-identity"]),
+        "raw audit id lists dedupe within themselves"
+    );
+
+    // Full trace and gate-off output stay byte-identical to the old audit.
+    let traced = render_answer_json_with_policy_and_trace(&answer, &compact_policy, true);
+    assert_eq!(traced, legacy, "--trace restores the full audit");
+    assert_eq!(
+        render_answer_json_with_policy(&answer, &PRESENTATION_LEGACY),
+        legacy,
+        "gate off stays byte-identical"
+    );
+    assert_eq!(
+        render_answer_json_with_trace(&answer, false),
+        legacy,
+        "legacy trace wrapper preserves default audit bytes"
+    );
+}
+
+#[test]
+fn docs_admission_diagnostics_are_gated_json_fields() {
+    use codanna::explain::render::render_answer_json_with_policy;
+    let doc = DocSection {
+        file: "README.md".to_string(),
+        heading: "Install".to_string(),
+        heading_path: vec!["Guide".to_string(), "Install".to_string()],
+        start_line: 3,
+        end_line: 5,
+        total_lines: 3,
+        text: "# Install\nInstall alpha engine steps.".to_string(),
+        truncated: false,
+        coverage: 2,
+        heading_hit: true,
+        heading_focus: 0.75,
+        store_verified: true,
+        branch: None,
+    };
+    let answer = answer("conceptual", "body", Vec::new(), vec![doc], Vec::new());
+    let legacy = render_answer_json(&answer);
+    assert!(legacy["docs"][0].get("heading_hit").is_none());
+    assert!(legacy["docs"][0].get("heading_focus").is_none());
+    let mut policy = PRESENTATION_LEGACY;
+    policy.docs_admission_diagnostics = true;
+    let gated = render_answer_json_with_policy(&answer, &policy);
+    assert_eq!(gated["docs"][0]["heading_hit"], serde_json::json!(true));
+    assert_eq!(gated["docs"][0]["heading_focus"], serde_json::json!(0.75));
+    assert_eq!(gated["evidence"], legacy["evidence"]);
+    assert_eq!(gated["caveats"], legacy["caveats"]);
+}
+
+#[test]
+fn concise_docs_lead_suppresses_irrelevant_related_only_behind_gate() {
+    use codanna::explain::evidence::JudgeMark;
+    let mut irrelevant = item("beta", "src/beta.rs", "Function");
+    irrelevant.judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let mut relevant = item("alpha", "src/alpha.rs", "Function");
+    relevant.judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let doc = DocSection {
+        file: "README.md".to_string(),
+        heading: "Install".to_string(),
+        heading_path: vec!["Guide".to_string(), "Install".to_string()],
+        start_line: 3,
+        end_line: 5,
+        total_lines: 3,
+        text: "# Install\nInstall alpha engine steps.".to_string(),
+        truncated: false,
+        coverage: 5,
+        heading_hit: true,
+        heading_focus: 1.0,
+        store_verified: true,
+        branch: None,
+    };
+    let mut answer = answer(
+        "conceptual",
+        "README.md :: Install\nInstall alpha engine steps.\n",
+        vec![irrelevant, relevant],
+        vec![doc],
+        Vec::new(),
+    );
+    answer.provenance.body_source = "deterministic excerpt".to_string();
+    let gate_off = render_markdown_with_policy(&answer, false, &PRESENTATION_CONCISE);
+    assert!(gate_off.contains("src/beta.rs :: beta"), "{gate_off}");
+    assert!(gate_off.contains("src/alpha.rs :: alpha"), "{gate_off}");
+    let mut policy = PRESENTATION_CONCISE;
+    policy.docs_lead_suppresses_related = true;
+    let gated = render_markdown_with_policy(&answer, false, &policy);
+    assert!(
+        !gated.contains("src/beta.rs :: beta"),
+        "irrelevant related row suppressed: {gated}"
+    );
+    assert!(gated.contains("src/alpha.rs :: alpha"), "{gated}");
+    let json = render_answer_json_with_policy(&answer, &policy);
+    assert_eq!(
+        json["evidence"].as_array().expect("evidence").len(),
+        2,
+        "JSON retains every served row"
+    );
 }

@@ -780,7 +780,7 @@ pub enum DocumentAction {
 pub enum RetrieveQuery {
     /// Find a symbol by name
     #[command(
-        after_help = "Examples:\n  codanna retrieve symbol main\n  codanna retrieve symbol symbol_id:1771\n  codanna retrieve symbol name:main --json\n  codanna retrieve symbol MyStruct --json | jq '.file'\n  codanna retrieve symbol main --json --fields=id,name,file_path"
+        after_help = "Examples:\n  codanna retrieve symbol main\n  codanna retrieve symbol symbol_id:1771\n  codanna retrieve symbol name:main --json\n  codanna retrieve symbol MyStruct --json | jq '.file'\n  codanna retrieve symbol main --json --fields=id,name,file_path\nTargets: a name, a bare numeric id, symbol_id:<id>, Class.member, or module::member; contradictory name+symbol_id fails closed."
     )]
     Symbol {
         /// Positional arguments (symbol name and/or key:value pairs)
@@ -796,7 +796,7 @@ pub enum RetrieveQuery {
 
     /// Show what functions a given function calls
     #[command(
-        after_help = "Examples:\n  codanna retrieve calls process_file\n  codanna retrieve calls symbol_id:1771\n  codanna retrieve calls function:process_file --json\n  codanna retrieve calls main --json --fields=name,file_path"
+        after_help = "Examples:\n  codanna retrieve calls process_file\n  codanna retrieve calls symbol_id:1771\n  codanna retrieve calls function:process_file --json\n  codanna retrieve calls main --json --fields=name,file_path\nTargets: a name, a bare numeric id, symbol_id:<id>, Class.member, or module::member; contradictory name+symbol_id fails closed."
     )]
     Calls {
         /// Positional arguments (function name and/or key:value pairs)
@@ -812,7 +812,7 @@ pub enum RetrieveQuery {
 
     /// Show what functions call a given function
     #[command(
-        after_help = "Examples:\n  codanna retrieve callers main\n  codanna retrieve callers symbol_id:1771\n  codanna retrieve callers function:main --json\n  codanna retrieve callers main --json --fields=name,file_path"
+        after_help = "Examples:\n  codanna retrieve callers main\n  codanna retrieve callers symbol_id:1771\n  codanna retrieve callers function:main --json\n  codanna retrieve callers main --json --fields=name,file_path\nTargets: a name, a bare numeric id, symbol_id:<id>, Class.member, or module::member; contradictory name+symbol_id fails closed."
     )]
     Callers {
         /// Positional arguments (function name and/or key:value pairs)
@@ -828,7 +828,7 @@ pub enum RetrieveQuery {
 
     /// Show what types implement a given trait
     #[command(
-        after_help = "Examples:\n  codanna retrieve implementations Parser\n  codanna retrieve implementations trait:Parser --json\n  codanna retrieve implementations Parser --json --fields=name,file_path"
+        after_help = "Examples:\n  codanna retrieve implementations Parser\n  codanna retrieve implementations trait:Parser --json\n  codanna retrieve implementations Parser --json --fields=name,file_path\nTargets: a name, a bare numeric id, symbol_id:<id>, Class.member, or module::member; contradictory name+symbol_id fails closed."
     )]
     Implementations {
         /// Positional arguments (trait name and/or key:value pairs)
@@ -844,7 +844,7 @@ pub enum RetrieveQuery {
 
     /// Search for symbols using full-text search
     #[command(
-        after_help = "Examples:\n  # Traditional flag format\n  codanna retrieve search \"parse\" --limit 5 --kind function\n  \n  # Key:value format (Unix-style)\n  codanna retrieve search query:parse limit:5 kind:function\n  \n  # Mixed format\n  codanna retrieve search \"parse\" limit:5 --json\n  codanna retrieve search \"parse\" --json --fields=name,file_path"
+        after_help = "Examples:\n  # Traditional flag format\n  codanna retrieve search \"parse\" --limit 5 --kind function\n  \n  # Key:value format (Unix-style)\n  codanna retrieve search query:parse limit:5 kind:function\n  \n  # Mixed format\n  codanna retrieve search \"parse\" limit:5 --json\n  codanna retrieve search \"parse\" --json --fields=name,file_path\nTargets: a name, a bare numeric id, symbol_id:<id>, Class.member, or module::member; contradictory name+symbol_id fails closed."
     )]
     Search {
         /// Positional arguments (query and/or key:value pairs)
@@ -874,7 +874,7 @@ pub enum RetrieveQuery {
 
     /// Show information about a symbol
     #[command(
-        after_help = "Examples:\n  codanna retrieve describe SimpleIndexer\n  codanna retrieve describe symbol:SimpleIndexer --json\n  codanna retrieve describe main --json --fields=name,kind,calls"
+        after_help = "Examples:\n  codanna retrieve describe SimpleIndexer\n  codanna retrieve describe symbol:SimpleIndexer --json\n  codanna retrieve describe main --json --fields=name,kind,calls\nTargets: a name, a bare numeric id, symbol_id:<id>, Class.member, or module::member; contradictory name+symbol_id fails closed."
     )]
     Describe {
         /// Positional arguments (symbol name and/or key:value pairs)

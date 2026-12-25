@@ -180,7 +180,7 @@ impl PurposeRecord {
     /// Citation identity: `path :: file purpose` and kin.
     #[must_use]
     pub fn citation(&self) -> String {
-        format!("{} :: {}", self.subject.label(), self.subject.heading())
+        crate::query::citation_label(&self.subject.label(), self.subject.heading())
     }
 
     /// Freshness against live source bytes: matching hash is fresh,

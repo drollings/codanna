@@ -14,9 +14,7 @@ use crate::query::{
     tokens_with_camel_subtokens, whole_token_match,
 };
 
-use super::evidence::{
-    EvidenceItem, is_definition_kind, is_fixture_path, path_penalty, row_identity_key,
-};
+use super::evidence::{EvidenceItem, is_definition_kind, row_identity_key};
 
 /// Query structure used by the task-value projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +31,8 @@ pub struct QueryShape {
     pub content_terms: Vec<String>,
     /// Query capability domains, most specific first.
     pub domains: Vec<String>,
+    /// Whether stored `is_test` attribution participates in ranking.
+    pub is_test_attribution: bool,
 }
 
 impl QueryShape {
@@ -59,7 +59,15 @@ impl QueryShape {
             terms: terms.to_vec(),
             content_terms: terms.to_vec(),
             domains,
+            is_test_attribution: false,
         }
+    }
+
+    /// Enable stored test attribution for this shape (gated ranking path).
+    #[must_use]
+    pub fn with_is_test_attribution(mut self, enabled: bool) -> Self {
+        self.is_test_attribution = enabled;
+        self
     }
 
     /// Build from the shared query-content projection: focused text,
@@ -88,6 +96,7 @@ impl QueryShape {
             terms,
             content_terms: content.content_terms.clone(),
             domains,
+            is_test_attribution: false,
         }
     }
 
@@ -102,6 +111,7 @@ impl QueryShape {
             terms: terms.to_vec(),
             content_terms: terms.to_vec(),
             domains: Vec::new(),
+            is_test_attribution: false,
         }
     }
 
@@ -120,6 +130,7 @@ impl QueryShape {
             content_terms: terms.clone(),
             terms,
             domains: Vec::new(),
+            is_test_attribution: false,
         }
     }
 }
@@ -573,8 +584,23 @@ impl QueryRankContext {
         adjacency: &HashMap<u32, HashSet<u32>>,
         taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
     ) -> Self {
+        Self::from_query_and_rows_with_taxonomy_and_attribution(
+            query, rows, adjacency, taxonomy, false,
+        )
+    }
+
+    /// Build with an explicit stored-test-attribution gate.
+    #[must_use]
+    pub fn from_query_and_rows_with_taxonomy_and_attribution<'a>(
+        query: &str,
+        rows: impl IntoIterator<Item = &'a EvidenceItem>,
+        adjacency: &HashMap<u32, HashSet<u32>>,
+        taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
+        is_test_attribution: bool,
+    ) -> Self {
         let content = crate::query::query_content(query);
-        let shape = QueryShape::from_content(&content);
+        let shape =
+            QueryShape::from_content(&content).with_is_test_attribution(is_test_attribution);
         Self::from_shape_and_rows_full(shape, rows, adjacency, taxonomy)
     }
 
@@ -1099,8 +1125,8 @@ fn matching_subject_count(terms: &[&String], tokens: &HashSet<String>) -> usize 
 }
 
 /// Explicit tiered structural subject witnesses over existing row data.
-/// `matches` preserves the legacy unique-term count over name + caller/callee
-/// + doc evidence for the default key; the separate tiers are pure
+/// `matches` preserves the legacy unique-term count over name, caller/callee,
+/// and doc evidence for the default key; the separate tiers are pure
 /// candidate features: symbol name (highest), edge/usage, signature/doc
 /// (lowest). All share the same whole-word/stem matcher and generic filter.
 fn subject_witnesses(item: &EvidenceItem, subject_terms: &[String]) -> SubjectWitnesses {
@@ -1320,13 +1346,24 @@ fn domain_guarded_path_witness(
 /// use location/name-shape only for configuration/error hints.
 #[must_use]
 pub fn target_nature_of(item: &EvidenceItem) -> TargetNature {
-    let lower_name = item.symbol.to_lowercase();
-    let test_named = lower_name.starts_with("test_")
-        || lower_name.ends_with("_test")
-        || lower_name.starts_with("tests_");
-    if is_fixture_path(&item.file) || test_named {
+    target_nature_of_with_attribution(item, false)
+}
+
+/// Target nature with explicit stored test attribution gating.
+#[must_use]
+pub fn target_nature_of_with_attribution(
+    item: &EvidenceItem,
+    is_test_attribution: bool,
+) -> TargetNature {
+    let attribution = crate::query::test_attribution(
+        &item.file,
+        &item.symbol,
+        is_test_attribution.then_some(item.is_test).flatten(),
+    );
+    if attribution.is_test_or_fixture() {
         return TargetNature::Test;
     }
+    let lower_name = item.symbol.to_lowercase();
     match item.kind.as_str() {
         "Module" => TargetNature::Module,
         "Function" | "Method" | "Macro" => TargetNature::Callable,
@@ -1414,13 +1451,20 @@ fn is_module_owner_file(file: &str) -> bool {
 /// - `Locate` (and definition-intent locate-style queries) prefer module /
 ///   definition owners and canonical definitions;
 /// - `Lookup`/`Tour`/`Unknown` keep legacy definition-kind preference.
+///
 /// Candidate ranking input only; excluded from the default key until
 /// calibrated. No producer confidence or judge label enters.
 #[must_use]
 pub fn target_nature_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
-    let nature = target_nature_of(item);
+    let nature = target_nature_of_with_attribution(item, shape.is_test_attribution);
     let definition = is_definition_kind(&item.kind);
-    let canonical = definition && path_penalty(&item.file, &item.symbol) == 0;
+    let canonical = definition
+        && crate::query::path_penalty_with_attribution(
+            &item.file,
+            &item.symbol,
+            item.is_test,
+            shape.is_test_attribution,
+        ) == 0;
     if shape.operation == Operation::Define {
         if let Some(wanted) = named_target_nature(shape) {
             return if nature == wanted {
@@ -1472,7 +1516,12 @@ pub fn target_nature_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
     if shape.operation == Operation::Locate
         || (shape.intent == Intent::Definition && shape.operation != Operation::Define)
     {
-        let production = path_penalty(&item.file, &item.symbol) == 0;
+        let production = crate::query::path_penalty_with_attribution(
+            &item.file,
+            &item.symbol,
+            item.is_test,
+            shape.is_test_attribution,
+        ) == 0;
         if nature == TargetNature::Module || (is_module_owner_file(&item.file) && production) {
             return 3;
         }
@@ -1536,7 +1585,12 @@ fn task_value_features_parts(
     row_domains: Option<&[(String, f32)]>,
 ) -> TaskValueFeatures {
     let hit = grounded_hit(item);
-    let path_penalty = path_penalty(&item.file, &item.symbol);
+    let path_penalty = crate::query::path_penalty_with_attribution(
+        &item.file,
+        &item.symbol,
+        item.is_test,
+        shape.is_test_attribution,
+    );
     let production = match path_penalty {
         0 => 2,
         1 => 1,
@@ -1610,11 +1664,16 @@ pub fn conceptual_demotion_fit(item: &EvidenceItem, shape: &QueryShape) -> u8 {
     if explicit {
         return CONCEPTUAL_DEMOTION_MAX_FIT;
     }
-    let penalty = path_penalty(&item.file, &item.symbol);
+    let penalty = crate::query::path_penalty_with_attribution(
+        &item.file,
+        &item.symbol,
+        item.is_test,
+        shape.is_test_attribution,
+    );
     if penalty >= 2 {
         return 0;
     }
-    let fixture_like = penalty == 1 || is_fixture_path(&item.file);
+    let fixture_like = penalty == 1;
     let field_like = matches!(item.kind.as_str(), "Field" | "Parameter");
     if fixture_like || field_like {
         1

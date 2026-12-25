@@ -128,7 +128,7 @@ impl DocumentCollectionSource {
             }
             if sections
                 .iter()
-                .any(|s| s.file == section.file && s.heading == section.heading)
+                .any(|s| s.identity_key() == section.identity_key())
             {
                 continue;
             }
@@ -166,7 +166,7 @@ impl DocumentCollectionSource {
                 }
                 if sections
                     .iter()
-                    .any(|s| s.file == section.file && s.heading == section.heading)
+                    .any(|s| s.identity_key() == section.identity_key())
                 {
                     continue;
                 }

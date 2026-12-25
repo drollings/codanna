@@ -79,7 +79,7 @@ pub fn collapse_rows(
     (out, merged)
 }
 
-pub(crate) fn expand_graph(
+pub fn expand_graph(
     facade: &IndexFacade,
     config: &Settings,
     seeds: &[EvidenceItem],
@@ -87,9 +87,34 @@ pub(crate) fn expand_graph(
     excerpt_cap: usize,
     rows: &mut Vec<(EvidenceItem, Citation)>,
 ) -> Vec<u32> {
+    expand_graph_with_caps(
+        facade,
+        config,
+        seeds,
+        seen,
+        excerpt_cap,
+        rows,
+        EXPLAIN_GRAPH_SEEDS,
+        EXPLAIN_GRAPH_ROWS,
+    )
+}
+
+/// Graph expansion under explicit seed/row caps (defaults reproduce the
+/// historical constants exactly).
+#[allow(clippy::too_many_arguments)]
+pub fn expand_graph_with_caps(
+    facade: &IndexFacade,
+    config: &Settings,
+    seeds: &[EvidenceItem],
+    seen: &mut std::collections::HashSet<u32>,
+    excerpt_cap: usize,
+    rows: &mut Vec<(EvidenceItem, Citation)>,
+    max_seeds: usize,
+    max_rows: usize,
+) -> Vec<u32> {
     use crate::relationship::RelationKind;
     let mut added = Vec::new();
-    for seed in seeds.iter().take(EXPLAIN_GRAPH_SEEDS) {
+    for seed in seeds.iter().take(max_seeds) {
         let Some(id) = crate::SymbolId::new(seed.symbol_id) else {
             continue;
         };
@@ -121,7 +146,7 @@ pub(crate) fn expand_graph(
         for (is_implements, mut neighbors) in lanes {
             neighbors.sort_by_key(|symbol| symbol.id.value());
             for symbol in neighbors {
-                if added.len() >= EXPLAIN_GRAPH_ROWS {
+                if added.len() >= max_rows {
                     break;
                 }
                 if !seen.insert(symbol.id.value()) {

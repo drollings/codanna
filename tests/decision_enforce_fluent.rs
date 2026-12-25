@@ -280,7 +280,7 @@ fn recall_stays_shadow_by_architecture_until_a_serving_caller_exists() {
     let _g = lock();
     // The recall consult resolves (registry + fingerprint), but no search
     // serving path judges through it: shadow_measure measures only.
-    // This pins the boundary M9 deliberately does not cross.
+    // This pins the boundary deliberately not crossed.
     use codanna::config::Settings;
     let settings = Settings::default();
     let (model, endpoint) = recall_pair(&settings);
@@ -295,7 +295,7 @@ fn recall_stays_shadow_by_architecture_until_a_serving_caller_exists() {
     let _ = authorize(&CalibrationRegistry::empty(), "recall.relevance", "fp", 1);
 }
 
-// M09 parity pins: wire, fault, audit, and golden behavior shared with
+// Parity pins: wire, fault, audit, and golden behavior shared with
 // the monorepo native backend. Verdict parity alone never earns a
 // serving switch (see the retention note at the end of this file).
 #[test]

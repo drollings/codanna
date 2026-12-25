@@ -14,12 +14,65 @@ use std::sync::Arc;
 
 use fluent_grounding::grounded::RankPolicy;
 
+/// Protected baseline positions: served record id to 0-based pin
+/// sequence, in baseline served order. When non-empty, pinned rows form
+/// the top block of the rank key (see `InvestigationRank::key`); when
+/// absent or empty the key is exactly the legacy vector.
+#[derive(Debug, Clone, Default)]
+pub struct BaselinePins {
+    /// Record id to pin sequence (baseline order).
+    pub position_by_id: std::collections::BTreeMap<String, usize>,
+}
+
+impl BaselinePins {
+    /// Build from served record ids in baseline order.
+    #[must_use]
+    pub fn from_ordered_ids(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            position_by_id: ids
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| (id.into(), index))
+                .collect(),
+        }
+    }
+
+    /// Build from generic records in baseline served order.
+    #[must_use]
+    pub fn from_records<'a>(
+        records: impl IntoIterator<Item = &'a fluent_grounding::grounded::EvidenceRecord>,
+    ) -> Self {
+        Self::from_ordered_ids(records.into_iter().map(|record| record.id.as_str()))
+    }
+
+    /// Whether no row is pinned.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.position_by_id.is_empty()
+    }
+
+    /// Number of pinned rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.position_by_id.len()
+    }
+
+    /// Pin sequence for one record id, when pinned.
+    #[must_use]
+    pub fn position_for(&self, record_id: &str) -> Option<usize> {
+        self.position_by_id.get(record_id).copied()
+    }
+}
+
 /// Serving adds structural witnesses ahead of the calibrated task-value
 /// key. Neither model outputs nor retrieval scores confer target identity.
-pub(crate) struct InvestigationRank {
+#[derive(Debug, Clone, Default)]
+pub struct InvestigationRank {
     pub anchors: Vec<u32>,
     pub document_links: Vec<u32>,
     pub prefer_production: bool,
+    /// Whether stored test attribution participates in production ranking.
+    pub is_test_attribution: bool,
     /// Request-scoped rank inputs built once after evidence preparation;
     /// absent only for legacy/context-free harness construction.
     pub context: Option<Arc<crate::explain::rank::QueryRankContext>>,
@@ -44,10 +97,37 @@ pub(crate) struct InvestigationRank {
     /// When true, insert the plain cluster fit mid-key (after the
     /// grounded-atoms stage) instead of appending it late.
     pub cluster_mid: bool,
+    /// Protected baseline pins: when present and non-empty, a leading
+    /// `[1, -sequence]` pair for pinned rows and `[0, 0]` for unpinned
+    /// rows prefixes the exact legacy key, so pinned rows keep baseline
+    /// relative order ahead of every unpinned row.
+    pub pins: Option<Arc<BaselinePins>>,
 }
 
 impl RankPolicy for InvestigationRank {
     fn key(
+        &self,
+        record: &fluent_grounding::grounded::EvidenceRecord,
+        plan: &fluent_grounding::grounded::Plan,
+    ) -> Vec<i64> {
+        let legacy = self.legacy_key(record, plan);
+        match &self.pins {
+            Some(pins) if !pins.is_empty() => {
+                let mut key = match pins.position_for(record.id.as_str()) {
+                    Some(sequence) => vec![1, -(sequence as i64)],
+                    None => vec![0, 0],
+                };
+                key.extend(legacy);
+                key
+            }
+            _ => legacy,
+        }
+    }
+}
+
+impl InvestigationRank {
+    /// The exact pre-pin key vector (all existing stages, in order).
+    fn legacy_key(
         &self,
         record: &fluent_grounding::grounded::EvidenceRecord,
         plan: &fluent_grounding::grounded::Plan,
@@ -59,7 +139,12 @@ impl RankPolicy for InvestigationRank {
             i64::from(self.document_links.contains(&item.symbol_id)),
             i64::from(
                 !self.prefer_production
-                    || crate::explain::evidence::path_penalty(&item.file, &item.symbol) == 0,
+                    || crate::explain::evidence::path_penalty_with_attribution(
+                        &item.file,
+                        &item.symbol,
+                        item.is_test,
+                        self.is_test_attribution,
+                    ) == 0,
             ),
         ];
         let cluster_active = self.cluster_boost

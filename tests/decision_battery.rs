@@ -201,7 +201,7 @@ fn mentions(haystack: &str, needle: &str) -> bool {
         .contains(needle.to_lowercase().as_str())
 }
 
-/// Per-leg marginals over one question (M11): lexical-only,
+/// Per-leg marginals over one question: lexical-only,
 /// semantic-only, and the fused serving pool, all scored against the
 /// same case-level want at the same depth. Returns
 /// `(lexical, semantic)` where `None` means unscored (no want, error,
@@ -284,7 +284,7 @@ fn agent_corpus_reports_explain_vs_deterministic() {
     let mut det_hits = 0usize;
     let mut det_scored = 0usize;
     let mut det_misses: Vec<String> = Vec::new();
-    // Per-leg marginals (M11): lexical-only / semantic-only / fused,
+    // Per-leg marginals: lexical-only / semantic-only / fused,
     // oracle headroom (best leg per query), and the adaptive-trigger
     // competitor. Report-only; guardrails stay on the original arms.
     let mut lex_hits = 0usize;

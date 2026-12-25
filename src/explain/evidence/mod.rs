@@ -17,8 +17,8 @@ use crate::query::recall::{rank_floor_ids, rrf_fuse_by};
 use crate::query::{
     Citation, Freshness, Gap, Intent, Operation, QueryContent, RecallAudit, Rung, ambiguity_gap,
     build_card, capability_of_query, capability_table, cite_row_anchored, debug_emit,
-    interpret_structure, is_path_query, live_bytes_for, render_card, row_domain_of,
-    significant_terms, steer_is_subject, steering_target, workspace_dir,
+    interpret_structure, is_path_query, live_bytes_for, row_domain_of, significant_terms,
+    steer_is_subject, steering_target, workspace_dir,
 };
 
 use super::docs::{
@@ -41,6 +41,9 @@ pub const EXPLAIN_EDGE_NAMES: usize = 5;
 pub const EXPLAIN_GRAPH_ROWS: usize = 4;
 /// Maximum candidates acquired per lexical or vector probe, before fusion.
 pub(crate) const EXPLAIN_RECALL_DEPTH: usize = 64;
+/// Named explain probe-depth budget decoupled from judge `max_candidates`
+/// when the probe-depth gate is enabled.
+pub const EXPLAIN_RECALL_PROBE_DEPTH: usize = EXPLAIN_RECALL_DEPTH;
 /// Seeds expanded per recall answer; near rows first.
 pub const EXPLAIN_GRAPH_SEEDS: usize = 3;
 /// Name-component supplement rows: whole-word query terms never match
@@ -54,11 +57,12 @@ pub const EXPLAIN_ENRICH_ROWS: usize = 3;
 /// Rows whose own source serves as a snippet; the answer shows one code
 /// block, and a second only when the first row's file is not the answer's.
 pub const EXPLAIN_SNIPPET_ROWS: usize = 1;
-/// Line cap for one served snippet; a body longer than this is labelled
-/// truncated rather than silently cut.
-pub const EXPLAIN_SNIPPET_LINES: usize = 80;
-/// Char cap for one served snippet.
-pub const EXPLAIN_SNIPPET_CHARS: usize = 8_000;
+/// Line cap for one served snippet. Uncapped (`usize::MAX`): a single
+/// struct/function display always serves its whole declaration block,
+/// cited by its beginning/ending lines — never a limited set of lines.
+pub const EXPLAIN_SNIPPET_LINES: usize = usize::MAX;
+/// Char cap for one served snippet. Uncapped, matching the line cap.
+pub const EXPLAIN_SNIPPET_CHARS: usize = usize::MAX;
 /// Call sites rendered per row; the answer's usage examples.
 pub const EXPLAIN_USAGE_ROWS: usize = 2;
 /// Call sites rendered per row.
@@ -101,6 +105,12 @@ pub struct EvidenceItem {
     pub signature: String,
     /// Truncated doc head.
     pub doc: String,
+    /// Stored test attribution (optional; older rows and tests may omit it).
+    pub is_test: Option<bool>,
+    /// Stored visibility code (0 public, 1 crate, 2 module, 3 private).
+    pub visibility: Option<u8>,
+    /// Stored language identifier (for example "rust").
+    pub language_id: Option<String>,
     /// Caller names (single-symbol answers).
     pub callers: Vec<String>,
     /// Callee names (single-symbol answers).
@@ -273,20 +283,28 @@ pub fn is_dismissed(item: &EvidenceItem) -> bool {
 /// Fill missing caller/callee names on the first `limit` rows from the
 /// relationship graph. Already-populated edges stand; genuinely empty
 /// results stay empty — the lookup is the truth.
-pub(crate) fn enrich_edges(facade: &IndexFacade, items: &mut [EvidenceItem], limit: usize) {
+pub fn enrich_edges(facade: &IndexFacade, items: &mut [EvidenceItem], limit: usize) {
     for item in items.iter_mut().take(limit) {
-        if !item.callers.is_empty() && !item.callees.is_empty() {
-            continue;
-        }
-        let Some(id) = crate::SymbolId::new(item.symbol_id) else {
-            continue;
-        };
-        if item.callers.is_empty() {
-            item.callers = edge_names(&facade.get_calling_functions(id));
-        }
-        if item.callees.is_empty() {
-            item.callees = edge_names(&facade.get_called_functions(id));
-        }
+        enrich_item_edges(facade, item);
+    }
+}
+
+/// Fill missing caller/callee names on one row from the relationship
+/// graph. Already-populated edges stand; genuinely empty results stay
+/// empty — the lookup is the truth. The one per-item hydration owner
+/// shared by batch enrichment and payload refinement.
+pub fn enrich_item_edges(facade: &IndexFacade, item: &mut EvidenceItem) {
+    if !item.callers.is_empty() && !item.callees.is_empty() {
+        return;
+    }
+    let Some(id) = crate::SymbolId::new(item.symbol_id) else {
+        return;
+    };
+    if item.callers.is_empty() {
+        item.callers = edge_names(&facade.get_calling_functions(id));
+    }
+    if item.callees.is_empty() {
+        item.callees = edge_names(&facade.get_called_functions(id));
     }
 }
 
@@ -383,7 +401,7 @@ pub(crate) fn item_from_symbol(
         Some(&signature),
         Some(&doc),
         &caller_refs,
-        &format!("{file} :: {name}"),
+        &crate::query::citation_label(&file, &name),
         excerpt_cap,
     );
     let item = EvidenceItem {
@@ -394,6 +412,11 @@ pub(crate) fn item_from_symbol(
         kind,
         signature: truncate_excerpt(&signature, EXPLAIN_ITEM_CHARS),
         doc: truncate_excerpt(&doc, EXPLAIN_ITEM_CHARS),
+        is_test: symbol.is_test,
+        visibility: Some(symbol.visibility as u8),
+        language_id: symbol
+            .language_id
+            .map(|language| language.as_str().to_string()),
         callers,
         callees,
         gaps,
@@ -526,7 +549,10 @@ fn case_tokens(query: &str) -> Vec<String> {
 }
 
 pub(crate) use crate::query::search::is_fixture_path;
-pub use crate::query::search::{is_definition_kind, path_penalty};
+pub use crate::query::search::{
+    TestAttribution, is_definition_kind, path_penalty, path_penalty_with_attribution,
+    test_attribution,
+};
 
 /// Apply a caller-provided permutation to rows and their citations in
 /// lockstep. The permutation must be an exact bijection over positions
@@ -598,11 +624,13 @@ pub(crate) fn wants_docs(intent: Intent) -> bool {
     )
 }
 
+mod capability_tree;
 mod collapse;
 mod collect;
 mod docs_store;
 mod recall;
 
+pub(crate) use capability_tree::*;
 pub use collapse::*;
 pub use collect::*;
 pub use docs_store::*;

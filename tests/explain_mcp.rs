@@ -580,6 +580,41 @@ fn snapshot_workspace(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+fn snapshot_codanna_inventory(root: &std::path::Path) -> Vec<(String, bool, u64, String)> {
+    use sha2::{Digest, Sha256};
+
+    let base = root.join(".codanna");
+    let mut out = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(&base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            if path.is_dir() {
+                out.push((rel, true, 0, String::new()));
+                stack.push(path);
+            } else if path.is_file() {
+                let bytes = std::fs::read(&path).expect("read inventory file");
+                out.push((
+                    rel,
+                    false,
+                    bytes.len() as u64,
+                    hex::encode(Sha256::digest(&bytes)),
+                ));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 #[test]
 fn mcp_explain_and_read_tools_never_sync_or_write_workspace() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -633,6 +668,7 @@ enabled = false
     .expect("edit source");
     let index_meta = root.join(".codanna/index/index.meta");
     let index_before = std::fs::read(&index_meta).expect("index meta");
+    let codanna_before = snapshot_codanna_inventory(root);
 
     // MCP explain (document-path bypass) must answer from live docs without
     // syncing/reindexing, creating an interpret cache, or writing the index.
@@ -643,6 +679,11 @@ enabled = false
     );
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("json answer");
     assert_eq!(value["scope"], serde_json::json!("document"));
+    assert_eq!(
+        snapshot_codanna_inventory(root),
+        codanna_before,
+        "MCP explain route adds/mutates no .codanna path, file, or byte"
+    );
     // A read tool also serves without pre-dispatch sync.
     let (code, stdout, stderr) = run_cli(
         root,
@@ -664,6 +705,11 @@ enabled = false
     assert!(
         !root.join(".codanna/index/documents").exists(),
         "read tools never create a document store"
+    );
+    assert_eq!(
+        snapshot_codanna_inventory(root),
+        codanna_before,
+        "MCP read tools add/mutate no .codanna path, file, or byte"
     );
     // Source edit is the only expected change; index files stay untouched.
     let after = snapshot_workspace(root);

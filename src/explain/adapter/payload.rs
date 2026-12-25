@@ -32,6 +32,15 @@ pub struct EvidencePayload {
     pub signature: String,
     /// Truncated doc head.
     pub doc: String,
+    /// Stored test attribution; optional for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_test: Option<bool>,
+    /// Stored visibility code; optional for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<u8>,
+    /// Stored language identifier; optional for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_id: Option<String>,
     /// Full excerpt served to judges/prompts.
     pub excerpt: String,
     /// Retrieval standing (audit only, never ranks).
@@ -110,6 +119,9 @@ pub struct DocPayload {
     pub file: String,
     /// Section heading.
     pub heading: String,
+    /// Full heading path; omitted when empty so older payloads decode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heading_path: Vec<String>,
     /// 1-indexed start line.
     pub start_line: u32,
     /// 1-indexed end line.
@@ -216,6 +228,9 @@ impl CodannaPayloadCodec {
             kind: item.kind.clone(),
             signature: item.signature.clone(),
             doc: item.doc.clone(),
+            is_test: item.is_test,
+            visibility: item.visibility,
+            language_id: item.language_id.clone(),
             excerpt: item.excerpt.clone(),
             fused_standing: item.fused_standing,
             callers: item.callers.clone(),
@@ -274,6 +289,7 @@ impl CodannaPayloadCodec {
             v: PAYLOAD_VERSION,
             file: section.file.clone(),
             heading: section.heading.clone(),
+            heading_path: section.heading_path.clone(),
             start_line: section.start_line,
             end_line: section.end_line,
             total_lines: section.total_lines,
@@ -342,6 +358,7 @@ impl CodannaPayloadCodec {
     ) -> Option<DocSection> {
         if let Some(payload) = Self::decode_doc(&doc.payload) {
             return Some(DocSection {
+                heading_path: payload.heading_path,
                 file: payload.file,
                 heading: payload.heading,
                 start_line: payload.start_line,
@@ -358,6 +375,7 @@ impl CodannaPayloadCodec {
         }
         let payload = Self::decode_purpose(&doc.payload)?;
         Some(DocSection {
+            heading_path: Vec::new(),
             file: payload.subject_label,
             heading: payload.heading,
             start_line: 0,
@@ -434,6 +452,9 @@ impl CodannaPayloadCodec {
                     kind: String::new(),
                     signature: String::new(),
                     doc: String::new(),
+                    is_test: None,
+                    visibility: None,
+                    language_id: None,
                     excerpt: record.text.clone(),
                     fused_standing: 0,
                     callers: Vec::new(),
@@ -490,6 +511,9 @@ impl CodannaPayloadCodec {
             kind: payload.kind.clone(),
             signature: payload.signature.clone(),
             doc: payload.doc.clone(),
+            is_test: payload.is_test,
+            visibility: payload.visibility,
+            language_id: payload.language_id.clone(),
             callers: payload.callers.clone(),
             callees: payload.callees.clone(),
             gaps: Vec::new(),

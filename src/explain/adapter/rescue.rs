@@ -178,7 +178,7 @@ fn rescue_context(input: RescueContextInput<'_>, verified_only: bool) -> RescueC
     // Project card/docs from already-served sections (no retrieval).
     let mut card = String::from("Project:\n");
     for doc in docs.iter().take(4) {
-        card.push_str(&format!("{} :: {}\n{}\n", doc.file, doc.heading, doc.text));
+        card.push_str(&format!("{}\n{}\n", doc.citation(), doc.text));
     }
     let card = crate::decision::truncate_excerpt(&card, 1_200);
     let mut code = String::from("Project:\n");

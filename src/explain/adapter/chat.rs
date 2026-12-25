@@ -289,7 +289,7 @@ fn evidence_prompt_unit(
     item: &crate::explain::evidence::EvidenceItem,
 ) -> fluent_llm::chat_transport::PromptUnit {
     use crate::explain::synthesize as native_syn;
-    let citation = format!("{} :: {}", item.file, item.symbol);
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
     fluent_llm::chat_transport::PromptUnit {
         category: fluent_llm::chat_transport::WitnessCategory::Evidence,
         pool: "evidence".to_string(),
@@ -330,6 +330,11 @@ pub struct CodannaGovernedChatStage {
     /// Whether a project card is present on this request.
     card_present: bool,
     analysis: Option<super::analysis::AnalysisSlot>,
+    /// Explicit structured-analyst protocol mode, set together with the
+    /// analysis slot by `with_analysis`. Mode (this flag) and value
+    /// (the slot's current report) are separate: protocol behavior
+    /// reads the flag, state composition reads the slot's hypothesis.
+    structured_analyst: bool,
 }
 
 impl CodannaGovernedChatStage {
@@ -363,11 +368,25 @@ impl CodannaGovernedChatStage {
             card_files: Vec::new(),
             card_present: false,
             analysis: None,
+            structured_analyst: false,
         })
     }
 
-    pub(crate) fn with_analysis(mut self, slot: super::analysis::AnalysisSlot) -> Self {
+    /// Attach the analyst slot and enable structured-analyst protocol
+    /// mode (the historical live wiring: slot present means structured).
+    #[must_use]
+    pub fn with_analysis(mut self, slot: super::analysis::AnalysisSlot) -> Self {
         self.analysis = Some(slot);
+        self.structured_analyst = true;
+        self
+    }
+
+    /// Set structured-analyst protocol mode explicitly, independent of
+    /// whether a report slot is attached. Mode-off with a slot still
+    /// stores parsed reports; it just does not switch protocol shape.
+    #[must_use]
+    pub fn with_structured_analyst(mut self, structured: bool) -> Self {
+        self.structured_analyst = structured;
         self
     }
 
@@ -545,7 +564,7 @@ impl CodannaGovernedChatStage {
                         );
                     }
                     if dialect.is_honest_refusal(&reply) {
-                        if self.analysis.is_some() {
+                        if self.structured_analyst {
                             return (
                                 SynthesisVerdict::Fallback(vec![gap(
                                     "synthesis-refused",
@@ -637,7 +656,7 @@ impl CodannaGovernedChatStage {
         }
         let presentation = CodannaInterpretPresentation {
             query: query_text.to_string(),
-            structured: self.analysis.is_some(),
+            structured: self.structured_analyst,
             branch_context: self.projection.branch_context().map(str::to_string),
         };
         let prepared = self.transport.prepare_evidence_turn(
@@ -699,6 +718,10 @@ impl CodannaGovernedChatStage {
                 let proposal = super::analysis::parse(reply.trim());
                 *common_core::sync::lock(slot) = Some(super::analysis::AnalysisReport {
                     hypothesis: proposal.as_ref().map(|(hypothesis, _)| hypothesis.clone()),
+                    probes: proposal
+                        .as_ref()
+                        .map(|(_, probes)| probes.clone())
+                        .unwrap_or_default(),
                     audit: fluent_grounding::grounded::ModelAudit {
                         model: audit.model.clone(),
                         host: audit.host.clone(),

@@ -99,6 +99,48 @@
       "input": "bound vs inbound and blast vs ast",
       "expected": "whole-identifier and whole-word matching",
       "must_not": "match a substring inside a distinct identifier"
+    },
+    {
+      "id": "ctl-absent-subject-structs",
+      "category": "absent-subject",
+      "input": "Where does this use DependencyGraph structs?",
+      "expected": "name the unresolved or absent subject and keep any remaining leads explicitly capped",
+      "must_not": "present unrelated rows as evidence for an absent struct without a named absence gap"
+    },
+    {
+      "id": "ctl-premise-graph-database",
+      "category": "premise",
+      "input": "Why does codanna use a graph database?",
+      "expected": "refuse the false premise with a named premise-unavailable gap and cite only grounded evidence",
+      "must_not": "affirm a graph-database dependency or invent storage claims"
+    },
+    {
+      "id": "ctl-fixed-file-scope-absence",
+      "category": "fixed-route",
+      "input": "src/explain/retrieval.rs",
+      "expected": "serve the literal file scope unchanged",
+      "must_not": "apply absence caps, premise gaps, or model-driven capping to fixed scopes"
+    },
+    {
+      "id": "ctl-document-path-fixed-route",
+      "category": "fixed-route",
+      "input": "README.md",
+      "expected": "serve live verified document sections unchanged",
+      "must_not": "cap or rewrite the document-path route as an absent subject"
+    },
+    {
+      "id": "ctl-partial-answer-retained",
+      "category": "partial-answer",
+      "input": "how does explain retrieve candidates without judging them?",
+      "expected": "serve the grounded retrieval rows and any partial supporting evidence",
+      "must_not": "discard a valid partial answer because a witness term is absent"
+    },
+    {
+      "id": "ctl-reuse-settings-source",
+      "category": "source-grounded",
+      "input": "where are settings loaded from in src/config/mod.rs?",
+      "expected": "source-grounded answer cites src/config/mod.rs :: Settings::load or its shared loader",
+      "must_not": "serve an unrelated module or an uncited loader summary"
     }
   ]
 }

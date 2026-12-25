@@ -9,8 +9,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use codanna::explain::plan::{ExplainPlan, plan as explain_plan};
 use codanna::explain::adapter::{docs, planner, source};
+use codanna::explain::plan::{ExplainPlan, plan as explain_plan};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -141,6 +141,9 @@ fn evidence_identity_citation_and_freshness_match() {
         kind: "fn".to_string(),
         signature: "fn foo()".to_string(),
         doc: "does foo".to_string(),
+        is_test: None,
+        visibility: None,
+        language_id: None,
         callers: vec![],
         callees: vec![],
         gaps: vec![],
@@ -173,6 +176,7 @@ fn evidence_identity_citation_and_freshness_match() {
 #[test]
 fn docs_citation_and_truncation_match() {
     let section = codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Intro".to_string(),
         start_line: 1,
@@ -196,6 +200,7 @@ fn docs_citation_and_truncation_match() {
 fn docs_admission_twins_native_qualifies() {
     // Qualified: heading hit + full coverage, or store-verified.
     let qualified = codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Foo".to_string(),
         start_line: 1,
@@ -210,9 +215,7 @@ fn docs_admission_twins_native_qualifies() {
         branch: None,
     };
     let terms = vec!["foo".to_string()];
-    assert!(codanna::explain::docs::qualifies(
-        &qualified, &terms
-    ));
+    assert!(codanna::explain::docs::qualifies(&qualified, &terms));
     assert!(docs::admits_doc(&qualified, &terms));
     let generic = source::to_generic_doc(&qualified);
     let admission = codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone());
@@ -220,6 +223,7 @@ fn docs_admission_twins_native_qualifies() {
     assert!(admission.qualifies(&generic));
     // Unqualified: no hit, no coverage, unverified.
     let unqualified = codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: "NOTES.md".to_string(),
         heading: "Misc".to_string(),
         start_line: 1,
@@ -233,10 +237,7 @@ fn docs_admission_twins_native_qualifies() {
         store_verified: false,
         branch: None,
     };
-    assert!(!codanna::explain::docs::qualifies(
-        &unqualified,
-        &terms
-    ));
+    assert!(!codanna::explain::docs::qualifies(&unqualified, &terms));
     assert!(!docs::admits_doc(&unqualified, &terms));
     let generic_un = source::to_generic_doc(&unqualified);
     assert!(!admission.qualifies(&generic_un));
@@ -276,6 +277,9 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
             kind: "Function".to_string(),
             signature: "fn foo()".to_string(),
             doc: "does foo alpha".to_string(),
+            is_test: None,
+            visibility: None,
+            language_id: None,
             callers: vec![],
             callees: vec![],
             gaps: vec![],
@@ -297,6 +301,9 @@ async fn engine_pipeline_membership_order_identity_and_cost_twins() {
             kind: "Function".to_string(),
             signature: "fn bar()".to_string(),
             doc: "does bar beta".to_string(),
+            is_test: None,
+            visibility: None,
+            language_id: None,
             callers: vec![],
             callees: vec![],
             gaps: vec![],
@@ -459,10 +466,11 @@ async fn resolved_answer_structure_twins_native_and_generic() {
             codanna::explain::adapter::grounding::CodannaGroundingPolicy::default(),
         )
             as Arc<dyn fluent_grounding::grounded::GroundingPolicy>)
-        .docs_admission_policy(Arc::new(
-            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+        .docs_admission_policy(
+            Arc::new(codanna::explain::adapter::docs::CodannaDocsAdmission::new(
+                terms.clone(),
+            )) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>,
         )
-            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("engine builds");
@@ -537,10 +545,11 @@ async fn resolved_answer_structure_twins_native_and_generic() {
             "find",
             only_source as Arc<dyn fluent_grounding::grounded::EvidenceSource>,
         )
-        .docs_admission_policy(Arc::new(
-            codanna::explain::adapter::docs::CodannaDocsAdmission::new(vec!["foo".to_string()]),
+        .docs_admission_policy(
+            Arc::new(codanna::explain::adapter::docs::CodannaDocsAdmission::new(
+                vec!["foo".to_string()],
+            )) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>,
         )
-            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("doc-only engine builds");
@@ -682,9 +691,7 @@ async fn edge_ambiguity_thin_abstention_stale_unverified_match() {
         card_files: Vec::new(),
         doc_branches: Vec::new(),
     };
-    assert!(codanna::explain::evidence::is_thin(
-        &thin_evidence
-    ));
+    assert!(codanna::explain::evidence::is_thin(&thin_evidence));
 
     // Abstention: empty pool abstains with a named gap on both paths.
     let (empty_source, empty_calls) = common::counting_source("find", Vec::new(), Vec::new());
@@ -862,8 +869,7 @@ fn edge_missing_vector_refusal_names_cause_with_zero_calls() {
     };
     let indexer = codanna::indexing::IndexFacade::new(Arc::new(settings)).expect("facade builds");
     assert!(!indexer.has_usable_vectors());
-    let err = codanna::explain::vectors_gate(&indexer)
-        .expect_err("missing vectors refuse");
+    let err = codanna::explain::vectors_gate(&indexer).expect_err("missing vectors refuse");
     assert!(err.contains("embeddings"), "refusal names cause: {err}");
     // Harness snapshot path runs zero source calls when refused.
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1466,10 +1472,11 @@ async fn twins_generic_json_markdown_name_same_facts() {
         )
         .rank_policy(Arc::new(codanna::explain::adapter::rank::CodannaRank)
             as Arc<dyn fluent_grounding::grounded::RankPolicy>)
-        .docs_admission_policy(Arc::new(
-            codanna::explain::adapter::docs::CodannaDocsAdmission::new(terms.clone()),
+        .docs_admission_policy(
+            Arc::new(codanna::explain::adapter::docs::CodannaDocsAdmission::new(
+                terms.clone(),
+            )) as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>,
         )
-            as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
         .config(GroundedConfig::default())
         .build()
         .expect("twin engine builds");

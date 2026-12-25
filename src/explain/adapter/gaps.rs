@@ -9,6 +9,76 @@
 
 use fluent_grounding::grounded::GapKind;
 
+use crate::explain::docs::decode_doc_identity_key_prefix;
+use crate::query::citation_label;
+
+/// Citations listed for withheld documentation in a bounded gap detail.
+const DROPPED_DOC_CITATIONS_CAP: usize = 3;
+/// Character cap for one decoded document citation in a gap detail.
+const DROPPED_DOC_CITATION_CHARS: usize = 120;
+
+/// Replace length-prefixed internal doc identities in a withheld-docs gap
+/// with bounded `file :: heading` citations, or an explicit count when the
+/// identities cannot be decoded. Never leaks raw internal keys.
+fn sanitize_dropped_doc_detail(detail: &str) -> Option<String> {
+    if !detail.contains("doc(s) withheld by") {
+        return None;
+    }
+    let (head, tail) = match detail.split_once(": ") {
+        Some(parts) => parts,
+        None => (detail, ""),
+    };
+    let count = head
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse::<usize>().ok());
+    let fallback = |count: Option<usize>| {
+        count.map_or_else(
+            || "document section(s) withheld".to_string(),
+            |count| format!("{count} document section(s) withheld"),
+        )
+    };
+    if tail.is_empty() {
+        return Some(fallback(count));
+    }
+    let mut rest = tail;
+    let mut citations = Vec::new();
+    let mut decoded = 0usize;
+    while !rest.is_empty() {
+        let Some((identity, consumed)) = decode_doc_identity_key_prefix(rest) else {
+            return Some(fallback(count));
+        };
+        decoded += 1;
+        if citations.len() < DROPPED_DOC_CITATIONS_CAP {
+            let citation = citation_label(&identity.file, &identity.heading);
+            citations.push(crate::decision::truncate_excerpt(
+                &citation,
+                DROPPED_DOC_CITATION_CHARS,
+            ));
+        }
+        rest = &rest[consumed..];
+        if rest.is_empty() {
+            break;
+        }
+        match rest.strip_prefix(", ") {
+            Some(next) => rest = next,
+            None => return Some(fallback(count)),
+        }
+    }
+    if decoded == 0 {
+        return Some(fallback(count));
+    }
+    let total = count.unwrap_or(decoded).max(decoded);
+    let mut out = format!(
+        "{total} document section(s) withheld: {}",
+        citations.join(", ")
+    );
+    if total > citations.len() {
+        out.push_str(&format!(" (+{} more)", total - citations.len()));
+    }
+    Some(out)
+}
+
 /// Map one generic gap kind to its native twin.
 ///
 /// Reviewed equivalences (pinned here so a future rename on either side
@@ -72,6 +142,8 @@ pub fn to_native_gap(gap: &fluent_grounding::grounded::Gap) -> crate::query::Gap
             }
             _ => gap.detail.clone(),
         }
+    } else if kind == GapKind::DROPPED {
+        sanitize_dropped_doc_detail(&gap.detail).unwrap_or_else(|| gap.detail.clone())
     } else {
         gap.detail.clone()
     };

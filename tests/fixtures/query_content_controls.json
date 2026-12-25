@@ -136,6 +136,50 @@
       "focused": "src/config/mod.rs :: load",
       "content_terms": ["config", "load"],
       "must_not_include": []
+    },
+    {
+      "id": "ctrl-single-sentence-long-query",
+      "kind": "control",
+      "query": "We have been reading the configuration loader implementation and the settings pipeline for a very long time and discussed many deployment details with the team and I want to know where does the configuration loader live",
+      "focused": "We have been reading the configuration loader implementation and the settings pipeline for a very long time and discussed many deployment details with the team and I want to know where does the configuration loader live",
+      "content_terms": ["reading", "configuration", "loader", "implementation", "settings", "pipeline", "long", "time", "discussed", "many", "deployment", "details", "team", "want", "know", "live"],
+      "must_not_include": ["pwned"]
+    },
+    {
+      "id": "ctrl-action-frame-only",
+      "kind": "control",
+      "query": "describe this codebase",
+      "focused": "describe this codebase",
+      "content_terms": ["describe", "codebase"],
+      "must_not_include": ["pwned"]
+    },
+    {
+      "id": "pos-reuse-short-narrow",
+      "kind": "positive",
+      "query": "which module resolves the capability tree lane?",
+      "focused": "which module resolves the capability tree lane?",
+      "content_terms": ["resolves", "capability", "tree", "lane"],
+      "must_not_include": ["which"]
+    },
+    {
+      "id": "pos-long-single-sentence-interrogative",
+      "kind": "positive",
+      "gate": "focus_clause_interrogative",
+      "legacy_focused": "We have been reading the configuration loader implementation and the settings pipeline for a very long time and discussed many deployment details with the team and I want to know where does the configuration loader live",
+      "query": "We have been reading the configuration loader implementation and the settings pipeline for a very long time and discussed many deployment details with the team and I want to know where does the configuration loader live",
+      "focused": "where does the configuration loader live",
+      "content_terms": ["configuration", "loader", "live"],
+      "must_not_include": ["reading", "team"]
+    },
+    {
+      "id": "ctrl-long-single-sentence-no-interrogative",
+      "kind": "control",
+      "gate": "focus_clause_interrogative",
+      "legacy_focused": "The configuration loader implementation and the settings pipeline have been discussed for a very long time with the team and the deployment details are recorded elsewhere in the project notes for everyone",
+      "query": "The configuration loader implementation and the settings pipeline have been discussed for a very long time with the team and the deployment details are recorded elsewhere in the project notes for everyone",
+      "focused": "The configuration loader implementation and the settings pipeline have been discussed for a very long time with the team and the deployment details are recorded elsewhere in the project notes for everyone",
+      "content_terms": ["configuration", "loader"],
+      "must_not_include": ["pwned"]
     }
   ]
 }

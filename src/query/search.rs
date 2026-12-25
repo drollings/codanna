@@ -153,6 +153,8 @@ pub struct HybridSearchConfig {
     pub max_infix_terms: usize,
     /// Project-name tokens supplied by the workspace manifest owner.
     pub project_name_tokens: Vec<String>,
+    /// Whether stored test attribution participates in post-scoring.
+    pub is_test_attribution: bool,
 }
 
 impl Default for HybridSearchConfig {
@@ -180,6 +182,7 @@ impl Default for HybridSearchConfig {
             max_channel_candidates: DEFAULT_MAX_CHANNEL_CANDIDATES,
             max_infix_terms: DEFAULT_MAX_INFIX_TERMS,
             project_name_tokens: Vec::new(),
+            is_test_attribution: false,
         }
     }
 }
@@ -309,15 +312,88 @@ pub fn is_definition_kind(kind: &str) -> bool {
     )
 }
 
+/// One shared test/fixture/production attribution over stored metadata and
+/// the legacy path/name heuristics. Pure over `(file, name, is_test)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestAttribution {
+    /// Fixture/test path without a direct test name or stored attribution.
+    Fixture,
+    /// Test-attributed symbol (stored flag or test-shaped name).
+    Test,
+    /// Production code.
+    Production,
+}
+
+impl TestAttribution {
+    /// Legacy pool-junk penalty signal: 2 test, 1 fixture, 0 production.
+    #[must_use]
+    pub fn penalty(self) -> u8 {
+        match self {
+            Self::Test => 2,
+            Self::Fixture => 1,
+            Self::Production => 0,
+        }
+    }
+
+    /// True for test or fixture attribution.
+    #[must_use]
+    pub fn is_test_or_fixture(self) -> bool {
+        !matches!(self, Self::Production)
+    }
+}
+
+/// Single test/production attribution owner. Stored `is_test` wins when
+/// present (true = test, false = production unless on a fixture path);
+/// absence falls back to the historical path/name heuristics.
+#[must_use]
+pub fn test_attribution(file: &str, name: &str, is_test: Option<bool>) -> TestAttribution {
+    let lower = name.to_lowercase();
+    let test_named =
+        lower.starts_with("test_") || lower.ends_with("_test") || lower.starts_with("tests_");
+    let fixture_path = is_fixture_path(file);
+    match is_test {
+        Some(true) => TestAttribution::Test,
+        Some(false) => {
+            if fixture_path {
+                TestAttribution::Fixture
+            } else {
+                TestAttribution::Production
+            }
+        }
+        None => {
+            if test_named {
+                TestAttribution::Test
+            } else if fixture_path {
+                TestAttribution::Fixture
+            } else {
+                TestAttribution::Production
+            }
+        }
+    }
+}
+
 /// Pool-junk signal: 2 for test-named rows, 1 for test/fixture paths,
-/// 0 for production code. Lower is better; ordering inverts it.
+/// 0 for production code. Lower is better; ordering inverts it. Legacy
+/// wrapper over [`test_attribution`] with no stored attribution.
 #[must_use]
 pub fn path_penalty(file: &str, name: &str) -> u8 {
-    let lower = name.to_lowercase();
-    if lower.starts_with("test_") || lower.ends_with("_test") || lower.starts_with("tests_") {
-        return 2;
+    test_attribution(file, name, None).penalty()
+}
+
+/// Attribution penalty with explicit stored test metadata, optionally
+/// gated: disabled reproduces [`path_penalty`] byte-for-byte.
+#[must_use]
+pub fn path_penalty_with_attribution(
+    file: &str,
+    name: &str,
+    is_test: Option<bool>,
+    use_stored: bool,
+) -> u8 {
+    if use_stored {
+        test_attribution(file, name, is_test).penalty()
+    } else {
+        path_penalty(file, name)
     }
-    if is_fixture_path(file) { 1 } else { 0 }
 }
 
 fn compact_identifier(value: &str) -> String {
@@ -364,7 +440,7 @@ pub fn identifier_segment_match(term: &str, identifier: &str) -> bool {
 /// (kind/visibility/name/file/id). Producer confidence never enters.
 pub fn score_search_candidates(
     request: &SearchRequest,
-    candidates: &mut Vec<SearchCandidate>,
+    candidates: &mut [SearchCandidate],
     config: &HybridSearchConfig,
 ) {
     if candidates.is_empty() {
@@ -460,9 +536,14 @@ pub fn score_search_candidates(
             }
         }
 
-        let is_test_candidate = candidate.is_test == Some(true)
-            || path_penalty(&candidate.file_path, &candidate.name) > 0
-            || is_fixture_path(&candidate.file_path);
+        let is_test_candidate = if config.is_test_attribution {
+            test_attribution(&candidate.file_path, &candidate.name, candidate.is_test)
+                .is_test_or_fixture()
+        } else {
+            candidate.is_test == Some(true)
+                || path_penalty(&candidate.file_path, &candidate.name) > 0
+                || is_fixture_path(&candidate.file_path)
+        };
         if is_test_candidate && !test_requested {
             candidate.score -= config.test_path_penalty;
         }

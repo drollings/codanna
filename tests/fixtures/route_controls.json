@@ -216,6 +216,59 @@
       "query": "   ",
       "expected_intent": "unknown",
       "expected_operation": "Unknown"
+    },
+    {
+      "id": "control-absent-struct-reference",
+      "cohort": "control",
+      "query": "Where does this use DependencyGraph structs?",
+      "expected_intent": "unknown",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "control-capability-ask-actors",
+      "cohort": "control",
+      "query": "what does this tool give an agent?",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
+    },
+    {
+      "id": "control-reuse-env-preamble",
+      "cohort": "control",
+      "query": "We have a long preamble about configuration layers and environment overrides that keeps going with extra context: where are environment overrides applied?",
+      "expected_intent": "unknown",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "target-this-codebase-identifier",
+      "cohort": "target",
+      "gate": "orientation_artifact_guard",
+      "legacy_intent": "orientation",
+      "query": "Where is IndexFacade used in this codebase?",
+      "expected_intent": "unknown",
+      "expected_operation": "Tour"
+    },
+    {
+      "id": "target-this-codebase-code-noun",
+      "cohort": "target",
+      "gate": "orientation_artifact_guard",
+      "legacy_intent": "orientation",
+      "query": "How is the configuration module organized in this codebase?",
+      "expected_intent": "unknown",
+      "expected_operation": "Tour"
+    },
+    {
+      "id": "target-long-single-sentence-interrogative",
+      "cohort": "target",
+      "query": "we have been reading the configuration loader implementation and the settings pipeline for a very long time and discussed many deployment details with the team and I want to know where does the configuration loader live",
+      "expected_intent": "orientation",
+      "expected_operation": "Locate"
+    },
+    {
+      "id": "target-capability-actor-ask",
+      "cohort": "target",
+      "query": "what can this tool give an agent?",
+      "expected_intent": "unknown",
+      "expected_operation": "Unknown"
     }
   ]
 }

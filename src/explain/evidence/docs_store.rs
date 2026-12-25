@@ -263,9 +263,42 @@ impl<'a> DocumentTreeFirst<'a> {
 
     pub(crate) fn enabled(&self, allowed: Option<&[PathBuf]>) -> bool {
         self.config.documents.enabled
-            && self.config.documents.tree_primary
+            && (self.config.documents.tree_primary || self.config.documents.explain_tree_candidates)
             && !self.config.documents.collections.is_empty()
             && allowed.is_some_and(|paths| !paths.is_empty())
+    }
+
+    fn live_siblings(&self, seed: &DocSection, terms: &[String]) -> Vec<DocSection> {
+        let mut bases = vec![self.root.to_path_buf()];
+        for (_, paths) in self.collections() {
+            for path in paths {
+                if path.is_dir() {
+                    bases.push(path);
+                } else if let Some(parent) = path.parent() {
+                    bases.push(parent.to_path_buf());
+                }
+            }
+        }
+        for base in bases {
+            let candidate = base.join(&seed.file);
+            let Some(canonical) = candidate.canonicalize().ok() else {
+                continue;
+            };
+            let Some(body) = crate::explain::docs::read_bounded_text(&canonical) else {
+                continue;
+            };
+            let all: Vec<DocSection> = crate::explain::docs::sections(&seed.file, &body)
+                .into_iter()
+                .map(|section| crate::explain::docs::frame_scored_section(&section, terms))
+                .collect();
+            return crate::explain::docs::sibling_sections_under_parent(
+                seed,
+                &all,
+                terms,
+                crate::explain::docs::EXPLAIN_DOC_SIBLING_LIMIT,
+            );
+        }
+        Vec::new()
     }
 
     fn collections(&self) -> Vec<(String, Vec<PathBuf>)> {
@@ -293,10 +326,10 @@ impl<'a> DocumentTreeFirst<'a> {
         terms: &[String],
         query: &str,
         limit: usize,
-    ) -> Result<(Vec<DocSection>, Vec<DocBranchContext>, Vec<Gap>), Gap> {
+    ) -> Result<DocCandidateCollection, Gap> {
         let store_path = self.config.index_path.join("documents");
         if !store_path.join("tantivy").join("meta.json").exists() {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok(DocCandidateCollection::default());
         }
         let store =
             crate::documents::DocumentStore::open_existing(&store_path).map_err(|error| Gap {
@@ -305,7 +338,7 @@ impl<'a> DocumentTreeFirst<'a> {
             })?;
         let collections = self.collections();
         if collections.is_empty() {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok(DocCandidateCollection::default());
         }
         let mut gaps = Vec::new();
         let scoped: Vec<_> = collections
@@ -328,9 +361,14 @@ impl<'a> DocumentTreeFirst<'a> {
             terms.join(" ")
         };
         if search_text.trim().is_empty() {
-            return Ok((Vec::new(), Vec::new(), gaps));
+            return Ok(DocCandidateCollection {
+                docs: Vec::new(),
+                gaps,
+                branches: Vec::new(),
+            });
         }
         let cap = limit.max(1);
+        let expansion = self.config.documents.explain_section_expansion;
         let set = crate::explain::docs::collect_tree_candidates_with_branches(
             &store,
             &scoped,
@@ -339,8 +377,77 @@ impl<'a> DocumentTreeFirst<'a> {
             terms,
             cap,
         );
+        let mut attempted = set.total_matched;
         let mut sections = set.sections;
-        sections.retain_mut(|section| crate::explain::docs::admit_verified_section(section, terms));
+        sections.retain_mut(|section| {
+            crate::explain::docs::admit_verified_section_with_expansion(section, terms, expansion)
+        });
+        // Bounded existing-store lexical fallback for the gated explain
+        // candidate path: legacy chunk-only stores have no tree branches.
+        if self.config.documents.explain_tree_candidates && sections.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                sections.iter().map(DocSection::identity_key).collect();
+            for (collection, paths) in &scoped {
+                if sections.len() >= cap {
+                    break;
+                }
+                let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
+                    text: search_text.clone(),
+                    collection: Some(collection.clone()),
+                    limit: STORE_FALLBACK_HITS,
+                    ..Default::default()
+                }) else {
+                    continue;
+                };
+                attempted += found.len();
+                for hit in found.iter().take(STORE_FALLBACK_HITS) {
+                    if sections.len() >= cap {
+                        break;
+                    }
+                    let Some(mut section) = crate::explain::docs::from_store_hit_with_workspace(
+                        hit,
+                        paths,
+                        Some(self.root),
+                        terms,
+                    ) else {
+                        continue;
+                    };
+                    if !crate::explain::docs::admit_verified_section_with_expansion(
+                        &mut section,
+                        terms,
+                        expansion,
+                    ) {
+                        continue;
+                    }
+                    if !seen.insert(section.identity_key()) {
+                        continue;
+                    }
+                    sections.push(section);
+                }
+            }
+        }
+        if self.config.documents.explain_tree_candidates && attempted > 0 && sections.is_empty() {
+            gaps.push(Gap {
+                kind: "docs-index-stale".into(),
+                detail: "indexed document candidates failed live verification or scope; serving live documentation"
+                    .into(),
+            });
+        }
+        if expansion && !sections.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                sections.iter().map(DocSection::identity_key).collect();
+            let seeds = sections.clone();
+            for seed in &seeds {
+                for sibling in self.live_siblings(seed, terms) {
+                    if sections.len() >= cap {
+                        break;
+                    }
+                    if seen.insert(sibling.identity_key()) {
+                        sections.push(sibling);
+                    }
+                }
+            }
+        }
         if set.total_verified > sections.len() && sections.len() >= cap {
             gaps.push(Gap {
                 kind: "docs-capped".into(),
@@ -360,7 +467,11 @@ impl<'a> DocumentTreeFirst<'a> {
             .into_iter()
             .filter(|branch| files.contains(branch.file.as_str()))
             .collect();
-        Ok((sections, branches, gaps))
+        Ok(DocCandidateCollection {
+            docs: sections,
+            gaps,
+            branches,
+        })
     }
 }
 
@@ -561,31 +672,29 @@ pub(crate) fn collect_doc_candidates(
     let tree_first = DocumentTreeFirst::new(config, &root);
     if tree_first.enabled(allowed.as_deref()) {
         match tree_first.collect(&doc_terms, query, EXPLAIN_DOC_ROWS) {
-            Ok((mut docs, branches, gaps)) => {
-                docs.retain(|doc| !evidence.card_files.contains(&doc.file));
-                if !docs.is_empty() {
+            Ok(mut collected) => {
+                collected
+                    .docs
+                    .retain(|doc| !evidence.card_files.contains(&doc.file));
+                if !collected.docs.is_empty() {
                     let files: std::collections::HashSet<&str> =
-                        docs.iter().map(|doc| doc.file.as_str()).collect();
-                    let branches = branches
-                        .into_iter()
-                        .filter(|branch| files.contains(branch.file.as_str()))
-                        .collect();
-                    return DocCandidateCollection {
-                        docs,
-                        gaps,
-                        branches,
-                    };
+                        collected.docs.iter().map(|doc| doc.file.as_str()).collect();
+                    collected
+                        .branches
+                        .retain(|branch| files.contains(branch.file.as_str()));
+                    return collected;
                 }
-                tree_gaps.extend(gaps);
+                tree_gaps.extend(collected.gaps);
             }
             Err(gap) => tree_gaps.push(gap),
         }
     }
-    let (mut docs, live_gaps) = crate::explain::docs::grep_scoped_with_gaps(
+    let (mut docs, live_gaps) = crate::explain::docs::grep_scoped_with_gaps_and_gate(
         &root,
         allowed.as_deref(),
         query,
         EXPLAIN_DOC_ROWS,
+        config.documents.explain_section_expansion,
     );
     let mut gaps = tree_gaps;
     gaps.extend(live_gaps);
@@ -619,7 +728,7 @@ pub(crate) fn collect_doc_candidates(
                 }
                 if !merged
                     .iter()
-                    .any(|m| m.file == doc.file && m.heading == doc.heading)
+                    .any(|m| m.identity_key() == doc.identity_key())
                 {
                     merged.push(doc);
                 }
@@ -632,17 +741,19 @@ pub(crate) fn collect_doc_candidates(
     // unlike tree-primary which preempts live grep.
     if config.documents.tree_fallback && docs.is_empty() {
         match tree_first.collect(&doc_terms, query, EXPLAIN_DOC_ROWS) {
-            Ok((mut tree_docs, branches, tree_gaps)) => {
-                tree_docs.retain(|doc| !evidence.card_files.contains(&doc.file));
-                if !tree_docs.is_empty() {
-                    gaps.extend(tree_gaps);
+            Ok(mut collected) => {
+                collected
+                    .docs
+                    .retain(|doc| !evidence.card_files.contains(&doc.file));
+                if !collected.docs.is_empty() {
+                    gaps.extend(collected.gaps);
                     return DocCandidateCollection {
-                        docs: tree_docs,
+                        docs: collected.docs,
                         gaps,
-                        branches,
+                        branches: collected.branches,
                     };
                 }
-                gaps.extend(tree_gaps);
+                gaps.extend(collected.gaps);
             }
             Err(gap) => gaps.push(gap),
         }
@@ -675,6 +786,83 @@ pub fn docs_should_clear(
     code_answers && !maximally_on_topic
 }
 
+/// Deterministic docs-precedence facts from row/section structure only.
+/// No judge label, confidence, or margin participates.
+#[must_use]
+pub fn docs_precedence_facts(
+    items: &[EvidenceItem],
+    docs: &[DocSection],
+    code_terms: &[String],
+    doc_terms: &[String],
+    fixed_route: bool,
+    list_only: bool,
+    expansion_enabled: bool,
+) -> crate::explain::policy::DocsPrecedenceFacts {
+    let mut grounded = 0usize;
+    let mut fresh_grounded = 0usize;
+    let mut definition_grounded = 0usize;
+    for item in items {
+        if coverage_of(item, code_terms) == 0 {
+            continue;
+        }
+        grounded += 1;
+        if item.freshness == Freshness::Fresh {
+            fresh_grounded += 1;
+        }
+        if is_definition_kind(&item.kind) {
+            definition_grounded += 1;
+        }
+    }
+    let doc_qualified = docs.iter().any(|doc| {
+        crate::explain::docs::qualifies_with_expansion(doc, doc_terms, expansion_enabled)
+    });
+    let doc_max_coverage = docs.iter().map(|doc| doc.coverage).max().unwrap_or(0);
+    let doc_heading_hit = docs.iter().any(|doc| doc.heading_hit);
+    crate::explain::policy::DocsPrecedenceFacts {
+        code_rows: items.len(),
+        grounded_code_rows: grounded,
+        fresh_grounded_code_rows: fresh_grounded,
+        definition_grounded_code_rows: definition_grounded,
+        code_terms: code_terms.len(),
+        doc_terms: doc_terms.len(),
+        doc_max_coverage,
+        doc_heading_hit,
+        doc_qualified,
+        fixed_route,
+        list_only,
+    }
+}
+
+/// Post-judgment docs clearing with the optional deterministic precedence
+/// gate. Disabled reproduces [`docs_should_clear`] byte-for-byte; enabled
+/// replaces judge labels with structural task-value facts.
+#[must_use]
+pub fn docs_should_clear_with_policy(
+    items: &[EvidenceItem],
+    docs: &[DocSection],
+    code_terms: &[String],
+    doc_terms: &[String],
+    fixed_route: bool,
+    list_only: bool,
+    precedence_enabled: bool,
+    expansion_enabled: bool,
+) -> bool {
+    let legacy = docs_should_clear(items, docs, code_terms, doc_terms);
+    if !precedence_enabled {
+        return legacy;
+    }
+    let facts = docs_precedence_facts(
+        items,
+        docs,
+        code_terms,
+        doc_terms,
+        fixed_route,
+        list_only,
+        expansion_enabled,
+    );
+    crate::explain::policy::gated_docs_precedence_decision(true, legacy, &facts)
+}
+
 pub(crate) fn collect_docs(
     config: &Settings,
     intent: Intent,
@@ -697,7 +885,20 @@ pub(crate) fn collect_docs(
     // the question is commentary at best, and concision is the point. A
     // code row clears docs only when it both grounds a term and was
     // judged relevant or partial: lexical coincidence is not an answer.
-    if docs_should_clear(&evidence.items, &evidence.docs, &code_terms, &doc_terms) {
+    let fixed_route = matches!(
+        evidence.scope.as_str(),
+        "file" | "document" | "project" | "single-symbol"
+    ) || evidence.card_text.is_some();
+    if docs_should_clear_with_policy(
+        &evidence.items,
+        &evidence.docs,
+        &code_terms,
+        &doc_terms,
+        fixed_route,
+        evidence.list_only,
+        config.documents.explain_precedence,
+        config.documents.explain_section_expansion,
+    ) {
         evidence.docs.clear();
         evidence.doc_branches.clear();
         return;

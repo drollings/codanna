@@ -7,7 +7,11 @@ use serde::Serialize;
 use crate::SymbolId;
 use crate::config::Settings;
 use crate::indexing::IndexFacade;
-use crate::mcp::service::{SymbolResolution, SymbolTarget, resolve_symbol_or_id};
+use crate::query::references::{
+    DocumentReference, bare_tokens, code_spelling, document_reference, quoted_spans,
+    reference_char, reference_identifier,
+};
+use crate::query::resolve::{SymbolResolution, SymbolTarget, resolve_symbol_or_id};
 use crate::query::{Freshness, Gap, Intent, is_path_query};
 use crate::relationship::RelationKind;
 
@@ -76,6 +80,104 @@ pub struct LoopReport {
     pub rows_added: usize,
     /// Follow-up documentation sections appended to the pool.
     pub docs_added: usize,
+    /// Per-round typed accounting; empty on the single-pass path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<LoopRoundRecord>,
+    /// Closed-reason reject counts across all lanes.
+    #[serde(default, skip_serializing_if = "LoopRejectCounts::is_zero")]
+    pub reject_counts: LoopRejectCounts,
+    /// Rows inspected by the initial wide survey acquisition.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wide_survey_rows_inspected: usize,
+    /// Pre-ledger omission identities retained in the ledger.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omissions_retained: usize,
+    /// Pre-ledger omissions beyond the retention cap (exact count).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omissions_overflow: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// One follow-up round's typed accounting. Charges are raw inspected
+/// characters counted before dedupe/filter admission.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LoopRoundRecord {
+    /// Round number (initial acquisition is round one).
+    pub round: usize,
+    /// Lanes executed this round, in execution order.
+    pub actions: Vec<super::policy::LoopActionKind>,
+    /// Planned lanes not started because a budget, row, inspect, abort,
+    /// or deadline stop fired first; omitted while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions_not_run: Vec<super::policy::LoopActionKind>,
+    /// Raw characters inspected across lanes this round.
+    pub chars_inspected: usize,
+    /// Raw characters of admitted rows this round.
+    pub chars_admitted: usize,
+    /// Candidate rows inspected across lanes this round.
+    pub rows_inspected: usize,
+    /// Rows appended to the ledger this round.
+    pub rows_added: usize,
+    /// Documentation sections appended this round.
+    pub docs_added: usize,
+    /// Candidates skipped when budget/row/inspect caps bound the round.
+    pub budget_skipped: usize,
+}
+
+/// Closed-reason reject tallies for follow-up candidates. Reasons are
+/// the admission closed set plus accounting-bound reasons.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LoopRejectCounts {
+    /// Stale or unverified candidates.
+    pub stale: usize,
+    /// Fixture/test-path candidates on non-test asks.
+    pub fixture: usize,
+    /// Kind-demoted candidates.
+    pub kind_demoted: usize,
+    /// Candidates with no subject/grounded/explicit relevance.
+    pub unrelated: usize,
+    /// Candidates beyond the candidate-pool cap.
+    pub pool_cap: usize,
+    /// Candidates beyond the per-round row cap.
+    pub row_cap: usize,
+    /// Candidates beyond char/inspect budgets.
+    pub round_budget: usize,
+    /// Candidates already in the ledger (or already rejected).
+    pub duplicate: usize,
+}
+
+impl LoopRejectCounts {
+    /// Whether every count is zero (serde omission predicate).
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.stale == 0
+            && self.fixture == 0
+            && self.kind_demoted == 0
+            && self.unrelated == 0
+            && self.pool_cap == 0
+            && self.row_cap == 0
+            && self.round_budget == 0
+            && self.duplicate == 0
+    }
+
+    /// Increment the named closed reason; unknown reasons are ignored
+    /// by construction of the closed set at call sites.
+    pub fn record(&mut self, reason: &str) {
+        match reason {
+            "stale" => self.stale += 1,
+            "fixture" => self.fixture += 1,
+            "kind-demoted" => self.kind_demoted += 1,
+            "unrelated" => self.unrelated += 1,
+            "pool-cap" => self.pool_cap += 1,
+            "row-cap" => self.row_cap += 1,
+            "round-budget" => self.round_budget += 1,
+            "duplicate" => self.duplicate += 1,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,7 +205,7 @@ impl Candidate {
                 &symbol.file_path,
                 symbol.id.value(),
             ),
-            citation: format!("{} :: {}", symbol.file_path, symbol.name),
+            citation: crate::query::citation_label(&symbol.file_path, &symbol.name),
             symbol_id: symbol.id.value(),
             kind: format!("{:?}", symbol.kind),
             freshness: "unverified",
@@ -145,12 +247,6 @@ pub struct DocumentLink {
     pub citation: String,
 }
 
-#[derive(Clone, Copy)]
-struct DocumentReference<'a> {
-    file: Option<&'a str>,
-    name: &'a str,
-}
-
 enum DocumentReferenceResolution {
     Resolved(crate::Symbol),
     Ambiguous(Vec<crate::Symbol>),
@@ -163,53 +259,15 @@ enum MentionedReference<'a> {
     Document(DocumentReference<'a>),
 }
 
-fn reference_char(c: char) -> bool {
-    c.is_alphanumeric() || "_:./-".contains(c)
-}
-
-fn identifier(token: &str) -> bool {
-    token.len() <= 256
-        && token.chars().any(|c| c.is_alphabetic())
-        && token.chars().all(reference_char)
-}
-
-fn code_spelling(token: &str) -> bool {
-    let has_interior_upper = token.chars().skip(1).any(|c| c.is_uppercase());
-    let all_upper = token
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .all(|c| c.is_uppercase());
-    token.contains('_')
-        || token.contains("::")
-        || token.contains('.')
-        || (has_interior_upper && !all_upper)
-        || is_path_query(token)
-}
-
-fn quoted(text: &str) -> impl Iterator<Item = &str> {
-    let mut pieces = text.split('`');
-    pieces.next();
-    std::iter::from_fn(move || {
-        let piece = pieces.next()?;
-        pieces.next()?;
-        Some(piece.trim())
-    })
-}
-
-fn bare_tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split_whitespace()
-        .map(|token| token.trim_matches(|c: char| "?!.,;'\"`()[]{}".contains(c)))
-}
-
 fn mechanism_subject(query: &str) -> Option<&str> {
-    let mut words = bare_tokens(query);
+    let mut words = bare_tokens(query).into_iter();
     let first = words.next()?;
     let second = words.next()?;
     if (first.eq_ignore_ascii_case("how") || first.eq_ignore_ascii_case("where"))
         && (second.eq_ignore_ascii_case("does") || second.eq_ignore_ascii_case("did"))
     {
         let subject = words.next()?;
-        if !crate::query::significant_terms(subject).is_empty() && identifier(subject) {
+        if !crate::query::significant_terms(subject).is_empty() && reference_identifier(subject) {
             return Some(subject);
         }
     }
@@ -254,22 +312,18 @@ pub(crate) fn collect_exact_subject(
             );
             true
         }
-        SymbolResolution::Ambiguous { candidates, .. } => {
-            if has_mechanism_target(&candidates) {
-                collect_ambiguous(
-                    facade,
-                    limit,
-                    excerpt_cap,
-                    settings,
-                    evidence,
-                    candidates,
-                    omitted,
-                    intent == Intent::Definition,
-                );
-                true
-            } else {
-                false
-            }
+        SymbolResolution::Ambiguous { candidates, .. } if has_mechanism_target(&candidates) => {
+            collect_ambiguous(
+                facade,
+                limit,
+                excerpt_cap,
+                settings,
+                evidence,
+                candidates,
+                omitted,
+                intent == Intent::Definition,
+            );
+            true
         }
         _ => false,
     }
@@ -411,9 +465,14 @@ pub(crate) fn collect_mentioned_targets(
         .collect();
     let mut seen = HashSet::new();
     references.extend(
-        quoted(&masked_query)
-            .chain(bare_tokens(&masked_query).filter(|token| code_spelling(token)))
-            .filter(|token| identifier(token) && seen.insert(*token))
+        quoted_spans(&masked_query)
+            .into_iter()
+            .chain(
+                bare_tokens(&masked_query)
+                    .into_iter()
+                    .filter(|token| code_spelling(token)),
+            )
+            .filter(|token| reference_identifier(token) && seen.insert(*token))
             .map(MentionedReference::Name),
     );
     references.truncate(MAX_REFERENCES + 1);
@@ -439,26 +498,22 @@ pub(crate) fn collect_mentioned_targets(
                 );
                 true
             }
-            SymbolResolution::Ambiguous { candidates, .. } => {
+            SymbolResolution::Ambiguous { candidates, .. } if has_mechanism_target(&candidates) => {
                 // A generic module name is a domain lead, not proof of the
                 // mechanism asked about. Recall can find the actual behavior;
                 // callable/type ambiguity still keeps every identity, including
                 // any modules sharing the name.
-                if has_mechanism_target(&candidates) {
-                    collect_ambiguous(
-                        facade,
-                        limit,
-                        excerpt_cap,
-                        settings,
-                        evidence,
-                        candidates,
-                        omitted,
-                        intent == Intent::Definition,
-                    );
-                    true
-                } else {
-                    false
-                }
+                collect_ambiguous(
+                    facade,
+                    limit,
+                    excerpt_cap,
+                    settings,
+                    evidence,
+                    candidates,
+                    omitted,
+                    intent == Intent::Definition,
+                );
+                true
             }
             _ => false,
         };
@@ -499,7 +554,7 @@ pub(crate) fn collect_mentioned_targets(
             MentionedReference::Document(reference) => {
                 let display = reference.file.map_or_else(
                     || reference.name.to_string(),
-                    |file| format!("{file} :: {}", reference.name),
+                    |file| crate::query::citation_label(file, reference.name),
                 );
                 investigation.references.push(display.clone());
                 let incoming = match resolve_document_reference(facade, reference) {
@@ -590,7 +645,7 @@ pub(crate) fn neighborhoods(
         let id = SymbolId(item.symbol_id);
         let mut target = Target {
             symbol_id: item.symbol_id,
-            citation: format!("{} :: {}", item.file, item.symbol),
+            citation: crate::query::citation_label(&item.file, &item.symbol),
             kind: item.kind.clone(),
             domain: item.domain.clone(),
             freshness: item.freshness.as_str(),
@@ -647,7 +702,7 @@ pub(crate) fn neighborhoods(
                 target.neighbors.push(Neighbor {
                     relation,
                     symbol_id: other.value(),
-                    citation: format!("{} :: {}", citation.file, citation.symbol),
+                    citation: crate::query::citation_label(&citation.file, &citation.symbol),
                 });
             }
         }
@@ -671,7 +726,7 @@ pub(crate) fn neighborhoods(
             .into_iter()
             .filter(|site| !site.text.is_empty())
             .map(|site| CallWitness {
-                citation: format!("{} :: {}", site.file, site.symbol),
+                citation: crate::query::citation_label(&site.file, &site.symbol),
                 line: site.line,
                 text: site.text,
             })
@@ -680,28 +735,6 @@ pub(crate) fn neighborhoods(
         targets.push(target);
     }
     targets
-}
-
-/// Parse the deliberate reference forms allowed in documentation. A file
-/// qualification is structural evidence, so it also permits generic names
-/// such as `new`; an unqualified name keeps the ordinary code-spelling bar.
-fn document_reference(token: &str) -> Option<DocumentReference<'_>> {
-    let token = token.trim();
-    if let Some((file, name)) = token.split_once("::") {
-        let file = file.trim();
-        let name = name.trim();
-        let path_like = file.contains('/') || file.contains('.') || file.contains('\\');
-        if path_like && identifier(file) && identifier(name) {
-            return Some(DocumentReference {
-                file: Some(file),
-                name,
-            });
-        }
-    }
-    (identifier(token) && code_spelling(token)).then_some(DocumentReference {
-        file: None,
-        name: token,
-    })
 }
 
 fn normalized_document_path(path: &str) -> String {
@@ -767,7 +800,10 @@ pub(crate) fn follow_document_links(
         // heading matches and unqualified bare names cannot acquire rows.
         let covering_category_lead =
             !directly_qualified && !doc.heading_hit && admits_dense(doc, &terms);
-        for reference in quoted(&doc.text).filter_map(document_reference) {
+        for reference in quoted_spans(&doc.text)
+            .into_iter()
+            .filter_map(document_reference)
+        {
             if !directly_qualified && !(covering_category_lead && reference.file.is_some()) {
                 continue;
             }
@@ -835,7 +871,7 @@ pub(crate) fn follow_document_links(
             investigation.document_links.push(DocumentLink {
                 section: doc.citation(),
                 symbol_id: item.symbol_id,
-                citation: format!("{} :: {}", item.file, item.symbol),
+                citation: crate::query::citation_label(&item.file, &item.symbol),
             });
             if ids.insert(item.symbol_id) {
                 evidence.items.push(item);

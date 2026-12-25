@@ -229,6 +229,10 @@ impl Settings {
                 );
             } else if line.starts_with("orientation_fallback = ") {
                 result.push_str("\n# Orientation-route fallback to code search; default false until calibrated\n");
+            } else if line.starts_with("overview_card = ") {
+                result.push_str(
+                    "\n# Whole-answer overview/capability asks route to the project card; default true\n",
+                );
             } else if line.starts_with("ambiguity_steering = ") {
                 result.push_str("\n# Ambiguity steering to a sole definition candidate; default false until calibrated\n");
             } else if line.starts_with("conceptual_demotion = ") {

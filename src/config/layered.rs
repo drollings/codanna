@@ -309,6 +309,16 @@ fn is_known_path(path: &[String]) -> bool {
                 | "recall"
                 | "maintain"
                 | "dead-code"
+                | "presentation"
+        ),
+        ["presentation", key] => matches!(
+            *key,
+            "inline_absence_gap"
+                | "ambiguous_identity"
+                | "card_closed_fences"
+                | "compact_audit_json"
+                | "docs_admission_diagnostics"
+                | "docs_lead_suppresses_related"
         ),
         ["indexing", key] => matches!(
             *key,
@@ -357,6 +367,9 @@ fn is_known_path(path: &[String]) -> bool {
                 | "store_fallback"
                 | "tree_primary"
                 | "tree_fallback"
+                | "explain_tree_candidates"
+                | "explain_section_expansion"
+                | "explain_precedence"
                 | "build_on_index"
                 | "defaults"
                 | "search"
@@ -379,6 +392,7 @@ fn is_known_path(path: &[String]) -> bool {
                 | "max_chunk_chars"
                 | "overlap_chars"
         ),
+        ["capability_tree", key] => matches!(*key, "keyed_lookup"),
         ["models", key] => matches!(*key, "chat" | "decision" | "embedding" | "points"),
         ["models", "chat", key] | ["models", "embedding", key] => {
             matches!(*key, "enabled" | "base_url" | "model" | "timeout_ms")
@@ -410,9 +424,24 @@ fn is_known_path(path: &[String]) -> bool {
                 | "syntax_navigation"
                 | "prose_gate"
                 | "orientation_fallback"
+                | "overview_card"
+                | "orientation_artifact_guard"
+                | "focus_clause_interrogative"
+                | "overview_card_structural"
+                | "orientation_card_single_body"
+                | "is_test_attribution"
+                | "name_supplement_whole_token"
+                | "name_segment_lookup"
+                | "explain_probe_depth"
+                | "analyst_probes_shadow"
+                | "doc_synthesis"
+                | "purpose_lookup_bounded"
+                | "purpose_doc_supplement"
                 | "ambiguity_steering"
                 | "conceptual_demotion"
                 | "unanswerable_cap"
+                | "absent_subject_admission"
+                | "premise_admission"
                 | "hybrid_seed_only"
                 | "dominant_file_boost"
                 | "per_file_cap"
@@ -431,6 +460,9 @@ fn is_known_path(path: &[String]) -> bool {
                 | "enrich_all_edges"
                 | "operation_fanout"
                 | "explain_loop"
+                | "explain_loop_wide_only"
+                | "capability_tree"
+                | "concise_markdown"
                 | "explain_max_rounds"
                 | "explain_round_chars"
                 | "steer_threshold"

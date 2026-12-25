@@ -138,7 +138,7 @@ fn function_lookup_includes_body_window_and_callers() {
 }
 
 #[test]
-fn long_function_snippet_window_is_80_lines_by_default() {
+fn long_function_snippet_serves_the_whole_block() {
     let mut body = String::from("pub fn long_worker() -> u32 {\n    let mut total = 0;\n");
     for index in 1..=120 {
         body.push_str(&format!("    total += {index};\n"));
@@ -151,13 +151,20 @@ fn long_function_snippet_window_is_80_lines_by_default() {
     let snippet = &json["evidence"][0]["snippet"];
     let text = snippet["text"].as_str().expect("snippet text");
     assert!(
-        text.lines().count() <= 80,
-        "stored snippet obeys the 80-line default: {} lines",
+        text.contains("total += 120;"),
+        "stored snippet serves the whole block: {} lines",
         text.lines().count()
     );
+    assert_eq!(snippet["start_line"], 1);
+    assert_eq!(snippet["end_line"], 124);
+    assert_eq!(snippet["truncated"], false);
     assert!(
-        markdown.contains("Showing 80 of"),
-        "markdown labels the 80-line window:\n{markdown}"
+        markdown.contains("total += 120;") && markdown.contains("lines 1-124"),
+        "markdown shows the whole block with its line span:\n{markdown}"
+    );
+    assert!(
+        !markdown.contains("Showing"),
+        "no limited window is labelled:\n{markdown}"
     );
     let _ = (markdown, value);
 }

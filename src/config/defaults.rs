@@ -132,6 +132,29 @@ pub(super) fn default_recall_syntax_navigation() -> bool {
 pub(super) fn default_recall_policy_gate() -> bool {
     false
 }
+
+/// Documentation retrieval/policy gates default off until calibrated.
+pub(crate) fn default_documents_explain_gate() -> bool {
+    false
+}
+
+/// Capability-tree retrieval/policy gates default off until calibrated.
+pub(super) fn default_capability_tree_gate() -> bool {
+    false
+}
+pub(super) fn default_presentation_flag() -> bool {
+    false
+}
+/// Compact default JSON audit projection after same-index calibration
+/// (median default JSON chars reduced, zero row/citation/caveat drift).
+pub(super) fn default_presentation_compact_audit_json() -> bool {
+    true
+}
+/// Additive docs admission diagnostics after same-index calibration
+/// (fields present on served docs, zero row/citation/caveat drift).
+pub(super) fn default_presentation_docs_admission_diagnostics() -> bool {
+    true
+}
 pub(super) fn default_recall_cluster_subject() -> bool {
     true
 }
@@ -146,6 +169,20 @@ pub(super) fn default_recall_cluster_mid() -> bool {
 }
 pub(super) fn default_recall_explain_loop() -> bool {
     false
+}
+pub(super) fn default_recall_explain_loop_wide_only() -> bool {
+    false
+}
+pub(super) fn default_recall_overview_card() -> bool {
+    // Whole-answer overview/capability asks route to the project card by
+    // default; set false to restore symbol recall for those asks.
+    true
+}
+pub(super) fn default_recall_capability_tree() -> bool {
+    false
+}
+pub(super) fn default_recall_concise_markdown() -> bool {
+    true
 }
 pub(super) fn default_recall_explain_max_rounds() -> usize {
     crate::explain::policy::EXPLAIN_LOOP_MAX_ROUNDS

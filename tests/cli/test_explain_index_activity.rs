@@ -38,11 +38,8 @@ fn guard_held_blocks_then_rechecks_instead_of_refusing() {
     });
 
     let start = Instant::now();
-    let err = codanna::explain::vectors_gate_with_deadline(
-        &facade,
-        Duration::from_secs(5),
-    )
-    .expect_err("zero vectors must still refuse after the wait");
+    let err = codanna::explain::vectors_gate_with_deadline(&facade, Duration::from_secs(5))
+        .expect_err("zero vectors must still refuse after the wait");
     let waited = start.elapsed();
     releaser.join().expect("releaser joins");
     assert!(
@@ -68,11 +65,8 @@ fn no_guard_refuses_immediately_without_penalty() {
         "no operation running"
     );
     let start = Instant::now();
-    let err = codanna::explain::vectors_gate_with_deadline(
-        &facade,
-        Duration::from_secs(5),
-    )
-    .expect_err("must refuse");
+    let err = codanna::explain::vectors_gate_with_deadline(&facade, Duration::from_secs(5))
+        .expect_err("must refuse");
     let elapsed = start.elapsed();
     assert!(
         err.contains("holds 0 vectors"),
@@ -92,11 +86,8 @@ fn held_guard_past_deadline_refuses_as_still_running() {
     std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
     let _guard =
         codanna::io::file_lock::FileLock::acquire_exclusive(&lock_path).expect("hold activity");
-    let err = codanna::explain::vectors_gate_with_deadline(
-        &facade,
-        Duration::from_millis(200),
-    )
-    .expect_err("must refuse on expiry");
+    let err = codanna::explain::vectors_gate_with_deadline(&facade, Duration::from_millis(200))
+        .expect_err("must refuse on expiry");
     assert!(
         err.contains("still running"),
         "expiry refusal is distinct from the empty-index refusal, got: {err}"
@@ -130,10 +121,7 @@ async fn facade_write_succeeds_while_gate_waits() {
             let indexer = reader.read().await;
             let decision = codanna::explain::gate_decision(&indexer);
             assert!(
-                matches!(
-                    decision,
-                    codanna::explain::GateDecision::Wait
-                ),
+                matches!(decision, codanna::explain::GateDecision::Wait),
                 "activity held means Wait"
             );
             codanna::explain::activity_lock_path(indexer.settings())
@@ -163,11 +151,8 @@ fn pause_gate_calibration_control_never_waits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let facade = empty_facade(dir.path());
     let start = Instant::now();
-    let err = codanna::explain::vectors_gate_with_deadline(
-        &facade,
-        Duration::from_secs(30),
-    )
-    .expect_err("must refuse");
+    let err = codanna::explain::vectors_gate_with_deadline(&facade, Duration::from_secs(30))
+        .expect_err("must refuse");
     assert!(err.contains("holds 0 vectors"));
     assert!(
         start.elapsed() < Duration::from_millis(500),
@@ -187,11 +172,8 @@ fn pause_gate_calibration_control_never_waits() {
     );
     let stale_facade = empty_facade(stale.path());
     let start = Instant::now();
-    let _ = codanna::explain::vectors_gate_with_deadline(
-        &stale_facade,
-        Duration::from_secs(30),
-    )
-    .expect_err("must refuse");
+    let _ = codanna::explain::vectors_gate_with_deadline(&stale_facade, Duration::from_secs(30))
+        .expect_err("must refuse");
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "control 2 (stale marker) waited {:?}, must be zero",
@@ -229,11 +211,8 @@ fn pause_gate_calibration_true_positive_waits_for_release() {
             std::thread::sleep(Duration::from_millis(200));
         });
         let start = Instant::now();
-        let err = codanna::explain::vectors_gate_with_deadline(
-            &facade,
-            Duration::from_secs(30),
-        )
-        .expect_err("zero vectors after release");
+        let err = codanna::explain::vectors_gate_with_deadline(&facade, Duration::from_secs(30))
+            .expect_err("zero vectors after release");
         samples.push(start.elapsed());
         releaser.join().expect("join");
         assert!(

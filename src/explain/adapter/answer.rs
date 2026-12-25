@@ -40,11 +40,7 @@ pub fn evidence_item_from_record(
             detail: gap.detail.clone(),
         })
         .collect();
-    item.freshness = match record.freshness {
-        fluent_grounding::grounded::Freshness::Fresh => crate::query::Freshness::Fresh,
-        fluent_grounding::grounded::Freshness::Stale => crate::query::Freshness::Stale,
-        fluent_grounding::grounded::Freshness::Unverified => crate::query::Freshness::Unverified,
-    };
+    item.freshness = crate::explain::adapter::source::from_generic_freshness(record.freshness);
     item
 }
 
@@ -57,6 +53,7 @@ pub fn doc_section_from_record(
         return section;
     }
     crate::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: String::new(),
         heading: String::new(),
         start_line: 0,
@@ -116,34 +113,11 @@ pub fn map_answer(
         .iter()
         .map(evidence_item_from_record)
         .collect();
-    let mut docs: Vec<_> = answer.docs.iter().map(doc_section_from_record).collect();
-    // Native presentation filters over served docs: doc-led answers and
-    // the docs-only path render only task-qualified sections.
-    let doc_terms = crate::explain::docs::required_terms(&planned.query);
-    let empty_pool =
-        answer.records.is_empty() && context.card_text.is_none() && context.scope != "document";
-    if empty_pool {
-        let qualified: Vec<_> = docs
-            .iter()
-            .filter(|section| crate::explain::docs::qualifies(section, &doc_terms))
-            .cloned()
-            .collect();
-        if crate::explain::docs::select_answer(&docs, &doc_terms).is_some() {
-            docs = qualified;
-        }
-    }
-    // Doc-led answers render only task-qualified sections, mirroring the
-    // native composition filter over the same served state.
-    let doc_leads = crate::explain::docs::select_answer(&docs, &doc_terms).is_some()
-        && !context.list_only
-        && context.scope != "document"
-        && context.scope != "file"
-        && context.scope != "single-symbol"
-        && context.intent != Intent::CallerSeeking
-        && context.intent != Intent::Exact;
-    if doc_leads {
-        docs.retain(|section| crate::explain::docs::qualifies(section, &doc_terms));
-    }
+    // Docs arrive already arbitrated: the qualification filter that
+    // used to run here as a post-engine retain now runs inside docs
+    // arbitration, before body/selection, so served docs, body
+    // citations, and selection accounting cannot drift apart.
+    let docs: Vec<_> = answer.docs.iter().map(doc_section_from_record).collect();
     let gaps = gaps::to_native_gaps(&answer.gaps);
     // Final serving scope mirrors the native tail, which re-derives scope
     // from the served set after ordering and trimming.
@@ -182,19 +156,20 @@ pub fn map_answer(
                 sent_chars: audit.sent_chars,
                 redacted: audit.redacted,
             });
-    let mut row_labels = std::collections::BTreeMap::new();
-    for (label, count) in &answer.provenance.row_labels {
-        row_labels.insert(label.clone(), *count);
-    }
     // File listings serve unjudged rows with no marks, mirroring the
     // native file-scope judge skip (the deterministic unjudged default
-    // applies everywhere else).
+    // applies everywhere else). Provenance tallies derive from this
+    // final served projection — never from engine batch counts — so
+    // `judged`, `row_labels`, `rungs`, and `evidence[].rung` agree.
     let mut evidence_items = evidence_items;
     if context.scope == "file" {
         for item in &mut evidence_items {
             item.judge = None;
         }
     }
+    let row_labels = crate::explain::served_row_labels(&evidence_items);
+    let judged = crate::explain::judged_row_count(&evidence_items);
+    let rungs = crate::explain::served_rungs(&evidence_items);
     // Shadow posture, normalized: the adapter never consults a calibration
     // registry, so a served judgment batch is keep-all advisory by
     // construction. Native prints its registry reason here; the adapter
@@ -246,8 +221,8 @@ pub fn map_answer(
             route,
             body_source: answer.provenance.body_source.as_str().to_string(),
             auth,
-            judged: answer.provenance.judgments.len(),
-            rungs: answer.provenance.rungs.clone(),
+            judged,
+            rungs,
             degraded: answer.provenance.degraded,
             model,
             model_identity: context.model_identity.clone(),

@@ -1621,7 +1621,11 @@ pub async fn run(
                 let query = req.query.as_str();
                 let language = req.lang.as_deref();
 
-                if let Some(card) = swc_card_data {
+                if let Some(mut card) = swc_card_data {
+                    if config.presentation.card_closed_fences {
+                        card.readme_lead =
+                            crate::documents::tree::close_open_fences(&card.readme_lead, None);
+                    }
                     let mut envelope = Envelope::success(card)
                         .with_entity_type(EntityType::Document)
                         .with_query(query)

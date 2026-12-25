@@ -353,6 +353,27 @@ pub fn focus_query(query: &str) -> Option<&str> {
     Some(suffix)
 }
 
+/// True when any term is an exact test/fixture ask word. Whole-term
+/// matching only: `bound`, `inbound`, and `testing` are not asks. The
+/// one owner shared by production-preference ranking and loop admission.
+#[must_use]
+pub fn query_asks_for_tests(terms: &[String]) -> bool {
+    terms.iter().any(|term| {
+        matches!(
+            term.to_lowercase().as_str(),
+            "test"
+                | "tests"
+                | "fixture"
+                | "fixtures"
+                | "example"
+                | "examples"
+                | "benchmark"
+                | "benchmarks"
+                | "generated"
+        )
+    })
+}
+
 /// True when the trimmed query is an exact id lookup.
 #[must_use]
 pub fn is_exact_id_query(query: &str) -> bool {
@@ -446,7 +467,7 @@ fn inside_spans(spans: &[(usize, usize)], index: usize) -> bool {
 
 /// True when a clause carries an explicit interrogative shape: a question
 /// mark or a whole-word interrogative token. Pure and script-safe.
-fn is_explicit_interrogative(text: &str) -> bool {
+pub(crate) fn is_explicit_interrogative(text: &str) -> bool {
     if text.contains('?') || text.contains('？') {
         return true;
     }
@@ -459,6 +480,42 @@ fn is_explicit_interrogative(text: &str) -> bool {
     })
 }
 
+/// Interrogative/relative tokens that can open a narrow final clause.
+const CLAUSE_INTERROGATIVE_TOKENS: &[&str] =
+    &["where", "what", "which", "how", "who", "why", "when"];
+
+/// True when the interrogative token at `start` is preceded by a clause
+/// delimiter: punctuation, a sentence boundary, or a nearby `and`/`of`
+/// conjunction (at most four intervening words). Pure over the prefix text.
+fn interrogative_boundary_allowed(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.ends_with(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ':' | '.' | '!' | '?' | '—' | '–' | '-' | '\n'
+        )
+    }) {
+        return true;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let start = words.len().saturating_sub(5);
+    for word in &words[start..] {
+        let cleaned = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if cleaned.eq_ignore_ascii_case("and")
+            || cleaned.eq_ignore_ascii_case("of")
+            || word.ends_with(',')
+            || word.ends_with(';')
+            || word.ends_with(':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Generalized focus extraction: a long/instruction-like preamble can hide
 /// a final explicit interrogative clause after a sentence, dash, or colon
 /// boundary. Never splits inside `::` citations, URLs, quoted identifiers,
@@ -467,6 +524,13 @@ fn is_explicit_interrogative(text: &str) -> bool {
 /// final clause is chosen from the right. Pure over the query text.
 #[must_use]
 pub fn focus_clause(query: &str) -> Option<&str> {
+    focus_clause_with_interrogative(query, false)
+}
+
+/// Focus extraction with the optional interrogative-token boundary
+/// extension (disabled reproduces [`focus_clause`] exactly).
+#[must_use]
+pub fn focus_clause_with_interrogative(query: &str, interrogative_enabled: bool) -> Option<&str> {
     let trimmed = query.trim();
     if trimmed.len() < 80 {
         return None;
@@ -499,22 +563,59 @@ pub fn focus_clause(query: &str) -> Option<&str> {
         }
         if ch == '-' {
             let prev = trimmed[..index].chars().next_back();
-            if prev.is_some_and(char::is_whitespace)
-                && next.is_some_and(|c| c.is_whitespace() || c == '-')
-            {
-                boundaries.push(index + 1);
-            } else if prev == Some('-')
+            let spaced_dash = prev.is_some_and(char::is_whitespace)
+                && next.is_some_and(|c| c.is_whitespace() || c == '-');
+            let double_dash = prev == Some('-')
                 && trimmed[..index - 1]
                     .chars()
                     .next_back()
-                    .is_some_and(char::is_whitespace)
-            {
+                    .is_some_and(char::is_whitespace);
+            if spaced_dash || double_dash {
                 boundaries.push(index + 1);
             }
             continue;
         }
         if ch == '\n' {
             boundaries.push(index + 1);
+        }
+    }
+    if interrogative_enabled {
+        let mut index = 0usize;
+        while index < trimmed.len() {
+            let Some(ch) = trimmed[index..].chars().next() else {
+                break;
+            };
+            if ch.is_alphanumeric() || ch == '_' {
+                let start = index;
+                let mut end = index + ch.len_utf8();
+                while end < trimmed.len() {
+                    let Some(next) = trimmed[end..].chars().next() else {
+                        break;
+                    };
+                    if next.is_alphanumeric() || next == '_' {
+                        end += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !inside_spans(&protected, start) {
+                    let token = trimmed[start..end].to_lowercase();
+                    let prev = trimmed[..start].chars().next_back();
+                    let next = trimmed[end..].chars().next();
+                    let token_boundary =
+                        |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | ':'));
+                    if CLAUSE_INTERROGATIVE_TOKENS.contains(&token.as_str())
+                        && prev.is_none_or(token_boundary)
+                        && next.is_none_or(token_boundary)
+                        && interrogative_boundary_allowed(&trimmed[..start])
+                    {
+                        boundaries.push(start);
+                    }
+                }
+                index = end;
+            } else {
+                index += ch.len_utf8();
+            }
         }
     }
     for boundary in boundaries.into_iter().rev() {
@@ -785,7 +886,7 @@ pub fn split_identifier_segments(name: &str) -> Vec<String> {
         for part in split_camel_token(run) {
             let segment = normalize_search_token(&part);
             let length = segment.chars().count();
-            if length < MIN_IDENTIFIER_SEGMENT_CHARS || length > MAX_IDENTIFIER_SEGMENT_CHARS {
+            if !(MIN_IDENTIFIER_SEGMENT_CHARS..=MAX_IDENTIFIER_SEGMENT_CHARS).contains(&length) {
                 continue;
             }
             if segment.chars().all(|c| c.is_numeric()) {

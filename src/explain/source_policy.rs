@@ -109,7 +109,7 @@ impl SourceStatus {
 }
 
 /// Availability facts injected by callers (probed once, constructors only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AvailabilityFacts {
     /// Chat endpoint usable right now.
     pub chat_usable: bool,
@@ -121,18 +121,6 @@ pub struct AvailabilityFacts {
     pub document_store_exists: bool,
     /// Purpose metadata records are present (sidecars or index).
     pub purpose_metadata_present: bool,
-}
-
-impl Default for AvailabilityFacts {
-    fn default() -> Self {
-        Self {
-            chat_usable: false,
-            decision_usable: false,
-            code_vectors_ready: false,
-            document_store_exists: false,
-            purpose_metadata_present: false,
-        }
-    }
 }
 
 /// Legacy capability-note fault line for an unusable chat leg.

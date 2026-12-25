@@ -304,5 +304,5 @@ pub fn render_evidence_row(item: &EvidenceItem) -> String {
 /// Render one doc section for the prompt (citation identity first).
 #[must_use]
 pub fn render_doc_view(doc: &DocSection) -> String {
-    format!("{} :: {}\n{}", doc.file, doc.heading, doc.text)
+    format!("{}\n{}", doc.citation(), doc.text)
 }

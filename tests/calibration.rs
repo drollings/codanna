@@ -68,8 +68,16 @@ impl Row {
             "positive missed: {}",
             self.name
         );
-        assert!((self.precision() - 1.0).abs() < 1e-9, "precision bar: {}", self.name);
-        assert!((self.recall() - 1.0).abs() < 1e-9, "recall bar: {}", self.name);
+        assert!(
+            (self.precision() - 1.0).abs() < 1e-9,
+            "precision bar: {}",
+            self.name
+        );
+        assert!(
+            (self.recall() - 1.0).abs() < 1e-9,
+            "recall bar: {}",
+            self.name
+        );
     }
 }
 
@@ -140,21 +148,60 @@ fn calibrate_rescue_trigger() {
     };
     let mut fixture_path = common::fixture_items()[0].clone();
     fixture_path.file = "tests/fixtures/x.rs".to_string();
-    let cases: Vec<(&str, Vec<codanna::explain::evidence::EvidenceItem>, &str, bool)> =
-        vec![
-            // Controls: healthy pools never fire.
-            ("resolved-single", vec![common::fixture_items()[0].clone()], "definition", false),
-            ("caller-healthy", vec![judged_item("relevant")], "caller_seeking", false),
-            ("recall-healthy-relevant", vec![judged_item("relevant")], "unknown", false),
-            ("recall-healthy-partial", vec![judged_item("partial")], "unknown", false),
-            ("card-healthy", vec![judged_item("relevant")], "orientation", false),
-            ("unjudged-contentful", vec![common::fixture_items()[0].clone()], "conceptual", false),
-            // Positives: thin pools fire exactly once.
-            ("empty-pool", vec![], "unknown", true),
-            ("bare-top", vec![bare()], "conceptual", true),
-            ("judged-irrelevant", vec![judged_item("irrelevant")], "unknown", true),
-            ("fixture-path", vec![fixture_path], "conceptual", true),
-        ];
+    let cases: Vec<(
+        &str,
+        Vec<codanna::explain::evidence::EvidenceItem>,
+        &str,
+        bool,
+    )> = vec![
+        // Controls: healthy pools never fire.
+        (
+            "resolved-single",
+            vec![common::fixture_items()[0].clone()],
+            "definition",
+            false,
+        ),
+        (
+            "caller-healthy",
+            vec![judged_item("relevant")],
+            "caller_seeking",
+            false,
+        ),
+        (
+            "recall-healthy-relevant",
+            vec![judged_item("relevant")],
+            "unknown",
+            false,
+        ),
+        (
+            "recall-healthy-partial",
+            vec![judged_item("partial")],
+            "unknown",
+            false,
+        ),
+        (
+            "card-healthy",
+            vec![judged_item("relevant")],
+            "orientation",
+            false,
+        ),
+        (
+            "unjudged-contentful",
+            vec![common::fixture_items()[0].clone()],
+            "conceptual",
+            false,
+        ),
+        // Positives: thin pools fire exactly once.
+        ("empty-pool", vec![], "unknown", true),
+        ("bare-top", vec![bare()], "conceptual", true),
+        (
+            "judged-irrelevant",
+            vec![judged_item("irrelevant")],
+            "unknown",
+            true,
+        ),
+        ("fixture-path", vec![fixture_path], "conceptual", true),
+    ];
     let mut row = Row {
         name: "rescue-thin",
         controls: 0,
@@ -163,11 +210,8 @@ fn calibrate_rescue_trigger() {
         positive_hits: 0,
     };
     for (name, items, route, expect_fire) in &cases {
-        let native = codanna::explain::evidence::is_thin(&native_evidence(
-            items.clone(),
-            Vec::new(),
-            false,
-        ));
+        let native =
+            codanna::explain::evidence::is_thin(&native_evidence(items.clone(), Vec::new(), false));
         let records: Vec<_> = items
             .iter()
             .map(codanna::explain::adapter::source::to_generic_record)
@@ -242,7 +286,7 @@ fn trigger_answer(
 fn calibrate_docs_clearing() {
     use codanna::explain::adapter::docs_arbitration::CodannaDocsArbitrationPolicy;
     use fluent_grounding::grounded::DocsArbitrationPolicy;
-    let policy = CodannaDocsArbitrationPolicy;
+    let policy = CodannaDocsArbitrationPolicy::default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -277,16 +321,48 @@ fn calibrate_docs_clearing() {
         Vec<codanna::explain::docs::DocSection>,
         bool,
     )> = vec![
-        ("docs-maximal-retained", vec![judged_relevant.clone()], vec![qualified.clone()], false),
-        ("no-healthy-code-retained", vec![common::fixture_items()[0].clone()], vec![weak.clone()], false),
-        ("code-irrelevant-retained", vec![judged_irrelevant.clone()], vec![weak.clone()], false),
-        ("code-unjudged-retained", vec![common::fixture_items()[0].clone()], vec![qualified.clone()], false),
-        ("healthy-relevant-clears", vec![judged_relevant.clone()], vec![weak.clone()], true),
-        ("healthy-partial-clears", vec![{
-            let mut item = judged_relevant.clone();
-            if let Some(mark) = item.judge.as_mut() { mark.label = "partial".to_string(); }
-            item
-        }], vec![weak], true),
+        (
+            "docs-maximal-retained",
+            vec![judged_relevant.clone()],
+            vec![qualified.clone()],
+            false,
+        ),
+        (
+            "no-healthy-code-retained",
+            vec![common::fixture_items()[0].clone()],
+            vec![weak.clone()],
+            false,
+        ),
+        (
+            "code-irrelevant-retained",
+            vec![judged_irrelevant.clone()],
+            vec![weak.clone()],
+            false,
+        ),
+        (
+            "code-unjudged-retained",
+            vec![common::fixture_items()[0].clone()],
+            vec![qualified.clone()],
+            false,
+        ),
+        (
+            "healthy-relevant-clears",
+            vec![judged_relevant.clone()],
+            vec![weak.clone()],
+            true,
+        ),
+        (
+            "healthy-partial-clears",
+            vec![{
+                let mut item = judged_relevant.clone();
+                if let Some(mark) = item.judge.as_mut() {
+                    mark.label = "partial".to_string();
+                }
+                item
+            }],
+            vec![weak],
+            true,
+        ),
     ];
     let mut row = Row {
         name: "docs-clearing",
@@ -297,13 +373,12 @@ fn calibrate_docs_clearing() {
     };
     for (name, items, docs, expect_withheld) in &cases {
         // Native oracle: the shared clearing rule both paths implement.
-        let native = codanna::explain::evidence::docs_should_clear(
-            items,
-            docs,
-            &code_terms,
-            &doc_terms,
+        let native =
+            codanna::explain::evidence::docs_should_clear(items, docs, &code_terms, &doc_terms);
+        assert_eq!(
+            native, *expect_withheld,
+            "oracle pins fixture intent: {name}"
         );
-        assert_eq!(native, *expect_withheld, "oracle pins fixture intent: {name}");
         let records: Vec<_> = items
             .iter()
             .map(codanna::explain::adapter::source::to_generic_record)
@@ -313,13 +388,15 @@ fn calibrate_docs_clearing() {
             .map(codanna::explain::adapter::source::to_generic_doc)
             .collect();
         let outcome = runtime
-            .block_on(policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
-                query: &query,
-                plan: &plan,
-                records: &records,
-                docs: &doc_records,
-                projection: &projection,
-            }))
+            .block_on(
+                policy.arbitrate(fluent_grounding::grounded::DocsArbitrationInput {
+                    query: &query,
+                    plan: &plan,
+                    records: &records,
+                    docs: &doc_records,
+                    projection: &projection,
+                }),
+            )
             .expect("arbitrates");
         let withheld = !outcome.withheld.is_empty();
         assert_eq!(withheld, native, "arbitration/native equivalence: {name}");
@@ -381,7 +458,8 @@ impl fluent_grounding::grounded::ChatReranker for CountingChat {
         _records: &[fluent_grounding::grounded::EvidenceRecord],
         _abort: fluent_concurrency::stream::StreamAbort,
     ) -> fluent_grounding::grounded::RerankFuture<'_> {
-        self.reranks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reranks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move { (None, Vec::new()) })
     }
 }
@@ -437,21 +515,19 @@ async fn calibrate_rerank_eligibility() {
         );
         let records: Vec<_> = (0..len)
             .map(|i| {
-                codanna::explain::adapter::source::to_generic_record(
-                    &common::make_item(
-                        "src/lib.rs",
-                        &format!("s{i}"),
-                        i as u32,
-                        10,
-                        "Function",
-                        "fn s()",
-                        "does s",
-                        codanna::query::Freshness::Fresh,
-                        0,
-                        None,
-                        false,
-                    ),
-                )
+                codanna::explain::adapter::source::to_generic_record(&common::make_item(
+                    "src/lib.rs",
+                    &format!("s{i}"),
+                    i as u32,
+                    10,
+                    "Function",
+                    "fn s()",
+                    "does s",
+                    codanna::query::Freshness::Fresh,
+                    0,
+                    None,
+                    false,
+                ))
             })
             .collect();
         let query = fluent_grounding::grounded::Query::new("q");
@@ -470,13 +546,13 @@ async fn calibrate_rerank_eligibility() {
                 reranks: Arc::clone(&dials),
             })
                 as Arc<dyn fluent_grounding::grounded::GovernedChatStage>)
-            .rerank_gate(Arc::new(
-                codanna::explain::adapter::chat::CodannaRerankGate::new(
+            .rerank_gate(
+                Arc::new(codanna::explain::adapter::chat::CodannaRerankGate::new(
                     no_chat,
                     recall.then_some("lexical".to_string()),
                     list_only,
-                ),
-            ) as Arc<dyn fluent_grounding::grounded::RerankGate>)
+                )) as Arc<dyn fluent_grounding::grounded::RerankGate>,
+            )
             .build()
             .expect("engine builds");
         let plan = fluent_grounding::grounded::Plan::new("q", "definition")
@@ -506,7 +582,9 @@ async fn calibrate_rerank_eligibility() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn calibrate_judgment_caps() {
-    use fluent_decision::decision::{Decision, DecisionCache, DecisionBreaker, DecisionTransport, ScriptedDecideBackend};
+    use fluent_decision::decision::{
+        Decision, DecisionBreaker, DecisionCache, DecisionTransport, ScriptedDecideBackend,
+    };
     use fluent_grounding::grounded::{JudgmentInput, JudgmentStage};
     let canned = |label: &str| {
         Decision::from_distribution(
@@ -575,7 +653,10 @@ async fn calibrate_judgment_caps() {
         .await;
     assert_eq!(outcome.marks.len(), 2, "pool at cap: every row attempted");
     assert!(
-        outcome.gaps.iter().all(|g| g.kind.as_str() != "judgment-capped"),
+        outcome
+            .gaps
+            .iter()
+            .all(|g| g.kind.as_str() != "judgment-capped"),
         "no cap gap at/below cap"
     );
     // Over-cap pool: exactly the first `max_candidates` attempted, the
@@ -605,7 +686,11 @@ async fn calibrate_judgment_caps() {
         })
         .await;
     let judged: Vec<&str> = outcome.marks.iter().map(|(id, _)| id.as_str()).collect();
-    assert_eq!(judged.len(), 2, "exactly the configured first candidates attempted");
+    assert_eq!(
+        judged.len(),
+        2,
+        "exactly the configured first candidates attempted"
+    );
     assert!(
         outcome
             .gaps
@@ -622,8 +707,7 @@ async fn calibrate_judgment_caps() {
     let native_cap = codanna::explain::adapter::gaps::to_native_gap(generic_cap);
     assert_eq!(native_cap.kind, "judge-capped");
     assert_eq!(
-        native_cap.detail,
-        "judge budget 2; 3 row(s) served deterministically beyond it",
+        native_cap.detail, "judge budget 2; 3 row(s) served deterministically beyond it",
         "codec re-renders neutral generic detail in native wording"
     );
     // Long excerpts: capped to the configured excerpt budget and named.
@@ -654,11 +738,12 @@ async fn calibrate_judgment_caps() {
     let native_excerpt = codanna::explain::adapter::gaps::to_native_gap(generic_excerpt);
     assert_eq!(native_excerpt.kind, "excerpt-capped");
     assert_eq!(
-        native_excerpt.detail,
-        "1 excerpt(s) capped at 50 chars; labelled, never silent",
+        native_excerpt.detail, "1 excerpt(s) capped at 50 chars; labelled, never silent",
         "codec re-renders excerpt detail in native wording"
     );
-    eprintln!("calibration row=judgment-caps controls=1 control_fires=0 positives=2 hits=2 precision=1.000 recall=1.000");
+    eprintln!(
+        "calibration row=judgment-caps controls=1 control_fires=0 positives=2 hits=2 precision=1.000 recall=1.000"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -744,7 +829,9 @@ async fn calibrate_producer_confidence_separation() {
         .expect("answers");
     let after: Vec<&str> = answer.records.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(before, after, "no judgment stage: deterministic order kept");
-    eprintln!("calibration row=producer-confidence controls=3 control_fires=0 positives=0 hits=0 precision=1.000 recall=1.000");
+    eprintln!(
+        "calibration row=producer-confidence controls=3 control_fires=0 positives=0 hits=0 precision=1.000 recall=1.000"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -773,20 +860,19 @@ async fn calibrate_no_cache_writes_with_all_legs() {
             codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
                 .expect("facade re-opens"),
         );
-        let (_, generic, _, _) =
-            codanna::explain::adapter::live::answer_live_generic(
-                question,
-                intent,
-                &planned,
-                facade,
-                std::sync::Arc::clone(&settings),
-                8,
-                false,
-                true,
-                true,
-            )
-            .await
-            .expect("live answer");
+        let (_, generic, _, _) = codanna::explain::adapter::live::answer_live_generic(
+            question,
+            intent,
+            &planned,
+            facade,
+            std::sync::Arc::clone(&settings),
+            8,
+            false,
+            true,
+            true,
+        )
+        .await
+        .expect("live answer");
         let _ = generic;
     }
     assert!(
@@ -796,7 +882,11 @@ async fn calibrate_no_cache_writes_with_all_legs() {
     let after = workspace_snapshot_for_calibration(live._dir.path());
     assert_eq!(before, after, "full model legs write nothing");
     assert!(
-        !live._dir.path().join(".codanna/interpret-cache.json").exists(),
+        !live
+            ._dir
+            .path()
+            .join(".codanna/interpret-cache.json")
+            .exists(),
         "no interpret-cache writes"
     );
     for name in ["registry.json", "calibration.json", "decision-cache"] {
@@ -806,7 +896,9 @@ async fn calibrate_no_cache_writes_with_all_legs() {
             "no registry/calibration/cache writes: {name}"
         );
     }
-    eprintln!("calibration row=no-cache-persist controls=1 control_fires=0 positives=0 hits=0 precision=1.000 recall=1.000");
+    eprintln!(
+        "calibration row=no-cache-persist controls=1 control_fires=0 positives=0 hits=0 precision=1.000 recall=1.000"
+    );
 }
 
 fn workspace_snapshot_for_calibration(
@@ -825,7 +917,11 @@ fn workspace_snapshot_for_calibration(
                 }
                 stack.push(path);
             } else if path.is_file() {
-                let rel = path.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
                 let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 out.insert(rel, len);
             }
@@ -856,7 +952,11 @@ fn calibrate_grounding_and_substantiation() {
     let mut total = 0usize;
     let mut matched = 0usize;
     for terms in &terms_sets {
-        for scores in [vec![None, None], vec![Some(0.9), Some(0.5)], vec![Some(0.5), Some(0.9)]] {
+        for scores in [
+            vec![None, None],
+            vec![Some(0.9), Some(0.5)],
+            vec![Some(0.5), Some(0.9)],
+        ] {
             let items: Vec<_> = ["best", "rest"]
                 .iter()
                 .enumerate()
@@ -885,8 +985,7 @@ fn calibrate_grounding_and_substantiation() {
                     if let Some(score) = score {
                         value["vector_score"] = serde_json::json!(score);
                     }
-                    let mut record =
-                        codanna::explain::adapter::source::to_generic_record(item);
+                    let mut record = codanna::explain::adapter::source::to_generic_record(item);
                     record.payload = value;
                     record
                 })
@@ -913,13 +1012,14 @@ fn calibrate_grounding_and_substantiation() {
                 &hits,
                 terms,
                 0.2,
-                &codanna::query::GatePolicy { fail_open: true, strict: false },
+                &codanna::query::GatePolicy {
+                    fail_open: true,
+                    strict: false,
+                },
                 &[],
             );
             total += 1;
-            if outcome.dropped == native.dropped
-                && outcome.would_abstain == native.would_abstain
-            {
+            if outcome.dropped == native.dropped && outcome.would_abstain == native.would_abstain {
                 matched += 1;
             } else {
                 eprintln!(
@@ -929,7 +1029,10 @@ fn calibrate_grounding_and_substantiation() {
             }
         }
     }
-    eprintln!("calibration row=grounding-gate cases={total} matched={matched} equivalence={:.3}", matched as f64 / total as f64);
+    eprintln!(
+        "calibration row=grounding-gate cases={total} matched={matched} equivalence={:.3}",
+        matched as f64 / total as f64
+    );
     assert_eq!(matched, total, "exact grounding equivalence");
     // Substantiation precedence re-measured on the shared helper the
     // serving policy runs: an abstained judged pool stays Ungrounded.
@@ -942,8 +1045,7 @@ fn calibrate_grounding_and_substantiation() {
         pool_empty: false,
         top_contentful: true,
     };
-    let (kind, reasons) =
-        codanna::explain::adapter::substantiation::decide_pool(&facts);
+    let (kind, reasons) = codanna::explain::adapter::substantiation::decide_pool(&facts);
     assert_eq!(
         kind,
         codanna::explain::adapter::substantiation::PoolKind::Ungrounded

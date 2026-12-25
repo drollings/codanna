@@ -324,7 +324,10 @@ pub fn cite_live_anchored(
         // not an identity proof.
         gaps.push(Gap {
             kind: GAP_NO_DEFINITION.to_string(),
-            detail: format!("no anchor line for {file} :: {name}; identity unverified"),
+            detail: format!(
+                "no anchor line for {}; identity unverified",
+                citation_label(file, name)
+            ),
         });
         return (citation, gaps, Freshness::Unverified);
     }
@@ -373,14 +376,14 @@ pub fn ambiguity_gap(name: &str, candidates: &[Symbol]) -> Gap {
         .collect::<Vec<_>>()
         .join(", ");
     let remainder = total.saturating_sub(DISPLAY_ID_CAP);
-    let remainder = (remainder > 0)
-        .then(|| {
-            format!(
-                "; {remainder} additional identit{} omitted from this display",
-                if remainder == 1 { "y" } else { "ies" }
-            )
-        })
-        .unwrap_or_default();
+    let remainder = if remainder > 0 {
+        format!(
+            "; {remainder} additional identit{} omitted from this display",
+            if remainder == 1 { "y" } else { "ies" }
+        )
+    } else {
+        String::new()
+    };
     Gap {
         kind: GAP_AMBIGUITY.to_string(),
         detail: format!("'{name}' matches {total} symbol(s): {listed}{remainder}"),
@@ -396,6 +399,24 @@ pub fn dropped_gap(dropped: usize) -> Option<Gap> {
         kind: GAP_DROPPED_NEVER_SERVED.to_string(),
         detail: format!("{dropped} row(s) withheld by doctrine"),
     })
+}
+
+/// Canonical display citation: `file :: label`, never a line number.
+#[must_use]
+pub fn citation_label(file: &str, label: &str) -> String {
+    format!("{file} :: {label}")
+}
+
+/// Canonical display citation for a structured [`Citation`].
+#[must_use]
+pub fn citation_key(citation: &Citation) -> String {
+    citation_label(&citation.file, &citation.symbol)
+}
+
+/// Canonical display citation for a resolved symbol.
+#[must_use]
+pub fn symbol_citation(symbol: &Symbol) -> String {
+    citation_label(&symbol.file_path, &symbol.name)
 }
 
 #[must_use]

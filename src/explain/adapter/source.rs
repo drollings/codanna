@@ -5,11 +5,23 @@ use fluent_grounding::grounded::{
     Gap as GenericGap, GapKind,
 };
 
-fn map_freshness(fresh: crate::query::Freshness) -> GenericFreshness {
+/// Native freshness onto the generic record vocabulary.
+#[must_use]
+pub fn to_generic_freshness(fresh: crate::query::Freshness) -> GenericFreshness {
     match fresh {
         crate::query::Freshness::Fresh => GenericFreshness::Fresh,
         crate::query::Freshness::Stale => GenericFreshness::Stale,
         crate::query::Freshness::Unverified => GenericFreshness::Unverified,
+    }
+}
+
+/// Generic record freshness back onto the native vocabulary.
+#[must_use]
+pub fn from_generic_freshness(fresh: GenericFreshness) -> crate::query::Freshness {
+    match fresh {
+        GenericFreshness::Fresh => crate::query::Freshness::Fresh,
+        GenericFreshness::Stale => crate::query::Freshness::Stale,
+        GenericFreshness::Unverified => crate::query::Freshness::Unverified,
     }
 }
 
@@ -51,7 +63,7 @@ pub fn canonical_evidence_id(file: &str, symbol_id: u32) -> String {
 /// row gaps travel with the row.
 #[must_use]
 pub fn to_generic_record(item: &crate::explain::evidence::EvidenceItem) -> EvidenceRecord {
-    let key = format!("{} :: {}", item.file, item.symbol);
+    let key = crate::query::citation_label(&item.file, &item.symbol);
     let citation = Citation::new(key, "file", item.file.clone());
     let mut record = EvidenceRecord::new(
         EvidenceId::new(
@@ -65,7 +77,7 @@ pub fn to_generic_record(item: &crate::explain::evidence::EvidenceItem) -> Evide
     );
     record.content_key = Some(EvidenceId::new(content_key_for(item)));
     record.title = Some(item.symbol.clone());
-    record.freshness = map_freshness(item.freshness);
+    record.freshness = to_generic_freshness(item.freshness);
     record.gaps = item.gaps.iter().map(map_gap).collect();
     // Provenance rung mirrors the native per-row rung (judge rung or
     // deterministic) so `provenance.rungs` twins `Evidence.rungs`.
@@ -91,7 +103,7 @@ pub fn to_generic_record(item: &crate::explain::evidence::EvidenceItem) -> Evide
 pub fn to_generic_doc(section: &crate::explain::docs::DocSection) -> DocRecord {
     let citation = Citation::new(section.citation(), "file", section.file.clone());
     let mut doc = DocRecord::new(
-        EvidenceId::new(format!("{}::{}", section.file, section.heading)),
+        EvidenceId::new(section.identity_key()),
         citation,
         section.text.clone(),
     );

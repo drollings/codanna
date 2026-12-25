@@ -12,9 +12,23 @@ use std::sync::Arc;
 use crate::explain::adapter::payload::CodannaPayloadCodec;
 use crate::purpose::PurposeRecord;
 use crate::query::vocabulary::{term_grounded_in_forms, text_token_forms};
+use crate::storage::tantivy::PurposeHit;
 
 /// Maximum source files verified per lookup, after matching metadata.
 const VERIFY_LIMIT: usize = 64;
+/// Extra top candidates kept beyond the serving limit for bounded live
+/// verification when the bounded lookup path is enabled.
+pub const PURPOSE_VERIFY_SLACK: usize = 2;
+
+/// Bounded verification shortlist length for one lookup: `limit + slack`,
+/// capped by the historical `VERIFY_LIMIT` maximum (never below `limit`).
+#[must_use]
+pub fn purpose_verify_shortlist(limit: usize) -> usize {
+    limit
+        .max(1)
+        .saturating_add(PURPOSE_VERIFY_SLACK)
+        .min(VERIFY_LIMIT.max(limit.max(1)))
+}
 
 /// One scored purpose hit ready to serve.
 #[derive(Debug, Clone)]
@@ -38,10 +52,28 @@ pub const fn should_supplement(grounded_code_rows: usize, wants_docs: bool) -> b
     wants_docs && grounded_code_rows == 0
 }
 
+/// Deterministic supplement gate with the low-precedence opt-in: legacy
+/// empty-code-only behavior when disabled; enabled allows purpose docs
+/// beside grounded code only through the existing docs admission and
+/// arbitration rules (code authority stays downstream, never judge-labeled).
+#[must_use]
+pub const fn should_supplement_with_policy(
+    grounded_code_rows: usize,
+    wants_docs: bool,
+    low_precedence_enabled: bool,
+) -> bool {
+    if !wants_docs {
+        return false;
+    }
+    grounded_code_rows == 0 || low_precedence_enabled
+}
+
 /// Read-only purpose source over the serving document index.
 pub struct PurposeMetadataSource {
     index: Arc<crate::storage::DocumentIndex>,
     workspace_root: std::path::PathBuf,
+    bounded_lookup: bool,
+    index_dir: Option<std::path::PathBuf>,
 }
 
 impl PurposeMetadataSource {
@@ -54,16 +86,50 @@ impl PurposeMetadataSource {
         Self {
             index,
             workspace_root,
+            bounded_lookup: false,
+            index_dir: None,
         }
     }
 
-    fn live_hash(&self, record: &PurposeRecord) -> Option<String> {
+    /// Enable the bounded existing-field lookup and reduced verification
+    /// shortlist (default off keeps the legacy scan path).
+    #[must_use]
+    pub fn with_bounded_lookup(mut self, bounded_lookup: bool) -> Self {
+        self.bounded_lookup = bounded_lookup;
+        self
+    }
+
+    /// Reuse read-only freshness receipts when their stature is still valid.
+    #[must_use]
+    pub fn with_receipts(mut self, index_dir: std::path::PathBuf) -> Self {
+        self.index_dir = Some(index_dir);
+        self
+    }
+
+    fn live_hash(
+        &self,
+        record: &PurposeRecord,
+        receipts: Option<&crate::indexing::freshness::FreshnessStore>,
+    ) -> Option<String> {
         let crate::purpose::PurposeSubject::File(path) = &record.subject else {
             // No aggregate hash recipe is stored for directory or crate subjects.
             return None;
         };
         if record.archived {
             return None;
+        }
+        if let Some(receipts) = receipts {
+            let relative = path.to_string_lossy().replace('\\', "/");
+            if let Some(hash) = receipts.cached_file_hash(&self.workspace_root, &relative) {
+                return Some(hash.to_string());
+            }
+            let absolute = self.workspace_root.join(path);
+            if let Some(hash) = receipts.cached_file_hash(
+                std::path::Path::new(""),
+                absolute.to_string_lossy().as_ref(),
+            ) {
+                return Some(hash.to_string());
+            }
         }
         let text = std::fs::read_to_string(self.workspace_root.join(path)).ok()?;
         Some(crate::purpose::source_hash_for_text(&text))
@@ -85,13 +151,9 @@ impl PurposeMetadataSource {
         if terms.is_empty() {
             return Ok((candidates, 0));
         }
-        self.index.for_each_purpose(|hit| {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&hit.context_json) else {
-                return;
-            };
-            let Some(payload) = CodannaPayloadCodec::decode_purpose(&value) else {
-                return;
-            };
+        let score_hit = |hit: &PurposeHit| -> Option<PurposeCandidate> {
+            let value = serde_json::from_str::<serde_json::Value>(&hit.context_json).ok()?;
+            let payload = CodannaPayloadCodec::decode_purpose(&value)?;
             let record = payload.to_record(&hit.text);
             let heading_forms = text_token_forms(&payload.heading);
             let label_forms = text_token_forms(&payload.subject_label);
@@ -109,15 +171,31 @@ impl PurposeMetadataSource {
                 })
                 .count();
             if coverage == 0 {
-                return;
+                return None;
             }
-            candidates.push(PurposeCandidate {
+            Some(PurposeCandidate {
                 record,
                 coverage,
                 heading_hit,
                 freshness: crate::query::Freshness::Unverified,
-            });
-        })?;
+            })
+        };
+        if self.bounded_lookup {
+            let hits = self
+                .index
+                .search_purpose_terms(terms, VERIFY_LIMIT.max(limit))?;
+            for hit in &hits {
+                if let Some(candidate) = score_hit(hit) {
+                    candidates.push(candidate);
+                }
+            }
+        } else {
+            self.index.for_each_purpose(|hit| {
+                if let Some(candidate) = score_hit(&hit) {
+                    candidates.push(candidate);
+                }
+            })?;
+        }
         // Only matching metadata competes for the live-read budget. Prefer
         // full coverage before reading source; ties use stable identities.
         candidates.sort_by(|a, b| {
@@ -127,11 +205,23 @@ impl PurposeMetadataSource {
                 .then_with(|| a.record.citation().cmp(&b.record.citation()))
         });
         let matched = candidates.len();
-        candidates.truncate(VERIFY_LIMIT.max(limit));
+        let verify_cap = if self.bounded_lookup {
+            purpose_verify_shortlist(limit)
+        } else {
+            VERIFY_LIMIT.max(limit)
+        };
+        candidates.truncate(verify_cap);
+        let receipts = self.index_dir.as_ref().and_then(|dir| {
+            match crate::indexing::freshness::FreshnessStore::open(dir, true) {
+                crate::indexing::freshness::StoreState::Clean(store) => Some(store),
+                crate::indexing::freshness::StoreState::Dirty(_) => None,
+            }
+        });
         for candidate in &mut candidates {
-            candidate.freshness = candidate
-                .record
-                .freshness(self.live_hash(&candidate.record).as_deref());
+            candidate.freshness = candidate.record.freshness(
+                self.live_hash(&candidate.record, receipts.as_ref())
+                    .as_deref(),
+            );
         }
         // Task-value order: coverage, then freshness, then reviewed,
         // then label. Producer confidence never participates.
@@ -173,7 +263,7 @@ impl PurposeMetadataSource {
         if matched > candidates.len() {
             gaps.push(crate::query::Gap {
                 kind: "purpose-capped".into(),
-                detail: format!("serving {} of {matched} matching purpose records; verification shortlist capped at {}", candidates.len(), VERIFY_LIMIT.max(limit)),
+                detail: format!("serving {} of {matched} matching purpose records; verification shortlist capped at {}", candidates.len(), if self.bounded_lookup { purpose_verify_shortlist(limit) } else { VERIFY_LIMIT.max(limit) }),
             });
         }
         for candidate in &candidates {
@@ -191,13 +281,8 @@ impl PurposeMetadataSource {
                 citation,
                 record.purpose.clone(),
             );
-            doc.freshness = match candidate.freshness {
-                crate::query::Freshness::Fresh => fluent_grounding::grounded::Freshness::Fresh,
-                crate::query::Freshness::Stale => fluent_grounding::grounded::Freshness::Stale,
-                crate::query::Freshness::Unverified => {
-                    fluent_grounding::grounded::Freshness::Unverified
-                }
-            };
+            doc.freshness =
+                crate::explain::adapter::source::to_generic_freshness(candidate.freshness);
             // Direct-topic bar shared with indexed docs: a heading/label
             // hit, or full term coverage in the purpose text, counts as
             // the maximal-topic signal admission and arbitration read.
@@ -401,5 +486,134 @@ mod tests {
         assert!(should_supplement(0, true));
         assert!(!should_supplement(1, true));
         assert!(!should_supplement(0, false));
+        assert!(!should_supplement_with_policy(1, true, false));
+        assert!(should_supplement_with_policy(1, true, true));
+        assert!(should_supplement_with_policy(0, true, false));
+        assert!(should_supplement_with_policy(0, true, true));
+        assert!(!should_supplement_with_policy(0, false, true));
+        assert!(!should_supplement_with_policy(2, false, true));
+    }
+
+    #[test]
+    fn bounded_lookup_matches_scan_shortlist_and_gaps() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let fresh_body = "pub fn depot_worker() {}\n";
+        std::fs::write(workspace.path().join("worker.rs"), fresh_body).expect("worker");
+        std::fs::write(workspace.path().join("stale.rs"), "pub fn old() {}\n").expect("stale");
+        let fresh = PurposeRecord::new(
+            PurposeSubject::File(PathBuf::from("worker.rs")),
+            "Runs one depot roster step",
+            PurposeOrigin::CommentDerived,
+            PurposeReviewState::Unreviewed,
+            crate::purpose::source_hash_for_text(fresh_body),
+        );
+        let stale = PurposeRecord::new(
+            PurposeSubject::File(PathBuf::from("stale.rs")),
+            "Runs depot roster stale record",
+            PurposeOrigin::ReviewAnnotated,
+            PurposeReviewState::Reviewed,
+            "old-hash",
+        );
+        let archived = PurposeRecord::new(
+            PurposeSubject::File(PathBuf::from("gone.rs")),
+            "Depot roster archive note",
+            PurposeOrigin::Synthesized,
+            PurposeReviewState::Unreviewed,
+            "missing-hash",
+        );
+        let archived = PurposeRecord {
+            archived: true,
+            ..archived
+        };
+        let (index_dir, index) = index_with(&[fresh, stale, archived]);
+        let terms = crate::explain::docs::required_terms("depot roster");
+        let scan = PurposeMetadataSource::new(Arc::clone(&index), workspace.path().to_path_buf());
+        let bounded = PurposeMetadataSource::new(index, workspace.path().to_path_buf())
+            .with_bounded_lookup(true);
+        let (scan_docs, scan_gaps) = scan.collect(&terms, 5);
+        let (bounded_docs, bounded_gaps) = bounded.collect(&terms, 5);
+        assert_eq!(scan_docs, bounded_docs, "bounded lookup matches scan docs");
+        assert_eq!(scan_gaps, bounded_gaps, "bounded lookup preserves gaps");
+        assert!(
+            bounded_gaps
+                .iter()
+                .any(|gap| gap.kind == "archived-metadata")
+        );
+        assert!(bounded_gaps.iter().any(|gap| gap.kind == "stale-excerpt"));
+        assert!(
+            scan_docs
+                .iter()
+                .any(|doc| doc.freshness == fluent_grounding::grounded::Freshness::Stale)
+        );
+        let _ = index_dir;
+    }
+
+    #[test]
+    fn bounded_lookup_shortlist_is_bounded_with_named_gap() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let records: Vec<_> = (0..65)
+            .map(|n| {
+                PurposeRecord::new(
+                    PurposeSubject::File(PathBuf::from(format!("item{n:03}.rs"))),
+                    format!("Depot roster item{n:03}"),
+                    PurposeOrigin::ReviewAnnotated,
+                    PurposeReviewState::Reviewed,
+                    "fixture-hash",
+                )
+            })
+            .collect();
+        let (_index_dir, index) = index_with(&records);
+        let source = PurposeMetadataSource::new(index, workspace.path().to_path_buf())
+            .with_bounded_lookup(true);
+        assert_eq!(purpose_verify_shortlist(5), 5 + PURPOSE_VERIFY_SLACK);
+        assert_eq!(purpose_verify_shortlist(64), VERIFY_LIMIT);
+        assert_eq!(purpose_verify_shortlist(100), 100);
+        let terms = crate::explain::docs::required_terms("depot roster");
+        let (docs, gaps) = source.collect(&terms, 5);
+        assert_eq!(docs.len(), 5);
+        assert!(
+            gaps.iter().any(|gap| gap.kind == "purpose-capped"),
+            "shortlist gap names the cap: {gaps:?}"
+        );
+    }
+
+    #[test]
+    fn receipt_reuse_is_read_only_and_never_writes_freshness() {
+        use crate::indexing::freshness::{FreshnessStore, StoreState};
+        let workspace = tempfile::tempdir().expect("workspace");
+        let body = "pub fn depot_worker() {}\n";
+        std::fs::write(workspace.path().join("worker.rs"), body).expect("worker");
+        let record = PurposeRecord::new(
+            PurposeSubject::File(PathBuf::from("worker.rs")),
+            "Runs one depot roster step",
+            PurposeOrigin::CommentDerived,
+            PurposeReviewState::Unreviewed,
+            crate::purpose::source_hash_for_text(body),
+        );
+        let (index_dir, index) = index_with(&[record]);
+        let mut store = FreshnessStore::open_for_write(index_dir.path());
+        store
+            .record_file(workspace.path(), "worker.rs")
+            .expect("record file");
+        store.commit().expect("commit receipts");
+        let before = std::fs::read(index_dir.path().join("freshness.json")).expect("read receipts");
+        let source = PurposeMetadataSource::new(index, workspace.path().to_path_buf())
+            .with_bounded_lookup(true)
+            .with_receipts(index_dir.path().to_path_buf());
+        let terms = crate::explain::docs::required_terms("depot roster");
+        let (docs, _gaps) = source.collect(&terms, 5);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(
+            docs[0].freshness,
+            fluent_grounding::grounded::Freshness::Fresh
+        );
+        let after = std::fs::read(index_dir.path().join("freshness.json")).expect("read receipts");
+        assert_eq!(before, after, "serving never mutates receipts");
+        let clean = FreshnessStore::open(index_dir.path(), true);
+        assert!(matches!(clean, StoreState::Clean(_)));
+        assert_eq!(
+            std::fs::read(index_dir.path().join("freshness.json")).expect("read receipts"),
+            before
+        );
     }
 }

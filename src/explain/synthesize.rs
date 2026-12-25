@@ -152,8 +152,10 @@ pub(crate) fn item_prompt_text(item: &EvidenceItem) -> String {
     if !item.usage.is_empty() {
         for site in &item.usage {
             out.push_str(&format!(
-                "\ncall site: {} :: {} line {}: {}",
-                site.file, site.symbol, site.line, site.text
+                "\ncall site: {} line {}: {}",
+                crate::query::citation_label(&site.file, &site.symbol),
+                site.line,
+                site.text
             ));
         }
     }
@@ -189,6 +191,16 @@ pub fn prompt_evidence(items: &[EvidenceItem]) -> (String, usize) {
 /// same records through the shared rendered-view kernel instead.
 #[must_use]
 pub fn pack_evidence(items: &[EvidenceItem]) -> (String, usize, Vec<String>) {
+    pack_evidence_with_budget(items, EXPLAIN_EVIDENCE_BUDGET_CHARS)
+}
+
+/// Same ordered evidence packing under an explicit char budget; the
+/// single implementation behind `pack_evidence` and bounded probe prompts.
+#[must_use]
+pub fn pack_evidence_with_budget(
+    items: &[EvidenceItem],
+    budget_chars: usize,
+) -> (String, usize, Vec<String>) {
     if items.is_empty() {
         return (String::new(), 0, Vec::new());
     }
@@ -213,12 +225,11 @@ pub fn pack_evidence(items: &[EvidenceItem]) -> (String, usize, Vec<String>) {
             (id.as_str(), cost, &order[index])
         })
         .collect();
-    let fit =
-        fluent_llm::ContextPacker::ordered_fit_costs(&costs, EXPLAIN_EVIDENCE_BUDGET_CHARS as u64);
+    let fit = fluent_llm::ContextPacker::ordered_fit_costs(&costs, budget_chars as u64);
     // Oversized first record: keep the reference via the excerpt policy.
     if fit.retained.is_empty() && !rendered.is_empty() {
         let (first_id, first_text) = &rendered[0];
-        let capped = crate::decision::truncate_excerpt(first_text, EXPLAIN_EVIDENCE_BUDGET_CHARS);
+        let capped = crate::decision::truncate_excerpt(first_text, budget_chars);
         if capped.contains(first_id.as_str()) {
             let retained_ids = vec![first_id.clone()];
             let dropped = rendered.len() - 1;
@@ -924,7 +935,7 @@ fn is_unknown_label(line: &str) -> bool {
 /// rendering so the one-line shape exists exactly once.
 #[must_use]
 pub fn one_line(item: &EvidenceItem) -> String {
-    let citation = format!("{} :: {}", item.file, item.symbol);
+    let citation = crate::query::citation_label(&item.file, &item.symbol);
     let head = item
         .signature
         .lines()
@@ -1027,7 +1038,8 @@ pub fn deterministic_digest(items: &[EvidenceItem]) -> String {
             out.push('\n');
             continue;
         }
-        out.push_str(&format!("### `{} :: {}`\n", item.file, item.symbol));
+        let citation = crate::query::citation_label(&item.file, &item.symbol);
+        out.push_str(&format!("### `{citation}`\n"));
         // Only non-fresh rows pay for a freshness label; fresh is default.
         // Merged duplicates are annotated, never silently dropped.
         let merged_note = if *count > 1 {
@@ -1086,6 +1098,89 @@ pub fn file_digest(items: &[EvidenceItem]) -> String {
 /// caller of the chat transport stays in this module.
 pub fn chat_usable(config: &Settings) -> bool {
     ChatClient::for_settings(config).is_some()
+}
+
+/// Metadata-only audit for one shadow analyst turn; prompts/replies never
+/// enter this record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowTurnAudit {
+    /// Model sent to the endpoint.
+    pub model: String,
+    /// Endpoint host.
+    pub host: String,
+    /// Stable model fingerprint.
+    pub model_fingerprint: String,
+    /// Redacted, capped chars sent.
+    pub sent_chars: usize,
+    /// The anonymize hook always applies.
+    pub redacted: bool,
+}
+
+/// One governed shadow analyst turn: transient reply plus metadata audit.
+pub(crate) struct ShadowTurn {
+    pub reply: String,
+    pub audit: ShadowTurnAudit,
+}
+
+/// Typed transport outcome for the shadow analyst lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShadowTurnFault {
+    Timeout(String),
+    Unavailable(String),
+    Rejected(String),
+}
+
+impl ShadowTurnFault {
+    #[must_use]
+    pub(crate) fn detail(&self) -> &str {
+        match self {
+            Self::Timeout(detail) | Self::Unavailable(detail) | Self::Rejected(detail) => detail,
+        }
+    }
+}
+
+/// Whether a governed shadow analyst turn can be constructed; no network
+/// dial and no state mutation.
+#[must_use]
+pub(crate) fn shadow_analyst_configured(settings: &Settings) -> bool {
+    ChatClient::for_settings(settings).is_some()
+}
+
+/// One capped, redacted chat turn through the single governed transport.
+/// Returns the transient reply and metadata-only audit; callers discard
+/// the reply after schema parsing and never persist it.
+pub(crate) fn shadow_analyst_turn(
+    settings: &Settings,
+    system: &str,
+    user: &str,
+) -> Result<ShadowTurn, ShadowTurnFault> {
+    let client = ChatClient::for_settings(settings)
+        .ok_or_else(|| ShadowTurnFault::Unavailable("chat not configured".to_string()))?;
+    let messages = vec![
+        fluent_llm::ChatMessage {
+            role: "system".to_string(),
+            content: system.to_string(),
+        },
+        fluent_llm::ChatMessage {
+            role: "user".to_string(),
+            content: user.to_string(),
+        },
+    ];
+    let (reply, audit) = client.send(&messages).map_err(|fault| match fault {
+        crate::decision::ChatFault::Timeout(detail) => ShadowTurnFault::Timeout(detail),
+        crate::decision::ChatFault::Unavailable(detail) => ShadowTurnFault::Unavailable(detail),
+        crate::decision::ChatFault::Rejected(detail) => ShadowTurnFault::Rejected(detail),
+    })?;
+    Ok(ShadowTurn {
+        reply,
+        audit: ShadowTurnAudit {
+            model: audit.model,
+            host: audit.host,
+            model_fingerprint: audit.model_fingerprint,
+            sent_chars: audit.sent_chars,
+            redacted: audit.redacted,
+        },
+    })
 }
 
 /// Cap for one composed user message (evidence + docs + envelope);

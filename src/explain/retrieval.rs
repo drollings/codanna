@@ -13,10 +13,11 @@ use crate::query::Intent;
 
 use super::docs::DocSection;
 use super::evidence::{
-    EXPLAIN_GRAPH_ROWS, EXPLAIN_GRAPH_SEEDS, EXPLAIN_NAME_ROWS, Evidence, EvidenceItem,
-    collect_card, collect_docs, collect_file, collect_recall, collect_resolved, collect_single,
-    enrich_sources, expand_graph, new_evidence, order_terms, probe_subject_target,
-    retain_grounded_appends, scope_of, supplement_names, wants_docs,
+    EXPLAIN_GRAPH_ROWS, EXPLAIN_GRAPH_SEEDS, EXPLAIN_NAME_ROWS, EXPLAIN_RECALL_DEPTH, Evidence,
+    EvidenceItem, collect_card, collect_docs, collect_file, collect_recall_with_depth,
+    collect_resolved, collect_single, enrich_sources, expand_graph_with_caps, new_evidence,
+    order_terms, probe_subject_target_with_gate, retain_grounded_appends, scope_of,
+    supplement_names_with_cap, wants_docs,
 };
 use super::investigation::{self, Candidate, Investigation};
 use crate::query::{Citation, Gap};
@@ -90,7 +91,114 @@ pub struct RetrievalBundle {
     pub(crate) served_claimed: std::sync::atomic::AtomicBool,
 }
 
-/// Assemble retrieval-only candidates for one query.
+impl RetrievalBundle {
+    /// Fresh copy with the served-once claim reset: each deterministic
+    /// evaluation gets its own first-lookup claim over identical rows,
+    /// so evaluating a pool never consumes the production serving claim.
+    #[must_use]
+    pub fn fresh_clone(&self) -> Self {
+        Self {
+            investigation: self.investigation.clone(),
+            rows: self.rows.clone(),
+            docs: self.docs.clone(),
+            doc_branches: self.doc_branches.clone(),
+            doc_gaps: self.doc_gaps.clone(),
+            card_text: self.card_text.clone(),
+            card_files: self.card_files.clone(),
+            facts: self.facts.clone(),
+            gaps: self.gaps.clone(),
+            graph_ids: self.graph_ids.clone(),
+            name_ids: self.name_ids.clone(),
+            head_complete: self.head_complete,
+            served_claimed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// Explicit candidate budgets for retrieval assembly.
+///
+/// `Default` reproduces every historical cap and switch exactly, so the
+/// default wrapper below is byte-identical to the pre-budget assembly.
+/// Bounded follow-up probes pass smaller caps through the same owner
+/// instead of recursing into full-depth retrieval with hidden fan-outs.
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateBudgets {
+    /// Per-probe recall depth cap (lexical and vector legs share it).
+    pub recall_depth: usize,
+    /// Maximum materialized rows in the returned bundle (`usize::MAX`
+    /// for the default, never-binding cap).
+    pub max_rows: usize,
+    /// Graph-expansion seeds, near rows first.
+    pub graph_seeds: usize,
+    /// Graph-expansion rows.
+    pub graph_rows: usize,
+    /// Name-supplement rows.
+    pub name_rows: usize,
+    /// Maximum doc candidates carried in the bundle.
+    pub doc_candidate_limit: usize,
+    /// Whether graph expansion runs at all.
+    pub enable_graph: bool,
+    /// Whether the name supplement runs at all.
+    pub enable_name: bool,
+    /// Whether live doc collection runs at all.
+    pub enable_docs: bool,
+    /// Whether operation fan-out may run (still ANDed with config).
+    pub enable_operation_fanout: bool,
+    /// Whether targeted acquisition may run (still ANDed with config).
+    pub enable_targeted: bool,
+    /// Whether hybrid rescue may run (still ANDed with config).
+    pub enable_hybrid_rescue: bool,
+}
+
+impl Default for CandidateBudgets {
+    fn default() -> Self {
+        Self {
+            recall_depth: EXPLAIN_RECALL_DEPTH,
+            max_rows: usize::MAX,
+            graph_seeds: EXPLAIN_GRAPH_SEEDS,
+            graph_rows: EXPLAIN_GRAPH_ROWS,
+            name_rows: EXPLAIN_NAME_ROWS,
+            doc_candidate_limit: usize::MAX,
+            enable_graph: true,
+            enable_name: true,
+            enable_docs: true,
+            enable_operation_fanout: true,
+            enable_targeted: true,
+            enable_hybrid_rescue: true,
+        }
+    }
+}
+
+impl CandidateBudgets {
+    /// Small bounded probe budgets: explicit depth/row caps and no
+    /// graph, name, fan-out, targeted, or hybrid recursion. Docs stay
+    /// available unless the caller disables them.
+    #[must_use]
+    pub fn bounded_probe(recall_depth: usize, max_rows: usize) -> Self {
+        Self {
+            recall_depth: recall_depth.max(1),
+            max_rows,
+            graph_seeds: 0,
+            graph_rows: 0,
+            name_rows: 0,
+            doc_candidate_limit: usize::MAX,
+            enable_graph: false,
+            enable_name: false,
+            enable_docs: true,
+            enable_operation_fanout: false,
+            enable_targeted: false,
+            enable_hybrid_rescue: false,
+        }
+    }
+
+    /// Effective recall depth for one requested depth.
+    #[must_use]
+    pub fn depth_for(&self, requested: usize) -> usize {
+        requested.min(self.recall_depth.max(1))
+    }
+}
+
+/// Assemble retrieval-only candidates for one query with default budgets.
 ///
 /// Shared by native `collect` (legacy composition) and the generic adapter
 /// source. Read-only: index reads plus live-byte checks only.
@@ -101,13 +209,36 @@ pub fn retrieve_candidates(
     query: &str,
     limit: usize,
 ) -> RetrievalBundle {
+    retrieve_candidates_with_budgets(
+        facade,
+        config,
+        intent,
+        query,
+        limit,
+        CandidateBudgets::default(),
+    )
+}
+
+/// Assemble retrieval-only candidates under explicit budgets.
+///
+/// Same owner, same collection order as [`retrieve_candidates`]; only
+/// caps and lane switches differ. Cap hits are recorded as gaps, never
+/// silent truncation.
+pub fn retrieve_candidates_with_budgets(
+    facade: &IndexFacade,
+    config: &Settings,
+    intent: Intent,
+    query: &str,
+    limit: usize,
+    budgets: CandidateBudgets,
+) -> RetrievalBundle {
     let excerpt_cap = config.models.decision.max_excerpt_chars.max(1);
     let mut evidence = new_evidence(query);
     let mut investigation = Investigation::default();
     let mut omitted_symbols = Vec::new();
 
     if super::evidence::collect_document_path(config, query, limit, &mut evidence) {
-        let mut bundle = bundle_from_head_complete(&mut evidence, config);
+        let mut bundle = bundle_from_head_complete(&mut evidence, config, &budgets);
         bundle.investigation.rounds.push("document-path");
         return bundle;
     }
@@ -115,9 +246,73 @@ pub fn retrieve_candidates(
     // action frames dilute what was asked. Focus retrieval on the
     // query-content projection while leaving the caller's original query in
     // the rendered response, provenance, and gaps.
-    let content = crate::query::query_content(query);
+    let content =
+        crate::query::query_content_with_gates(query, config.recall.focus_clause_interrogative);
     let query = content.focused.as_str();
     let mut evidence = new_evidence(query);
+
+    // Overview/capability asks name no concrete code target; the project
+    // card documents the tool in one call instead of returning symbol
+    // noise. Gate off keeps single-pass recall byte-identical.
+    let overview_ask_matched = if config.recall.overview_card_structural {
+        let table = crate::query::capability_table();
+        let witness_terms: Vec<String> = content
+            .content_terms
+            .iter()
+            .filter(|term| !crate::explain::policy::is_overview_frame_term(term))
+            .cloned()
+            .collect();
+        let capability_domains = crate::query::capability_of_query(table, &witness_terms)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        let mut code_shaped_terms = crate::query::code_shaped_query_terms(query);
+        if code_shaped_terms.is_empty() {
+            for term in &witness_terms {
+                let resolved = matches!(
+                    crate::query::resolve::resolve_symbol_or_id(
+                        facade,
+                        &crate::query::resolve::SymbolTarget {
+                            name: Some(term.clone()),
+                            symbol_id: None,
+                        },
+                        None,
+                    ),
+                    crate::query::resolve::SymbolResolution::Resolved { .. }
+                        | crate::query::resolve::SymbolResolution::Ambiguous { .. }
+                );
+                if resolved {
+                    code_shaped_terms.push(term.clone());
+                    break;
+                }
+            }
+        }
+        crate::explain::policy::gated_overview_ask_facts(
+            true,
+            &crate::explain::policy::OverviewFacts {
+                content_terms: content.content_terms.clone(),
+                capability_domains,
+                code_shaped_terms,
+            },
+        )
+    } else {
+        crate::explain::policy::overview_ask(
+            &content.content_terms,
+            !crate::query::capability_of_query(
+                crate::query::capability_table(),
+                &content.content_terms,
+            )
+            .is_empty(),
+        )
+    };
+    if config.recall.overview_card && overview_ask_matched {
+        collect_card(config, &mut evidence);
+        collect_docs(config, intent, query, &mut evidence);
+        evidence.scope = "project".to_string();
+        let mut bundle = bundle_from_head_complete(&mut evidence, config, &budgets);
+        bundle.investigation.rounds.push("project-overview");
+        return bundle;
+    }
 
     let mentioned = investigation::collect_mentioned_targets(
         facade,
@@ -155,13 +350,13 @@ pub fn retrieve_candidates(
                 enrich_sources(facade, config, &mut evidence.items, &order_terms(query));
             }
             evidence.scope = "project".to_string();
-            return bundle_from_head_complete(&mut evidence, config);
+            return bundle_from_head_complete(&mut evidence, config, &budgets);
         }
         if let Some(summary) = super::project::build_or_test_layout(&root, query) {
             evidence.card_text = Some(summary);
             evidence.scope = "project".to_string();
             evidence.list_only = true;
-            return bundle_from_head_complete(&mut evidence, config);
+            return bundle_from_head_complete(&mut evidence, config, &budgets);
         }
     }
 
@@ -185,40 +380,68 @@ pub fn retrieve_candidates(
             Intent::Orientation => {
                 collect_card(config, &mut evidence);
                 let names_code = crate::query::task_shape_with(query, |term| {
-                    match crate::mcp::service::resolve_symbol_or_id(
+                    match crate::query::resolve::resolve_symbol_or_id(
                         facade,
-                        &crate::mcp::service::SymbolTarget {
+                        &crate::query::resolve::SymbolTarget {
                             name: Some(term.to_string()),
                             symbol_id: None,
                         },
                         None,
                     ) {
-                        crate::mcp::service::SymbolResolution::Resolved { .. } => Some(1),
-                        crate::mcp::service::SymbolResolution::Ambiguous { candidates, .. } => {
-                            Some(candidates.len())
-                        }
+                        crate::query::resolve::SymbolResolution::Resolved { .. } => Some(1),
+                        crate::query::resolve::SymbolResolution::Ambiguous {
+                            candidates, ..
+                        } => Some(candidates.len()),
                         _ => None,
                     }
                 });
+                let explicit_card_request = crate::query::is_explicit_overview_request(query);
+                let orientation_facts = crate::explain::policy::OrientationFacts {
+                    card_present: evidence.card_text.is_some(),
+                    code_rows: evidence.items.len(),
+                    code_subject: names_code,
+                    explicit_card_request: config.recall.orientation_card_single_body
+                        && explicit_card_request,
+                };
                 let fallback = if config.recall.orientation_fallback {
-                    crate::explain::policy::gated_orientation_fallback(
-                        true,
-                        &crate::explain::policy::OrientationFacts {
-                            card_present: evidence.card_text.is_some(),
-                            code_rows: evidence.items.len(),
-                            code_subject: names_code,
-                            explicit_card_request: false,
-                        },
-                    )
+                    crate::explain::policy::gated_orientation_fallback(true, &orientation_facts)
+                } else if config.recall.orientation_card_single_body {
+                    crate::explain::policy::orientation_fallback_needed(&orientation_facts)
                 } else {
                     names_code && evidence.items.is_empty()
                 };
                 if fallback {
-                    collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+                    collect_recall_with_depth(
+                        facade,
+                        query,
+                        limit,
+                        excerpt_cap,
+                        config,
+                        &mut evidence,
+                        budgets.recall_depth,
+                    );
                     retain_grounded_appends(&mut evidence, &order_terms(query));
                     // Keep the full recalled pool for the engine's rank/trim
                     // stage so card fallback rows are ordered by the shared
                     // rank policy and trimmed rows reach the omission ledger.
+                }
+                if config.recall.orientation_card_single_body {
+                    let body_decision = crate::explain::policy::gated_orientation_body_decision(
+                        true,
+                        &crate::explain::policy::OrientationBodyFacts {
+                            card_present: evidence.card_text.is_some(),
+                            recall_rows: evidence.items.len(),
+                            code_subject: names_code && !explicit_card_request,
+                        },
+                    );
+                    if !body_decision.keep_card {
+                        evidence.card_text = None;
+                        evidence.card_files.clear();
+                    }
+                    if !body_decision.keep_rows {
+                        evidence.items.clear();
+                        evidence.citations.clear();
+                    }
                 }
             }
             Intent::Conceptual | Intent::Unknown => {
@@ -240,9 +463,12 @@ pub fn retrieve_candidates(
                             routed = true;
                         }
                         Subject::Exact(name) => {
-                            if let Some(id) =
-                                probe_subject_target(facade, std::slice::from_ref(&name), limit)
-                                && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                            if let Some(id) = probe_subject_target_with_gate(
+                                facade,
+                                std::slice::from_ref(&name),
+                                limit,
+                                config.recall.name_supplement_whole_token,
+                            ) && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
                             {
                                 collect_single(
                                     facade,
@@ -260,8 +486,12 @@ pub fn retrieve_candidates(
                             }
                         }
                         Subject::Descriptive(terms) => {
-                            if let Some(id) = probe_subject_target(facade, &terms, limit)
-                                && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
+                            if let Some(id) = probe_subject_target_with_gate(
+                                facade,
+                                &terms,
+                                limit,
+                                config.recall.name_supplement_whole_token,
+                            ) && let Some(symbol) = facade.get_symbol(crate::SymbolId(id))
                             {
                                 collect_single(
                                     facade,
@@ -317,7 +547,15 @@ pub fn retrieve_candidates(
                     }
                 }
                 if !routed {
-                    collect_recall(facade, query, limit, excerpt_cap, config, &mut evidence);
+                    collect_recall_with_depth(
+                        facade,
+                        query,
+                        limit,
+                        excerpt_cap,
+                        config,
+                        &mut evidence,
+                        budgets.recall_depth,
+                    );
                 }
             }
         }
@@ -338,8 +576,13 @@ pub fn retrieve_candidates(
 
     if intent == Intent::Orientation && !mentioned {
         collect_docs(config, intent, query, &mut evidence);
-        evidence.scope = scope_of(intent, evidence.items.len(), false).to_string();
-        return bundle_from_head_complete(&mut evidence, config);
+        evidence.scope =
+            if config.recall.orientation_card_single_body && evidence.card_text.is_none() {
+                scope_of(Intent::Unknown, evidence.items.len(), false).to_string()
+            } else {
+                scope_of(intent, evidence.items.len(), false).to_string()
+            };
+        return bundle_from_head_complete(&mut evidence, config, &budgets);
     }
 
     if evidence.recall_rung.is_some() {
@@ -368,16 +611,30 @@ pub fn retrieve_candidates(
             .items
             .iter()
             .filter(|item| !item.signature.is_empty() || !item.doc.is_empty())
-            .take(EXPLAIN_GRAPH_SEEDS)
+            .take(budgets.graph_seeds)
             .cloned()
             .collect();
         let mut extra = Vec::new();
-        graph_ids = expand_graph(facade, config, &seeds, &mut seen, excerpt_cap, &mut extra);
-        if graph_ids.len() >= EXPLAIN_GRAPH_ROWS {
+        graph_ids = if budgets.enable_graph {
+            expand_graph_with_caps(
+                facade,
+                config,
+                &seeds,
+                &mut seen,
+                excerpt_cap,
+                &mut extra,
+                budgets.graph_seeds,
+                budgets.graph_rows,
+            )
+        } else {
+            Vec::new()
+        };
+        if budgets.enable_graph && budgets.graph_rows > 0 && graph_ids.len() >= budgets.graph_rows {
             evidence.gaps.push(Gap {
                 kind: "recall-capped".to_string(),
                 detail: format!(
-                    "graph expansion reached {EXPLAIN_GRAPH_ROWS} rows; served lower bound, remainder unknown"
+                    "graph expansion reached {} rows; served lower bound, remainder unknown",
+                    budgets.graph_rows
                 ),
             });
         }
@@ -403,20 +660,26 @@ pub fn retrieve_candidates(
         } else {
             query.to_string()
         };
-        name_ids = supplement_names(
-            facade,
-            config,
-            &supplement_query,
-            &evidence.followup_terms,
-            &mut seen,
-            excerpt_cap,
-            &mut named,
-        );
-        if name_ids.len() >= EXPLAIN_NAME_ROWS {
+        name_ids = if budgets.enable_name {
+            supplement_names_with_cap(
+                facade,
+                config,
+                &supplement_query,
+                &evidence.followup_terms,
+                &mut seen,
+                excerpt_cap,
+                &mut named,
+                budgets.name_rows,
+            )
+        } else {
+            Vec::new()
+        };
+        if budgets.enable_name && budgets.name_rows > 0 && name_ids.len() >= budgets.name_rows {
             evidence.gaps.push(Gap {
                 kind: "recall-capped".to_string(),
                 detail: format!(
-                    "name supplement reached {EXPLAIN_NAME_ROWS} rows; served lower bound, remainder unknown"
+                    "name supplement reached {} rows; served lower bound, remainder unknown",
+                    budgets.name_rows
                 ),
             });
         }
@@ -431,11 +694,25 @@ pub fn retrieve_candidates(
     // native tail re-runs its own gathering plus post-judgment clearing,
     // and the generic arbitration policy clears post-judgment. No clearing
     // runs here.
-    let doc_candidates_result =
-        super::evidence::collect_doc_candidates(config, intent, query, &evidence);
-    let doc_candidates = doc_candidates_result.docs;
-    let doc_candidate_gaps = doc_candidates_result.gaps;
-    let doc_branches = doc_candidates_result.branches;
+    let doc_candidates_result = if budgets.enable_docs {
+        super::evidence::collect_doc_candidates(config, intent, query, &evidence)
+    } else {
+        super::evidence::DocCandidateCollection::default()
+    };
+    let mut doc_candidates = doc_candidates_result.docs;
+    let mut doc_candidate_gaps = doc_candidates_result.gaps;
+    let mut doc_branches = doc_candidates_result.branches;
+    if doc_candidates.len() > budgets.doc_candidate_limit {
+        let total = doc_candidates.len();
+        doc_candidates.truncate(budgets.doc_candidate_limit);
+        doc_candidate_gaps.push(Gap {
+            kind: "recall-capped".to_string(),
+            detail: format!(
+                "doc candidate budget capped sections at {} of {total}; remainder held back",
+                budgets.doc_candidate_limit
+            ),
+        });
+    }
     if !doc_candidates.is_empty() {
         investigation.rounds.push("live-document-sections");
         investigation
@@ -454,10 +731,56 @@ pub fn retrieve_candidates(
             &mut investigation,
         );
     }
+    // Capability-tree lane (gate off by default): one read-only snapshot
+    // BFS over the synced tree, projecting only live-verified rows and
+    // sections through the shared admission owners. Gate-off and fixed
+    // routes skip it entirely, leaving the bundle untouched.
+    if config.recall.capability_tree
+        && budgets.enable_docs
+        && !evidence.list_only
+        && evidence.card_text.is_none()
+        && !matches!(
+            evidence.scope.as_str(),
+            "file" | "document" | "project" | "single-symbol"
+        )
+    {
+        let lane = super::evidence::collect_capability_tree_candidates(
+            facade, config, intent, query, limit,
+        );
+        let existing_ids: std::collections::HashSet<u32> =
+            evidence.items.iter().map(|item| item.symbol_id).collect();
+        let mut added = false;
+        for (item, citation) in lane.rows {
+            if !existing_ids.contains(&item.symbol_id) {
+                evidence.items.push(item);
+                evidence.citations.push(citation);
+                added = true;
+            }
+        }
+        let existing_docs: std::collections::HashSet<String> = doc_candidates
+            .iter()
+            .map(|doc| doc.identity_key())
+            .collect();
+        for doc in lane.docs {
+            if !existing_docs.contains(&doc.identity_key()) {
+                doc_candidates.push(doc);
+                added = true;
+            }
+        }
+        doc_branches.extend(lane.branches);
+        evidence.gaps.extend(lane.gaps);
+        if added {
+            investigation.rounds.push("capability-tree");
+            investigation
+                .document_candidates
+                .clone_from(&doc_candidates);
+            investigation.document_branches.clone_from(&doc_branches);
+        }
+    }
     // Optional thin-pool rescues, in order: targeted acquisition for
     // eligible conceptual/unknown pools, then hybrid seed rescue when
     // still thin. Both append live-verified rows only.
-    if config.recall.operation_fanout {
+    if config.recall.operation_fanout && budgets.enable_operation_fanout {
         let operation = crate::query::interpret_structure(query).operation;
         let seeds: Vec<EvidenceItem> = evidence.items.clone();
         super::evidence::collect_operation_fanout(
@@ -477,7 +800,7 @@ pub fn retrieve_candidates(
         .iter()
         .filter(|item| !item.signature.is_empty() || !item.doc.is_empty())
         .count();
-    if config.recall.targeted_acquisition && contentful_rows == 0 {
+    if config.recall.targeted_acquisition && budgets.enable_targeted && contentful_rows == 0 {
         super::evidence::probe_targeted_acquisition(
             facade,
             config,
@@ -489,7 +812,7 @@ pub fn retrieve_candidates(
             &mut investigation,
         );
     }
-    if config.recall.hybrid_rescue && evidence.items.len() < 2 {
+    if config.recall.hybrid_rescue && budgets.enable_hybrid_rescue && evidence.items.len() < 2 {
         if let Ok(hits) = facade.search_hybrid(query, 3, None, None, None) {
             let existing: std::collections::HashSet<u32> =
                 evidence.items.iter().map(|item| item.symbol_id).collect();
@@ -520,7 +843,8 @@ pub fn retrieve_candidates(
     // proxied by any subject-matching row (judge labels do not exist
     // yet at this stage).
     if config.recall.unanswerable_cap {
-        let shape = super::rank::QueryShape::from_query(query, &order_terms(query));
+        let shape = super::rank::QueryShape::from_query(query, &order_terms(query))
+            .with_is_test_attribution(config.recall.is_test_attribution);
         let relevant_proxy = evidence.items.iter().any(|item| {
             let tokens = crate::query::text_token_forms(&item.symbol);
             shape
@@ -551,6 +875,89 @@ pub fn retrieve_candidates(
             });
         }
     }
+    // Unresolved-subject and false-premise admission gates. Both cap only
+    // the lead prefix and name exact counts, keep items/citations in
+    // lockstep, and never touch fixed routes, lists, or qualified docs.
+    let fixed_route = matches!(
+        evidence.scope.as_str(),
+        "file" | "document" | "project" | "single-symbol"
+    ) || evidence.card_text.is_some();
+    let doc_terms = super::docs::required_terms(query);
+    let qualified_docs_present = doc_candidates
+        .iter()
+        .chain(evidence.docs.iter())
+        .any(|doc| super::docs::qualifies(doc, &doc_terms));
+    if config.recall.absent_subject_admission {
+        let exact_unresolved_reference = evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "unresolved-reference" || gap.kind == "no-definition");
+        let shape = super::rank::QueryShape::from_query(query, &order_terms(query))
+            .with_is_test_attribution(config.recall.is_test_attribution);
+        let subject_witness_rows = evidence
+            .items
+            .iter()
+            .filter(|item| super::rank::task_value_features(item, &shape).subject_matches > 0)
+            .count();
+        let facts = crate::explain::policy::AbsentSubjectFacts {
+            exact_unresolved_reference,
+            subject_witness_rows,
+            qualified_docs_present,
+            fixed_route,
+            list_only: evidence.list_only,
+        };
+        let decision = crate::explain::policy::gated_absent_subject_decision(true, &facts);
+        if let (Some(limit), Some(envelope)) = (decision.cap, decision.envelope)
+            && evidence.items.len() > limit
+        {
+            let total = evidence.items.len();
+            evidence.items.truncate(limit);
+            evidence.citations.truncate(limit);
+            evidence.gaps.push(Gap {
+                kind: envelope.to_string(),
+                detail: format!(
+                    "serving {limit} of {total} rows; unresolved reference has no subject-matching witness or qualified documentation"
+                ),
+            });
+        }
+    }
+    if config.recall.premise_admission {
+        let content =
+            crate::query::query_content_with_gates(query, config.recall.focus_clause_interrogative);
+        let terms = order_terms(query);
+        let max_row_content_coverage = evidence
+            .items
+            .iter()
+            .map(|item| super::evidence::coverage_of(item, &terms))
+            .max()
+            .unwrap_or(0);
+        let entity_terms =
+            crate::explain::policy::named_entity_terms(query, &content.content_terms);
+        let facts = crate::explain::policy::PremiseFacts {
+            content_terms: content.content_terms.clone(),
+            max_row_content_coverage,
+            qualified_docs_present,
+            operation: crate::query::interpret_structure(query).operation,
+            fixed_route,
+            named_entity_terms: entity_terms.clone(),
+        };
+        if crate::explain::policy::gated_premise_unavailable(true, &facts) {
+            let limit = crate::explain::policy::ABSENT_SUBJECT_SERVING_CAP;
+            let total = evidence.items.len();
+            if total > limit {
+                evidence.items.truncate(limit);
+                evidence.citations.truncate(limit);
+            }
+            evidence.gaps.push(Gap {
+                kind: "premise-unavailable".to_string(),
+                detail: format!(
+                    "serving {} of {total} rows; no served row or qualified documentation grounds the named entity/technology premise ({})",
+                    total.min(limit),
+                    entity_terms.join(", ")
+                ),
+            });
+        }
+    }
     let served_ids: std::collections::HashSet<u32> =
         evidence.items.iter().map(|item| item.symbol_id).collect();
     let mut seen_omitted = std::collections::HashSet::new();
@@ -574,6 +981,7 @@ pub fn retrieve_candidates(
     {
         investigation.symbol_context = Some(crate::retrieve::full_symbol_context(facade, &symbol));
     }
+    apply_row_cap(&mut evidence, budgets.max_rows);
     let mut bundle = bundle_from(&mut evidence, config, graph_ids, name_ids);
     bundle.investigation = investigation;
     bundle
@@ -586,7 +994,27 @@ pub fn retrieve_candidates(
     bundle
 }
 
-fn bundle_from_head_complete(evidence: &mut Evidence, config: &Settings) -> RetrievalBundle {
+/// Truncate materialized rows to the budget cap, naming the holdback.
+fn apply_row_cap(evidence: &mut Evidence, max_rows: usize) {
+    if evidence.items.len() > max_rows {
+        let total = evidence.items.len();
+        evidence.items.truncate(max_rows);
+        evidence.citations.truncate(max_rows);
+        evidence.gaps.push(Gap {
+            kind: "recall-capped".to_string(),
+            detail: format!(
+                "candidate budget capped rows at {max_rows} of {total}; remainder held back"
+            ),
+        });
+    }
+}
+
+fn bundle_from_head_complete(
+    evidence: &mut Evidence,
+    config: &Settings,
+    budgets: &CandidateBudgets,
+) -> RetrievalBundle {
+    apply_row_cap(evidence, budgets.max_rows);
     let mut bundle = bundle_from(evidence, config, Vec::new(), Vec::new());
     bundle.head_complete = true;
     bundle

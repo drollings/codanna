@@ -9,6 +9,17 @@ use tantivy::{
 use super::DocumentIndex;
 
 impl DocumentIndex {
+    /// Diagnostic: whether this index currently holds an open Tantivy
+    /// writer handle. Read-only inspection used by serving invariants.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn writer_open(&self) -> bool {
+        self.writer
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true)
+    }
+
     /// Create index writer with retry logic for transient errors
     fn create_writer_with_retry(&self) -> Result<IndexWriter<Document>, tantivy::TantivyError> {
         for attempt in 0..self.max_retry_attempts {

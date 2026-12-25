@@ -46,6 +46,9 @@ fn synthetic_item(symbol: &str) -> EvidenceItem {
         kind: "Function".to_string(),
         signature: format!("fn {symbol}()"),
         doc: format!("Does {symbol} things."),
+        is_test: None,
+        visibility: None,
+        language_id: None,
         callers: vec!["caller_one".to_string()],
         callees: Vec::new(),
         gaps: Vec::new(),
@@ -172,6 +175,89 @@ fn explain_corpus_routes_frozen_questions() {
             case.id
         );
     }
+}
+
+#[test]
+fn routing_gates_keep_concrete_codebase_questions_on_code_recall() {
+    use codanna::query::classify_with_gates;
+    #[derive(serde::Deserialize)]
+    struct Case {
+        id: String,
+        query: String,
+        #[serde(default)]
+        gate: Option<String>,
+        #[serde(default)]
+        legacy_intent: Option<String>,
+        expected_intent: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        version: u32,
+        cases: Vec<Case>,
+    }
+    let body = std::fs::read_to_string("tests/fixtures/route_controls.json")
+        .expect("route control fixture reads");
+    let fixture: Fixture = serde_json::from_str(&body).expect("route control fixture parses");
+    assert_eq!(fixture.version, 1);
+    let mut gated = 0usize;
+    for case in &fixture.cases {
+        if case.query.trim().is_empty() {
+            continue;
+        }
+        let legacy = codanna::query::classify(&case.query);
+        let legacy_plan = plan(&words(&case.query)).expect("legacy plan builds");
+        assert_eq!(
+            legacy_plan.intent,
+            legacy.intent.label(),
+            "{}: legacy plan matches classify",
+            case.id
+        );
+        if case.gate.as_deref() != Some("orientation_artifact_guard") {
+            continue;
+        }
+        gated += 1;
+        let off = classify_with_gates(&case.query, true, false);
+        if let Some(expected_legacy) = case.legacy_intent.as_deref() {
+            assert_eq!(
+                off.intent.label(),
+                expected_legacy,
+                "{}: gate-off intent unchanged",
+                case.id
+            );
+        }
+        let on = classify_with_gates(&case.query, true, true);
+        assert_eq!(
+            on.intent.label(),
+            case.expected_intent,
+            "{}: gated intent",
+            case.id
+        );
+        let recall = RecallConfig {
+            orientation_artifact_guard: true,
+            ..Default::default()
+        };
+        let planned = codanna::explain::plan_with_recall_config(&words(&case.query), &recall)
+            .expect("gated plan builds");
+        assert_eq!(planned.intent, case.expected_intent, "{}", case.id);
+        assert!(
+            planned
+                .planned_searches
+                .contains(&"search_symbols".to_string()),
+            "{}: concrete target keeps code recall",
+            case.id
+        );
+        assert_eq!(
+            plan(&words(&case.query)).expect("legacy plan builds"),
+            codanna::explain::plan_with_recall_config(
+                &words(&case.query),
+                &Settings::default().recall
+            )
+            .expect("default plan builds"),
+            "{}: gate-off plan bytes unchanged",
+            case.id
+        );
+    }
+    assert!(gated >= 2, "gated route cases present");
 }
 
 #[test]
@@ -389,6 +475,126 @@ fn explain_name_supplement_selects_and_dedups() {
         redone.is_empty() && again.is_empty(),
         "seen rows never re-serve"
     );
+}
+
+#[test]
+fn name_supplement_whole_token_gate_rejects_substring_false_leads() {
+    use codanna::explain::evidence::{probe_subject_target_with_gate, supplement_names_with_cap};
+    use std::collections::HashSet;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("sample.rs"),
+        "pub fn constructed_builder() {}\npub fn load_config_loader() {}\n",
+    )
+    .expect("write");
+    let make = |whole_token: bool| {
+        let settings = Settings {
+            index_path: dir
+                .path()
+                .join(if whole_token { "index-w" } else { "index-l" }),
+            workspace_root: Some(dir.path().to_path_buf()),
+            recall: RecallConfig {
+                name_supplement_whole_token: whole_token,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut facade =
+            codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+                .expect("facade");
+        facade
+            .index_file(dir.path().join("sample.rs").to_str().expect("utf8"))
+            .expect("index");
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        let ids = supplement_names_with_cap(
+            &facade,
+            &settings,
+            "struct build",
+            &[],
+            &mut seen,
+            2000,
+            &mut rows,
+            8,
+        );
+        let names: Vec<String> = rows.iter().map(|(item, _)| item.symbol.clone()).collect();
+        let probe_off =
+            probe_subject_target_with_gate(&facade, &["build".to_string()], 5, whole_token);
+        (ids, names, probe_off, facade)
+    };
+    let (_legacy_ids, legacy_names, legacy_probe, _) = make(false);
+    assert!(
+        legacy_names
+            .iter()
+            .any(|name| name == "constructed_builder"),
+        "legacy substring matcher finds the false lead: {legacy_names:?}"
+    );
+    assert!(legacy_probe.is_some(), "legacy probe matches substring");
+    let (gated_ids, gated_names, gated_probe, facade) = make(true);
+    assert!(
+        !gated_names.iter().any(|name| name == "constructed_builder"),
+        "whole-token matcher rejects substring-only lead: {gated_names:?}"
+    );
+    assert!(
+        gated_ids.is_empty() || !gated_names.is_empty(),
+        "rows track ids"
+    );
+    assert!(
+        gated_probe.is_none(),
+        "whole-token probe rejects builder for build"
+    );
+    assert!(facade.supports_name_supplement());
+}
+
+#[test]
+fn name_segment_lookup_gate_matches_scan_candidates() {
+    use codanna::explain::evidence::supplement_names_with_cap;
+    use std::collections::HashSet;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("sample.rs"),
+        "pub fn parse_json_alpha() {}\npub fn parse_json_beta() {}\n",
+    )
+    .expect("write");
+    let run = |lookup: bool| {
+        let settings = Settings {
+            index_path: dir
+                .path()
+                .join(if lookup { "index-lookup" } else { "index-scan" }),
+            workspace_root: Some(dir.path().to_path_buf()),
+            recall: RecallConfig {
+                name_segment_lookup: lookup,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut facade =
+            codanna::indexing::facade::IndexFacade::new(std::sync::Arc::new(settings.clone()))
+                .expect("facade");
+        facade
+            .index_file(dir.path().join("sample.rs").to_str().expect("utf8"))
+            .expect("index");
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        let ids = supplement_names_with_cap(
+            &facade,
+            &settings,
+            "parse json",
+            &[],
+            &mut seen,
+            2000,
+            &mut rows,
+            8,
+        );
+        (ids, rows.len())
+    };
+    let (scan_ids, scan_rows) = run(false);
+    let (lookup_ids, lookup_rows) = run(true);
+    assert!(!scan_ids.is_empty());
+    assert_eq!(scan_rows, lookup_rows);
+    let scan: HashSet<_> = scan_ids.into_iter().collect();
+    let lookup: HashSet<_> = lookup_ids.into_iter().collect();
+    assert_eq!(scan, lookup, "bounded lookup matches scan pool");
 }
 
 #[test]
@@ -734,7 +940,7 @@ fn explain_supplement_prefers_type_kinds() {
 
 #[test]
 fn explain_test_penalty_still_dominates_kind() {
-    // Control for M4 calibration: kind-weight must never promote a
+    // Calibration control: kind-weight must never promote a
     // test-file row above a src row. Penalty outranks kind by
     // construction; this pins it.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -987,7 +1193,7 @@ fn trigger_state(marked: Vec<(EvidenceItem, &str)>) -> Evidence {
     }
 }
 
-/// Emptiness-only baseline: the M4 rule, inline and labeled, so the
+/// Emptiness-only baseline: the calibrated rule, inline and labeled, so the
 /// twin compares behavior instead of citing history.
 fn emptiness_only(evidence: &Evidence) -> bool {
     if evidence.items.is_empty() {
@@ -1673,8 +1879,9 @@ fn explain_inline_caveats_fire_only_when_confident() {
         "before body:\n{text}"
     );
 
-    // Grounding-abstention prose is internal accounting: hidden by default,
-    // restored by verbose/debug rendering without internal gate jargon.
+    // Grounding-abstention caveat is shared doubt: visible in default
+    // output in its shared wording (no internal gate jargon), and
+    // identical in verbose rendering.
     let answer = answer_with(
         "body text".to_string(),
         vec![synthetic_item("alpha")],
@@ -1685,8 +1892,10 @@ fn explain_inline_caveats_fire_only_when_confident() {
     );
     let text = render_markdown(&answer, false);
     assert!(
-        !text.contains("Grounding abstained"),
-        "abstain caveat stays out of default output:\n{text}"
+        text.contains(
+            "> Caveat: Grounding abstained: the rows are recall candidates, not confirmed matches."
+        ),
+        "abstain caveat inlines in default output, worded by the shared owner:\n{text}"
     );
     assert!(!text.contains("floor"), "jargon stays out:\n{text}");
     let verbose = render_markdown(&answer, true);
@@ -1896,7 +2105,7 @@ fn explain_snippet_reads_live_source_and_bounds_the_block() {
 }
 
 #[test]
-fn explain_snippet_labels_truncation() {
+fn explain_snippet_serves_the_whole_block_uncapped() {
     use codanna::explain::snippet::source_snippet;
     use codanna::types::Range;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1906,6 +2115,8 @@ fn explain_snippet_labels_truncation() {
     }
     body.push_str("}\n");
     std::fs::write(dir.path().join("demo.rs"), body).expect("write source");
+    // Even a small caller cap no longer limits the display: the whole
+    // declaration block serves, cited by its beginning/ending lines.
     let snippet = source_snippet(
         Some(dir.path()),
         "demo.rs",
@@ -1916,11 +2127,19 @@ fn explain_snippet_labels_truncation() {
         &[],
     )
     .expect("snippet");
-    assert!(snippet.truncated, "a capped block says so");
+    assert!(!snippet.truncated, "the whole block serves, uncapped");
+    assert_eq!(snippet.total_lines, 42, "the full extent is reported");
+    assert_eq!(snippet.start_line, 1);
+    assert_eq!(snippet.end_line, 42);
     assert!(
-        snippet.total_lines > 10,
-        "the full extent is reported: {}",
-        snippet.total_lines
+        snippet.text.contains("let step_39 = 39;"),
+        "the last body line serves:\n{}",
+        snippet.text
+    );
+    assert!(
+        snippet.text.trim_end().ends_with('}'),
+        "the closing line serves:\n{}",
+        snippet.text
     );
 }
 
@@ -2165,6 +2384,7 @@ fn explain_dense_path_admits_short_and_category_sections_only() {
     use codanna::explain::docs::{DocSection, admits_dense};
     fn section(coverage: usize, heading_hit: bool, heading_focus: f32) -> DocSection {
         DocSection {
+            heading_path: Vec::new(),
             file: "README.md".to_string(),
             heading: "Probe".to_string(),
             start_line: 1,
@@ -2269,6 +2489,7 @@ fn explain_json_names_measured_doubt_on_docs_prose() {
             Vec::new(),
         );
         answer.docs = vec![DocSection {
+            heading_path: Vec::new(),
             file: "README.md".to_string(),
             heading: "Integration".to_string(),
             start_line: 1,
@@ -2349,6 +2570,7 @@ fn explain_citations_must_name_something_served() {
     use codanna::explain::synthesize::audit_citations;
     let row = synthetic_item("collect");
     let docs = vec![codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: "VISION.md".to_string(),
         heading: "Guarantees".to_string(),
         start_line: 1,
@@ -2395,7 +2617,7 @@ fn explain_citations_must_name_something_served() {
 }
 
 #[test]
-fn explain_snippet_serves_the_window_that_answers() {
+fn explain_snippet_serves_the_whole_block_not_a_focus_window() {
     use codanna::explain::snippet::source_snippet;
     use codanna::types::Range;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2420,8 +2642,8 @@ fn explain_snippet_serves_the_window_that_answers() {
     )
     .expect("snippet");
     assert!(
-        snippet.focused,
-        "a long body serves the window that answers"
+        !snippet.focused && !snippet.truncated,
+        "no focus window and no cap: the whole block serves"
     );
     assert!(
         snippet.text.contains("verify_excerpt"),
@@ -2429,28 +2651,16 @@ fn explain_snippet_serves_the_window_that_answers() {
         snippet.text
     );
     assert!(
-        snippet.text.contains("lines elided"),
-        "the gap is marked in place:\n{}",
+        snippet.text.contains("let tail_19 = 19;"),
+        "lines after the answering window also serve:\n{}",
         snippet.text
     );
-    assert_eq!(
-        snippet.spans.len(),
-        2,
-        "declaration and window are both named"
+    assert!(
+        !snippet.text.contains("lines elided"),
+        "nothing is elided:\n{}",
+        snippet.text
     );
-    // Without a term to focus on, the head serves and nothing is elided.
-    let head = source_snippet(
-        Some(dir.path()),
-        "demo.rs",
-        "long",
-        Range::new(0, 0, 80, 0),
-        24,
-        1_600,
-        &[],
-    )
-    .expect("snippet");
-    assert!(!head.focused, "no term means no window");
-    assert!(!head.text.contains("lines elided"));
+    assert_eq!(snippet.spans.len(), 1, "one span: the whole block");
 }
 
 #[test]
@@ -2810,6 +3020,7 @@ fn explain_pack_reports_sent_ids_for_the_bar() {
         assert!(text.contains(id.as_str()), "every sent ID is model-visible");
     }
     let docs = vec![codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Heading".to_string(),
         text: "body text here".to_string(),
@@ -2866,6 +3077,7 @@ fn explain_pack_docs_keep_whole_sections() {
     use codanna::explain::docs::DocSection;
     use codanna::explain::synthesize::pack_docs;
     let section = |heading: &str| DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: heading.to_string(),
         text: format!("body of {heading}"),
@@ -2915,6 +3127,7 @@ fn explain_user_message_carries_envelope_whole() {
 fn doc_only_capability_selects_qualified_section() {
     use codanna::explain::docs::{DocSection, digest_excerpt, select_answer};
     let qualified = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Install".to_string(),
         start_line: 1,
@@ -2929,6 +3142,7 @@ fn doc_only_capability_selects_qualified_section() {
         branch: None,
     };
     let generic = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Notes".to_string(),
         start_line: 10,
@@ -2962,6 +3176,7 @@ fn doc_only_capability_selects_qualified_section() {
 fn doc_only_duplicate_headings_keep_first_qualified() {
     use codanna::explain::docs::{DocSection, select_answer};
     let first = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Install".to_string(),
         start_line: 1,
@@ -2976,6 +3191,7 @@ fn doc_only_duplicate_headings_keep_first_qualified() {
         branch: None,
     };
     let second = DocSection {
+        heading_path: Vec::new(),
         file: "docs/SETUP.md".to_string(),
         heading: "Install".to_string(),
         start_line: 1,
@@ -3239,6 +3455,7 @@ fn explain_docs_frame_helper_reuses_procedure_frame_terms() {
     );
 
     let section = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Initialize".to_string(),
         start_line: 1,
@@ -3264,6 +3481,7 @@ fn explain_docs_frame_helper_reuses_procedure_frame_terms() {
     assert!(select_answer(std::slice::from_ref(&framed_scored), &framed).is_some());
 
     let category = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Guide".to_string(),
         start_line: 1,
@@ -3283,6 +3501,7 @@ fn explain_docs_frame_helper_reuses_procedure_frame_terms() {
     assert!(admits_dense(&framed_category, &framed));
 
     let missing_object = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Initialize".to_string(),
         start_line: 1,
@@ -3351,6 +3570,7 @@ fn explain_docs_frame_terms_preserve_clearing_and_no_store_writes() {
         "a directly qualified frame-aware section stays beside a code answer"
     );
     let unrelated = DocSection {
+        heading_path: Vec::new(),
         file: "docs/misc.md".to_string(),
         heading: "Misc".to_string(),
         start_line: 1,
@@ -3517,6 +3737,7 @@ fn explain_docs_frame_aware_admission_calibration_fixtures() {
     assert!(scored.heading_hit);
     assert!(qualifies(&scored, &terms));
     let unrelated = DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Roadmap".to_string(),
         start_line: 9,

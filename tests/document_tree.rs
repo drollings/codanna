@@ -615,6 +615,7 @@ fn shared_admission_truth_table_agrees_across_doc_paths() {
     let base =
         |heading: &str, coverage: usize, heading_hit: bool, heading_focus: f32, text: &str| {
             DocSection {
+                heading_path: Vec::new(),
                 file: "docs/guide.md".to_string(),
                 heading: heading.to_string(),
                 start_line: 1,
@@ -876,6 +877,7 @@ fn branch_context_round_trips_payload_and_prompt_additively() {
         matched: vec!["Widget Guide > Initialize Widget".to_string()],
     };
     let plain = DocSection {
+        heading_path: Vec::new(),
         file: "docs/guide.md".to_string(),
         heading: "Initialize Widget".to_string(),
         start_line: 1,
@@ -1033,5 +1035,122 @@ fn docs_tree_labeled_fixture_measures_precision_recall_controls_and_read_only() 
         before,
         snapshot_tree(&settings.index_path),
         "tree-first docs queries are read-only"
+    );
+}
+
+#[test]
+fn doc_expansion_admission_requires_content_coverage_and_ancestor_match() {
+    use codanna::explain::docs::{
+        DocExpansionFacts, admits_section_policy_with_expansion, admits_with_expansion,
+        doc_expansion_admitted, doc_expansion_facts, qualifies_with_expansion,
+        sibling_sections_under_parent,
+    };
+    let terms = vec![
+        "install".to_string(),
+        "macos".to_string(),
+        "ways".to_string(),
+    ];
+    let seed = DocSection {
+        heading_path: vec![
+            "Guide".to_string(),
+            "Install".to_string(),
+            "Or via Homebrew".to_string(),
+        ],
+        file: "docs/README.md".to_string(),
+        heading: "Or via Homebrew".to_string(),
+        start_line: 10,
+        end_line: 12,
+        total_lines: 3,
+        text: "### Or via Homebrew\n\nbrew install codanna".to_string(),
+        truncated: false,
+        coverage: 1,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+        branch: None,
+    };
+    let facts = doc_expansion_facts(&seed, &terms);
+    assert_eq!(facts.content_terms, 2, "frame term stripped: {facts:?}");
+    assert!(facts.ancestor_hit, "parent path names install: {facts:?}");
+    assert_eq!(facts.content_coverage, 1, "content coverage counted once");
+    assert!(doc_expansion_admitted(&facts));
+    let query = "what are the ways to install this on macOS?";
+    assert!(!admits_with_expansion(&seed, query, &terms, false));
+    assert!(!qualifies_with_expansion(&seed, &terms, false));
+    assert!(admits_with_expansion(&seed, query, &terms, true));
+    assert!(qualifies_with_expansion(&seed, &terms, true));
+    assert!(admits_section_policy_with_expansion(&seed, &terms, true));
+    assert!(!admits_section_policy_with_expansion(&seed, &terms, false));
+
+    // No ancestor path term: expansion never admits.
+    let control = DocSection {
+        heading_path: vec![
+            "Guide".to_string(),
+            "Usage".to_string(),
+            "Or via Homebrew".to_string(),
+        ],
+        ..seed.clone()
+    };
+    let control_facts = doc_expansion_facts(&control, &terms);
+    assert!(!control_facts.ancestor_hit);
+    assert!(!admits_with_expansion(&control, query, &terms, true));
+    assert!(!qualifies_with_expansion(&control, &terms, true));
+    // Single content term or frame-only terms never expand.
+    assert!(!doc_expansion_admitted(&DocExpansionFacts {
+        content_terms: 1,
+        content_coverage: 1,
+        heading_hit: true,
+        ancestor_hit: true,
+    }));
+    let frame_only = doc_expansion_facts(&seed, &["ways".to_string(), "steps".to_string()]);
+    assert_eq!(frame_only.content_terms, 0);
+    assert!(!doc_expansion_admitted(&frame_only));
+
+    // Sibling selection is bounded, same-parent, deduplicated, deterministic.
+    let body = "# Guide\n\n## Install\n\n### Install (macOS, Linux, WSL)\n\nRun installer.\n\n### Or via Homebrew\n\nbrew install codanna\n\n### Or via Nix\n\nnix run codanna\n\n### Requirements\n\nmacOS Apple Silicon.\n";
+    let all: Vec<DocSection> = sections("docs/README.md", body)
+        .into_iter()
+        .map(|section| codanna::explain::docs::frame_scored_section(&section, &terms))
+        .collect();
+    let install = all
+        .iter()
+        .find(|section| section.heading.contains("Install (macOS"))
+        .expect("seed");
+    let siblings = sibling_sections_under_parent(
+        install,
+        &all,
+        &terms,
+        codanna::explain::docs::EXPLAIN_DOC_SIBLING_LIMIT,
+    );
+    assert_eq!(
+        siblings.len(),
+        codanna::explain::docs::EXPLAIN_DOC_SIBLING_LIMIT
+    );
+    assert!(
+        siblings
+            .iter()
+            .all(|doc| doc.identity_key() != install.identity_key()
+                && doc.heading_path[..doc.heading_path.len() - 1]
+                    == ["Guide".to_string(), "Install".to_string()])
+    );
+    let again = sibling_sections_under_parent(
+        install,
+        &all,
+        &terms,
+        codanna::explain::docs::EXPLAIN_DOC_SIBLING_LIMIT,
+    );
+    assert_eq!(
+        siblings
+            .iter()
+            .map(DocSection::identity_key)
+            .collect::<Vec<_>>(),
+        again
+            .iter()
+            .map(DocSection::identity_key)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        sibling_sections_under_parent(install, &all, &terms, 0).is_empty(),
+        "zero bound yields no siblings"
     );
 }

@@ -48,11 +48,24 @@ pub fn plan_with_intent(
     query_words: &[String],
     intent_enabled: bool,
 ) -> Result<ExplainPlan, String> {
+    plan_with_gates(query_words, intent_enabled, false)
+}
+
+/// Classify into a plan with the optional orientation artifact guard.
+pub fn plan_with_gates(
+    query_words: &[String],
+    intent_enabled: bool,
+    orientation_artifact_guard_enabled: bool,
+) -> Result<ExplainPlan, String> {
     let query = query_words.join(" ");
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
     }
-    let verdict = crate::query::classify_with_enabled(&query, intent_enabled);
+    let verdict = crate::query::classify_with_gates(
+        &query,
+        intent_enabled,
+        orientation_artifact_guard_enabled,
+    );
     // File-shaped questions list members; the search table never serves them.
     let planned = if super::docs::document_path(&query).is_some() {
         vec!["document-path".to_string()]
@@ -71,6 +84,18 @@ pub fn plan_with_intent(
         subject: verdict.subject,
         planned_searches: planned,
     })
+}
+
+/// Classify into a plan using the effective recall routing configuration.
+pub fn plan_with_recall_config(
+    query_words: &[String],
+    recall: &crate::config::RecallConfig,
+) -> Result<ExplainPlan, String> {
+    plan_with_gates(
+        query_words,
+        recall.intent,
+        recall.orientation_artifact_guard,
+    )
 }
 
 /// Text render of the plan, one fact per line.

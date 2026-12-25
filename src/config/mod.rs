@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-mod defaults;
+pub(crate) mod defaults;
 mod init;
 pub mod layered;
 pub(crate) mod models;
@@ -105,6 +105,10 @@ pub struct Settings {
     #[serde(default)]
     pub recall: RecallConfig,
 
+    /// Capability-tree serving gates. Every gate starts off until calibrated.
+    #[serde(default)]
+    pub capability_tree: CapabilityTreeConfig,
+
     /// Mechanical fix loop (explicit `fix` command only, never MCP)
     #[serde(default)]
     pub maintain: MaintainConfig,
@@ -112,6 +116,11 @@ pub struct Settings {
     /// Dead-code report dependents (`prune --deadcode --dep …`).
     #[serde(rename = "dead-code", default)]
     pub dead_code: DeadCodeConfig,
+
+    /// Presentation gates for Markdown/JSON diagnostics. Every gate starts
+    /// off until calibrated; gate-off output bytes stay unchanged.
+    #[serde(default)]
+    pub presentation: PresentationConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -442,6 +451,81 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub orientation_fallback: bool,
 
+    /// Route whole-answer overview/capability asks to the project overview
+    /// card. Default on: the card documents the tool in one call; set false
+    /// to keep symbol recall for those asks.
+    #[serde(default = "default_recall_overview_card")]
+    pub overview_card: bool,
+
+    /// Apply the artifact-shape guard to every orientation/tour rule so
+    /// concrete code questions never route to the project card; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub orientation_artifact_guard: bool,
+
+    /// Allow interrogative-boundary focus extraction for long single-sentence
+    /// preambles; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub focus_clause_interrogative: bool,
+
+    /// Use the structural overview/capability predicate for card routing;
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub overview_card_structural: bool,
+
+    /// When both a project card and recall rows exist on the orientation
+    /// route, serve one body instead of card plus related rows; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub orientation_card_single_body: bool,
+
+    /// Use stored `is_test` attribution in scoring/ranking instead of
+    /// re-deriving test/fixture status from paths and names; default off
+    /// until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub is_test_attribution: bool,
+
+    /// Match name-supplement and subject probes by shared whole-token
+    /// vocabulary forms rather than substring containment; default off until
+    /// calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub name_supplement_whole_token: bool,
+
+    /// Use the bounded existing-field name-segment supplement query instead
+    /// of scanning every symbol; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub name_segment_lookup: bool,
+
+    /// Decouple explain recall probe depth from `recall.max_candidates` under
+    /// the named probe-depth budget; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub explain_probe_depth: bool,
+
+    /// Shadow-only governed analyst-probe lane: one bounded chat turn
+    /// proposes probes validated verbatim against retained context and
+    /// executed with bounded core reads for trace/debug telemetry only;
+    /// never changes served rows, order, citations, gaps, or persistence.
+    /// Default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub analyst_probes_shadow: bool,
+
+    /// Allow documentation-only synthesis over live-verified docs through
+    /// the existing evidence-only composer when chat is explicitly enabled;
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub doc_synthesis: bool,
+
+    /// Use the bounded existing-field purpose lookup with a reduced live
+    /// verification shortlist; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub purpose_lookup_bounded: bool,
+
+    /// Allow purpose docs as low-precedence docs candidates beside grounded
+    /// code through existing docs admission/arbitration; default off until
+    /// calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub purpose_doc_supplement: bool,
+
     /// Ambiguity steering to a sole definition candidate; default off
     /// until calibrated.
     #[serde(default = "default_recall_policy_gate")]
@@ -456,6 +540,16 @@ pub struct RecallConfig {
     /// off until calibrated.
     #[serde(default = "default_recall_policy_gate")]
     pub unanswerable_cap: bool,
+
+    /// Unresolved explicit references with no witness cap served leads;
+    /// default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub absent_subject_admission: bool,
+
+    /// False-premise/absent-technology asks emit a premise gap and cap
+    /// leads; default off until calibrated.
+    #[serde(default = "default_recall_policy_gate")]
+    pub premise_admission: bool,
 
     /// Hybrid hits act as seeds only (legacy primary first, graph
     /// neighbors expand the tail); requires `hybrid_search`. Default off
@@ -552,10 +646,38 @@ pub struct RecallConfig {
     pub operation_fanout: bool,
 
     /// Bounded deterministic drill-down loop: wide first pass, evaluate
-    /// deterministic confidence, then bounded follow-up rounds. Default
-    /// off until calibrated; explicit `--rounds` can opt in.
+    /// deterministic pool facts, then bounded follow-up rounds. Measured
+    /// negative under the pre-registered same-binary protocol (wide
+    /// acquisition regressed top-1; follow-up lanes changed no scored
+    /// cell), so it stays an explicit opt-in only: default off;
+    /// `--rounds` can opt in per request.
     #[serde(default = "default_recall_explain_loop")]
     pub explain_loop: bool,
+
+    /// Calibration selector: wide-first acquisition only, no follow-up
+    /// lanes. Default off and measured negative with the loop; retained
+    /// so future calibration arms can isolate wide acquisition. No
+    /// default serving path enables the loop from this key alone beyond
+    /// deciding which arm runs when explicitly set.
+    #[serde(default = "default_recall_explain_loop_wide_only")]
+    pub explain_loop_wide_only: bool,
+
+    /// Capability/comment tree: explicit sync writes tree nodes into
+    /// the existing index and serving reads them back read-only.
+    /// Measured negative under the pre-registered fixture bars (lane
+    /// added no acceptable candidates) and the combined 64/192
+    /// protocol (0 fixes, 6 rank regressions at 192 cells), so it
+    /// stays opt-in only: default off; sync runs only on explicit
+    /// index/maintenance write paths, never on serving.
+    #[serde(default = "default_recall_capability_tree")]
+    pub capability_tree: bool,
+
+    /// Concise Markdown presentation policy for `explain` (primary
+    /// emphasis, clean compact rows, bounded code/docs/relationships);
+    /// JSON is unaffected. On by default after presentation
+    /// calibration; set false for the legacy Markdown shapes.
+    #[serde(default = "default_recall_concise_markdown")]
+    pub concise_markdown: bool,
 
     /// Maximum total investigation rounds (initial pass included) when the
     /// drill-down loop is active; bounded to the named maximum.
@@ -601,8 +723,10 @@ impl Default for Settings {
             documents: crate::documents::DocumentsConfig::default(),
             models: ModelsConfig::default(),
             recall: RecallConfig::default(),
+            capability_tree: CapabilityTreeConfig::default(),
             maintain: MaintainConfig::default(),
             dead_code: DeadCodeConfig::default(),
+            presentation: PresentationConfig::default(),
         }
     }
 }
@@ -703,6 +827,65 @@ impl Default for FileWatchConfig {
     }
 }
 
+/// Capability-tree serving gates. Every gate starts off until calibrated.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct CapabilityTreeConfig {
+    /// Keyed read-only capability-tree retrieval instead of the whole
+    /// snapshot load; default off until calibrated.
+    #[serde(default = "default_capability_tree_gate")]
+    pub keyed_lookup: bool,
+}
+
+impl Default for CapabilityTreeConfig {
+    fn default() -> Self {
+        Self {
+            keyed_lookup: default_capability_tree_gate(),
+        }
+    }
+}
+
+/// Presentation gates for the shared Markdown/JSON renderer. Calibrated
+/// defaults are on only where a recorded same-index calibration passed
+/// every bar; the legacy bytes remain available by disabling the gate.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+pub struct PresentationConfig {
+    /// Inline bounded caveats for unresolved references, missing
+    /// definitions without a qualifying answer, and absent/premise gaps.
+    #[serde(default = "default_presentation_flag")]
+    pub inline_absence_gap: bool,
+    /// Show actionable `symbol_id` and kind/signature distinguishers on
+    /// ambiguity candidate lines.
+    #[serde(default = "default_presentation_flag")]
+    pub ambiguous_identity: bool,
+    /// Close or drop incomplete code fences after card budget truncation.
+    #[serde(default = "default_presentation_flag")]
+    pub card_closed_fences: bool,
+    /// Compact default JSON audit projection; full audit under `--trace`.
+    #[serde(default = "default_presentation_compact_audit_json")]
+    pub compact_audit_json: bool,
+    /// Add docs admission diagnostics (`heading_hit`, `heading_focus`) to
+    /// JSON documentation sections.
+    #[serde(default = "default_presentation_docs_admission_diagnostics")]
+    pub docs_admission_diagnostics: bool,
+    /// Concise Markdown suppresses judge-irrelevant Related code rows when
+    /// documentation leads and maximally qualifies.
+    #[serde(default = "default_presentation_flag")]
+    pub docs_lead_suppresses_related: bool,
+}
+
+impl Default for PresentationConfig {
+    fn default() -> Self {
+        Self {
+            inline_absence_gap: default_presentation_flag(),
+            ambiguous_identity: default_presentation_flag(),
+            card_closed_fences: default_presentation_flag(),
+            compact_audit_json: default_presentation_compact_audit_json(),
+            docs_admission_diagnostics: default_presentation_docs_admission_diagnostics(),
+            docs_lead_suppresses_related: default_presentation_flag(),
+        }
+    }
+}
+
 impl Default for RecallConfig {
     fn default() -> Self {
         Self {
@@ -715,9 +898,24 @@ impl Default for RecallConfig {
             syntax_navigation: default_recall_syntax_navigation(),
             prose_gate: default_recall_policy_gate(),
             orientation_fallback: default_recall_policy_gate(),
+            overview_card: default_recall_overview_card(),
+            orientation_artifact_guard: default_recall_policy_gate(),
+            focus_clause_interrogative: default_recall_policy_gate(),
+            overview_card_structural: default_recall_policy_gate(),
+            orientation_card_single_body: default_recall_policy_gate(),
+            is_test_attribution: default_recall_policy_gate(),
+            name_supplement_whole_token: default_recall_policy_gate(),
+            name_segment_lookup: default_recall_policy_gate(),
+            explain_probe_depth: default_recall_policy_gate(),
+            analyst_probes_shadow: default_recall_policy_gate(),
+            doc_synthesis: default_recall_policy_gate(),
+            purpose_lookup_bounded: default_recall_policy_gate(),
+            purpose_doc_supplement: default_recall_policy_gate(),
             ambiguity_steering: default_recall_policy_gate(),
             conceptual_demotion: default_recall_policy_gate(),
             unanswerable_cap: default_recall_policy_gate(),
+            absent_subject_admission: default_recall_policy_gate(),
+            premise_admission: default_recall_policy_gate(),
             hybrid_seed_only: default_recall_policy_gate(),
             dominant_file_boost: default_recall_policy_gate(),
             per_file_cap: default_recall_policy_gate(),
@@ -736,6 +934,9 @@ impl Default for RecallConfig {
             enrich_all_edges: default_recall_policy_gate(),
             operation_fanout: default_recall_policy_gate(),
             explain_loop: default_recall_explain_loop(),
+            explain_loop_wide_only: default_recall_explain_loop_wide_only(),
+            capability_tree: default_recall_capability_tree(),
+            concise_markdown: default_recall_concise_markdown(),
             explain_max_rounds: default_recall_explain_max_rounds(),
             explain_round_chars: default_recall_explain_round_chars(),
             steer_threshold: default_recall_steer_threshold(),

@@ -2,6 +2,7 @@ pub mod audit;
 pub mod behavior_state;
 pub mod c;
 pub mod clojure;
+pub mod comments;
 pub mod context;
 pub mod cpp;
 pub mod csharp;
@@ -28,6 +29,7 @@ pub mod typescript;
 
 pub use c::{CBehavior, CParser};
 pub use clojure::{ClojureBehavior, ClojureParser};
+pub use comments::{CommentKind, CommentSpan, comment_support, extract_comment_spans};
 pub use context::{ParserContext, ScopeType};
 pub use cpp::{CppBehavior, CppParser};
 pub use csharp::{CSharpBehavior, CSharpParser};

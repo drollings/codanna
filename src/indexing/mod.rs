@@ -17,6 +17,4 @@ pub use walker::FileWalker;
 pub use pipeline::{Pipeline, PipelineConfig};
 
 // Facade - primary API for indexing operations
-pub use facade::{
-    FacadeResult, IndexFacade, IndexingStats, PurposeSyncStats, SyncStats,
-};
+pub use facade::{FacadeResult, IndexFacade, IndexingStats, PurposeSyncStats, SyncStats};

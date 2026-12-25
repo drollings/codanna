@@ -91,6 +91,7 @@ fn doc_evidence(
 #[test]
 fn store_direct_admission_requires_action_and_object() {
     let section = DocSection {
+        heading_path: Vec::new(),
         file: "guide.md".to_string(),
         heading: "Initialize (Northwind, Contoso)".to_string(),
         start_line: 1,
@@ -115,6 +116,7 @@ fn store_direct_admission_requires_action_and_object() {
 
     // Category heading with full body grounds multi-term requirements.
     let category = DocSection {
+        heading_path: Vec::new(),
         file: "guide.md".to_string(),
         heading: "Integration".to_string(),
         start_line: 1,
@@ -142,6 +144,7 @@ fn store_direct_admission_requires_action_and_object() {
     // A single-term requirement not in the heading needs more than a
     // coincidental body mention under an unrelated category heading.
     let single = DocSection {
+        heading_path: Vec::new(),
         file: "guide.md".to_string(),
         heading: "Notes".to_string(),
         start_line: 1,
@@ -318,5 +321,349 @@ fn indexed_fallback_skips_stale_and_out_of_scope_sections() {
             .all(|section| section.file.starts_with("other/")),
         "only live sections from the configured root may serve: {:?}",
         evidence
+    );
+}
+
+fn snapshot_dir(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push((
+                    path.to_string_lossy().to_string(),
+                    std::fs::read(&path).expect("read file"),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out
+}
+
+fn bundle_for(
+    settings: &Settings,
+    indexer: &IndexFacade,
+    query: &str,
+) -> codanna::explain::retrieval::RetrievalBundle {
+    let verdict = classify(query);
+    retrieve_candidates(indexer, settings, verdict.intent, query, 8)
+}
+
+fn tree_doc_fixture() -> (TempDir, String) {
+    let pad = "Padding sentence to keep the chunk above the minimum size threshold. ".repeat(6);
+    let doc = format!(
+        "# Widget Guide\n\nWidget guide introduction.\n\n## Initialize Widget\n\nRun the installer to initialize the widget component.\n\n{pad}\n"
+    );
+    let root = docs_fixture(
+        &[("guide.md", &doc)],
+        "pub fn parse_input(text: &str) -> usize { text.len() }\n",
+    );
+    (root, doc)
+}
+
+#[test]
+fn explain_tree_candidates_gate_prefers_verified_store_and_stays_read_only() {
+    let (root, _doc) = tree_doc_fixture();
+    let mut off = settings_for(&root, false);
+    off.documents.tree_primary = false;
+    let indexer = build_index(&root, &off);
+    // Gate off leaves the legacy live grep path with no store verification.
+    let query = "how do I initialize the widget?";
+    let off_docs = doc_evidence(&off, &indexer, query);
+    assert!(
+        !off_docs.is_empty() && off_docs.iter().all(|doc| !doc.store_verified),
+        "gate off uses live docs only: {off_docs:?}"
+    );
+    assert!(off_docs.iter().all(|doc| doc.branch.is_none()));
+
+    // Index an existing store, then add an unindexed live doc: the gated
+    // explain path serves verified store candidates and skips live grep.
+    build_store(&off);
+    std::fs::write(
+        root.path().join("docs/extra.md"),
+        "# Extra Guide\n\n## Initialize Widget\n\nRun the installer to initialize the widget component.\n",
+    )
+    .expect("extra doc");
+    let mut on = off.clone();
+    on.documents.explain_tree_candidates = true;
+    let store_path = on.index_path.join("documents");
+    let before = snapshot_dir(&store_path);
+    let bundle = bundle_for(&on, &indexer, query);
+    assert!(!bundle.docs.is_empty(), "gated store candidates serve");
+    assert!(
+        bundle
+            .docs
+            .iter()
+            .all(|doc| doc.file == "docs/guide.md" && doc.store_verified),
+        "only verified indexed candidates serve before live grep: {:?}",
+        bundle.docs
+    );
+    assert!(
+        bundle.docs.iter().all(|doc| doc.branch.is_some()),
+        "tree candidates carry branch context: {:?}",
+        bundle.docs
+    );
+    assert_eq!(
+        before,
+        snapshot_dir(&store_path),
+        "gated candidate reads never mutate the store"
+    );
+
+    // Legacy tree_primary behavior remains untouched when the new gate is off.
+    let mut legacy_tree = on.clone();
+    legacy_tree.documents.explain_tree_candidates = false;
+    legacy_tree.documents.tree_primary = true;
+    let legacy_docs = doc_evidence(&legacy_tree, &indexer, query);
+    assert!(
+        legacy_docs
+            .iter()
+            .all(|doc| doc.file == "docs/guide.md" && doc.store_verified),
+        "existing opt-in tree path unchanged: {legacy_docs:?}"
+    );
+}
+
+#[test]
+fn explain_tree_candidates_gate_falls_back_live_on_absent_or_invalid_store() {
+    let (root, _doc) = tree_doc_fixture();
+    let mut settings = settings_for(&root, false);
+    settings.documents.explain_tree_candidates = true;
+    let indexer = build_index(&root, &settings);
+    let query = "how do I initialize the widget?";
+    let absent = bundle_for(&settings, &indexer, query);
+    assert!(
+        !absent.docs.is_empty(),
+        "absent store falls back to live grep"
+    );
+    assert!(absent.docs.iter().all(|doc| !doc.store_verified));
+    assert!(
+        absent
+            .doc_gaps
+            .iter()
+            .all(|gap| gap.kind != "docs-index-unavailable" && gap.kind != "docs-index-stale"),
+        "absent store did not fail an attempted path: {:?}",
+        absent.doc_gaps
+    );
+    assert!(!settings.index_path.join("documents").exists());
+
+    let store_path = settings.index_path.join("documents");
+    std::fs::create_dir_all(store_path.join("tantivy")).expect("fake store dir");
+    std::fs::write(store_path.join("tantivy/meta.json"), b"not-json").expect("bad meta");
+    let before = snapshot_dir(&store_path);
+    let invalid = bundle_for(&settings, &indexer, query);
+    assert!(!invalid.docs.is_empty(), "invalid store falls back live");
+    assert!(
+        invalid
+            .doc_gaps
+            .iter()
+            .any(|gap| gap.kind == "docs-index-unavailable"),
+        "attempted invalid store names its gap: {:?}",
+        invalid.doc_gaps
+    );
+    assert_eq!(
+        before,
+        snapshot_dir(&store_path),
+        "invalid store is not modified on read"
+    );
+}
+
+#[test]
+fn explain_tree_candidates_gate_refuses_stale_and_out_of_scope_previews() {
+    let (root, _doc) = tree_doc_fixture();
+    let mut settings = settings_for(&root, false);
+    settings.documents.explain_tree_candidates = true;
+    // Index the original guide, then replace live bytes so the stored
+    // heading anchor no longer exists anywhere in the file.
+    build_store(&settings);
+    let guide = root.path().join("docs/guide.md");
+    std::fs::write(
+        &guide,
+        "# Zorblax Guide\n\n## Initialize Zorblax\n\nRun the zorblax setup.\n",
+    )
+    .expect("fresh bytes");
+    let indexer = build_index(&root, &settings);
+    let query = "how do I initialize the widget?";
+    let stale = bundle_for(&settings, &indexer, query);
+    assert!(
+        stale
+            .docs
+            .iter()
+            .all(
+                |doc| doc.heading != "Initialize Widget" && doc.file != "docs/guide.md"
+                    || doc.text.contains("zorblax")
+            ),
+        "stale stored heading never serves unverified: {:?}",
+        stale.docs
+    );
+    assert!(
+        stale
+            .doc_gaps
+            .iter()
+            .any(|gap| gap.kind == "docs-index-stale"),
+        "attempted stale candidate path names its gap: {:?}",
+        stale.doc_gaps
+    );
+
+    // Out-of-scope stored differ: narrow the configured collection to
+    // another directory and keep the old store; stored old-root hits decline.
+    let (scope_root, doc) = tree_doc_fixture();
+    let scoped_settings = settings_for(&scope_root, false);
+    build_store(&scoped_settings);
+    let other = scope_root.path().join("other");
+    std::fs::create_dir_all(&other).expect("other dir");
+    std::fs::write(other.join("guide.md"), &doc).expect("other doc");
+    let mut narrowed = settings_for(&scope_root, false);
+    narrowed.documents.explain_tree_candidates = true;
+    narrowed.documents.collections.insert(
+        "docs".to_string(),
+        CollectionConfig {
+            paths: vec![other],
+            patterns: vec!["**/*.md".to_string()],
+            ..Default::default()
+        },
+    );
+    let scoped_indexer = build_index(&scope_root, &narrowed);
+    let scoped = bundle_for(
+        &narrowed,
+        &scoped_indexer,
+        "how do I initialize the widget?",
+    );
+    assert!(
+        !scoped.docs.is_empty() && scoped.docs.iter().all(|doc| doc.file.starts_with("other/")),
+        "out-of-scope stored previews decline; live configured scope serves: {:?}",
+        scoped.docs
+    );
+    assert!(
+        scoped
+            .doc_gaps
+            .iter()
+            .all(|gap| gap.kind != "docs-index-unavailable"),
+        "out-of-scope fallback is not a missing-index fault: {:?}",
+        scoped.doc_gaps
+    );
+}
+
+#[test]
+fn explain_section_expansion_gate_adds_bounded_sibling_alternatives() {
+    use codanna::explain::docs::{
+        EXPLAIN_DOC_ROWS, EXPLAIN_DOC_SIBLING_LIMIT, grep_scoped_with_gate,
+    };
+    let root = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("docs")).expect("docs dir");
+    std::fs::write(
+        root.path().join("docs/README.md"),
+        "# Guide\n\nIntro.\n\n## Install\n\n### Install (macOS, Linux, WSL)\n\nRun the installer script.\n\n### Or via Homebrew\n\nbrew install codanna\n\n### Or via Nix\n\nnix run github:bartolli/codanna\n\n### Requirements\n\nmacOS Apple Silicon, Linux glibc, Rust 1.95+.\n",
+    )
+    .expect("readme writes");
+    let query = "how do I install this on macOS?";
+    let off = grep_scoped_with_gate(root.path(), None, query, EXPLAIN_DOC_ROWS, false);
+    let on = grep_scoped_with_gate(root.path(), None, query, EXPLAIN_DOC_ROWS, true);
+    assert!(
+        off.iter().any(|doc| doc.heading.contains("Install")),
+        "legacy admission serves the install heading: {off:?}"
+    );
+    assert!(
+        !off.iter().any(|doc| doc.heading.contains("Homebrew")),
+        "gate off never expands siblings: {off:?}"
+    );
+    assert!(
+        on.len() <= EXPLAIN_DOC_ROWS,
+        "doc row cap holds: {}",
+        on.len()
+    );
+    assert!(
+        on.len() >= 2,
+        "bounded sibling expansion adds alternatives: {on:?}"
+    );
+    assert!(
+        on.iter().any(|doc| doc.heading.contains("Homebrew")
+            || doc.heading.contains("Nix")
+            || doc.heading.contains("Requirements")),
+        "sibling alternative surfaced: {on:?}"
+    );
+    let identities: std::collections::HashSet<String> =
+        on.iter().map(|doc| doc.identity_key()).collect();
+    assert_eq!(
+        identities.len(),
+        on.len(),
+        "sibling identities deduplicated"
+    );
+    assert!(
+        on.iter().all(|doc| doc.heading_path.len() >= 2
+            && doc.heading_path[..doc.heading_path.len() - 1]
+                == ["Guide".to_string(), "Install".to_string()]),
+        "expanded sections share the matched parent path: {on:?}"
+    );
+    for doc in &on {
+        assert!(
+            root.path().join(&doc.file).is_file(),
+            "expanded sections are live verified: {}",
+            doc.file
+        );
+        assert!(doc.identity_key().contains(&doc.start_line.to_string()));
+    }
+    assert_eq!(
+        on,
+        grep_scoped_with_gate(root.path(), None, query, EXPLAIN_DOC_ROWS, true),
+        "expansion order is deterministic"
+    );
+    assert!(EXPLAIN_DOC_SIBLING_LIMIT < EXPLAIN_DOC_ROWS);
+}
+
+#[test]
+fn explain_section_expansion_gate_serves_old_index_changelog_and_env_docs() {
+    use codanna::explain::docs::{EXPLAIN_DOC_ROWS, grep_scoped_with_gate};
+    let root = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("docs")).expect("docs dir");
+    std::fs::write(
+        root.path().join("docs/CHANGELOG.md"),
+        "# Changelog\n\n## [0.18.0] - 2026-11-22\n\n### Changed\n\n- Existing indexes keep working without a rebuild; emission semantics version is unchanged (4) and so is the Tantivy index format.\n",
+    )
+    .expect("changelog writes");
+    std::fs::write(
+        root.path().join("docs/README.md"),
+        "# Guide\n\n## Environment Variables\n\n### CODANNA_EMBED_URL configuration reference override notes\n\nThe embedding endpoint URL used by the client.\n",
+    )
+    .expect("readme writes");
+
+    let changelog_query = "changelog emission version";
+    let off = grep_scoped_with_gate(root.path(), None, changelog_query, EXPLAIN_DOC_ROWS, false);
+    assert!(
+        off.iter().all(|doc| !doc.file.ends_with("CHANGELOG.md")),
+        "legacy admission misses old-index changelog section: {off:?}"
+    );
+    let on = grep_scoped_with_gate(root.path(), None, changelog_query, EXPLAIN_DOC_ROWS, true);
+    assert!(
+        on.iter().any(|doc| doc.file.ends_with("CHANGELOG.md")
+            && doc.heading.contains("Changed")
+            && doc.text.contains("emission semantics version")),
+        "gated ancestor admission serves old-index changelog section: {on:?}"
+    );
+
+    let env_query = "environment variables embed url";
+    let env_off = grep_scoped_with_gate(root.path(), None, env_query, EXPLAIN_DOC_ROWS, false);
+    assert!(
+        env_off
+            .iter()
+            .all(|doc| !doc.text.contains("CODANNA_EMBED_URL")),
+        "legacy admission misses ancestor-nested env docs: {env_off:?}"
+    );
+    let env_on = grep_scoped_with_gate(root.path(), None, env_query, EXPLAIN_DOC_ROWS, true);
+    assert!(
+        env_on
+            .iter()
+            .any(|doc| doc.text.contains("CODANNA_EMBED_URL")
+                && doc
+                    .heading_path
+                    .iter()
+                    .any(|part| part.contains("Environment Variables"))),
+        "gated ancestor admission serves env docs: {env_on:?}"
     );
 }

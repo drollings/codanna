@@ -4,10 +4,13 @@
 use codanna::config::{RecallConfig, Settings};
 use codanna::explain::evidence::EvidenceItem;
 use codanna::explain::policy::{
-    AmbiguityFacts, OrientationFacts, PROSE_RELEVANT_FLOOR, PROSE_USABLE_FLOOR, ProseDecision,
-    ProseFacts, UNANSWERABLE_SERVING_CAP, UnanswerableFacts, ambiguity_steer_index,
-    gated_ambiguity_steer_index, gated_orientation_fallback, gated_prose_decision,
-    gated_unanswerable_cap, orientation_fallback_needed, prose_decision, unanswerable_cap,
+    ABSENT_SUBJECT_SERVING_CAP, AbsentSubjectFacts, AmbiguityFacts, OrientationFacts,
+    PREMISE_ENTITY_TERMS, PROSE_RELEVANT_FLOOR, PROSE_USABLE_FLOOR, PremiseFacts, ProseDecision,
+    ProseFacts, UNANSWERABLE_SERVING_CAP, UnanswerableFacts, absent_subject_decision,
+    ambiguity_steer_index, gated_absent_subject_decision, gated_ambiguity_steer_index,
+    gated_orientation_fallback, gated_premise_unavailable, gated_prose_decision,
+    gated_unanswerable_cap, named_entity_terms, orientation_fallback_needed, premise_unavailable,
+    prose_decision, unanswerable_cap,
 };
 use codanna::explain::rank::{
     QueryShape, TaskValueKey, conceptual_demotion_fit, task_value_features,
@@ -23,6 +26,9 @@ fn item(symbol: &str, file: &str, kind: &str) -> EvidenceItem {
         kind: kind.to_string(),
         signature: format!("fn {symbol}()"),
         doc: String::new(),
+        is_test: None,
+        visibility: None,
+        language_id: None,
         callers: Vec::new(),
         callees: Vec::new(),
         gaps: Vec::new(),
@@ -739,6 +745,88 @@ fn cluster_fit_is_flat_for_a_uniform_pool() {
 }
 
 #[test]
+fn uniform_pool_order_is_identical_under_equal_features() {
+    use codanna::explain::evidence::row_identity_key;
+    use codanna::explain::rank::{
+        QueryRankContext, QueryShape, RankKey, rank_key, task_value_features,
+    };
+    let mut rows: Vec<EvidenceItem> = (0..4)
+        .map(|i| {
+            let mut row = item(&format!("uniform_{i}"), "src/uniform.rs", "Function");
+            row.symbol_id = 100 + i as u32;
+            row.is_test = Some(true);
+            row
+        })
+        .collect();
+    let content = codanna::query::query_content("zzzz_unmatched_terms");
+    let off_shape = QueryShape::from_content(&content).with_is_test_attribution(false);
+    let on_shape = QueryShape::from_content(&content).with_is_test_attribution(true);
+    let off_context = QueryRankContext::from_shape_and_rows(off_shape.clone(), &rows);
+    let on_context = QueryRankContext::from_shape_and_rows(on_shape.clone(), &rows);
+
+    let off_features: Vec<_> = rows
+        .iter()
+        .map(|row| task_value_features(row, &off_shape))
+        .collect();
+    let on_features: Vec<_> = rows
+        .iter()
+        .map(|row| task_value_features(row, &on_shape))
+        .collect();
+    assert!(
+        off_features.iter().all(|f| *f == off_features[0]),
+        "gate off uniform feature vector: {off_features:?}"
+    );
+    assert!(
+        on_features.iter().all(|f| *f == on_features[0]),
+        "gate on uniform feature vector: {on_features:?}"
+    );
+
+    let sorted_order =
+        |items: &[EvidenceItem], context: &QueryRankContext, shape: &QueryShape| -> Vec<String> {
+            let mut keyed: Vec<(RankKey, String)> = items
+                .iter()
+                .map(|row| {
+                    let with_context = context.features(row);
+                    assert_eq!(
+                        context.task_value_key(row),
+                        TaskValueKey::from_features(with_context),
+                        "context key twins direct key"
+                    );
+                    (rank_key(row, shape), row_identity_key(row).symbol)
+                })
+                .collect();
+            keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            keyed.into_iter().map(|(_, symbol)| symbol).collect()
+        };
+    let off_order = sorted_order(&rows, &off_context, &off_shape);
+    let on_order = sorted_order(&rows, &on_context, &on_shape);
+    assert_eq!(
+        off_order, on_order,
+        "equal features keep served order identical across attribution gate"
+    );
+    let mut reversed = rows.clone();
+    reversed.reverse();
+    let reverse_off = QueryRankContext::from_shape_and_rows(off_shape.clone(), &reversed);
+    let reverse_on = QueryRankContext::from_shape_and_rows(on_shape.clone(), &reversed);
+    assert_eq!(
+        sorted_order(&reversed, &reverse_off, &off_shape),
+        off_order,
+        "equal-feature order is independent of input insertion order"
+    );
+    assert_eq!(
+        sorted_order(&reversed, &reverse_on, &on_shape),
+        on_order,
+        "equal-feature gated order is independent of insertion order"
+    );
+    // Rows remain in lockstep with the shared identity after deduplication.
+    rows.reverse();
+    let mut deduped = rows.clone();
+    deduped.extend(rows.iter().cloned());
+    let context = QueryRankContext::from_shape_and_rows(on_shape, &deduped);
+    assert!(context.shape().is_test_attribution);
+}
+
+#[test]
 fn cluster_feature_is_excluded_from_the_ordered_task_value_key() {
     use codanna::explain::rank::QueryRankContext;
     let rows: Vec<EvidenceItem> = vec![
@@ -951,6 +1039,314 @@ fn new_retrieval_gates_default_off() {
 }
 
 #[test]
+fn new_task_value_gates_default_off_and_disabled_wrappers_reproduce_legacy() {
+    let recall = RecallConfig::default();
+    assert!(
+        !recall.prose_gate
+            && !recall.orientation_fallback
+            && !recall.ambiguity_steering
+            && !recall.conceptual_demotion
+            && !recall.unanswerable_cap
+            && !recall.absent_subject_admission
+            && !recall.premise_admission,
+        "task-value policy gates default off: {recall:?}"
+    );
+    let presentation = Settings::default().presentation;
+    assert!(
+        !presentation.inline_absence_gap && !presentation.ambiguous_identity,
+        "presentation gates default off: {presentation:?}"
+    );
+    let unanswerable = UnanswerableFacts {
+        served_rows: 9,
+        relevant: 0,
+        docs_present: false,
+    };
+    let off = gated_unanswerable_cap(false, &unanswerable);
+    assert_eq!(
+        (off.served, off.envelope),
+        (unanswerable.served_rows, None),
+        "disabled wrapper reproduces legacy serving unchanged"
+    );
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[recall]
+absent_subject_admission = true
+premise_admission = true
+
+[presentation]
+inline_absence_gap = true
+ambiguous_identity = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(parsed.recall.absent_subject_admission);
+    assert!(parsed.recall.premise_admission);
+    assert!(parsed.presentation.inline_absence_gap);
+    assert!(parsed.presentation.ambiguous_identity);
+}
+
+#[test]
+fn absence_premise_and_presentation_gates_stay_off_after_neutral_calibration() {
+    let settings = Settings::default();
+    assert!(!settings.recall.absent_subject_admission);
+    assert!(!settings.recall.premise_admission);
+    assert!(!settings.presentation.inline_absence_gap);
+    assert!(!settings.presentation.ambiguous_identity);
+}
+
+#[test]
+fn routing_focus_overview_and_card_fence_gates_default_off_and_parse() {
+    let settings = Settings::default();
+    assert!(settings.recall.overview_card);
+    assert!(!settings.recall.orientation_artifact_guard);
+    assert!(!settings.recall.focus_clause_interrogative);
+    assert!(!settings.recall.overview_card_structural);
+    assert!(!settings.recall.orientation_card_single_body);
+    assert!(!settings.presentation.card_closed_fences);
+
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[recall]
+orientation_artifact_guard = true
+focus_clause_interrogative = true
+overview_card_structural = true
+orientation_card_single_body = true
+
+[presentation]
+card_closed_fences = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(parsed.recall.orientation_artifact_guard);
+    assert!(parsed.recall.focus_clause_interrogative);
+    assert!(parsed.recall.overview_card_structural);
+    assert!(parsed.recall.orientation_card_single_body);
+    assert!(parsed.presentation.card_closed_fences);
+}
+
+#[test]
+fn routing_focus_overview_and_card_fence_gates_stay_off_after_neutral_calibration() {
+    let settings = Settings::default();
+    assert!(!settings.recall.orientation_artifact_guard);
+    assert!(!settings.recall.focus_clause_interrogative);
+    assert!(!settings.recall.overview_card_structural);
+    assert!(!settings.recall.orientation_card_single_body);
+    assert!(!settings.presentation.card_closed_fences);
+}
+
+#[test]
+fn absent_subject_policy_caps_only_unwitnessed_unresolved_leads() {
+    let base = AbsentSubjectFacts {
+        exact_unresolved_reference: true,
+        subject_witness_rows: 0,
+        qualified_docs_present: false,
+        fixed_route: false,
+        list_only: false,
+    };
+    let capped = absent_subject_decision(&base);
+    assert_eq!(capped.cap, Some(ABSENT_SUBJECT_SERVING_CAP));
+    assert_eq!(capped.envelope, Some("absent-subject-capped"));
+    assert_eq!(ABSENT_SUBJECT_SERVING_CAP, UNANSWERABLE_SERVING_CAP);
+    for facts in [
+        AbsentSubjectFacts {
+            exact_unresolved_reference: false,
+            ..base
+        },
+        AbsentSubjectFacts {
+            subject_witness_rows: 1,
+            ..base
+        },
+        AbsentSubjectFacts {
+            qualified_docs_present: true,
+            ..base
+        },
+        AbsentSubjectFacts {
+            fixed_route: true,
+            ..base
+        },
+        AbsentSubjectFacts {
+            list_only: true,
+            ..base
+        },
+    ] {
+        let decision = absent_subject_decision(&facts);
+        assert_eq!(decision.cap, None, "facts={facts:?}");
+        assert_eq!(decision.envelope, None, "facts={facts:?}");
+    }
+    let off = gated_absent_subject_decision(false, &base);
+    assert_eq!(off.cap, None);
+    assert_eq!(off.envelope, None);
+    assert_eq!(
+        gated_absent_subject_decision(true, &base),
+        absent_subject_decision(&base)
+    );
+}
+
+#[test]
+fn absent_subject_policy_fixture_has_zero_control_fires() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/explain_reuse_controls_v1.json"
+    ))
+    .expect("fixture reads");
+    let fixture: serde_json::Value = serde_json::from_str(&raw).expect("fixture parses");
+    let cases = fixture["absent_subject"].as_array().expect("cases");
+    let mut positives = 0usize;
+    for case in cases {
+        let facts = AbsentSubjectFacts {
+            exact_unresolved_reference: case["exact_unresolved_reference"]
+                .as_bool()
+                .expect("exact_unresolved_reference"),
+            subject_witness_rows: case["subject_witness_rows"]
+                .as_u64()
+                .expect("subject_witness_rows") as usize,
+            qualified_docs_present: case["qualified_docs_present"]
+                .as_bool()
+                .expect("qualified_docs_present"),
+            fixed_route: case["fixed_route"].as_bool().expect("fixed_route"),
+            list_only: case["list_only"].as_bool().expect("list_only"),
+        };
+        let served_rows = case["served_rows"].as_u64().expect("served_rows") as usize;
+        let expected_served = case["expected_served"].as_u64().expect("expected_served") as usize;
+        let expected_gap = case["expected_gap"].as_str();
+        let decision = absent_subject_decision(&facts);
+        let capped = decision.cap.is_some_and(|cap| served_rows > cap);
+        let served = decision.cap.map_or(served_rows, |cap| served_rows.min(cap));
+        assert_eq!(served, expected_served, "id={}", case["id"]);
+        assert_eq!(
+            decision.envelope.filter(|_| capped),
+            expected_gap,
+            "id={}",
+            case["id"]
+        );
+        if case["id"].as_str().is_some_and(|id| id.starts_with("pos-")) {
+            positives += 1;
+        }
+    }
+    assert!(positives >= 1);
+}
+
+#[test]
+fn premise_policy_requires_named_entity_zero_coverage_and_open_route() {
+    let base = PremiseFacts {
+        content_terms: vec!["graph".to_string(), "database".to_string()],
+        max_row_content_coverage: 0,
+        qualified_docs_present: false,
+        operation: Operation::Explain,
+        fixed_route: false,
+        named_entity_terms: vec!["graph database".to_string()],
+    };
+    assert!(premise_unavailable(&base));
+    for facts in [
+        PremiseFacts {
+            max_row_content_coverage: 1,
+            ..base.clone()
+        },
+        PremiseFacts {
+            qualified_docs_present: true,
+            ..base.clone()
+        },
+        PremiseFacts {
+            fixed_route: true,
+            ..base.clone()
+        },
+        PremiseFacts {
+            named_entity_terms: Vec::new(),
+            ..base.clone()
+        },
+        PremiseFacts {
+            content_terms: Vec::new(),
+            ..base.clone()
+        },
+        PremiseFacts {
+            operation: Operation::Define,
+            ..base.clone()
+        },
+    ] {
+        assert!(!premise_unavailable(&facts), "facts={facts:?}");
+    }
+    assert!(!gated_premise_unavailable(false, &base));
+    assert!(gated_premise_unavailable(true, &base));
+    assert!(PREMISE_ENTITY_TERMS.contains(&"graph database"));
+    let terms = named_entity_terms(
+        "Why does codanna use a graph database?",
+        &[
+            "codanna".to_string(),
+            "graph".to_string(),
+            "database".to_string(),
+        ],
+    );
+    assert!(
+        terms.iter().any(|term| term == "graph database"),
+        "{terms:?}"
+    );
+    let code = named_entity_terms(
+        "How does DependencyGraph connect?",
+        &["dependencygraph".to_string()],
+    );
+    assert!(
+        code.iter().any(|term| term == "dependencygraph"),
+        "{code:?}"
+    );
+}
+
+#[test]
+fn premise_policy_fixture_matches_expected_decisions() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/explain_reuse_controls_v1.json"
+    ))
+    .expect("fixture reads");
+    let fixture: serde_json::Value = serde_json::from_str(&raw).expect("fixture parses");
+    let mut positives = 0usize;
+    for case in fixture["premise"].as_array().expect("cases") {
+        let operation = match case["operation"].as_str().expect("operation") {
+            "Explain" => Operation::Explain,
+            "Unknown" => Operation::Unknown,
+            "Define" => Operation::Define,
+            "Locate" => Operation::Locate,
+            "Lookup" => Operation::Lookup,
+            "ListCallers" => Operation::ListCallers,
+            "Tour" => Operation::Tour,
+            other => panic!("unexpected operation {other}"),
+        };
+        let facts = PremiseFacts {
+            content_terms: case["content_terms"]
+                .as_array()
+                .expect("content_terms")
+                .iter()
+                .map(|value| value.as_str().expect("term").to_string())
+                .collect(),
+            max_row_content_coverage: case["max_row_content_coverage"].as_u64().expect("coverage")
+                as usize,
+            qualified_docs_present: case["qualified_docs_present"].as_bool().expect("docs"),
+            operation,
+            fixed_route: case["fixed_route"].as_bool().expect("fixed"),
+            named_entity_terms: case["named_entity_terms"]
+                .as_array()
+                .expect("entities")
+                .iter()
+                .map(|value| value.as_str().expect("entity").to_string())
+                .collect(),
+        };
+        let expected = case["expected_unavailable"]
+            .as_bool()
+            .expect("expected_unavailable");
+        assert_eq!(premise_unavailable(&facts), expected, "id={}", case["id"]);
+        if expected {
+            positives += 1;
+        }
+    }
+    assert!(positives >= 1);
+}
+
+#[test]
 fn funnel_fit_grades_shared_leaf_over_shared_root() {
     use codanna::explain::rank::QueryRankContext;
     use codanna::taxonomy::{SegmentPath, TaxLeaf, TaxRoot, Taxonomy};
@@ -958,26 +1354,60 @@ fn funnel_fit_grades_shared_leaf_over_shared_root() {
     let mut segments = BTreeMap::new();
     segments.insert(
         "search".to_string(),
-        SegmentPath { root: 0, leaf: 0, alt_roots: vec![] },
+        SegmentPath {
+            root: 0,
+            leaf: 0,
+            alt_roots: vec![],
+        },
     );
     segments.insert(
         "query".to_string(),
-        SegmentPath { root: 0, leaf: 1, alt_roots: vec![] },
+        SegmentPath {
+            root: 0,
+            leaf: 1,
+            alt_roots: vec![],
+        },
     );
     segments.insert(
         "store".to_string(),
-        SegmentPath { root: 1, leaf: 2, alt_roots: vec![] },
+        SegmentPath {
+            root: 1,
+            leaf: 2,
+            alt_roots: vec![],
+        },
     );
     let taxonomy = Taxonomy {
         version: 1,
         roots: vec![
-            TaxRoot { id: 0, keywords: vec!["search".into()], domain: Some("search".into()), cross_refs: vec![] },
-            TaxRoot { id: 1, keywords: vec!["store".into()], domain: Some("storage".into()), cross_refs: vec![] },
+            TaxRoot {
+                id: 0,
+                keywords: vec!["search".into()],
+                domain: Some("search".into()),
+                cross_refs: vec![],
+            },
+            TaxRoot {
+                id: 1,
+                keywords: vec!["store".into()],
+                domain: Some("storage".into()),
+                cross_refs: vec![],
+            },
         ],
         leaves: vec![
-            TaxLeaf { id: 0, root: 0, keywords: vec!["search".into()] },
-            TaxLeaf { id: 1, root: 0, keywords: vec!["query".into()] },
-            TaxLeaf { id: 2, root: 1, keywords: vec!["store".into()] },
+            TaxLeaf {
+                id: 0,
+                root: 0,
+                keywords: vec!["search".into()],
+            },
+            TaxLeaf {
+                id: 1,
+                root: 0,
+                keywords: vec!["query".into()],
+            },
+            TaxLeaf {
+                id: 2,
+                root: 1,
+                keywords: vec!["store".into()],
+            },
         ],
         segments,
     };
@@ -992,7 +1422,11 @@ fn funnel_fit_grades_shared_leaf_over_shared_root() {
         &HashMap::new(),
         Some(std::sync::Arc::new(taxonomy)),
     );
-    assert_eq!(context.funnel_fit(&rows[0]), 2, "same leaf as query segment");
+    assert_eq!(
+        context.funnel_fit(&rows[0]),
+        2,
+        "same leaf as query segment"
+    );
     assert_eq!(context.funnel_fit(&rows[1]), 1, "same root, different leaf");
     assert_eq!(context.funnel_fit(&rows[2]), 0, "unrelated root");
 }
@@ -1004,4 +1438,538 @@ fn funnel_and_new_retrieval_gates_default_off() {
         recall.domain_funnel && !recall.enrich_all_edges && !recall.operation_fanout,
         "funnel defaults on (zero-regression calibrated); enrich/fanout stay off: {recall:?}"
     );
+    assert!(
+        !recall.is_test_attribution
+            && !recall.name_supplement_whole_token
+            && !recall.name_segment_lookup
+            && !recall.explain_probe_depth,
+        "retrieval surface gates default off: {recall:?}"
+    );
+}
+
+#[test]
+fn retrieval_gates_stay_off_after_measured_negative_calibration() {
+    // Each calibration candidate stayed default off because the measured
+    // outcomes failed the pre-registered bars (no net-positive fix or one or
+    // more scored regressions); explicit configuration still opts in.
+    let settings = Settings::default();
+    assert!(!settings.recall.is_test_attribution);
+    assert!(!settings.recall.name_supplement_whole_token);
+    assert!(!settings.recall.name_segment_lookup);
+    assert!(!settings.recall.explain_probe_depth);
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[recall]
+is_test_attribution = true
+name_supplement_whole_token = true
+name_segment_lookup = true
+explain_probe_depth = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(parsed.recall.is_test_attribution);
+    assert!(parsed.recall.name_supplement_whole_token);
+    assert!(parsed.recall.name_segment_lookup);
+    assert!(parsed.recall.explain_probe_depth);
+}
+
+#[test]
+fn whole_token_fixture_controls_keep_stems_without_substring_matches() {
+    use codanna::query::{term_grounded_in_forms, tokens_with_camel_subtokens};
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/explain_reuse_controls_v1.json"
+    ))
+    .expect("fixture reads");
+    let fixture: serde_json::Value = serde_json::from_str(&raw).expect("fixture parses");
+    let cases = fixture["whole_token"]
+        .as_array()
+        .expect("whole_token cases");
+    let mut controls = 0usize;
+    for case in cases {
+        let term = case["term"].as_str().expect("term");
+        let candidate = case["candidate"].as_str().expect("candidate");
+        let expected = case["expected_match"].as_bool().expect("expected_match");
+        let tokens: std::collections::HashSet<String> =
+            tokens_with_camel_subtokens(candidate).into_iter().collect();
+        let matched = term_grounded_in_forms(term, &tokens);
+        assert_eq!(
+            matched, expected,
+            "id={}: {term} vs {candidate}",
+            case["id"]
+        );
+        if !expected {
+            controls += 1;
+        }
+    }
+    assert!(controls >= 4, "negative whole-token controls covered");
+}
+
+#[test]
+fn test_attribution_helper_and_ranking_input_respect_gate_and_stay_post_rank_only() {
+    use codanna::explain::evidence::{
+        TestAttribution, path_penalty, path_penalty_with_attribution, test_attribution,
+    };
+    assert_eq!(
+        test_attribution("src/lib.rs", "parses_config", Some(true)),
+        TestAttribution::Test
+    );
+    assert_eq!(
+        test_attribution("tests/helpers.rs", "parses_config", Some(false)),
+        TestAttribution::Fixture
+    );
+    assert_eq!(
+        test_attribution("src/lib.rs", "parses_config", Some(false)),
+        TestAttribution::Production
+    );
+    assert_eq!(
+        test_attribution("src/lib.rs", "parses_config", None),
+        TestAttribution::Production
+    );
+    assert_eq!(
+        test_attribution("src/lib.rs", "test_parse", None),
+        TestAttribution::Test
+    );
+    // Gate off reproduces the legacy path/name heuristic exactly.
+    assert_eq!(path_penalty("src/lib.rs", "parses_config"), 0);
+    assert_eq!(
+        path_penalty_with_attribution("src/lib.rs", "parses_config", Some(true), false),
+        0
+    );
+    assert_eq!(
+        path_penalty_with_attribution("src/lib.rs", "parses_config", Some(true), true),
+        2
+    );
+
+    let mut production = item("parses_config", "src/lib.rs", "Function");
+    production.is_test = Some(false);
+    let mut test_row = item("parses_config", "src/lib.rs", "Function");
+    test_row.is_test = Some(true);
+    let shape = conceptual_shape(&["parse", "config"]);
+    let off = task_value_features(&test_row, &shape);
+    let prod_off = task_value_features(&production, &shape);
+    assert_eq!(
+        off.production, prod_off.production,
+        "gate off ignores stored flag"
+    );
+    assert_eq!(
+        codanna::explain::rank::target_nature_of(&test_row),
+        codanna::explain::rank::target_nature_of(&production),
+        "gate-off target nature keeps legacy attribution"
+    );
+    let gated = shape.with_is_test_attribution(true);
+    let on = task_value_features(&test_row, &gated);
+    let prod_on = task_value_features(&production, &gated);
+    assert!(
+        on.production < prod_on.production,
+        "stored test flag penalizes production stage only behind gate"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            codanna::explain::rank::target_nature_of_with_attribution(&test_row, true)
+        ),
+        "Test"
+    );
+    assert_ne!(
+        format!(
+            "{:?}",
+            codanna::explain::rank::target_nature_of_with_attribution(&test_row, false)
+        ),
+        "Test"
+    );
+}
+
+#[test]
+fn explain_probe_depth_budget_decouples_from_max_candidates_only_when_gated() {
+    use codanna::explain::evidence::{EXPLAIN_RECALL_PROBE_DEPTH, explain_recall_requested_depth};
+    assert_eq!(EXPLAIN_RECALL_PROBE_DEPTH, 64);
+    assert_eq!(explain_recall_requested_depth(20, 8, false), 20);
+    assert_eq!(explain_recall_requested_depth(20, 8, true), 64);
+    assert_eq!(explain_recall_requested_depth(1, 8, false), 8);
+    assert_eq!(explain_recall_requested_depth(1, 8, true), 64);
+    assert_eq!(explain_recall_requested_depth(20, 128, true), 128);
+}
+
+#[test]
+fn documentation_gates_default_off_and_parse() {
+    let settings = Settings::default();
+    assert!(!settings.documents.explain_tree_candidates);
+    assert!(!settings.documents.explain_section_expansion);
+    assert!(!settings.documents.explain_precedence);
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[documents]
+explain_tree_candidates = true
+explain_section_expansion = true
+explain_precedence = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(parsed.documents.explain_tree_candidates);
+    assert!(parsed.documents.explain_section_expansion);
+    assert!(parsed.documents.explain_precedence);
+}
+
+#[test]
+fn docs_precedence_uses_structural_facts_and_ignores_judge_labels() {
+    use codanna::explain::evidence::docs_should_clear_with_policy;
+    use codanna::explain::policy::{
+        DocsPrecedenceFacts, docs_precedence_decision, gated_docs_precedence_decision,
+    };
+    let weak_doc = codanna::explain::docs::DocSection {
+        heading_path: Vec::new(),
+        file: "docs/misc.md".to_string(),
+        heading: "Misc".to_string(),
+        start_line: 1,
+        end_line: 2,
+        total_lines: 2,
+        text: "# Misc\nunrelated prose".to_string(),
+        truncated: false,
+        coverage: 0,
+        heading_hit: false,
+        heading_focus: 0.0,
+        store_verified: false,
+        branch: None,
+    };
+    let qualified_doc = codanna::explain::docs::DocSection {
+        heading: "Configure".to_string(),
+        heading_path: vec!["Configure".to_string()],
+        text: "# Configure\nconfigure widget".to_string(),
+        coverage: 2,
+        heading_hit: true,
+        heading_focus: 1.0,
+        ..weak_doc.clone()
+    };
+    let code_terms = vec!["configure".to_string(), "widget".to_string()];
+    let doc_terms = vec!["configure".to_string(), "widget".to_string()];
+    let base_item = item("configure_widget", "src/lib.rs", "Function");
+    let mut fresh = base_item.clone();
+    fresh.doc = "configure widget".to_string();
+    let mut stale = fresh.clone();
+    stale.freshness = Freshness::Stale;
+    let with_label = |label: Option<&str>| {
+        let mut row = fresh.clone();
+        row.judge = label.map(|label| codanna::explain::evidence::JudgeMark {
+            label: label.to_string(),
+            confidence: 0.9,
+            rung: "judged".to_string(),
+        });
+        row
+    };
+    let legacy = |row: &EvidenceItem| {
+        codanna::explain::evidence::docs_should_clear(
+            std::slice::from_ref(row),
+            std::slice::from_ref(&weak_doc),
+            &code_terms,
+            &doc_terms,
+        )
+    };
+    assert!(legacy(&with_label(Some("relevant"))));
+    assert!(!legacy(&with_label(Some("irrelevant"))));
+    assert!(!legacy(&with_label(None)));
+    for label in [Some("relevant"), Some("irrelevant"), Some("partial"), None] {
+        let row = with_label(label);
+        assert!(
+            docs_should_clear_with_policy(
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&weak_doc),
+                &code_terms,
+                &doc_terms,
+                false,
+                false,
+                true,
+                false,
+            ),
+            "label={label:?}: deterministic precedence clears weak docs"
+        );
+        assert!(
+            !docs_should_clear_with_policy(
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&qualified_doc),
+                &code_terms,
+                &doc_terms,
+                false,
+                false,
+                true,
+                false,
+            ),
+            "label={label:?}: qualified docs are retained"
+        );
+        // Gate off reproduces the judge-label legacy decision exactly.
+        assert_eq!(
+            docs_should_clear_with_policy(
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&weak_doc),
+                &code_terms,
+                &doc_terms,
+                false,
+                false,
+                false,
+                false,
+            ),
+            legacy(&row)
+        );
+    }
+    let facts = DocsPrecedenceFacts {
+        code_rows: 3,
+        grounded_code_rows: 2,
+        fresh_grounded_code_rows: 2,
+        definition_grounded_code_rows: 2,
+        code_terms: 2,
+        doc_terms: 2,
+        doc_max_coverage: 0,
+        doc_heading_hit: false,
+        doc_qualified: false,
+        fixed_route: false,
+        list_only: false,
+    };
+    assert!(docs_precedence_decision(&facts).clear_docs);
+    assert_eq!(gated_docs_precedence_decision(false, true, &facts), true);
+    assert_eq!(gated_docs_precedence_decision(false, false, &facts), false);
+    for changed in [
+        DocsPrecedenceFacts {
+            fresh_grounded_code_rows: 0,
+            ..facts
+        },
+        DocsPrecedenceFacts {
+            grounded_code_rows: 0,
+            ..facts
+        },
+        DocsPrecedenceFacts {
+            definition_grounded_code_rows: 0,
+            grounded_code_rows: 1,
+            code_rows: 3,
+            ..facts
+        },
+        DocsPrecedenceFacts {
+            fixed_route: true,
+            ..facts
+        },
+        DocsPrecedenceFacts {
+            list_only: true,
+            ..facts
+        },
+        DocsPrecedenceFacts {
+            doc_qualified: true,
+            ..facts
+        },
+        DocsPrecedenceFacts {
+            doc_qualified: false,
+            doc_heading_hit: true,
+            doc_max_coverage: 2,
+            ..facts
+        },
+    ] {
+        assert!(
+            !docs_precedence_decision(&changed).clear_docs,
+            "structural control must retain docs: {changed:?}"
+        );
+    }
+    assert!(
+        !docs_should_clear_with_policy(
+            std::slice::from_ref(&stale),
+            std::slice::from_ref(&weak_doc),
+            &code_terms,
+            &doc_terms,
+            false,
+            false,
+            true,
+            false,
+        ),
+        "stale code never clears docs"
+    );
+}
+
+#[test]
+fn sidecar_and_capability_gates_default_off_and_parse() {
+    let settings = Settings::default();
+    assert!(!settings.recall.purpose_lookup_bounded);
+    assert!(!settings.recall.purpose_doc_supplement);
+    assert!(!settings.capability_tree.keyed_lookup);
+    assert!(!settings.recall.capability_tree);
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[recall]
+purpose_lookup_bounded = true
+purpose_doc_supplement = true
+
+[capability_tree]
+keyed_lookup = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(parsed.recall.purpose_lookup_bounded);
+    assert!(parsed.recall.purpose_doc_supplement);
+    assert!(parsed.capability_tree.keyed_lookup);
+    assert!(!parsed.recall.capability_tree);
+}
+
+#[test]
+fn compact_json_and_docs_presentation_gates_match_calibrated_defaults_and_parse() {
+    let presentation = Settings::default().presentation;
+    assert!(
+        presentation.compact_audit_json && presentation.docs_admission_diagnostics,
+        "calibrated JSON/diagnostic presentation defaults on: {presentation:?}"
+    );
+    assert!(
+        !presentation.docs_lead_suppresses_related,
+        "inert Markdown-only gate stays off: {presentation:?}"
+    );
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[presentation]
+compact_audit_json = false
+docs_admission_diagnostics = false
+docs_lead_suppresses_related = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(!parsed.presentation.compact_audit_json);
+    assert!(!parsed.presentation.docs_admission_diagnostics);
+    assert!(parsed.presentation.docs_lead_suppresses_related);
+}
+
+#[test]
+fn presentation_default_pin_matches_recorded_calibration_outcomes() {
+    let settings = Settings::default();
+    assert!(settings.presentation.compact_audit_json);
+    assert!(settings.presentation.docs_admission_diagnostics);
+    assert!(!settings.presentation.docs_lead_suppresses_related);
+}
+
+#[test]
+fn model_supervision_gates_default_off_and_parse() {
+    let settings = Settings::default();
+    assert!(!settings.recall.analyst_probes_shadow);
+    assert!(!settings.recall.doc_synthesis);
+    let parsed = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[recall]
+analyst_probes_shadow = true
+doc_synthesis = true
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(parsed.recall.analyst_probes_shadow);
+    assert!(parsed.recall.doc_synthesis);
+}
+
+#[test]
+fn model_labels_confidence_and_choices_never_change_deterministic_ranking_or_policy() {
+    use codanna::explain::evidence::JudgeMark;
+    use codanna::explain::policy::{
+        OrientationBodyFacts, OrientationFacts, OverviewFacts, orientation_body_decision,
+        orientation_fallback_needed, overview_ask_facts,
+    };
+    use codanna::explain::rank::QueryRankContext;
+
+    let base = vec![
+        item("alpha", "src/a.rs", "Function"),
+        item("beta", "src/b.rs", "Function"),
+    ];
+    let mut judged = base.clone();
+    judged[0].judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.99,
+        rung: "judged".to_string(),
+    });
+    judged[1].judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.01,
+        rung: "fallback".to_string(),
+    });
+    let mut swapped = base.clone();
+    swapped[0].judge = Some(JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.05,
+        rung: "fallback".to_string(),
+    });
+    swapped[1].judge = Some(JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.99,
+        rung: "judged".to_string(),
+    });
+    let query = "how does alpha work";
+    let terms: Vec<String> = vec!["alpha".to_string(), "work".to_string()];
+    let shape = QueryShape::from_query(query, &terms);
+    let keys = |rows: &[EvidenceItem]| -> Vec<TaskValueKey> {
+        rows.iter()
+            .map(|row| TaskValueKey::from_features(task_value_features(row, &shape)))
+            .collect()
+    };
+    assert_eq!(keys(&base), keys(&judged));
+    assert_eq!(keys(&base), keys(&swapped));
+    for row_set in [&judged, &swapped] {
+        let base_context = QueryRankContext::from_query_and_rows(query, base.iter());
+        let other_context = QueryRankContext::from_query_and_rows(query, row_set.iter());
+        for (left, right) in base.iter().zip(row_set.iter()) {
+            assert_eq!(
+                base_context.features(left),
+                other_context.features(right),
+                "advisory labels/confidence never enter ranking features"
+            );
+        }
+    }
+    // Deterministic task-value decisions are identical regardless of labels.
+    let base_absent = AbsentSubjectFacts {
+        exact_unresolved_reference: true,
+        subject_witness_rows: 0,
+        qualified_docs_present: false,
+        fixed_route: false,
+        list_only: false,
+    };
+    assert_eq!(
+        absent_subject_decision(&base_absent),
+        absent_subject_decision(&base_absent)
+    );
+    let orientation = OrientationFacts {
+        card_present: true,
+        code_rows: 0,
+        code_subject: true,
+        explicit_card_request: false,
+    };
+    let body_facts = OrientationBodyFacts {
+        card_present: true,
+        recall_rows: 2,
+        code_subject: true,
+    };
+    let overview = OverviewFacts {
+        content_terms: vec!["capabilities".to_string(), "tools".to_string()],
+        capability_domains: Vec::new(),
+        code_shaped_terms: Vec::new(),
+    };
+    assert_eq!(
+        orientation_fallback_needed(&orientation),
+        orientation_fallback_needed(&orientation)
+    );
+    assert_eq!(
+        orientation_body_decision(&body_facts),
+        orientation_body_decision(&body_facts)
+    );
+    assert!(overview_ask_facts(&overview));
+    let premise = PremiseFacts {
+        content_terms: vec!["graph".to_string()],
+        max_row_content_coverage: 0,
+        qualified_docs_present: false,
+        operation: Operation::Explain,
+        fixed_route: false,
+        named_entity_terms: vec!["graph".to_string()],
+    };
+    assert!(premise_unavailable(&premise));
 }

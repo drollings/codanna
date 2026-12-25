@@ -111,6 +111,12 @@ struct Proposal {
 #[derive(Debug, Clone, Serialize)]
 pub struct AnalysisReport {
     pub hypothesis: Option<Hypothesis>,
+    /// Validated analyst probes (exact retained symbol names/paths).
+    /// Structured provenance only: never executed as queries by the
+    /// loop or any deterministic policy, and never composed into
+    /// decision state. Omitted from JSON while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<String>,
     pub audit: fluent_grounding::grounded::ModelAudit,
 }
 
@@ -186,6 +192,7 @@ mod tests {
 
     fn report_with(model: &str, sent_chars: usize) -> AnalysisReport {
         AnalysisReport {
+            probes: Vec::new(),
             hypothesis: Some(Hypothesis {
                 nature: TargetNature::Callable,
                 operation: Operation::Mechanism,
@@ -235,5 +242,69 @@ mod tests {
             compose_decision_state("what is multiply", None, Some("  "), &[]),
             "what is multiply"
         );
+    }
+    #[test]
+    fn probes_are_omitted_when_empty_and_serialized_when_present() {
+        let empty = report_with("model-a", 10);
+        let value = serde_json::to_value(&empty).expect("serializes");
+        assert!(
+            value.get("probes").is_none(),
+            "empty probes omitted: {value}"
+        );
+
+        let mut present = report_with("model-a", 10);
+        present.probes = vec!["alpha_engine".to_string()];
+        let value = serde_json::to_value(&present).expect("serializes");
+        assert_eq!(value["probes"], serde_json::json!(["alpha_engine"]));
+    }
+
+    #[test]
+    fn parse_enforces_probe_count_charset_and_reply_bounds() {
+        let valid = r#"{"nature":"callable","operation":"mechanism","question":"relevance","probes":["alpha_engine","src/lib.rs :: foo"]}"#;
+        let (hypothesis, probes) = parse(valid).expect("valid proposal parses");
+        assert_eq!(hypothesis.nature, TargetNature::Callable);
+        assert_eq!(
+            probes,
+            vec!["alpha_engine".to_string(), "src/lib.rs :: foo".to_string()]
+        );
+
+        let too_many = r#"{"nature":"callable","operation":"mechanism","question":"relevance","probes":["a","b","c","d","e"]}"#;
+        assert!(parse(too_many).is_none(), "more than four probes rejected");
+        let too_long = format!(
+            r#"{{"nature":"callable","operation":"mechanism","question":"relevance","probes":["{}"]}}"#,
+            "x".repeat(97)
+        );
+        assert!(parse(&too_long).is_none(), "over-long probe rejected");
+        let bad_charset = r#"{"nature":"callable","operation":"mechanism","question":"relevance","probes":["foo;drop"]}"#;
+        assert!(parse(bad_charset).is_none(), "probe charset enforced");
+        let empty_probe =
+            r#"{"nature":"callable","operation":"mechanism","question":"relevance","probes":[""]}"#;
+        assert!(parse(empty_probe).is_none(), "empty probe rejected");
+        assert!(parse("not json").is_none());
+        let oversized = "x".repeat(2_049);
+        assert!(
+            parse(&oversized).is_none(),
+            "oversized reply rejected before parsing"
+        );
+    }
+
+    #[test]
+    fn probes_never_enter_composed_decision_state() {
+        let mut with_probes = report_with("model-a", 10);
+        with_probes.probes = vec!["alpha_engine".to_string(), "secret_probe".to_string()];
+        let plain = compose_decision_state(
+            "how does reranking work",
+            Some(&report_with("model-a", 10)),
+            Some("intent=conceptual"),
+            &[],
+        );
+        let probed = compose_decision_state(
+            "how does reranking work",
+            Some(&with_probes),
+            Some("intent=conceptual"),
+            &[],
+        );
+        assert_eq!(plain, probed, "probes never enter decision state bytes");
+        assert!(!probed.contains("secret_probe") && !probed.contains("alpha_engine"));
     }
 }

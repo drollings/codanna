@@ -475,6 +475,44 @@ fn supplement_name_scan_and_segment_paths_agree() {
 }
 
 #[test]
+fn stored_test_attribution_gate_changes_post_score_only() {
+    use codanna::query::search::test_attribution;
+    assert_eq!(
+        test_attribution("src/lib.rs", "test_parse", Some(false)),
+        codanna::query::TestAttribution::Production,
+        "stored production flag wins over name heuristic"
+    );
+    let request = SearchRequest::parse("parse config", 8);
+    let make = |score: f32| SearchCandidate {
+        symbol_id: 1,
+        name: "test_parse_config".to_string(),
+        kind: "Function".to_string(),
+        file_path: "src/lib.rs".to_string(),
+        module_path: "src".to_string(),
+        signature: "fn test_parse_config()".to_string(),
+        doc: "parse config".to_string(),
+        is_test: Some(false),
+        visibility: 0,
+        score,
+        channels: vec![SearchChannel::Fts],
+    };
+    let mut off = vec![make(10.0)];
+    let config_off = HybridSearchConfig::default();
+    score_search_candidates(&request, &mut off, &config_off);
+    let mut on = vec![make(10.0)];
+    let config_on = HybridSearchConfig {
+        is_test_attribution: true,
+        ..Default::default()
+    };
+    score_search_candidates(&request, &mut on, &config_on);
+    assert!(
+        on[0].score > off[0].score,
+        "gated stored production attribution avoids the name penalty"
+    );
+    assert_eq!(off.len(), on.len(), "post-scoring never drops candidates");
+}
+
+#[test]
 fn hybrid_labeled_fixture_measures_channel_precision_and_controls() {
     let (_dir, index) = fixture_index();
     let config = HybridSearchConfig::default();

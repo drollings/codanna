@@ -245,7 +245,10 @@ impl CodeIntelligenceServer {
                 &query,
                 &[("decision", "card orientation".to_string())],
             );
-            let (body, _) = crate::query::render_card(&card);
+            let (body, _) = crate::query::render_card_with_fences(
+                &card,
+                indexer.settings().presentation.card_closed_fences,
+            );
             let mut output = format!("Project card for query: '{query}'\n\n{body}\n");
             if let Some(guidance) =
                 generate_mcp_guidance(indexer.settings(), "semantic_search_with_context", 1)

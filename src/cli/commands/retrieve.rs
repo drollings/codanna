@@ -90,10 +90,12 @@ pub fn run(query: RetrieveQuery, indexer: &IndexFacade) -> ExitCode {
             // Determine trait name (priority: positional > key:value)
             let final_trait = positional_trait
                 .or_else(|| params.get("trait").cloned())
+                .or_else(|| params.get("symbol_id").map(|id| format!("symbol_id:{id}")))
                 .unwrap_or_else(|| {
                     eprintln!("Error: implementations requires a trait name");
                     eprintln!("Usage: codanna retrieve implementations Parser");
                     eprintln!("   or: codanna retrieve implementations trait:Parser");
+                    eprintln!("   or: codanna retrieve implementations symbol_id:1771");
                     std::process::exit(1);
                 });
 

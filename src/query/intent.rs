@@ -2,9 +2,7 @@
 //!
 //! Unprobed phrasings fall to Unknown and run the ladder, never a model.
 
-use super::vocabulary::{
-    TERM_CAP, focus_clause, is_exact_id_query, is_identifier_shaped, significant_terms,
-};
+use super::vocabulary::{TERM_CAP, is_exact_id_query, is_identifier_shaped, significant_terms};
 
 /// Closed routing targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +279,16 @@ fn explicit_code_terms(query: &str) -> Vec<String> {
 /// pure so callers opt in explicitly.
 #[must_use]
 pub fn query_content(query: &str) -> QueryContent {
-    let focused = focus_clause(query).unwrap_or(query);
+    query_content_with_gates(query, false)
+}
+
+/// Query-content projection with the optional interrogative-boundary focus
+/// extension (disabled reproduces [`query_content`] exactly).
+#[must_use]
+pub fn query_content_with_gates(query: &str, focus_clause_interrogative: bool) -> QueryContent {
+    let focused =
+        super::vocabulary::focus_clause_with_interrogative(query, focus_clause_interrogative)
+            .unwrap_or(query);
     let interpretation = interpret_structure(focused);
     let stripped = strip_content_frames(focused);
     let mut content_terms = significant_terms(&stripped);
@@ -1318,6 +1325,59 @@ fn asks_ownership(query: &str) -> bool {
     OWNERSHIP_ASKS.iter().any(|signal| lower.contains(signal))
 }
 
+/// Explicit overview/card phrases whose orientation route stays intact even
+/// when the question also carries a code-shaped token.
+const EXPLICIT_OVERVIEW_PHRASES: &[&str] = &[
+    "tour",
+    "overview",
+    "project structure",
+    "who owns",
+    "ownership",
+    "i am new here",
+    "new here",
+    "main pieces",
+    "start reading",
+];
+
+/// Named identifier-shaped tokens and code nouns in a query. Pure over the
+/// query text; shared by artifact-shape and overview guards instead of
+/// maintaining parallel token scans.
+#[must_use]
+pub fn code_shaped_query_terms(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in query.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '/')) {
+        let trimmed = raw.trim_matches(|c: char| "?!.,;:'\"`()[]{}".contains(c));
+        if is_identifier_shaped(trimmed) && !out.iter().any(|term| term == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    for term in significant_terms(query) {
+        if CODE_NOUNS.contains(&term.as_str()) && !out.contains(&term) {
+            out.push(term);
+        }
+    }
+    out
+}
+
+/// True when the question explicitly asks for the project overview/card
+/// rather than a concrete code target.
+#[must_use]
+pub fn is_explicit_overview_request(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    EXPLICIT_OVERVIEW_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// True when an orientation/tour rule should yield to code recall because
+/// the question names a concrete code artifact. Explicit overview/card
+/// phrases and project-topic-only questions keep the orientation route.
+/// Pure over query text; no index or resolver dependency.
+#[must_use]
+pub fn orientation_artifact_guard(query: &str) -> bool {
+    !is_explicit_overview_request(query) && task_shape(query)
+}
+
 /// Text-only projection of the code-artefact question: identifier shape
 /// or code-noun, without an index to resolve against. The full rule
 /// needs a resolver; this stays for contexts without one.
@@ -1385,6 +1445,18 @@ pub fn classify(query: &str) -> IntentVerdict {
 /// legacy generic ladder path (`Unknown`) with its significant terms.
 #[must_use]
 pub fn classify_with_enabled(query: &str, intent_enabled: bool) -> IntentVerdict {
+    classify_with_gates(query, intent_enabled, false)
+}
+
+/// Classify with explicit routing features. The artifact-shape guard keeps
+/// concrete code questions on code recall instead of the project card; when
+/// disabled only the historical location-phrase guard applies.
+#[must_use]
+pub fn classify_with_gates(
+    query: &str,
+    intent_enabled: bool,
+    orientation_artifact_guard_enabled: bool,
+) -> IntentVerdict {
     if !intent_enabled {
         return IntentVerdict {
             intent: Intent::Unknown,
@@ -1414,11 +1486,14 @@ pub fn classify_with_enabled(query: &str, intent_enabled: bool) -> IntentVerdict
     // recall instead of serving the README/project card as the answer.
     if let Some(rule) = selected
         && rule.intent == Intent::Orientation
-        && matches!(
-            rule.mode,
-            MatchMode::Phrase("where does" | "live in" | "lives")
-        )
-        && task_shape(trimmed)
+        && if orientation_artifact_guard_enabled {
+            orientation_artifact_guard(trimmed)
+        } else {
+            matches!(
+                rule.mode,
+                MatchMode::Phrase("where does" | "live in" | "lives")
+            ) && task_shape(trimmed)
+        }
     {
         return IntentVerdict {
             intent: Intent::Unknown,

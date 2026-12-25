@@ -1,6 +1,5 @@
-//! Bounded deterministic drill-down loop: pure stopping rule, config
-//! controls, budget/citation/omission accounting, read-only serving, and
-//! must-not-fire controls.
+//! Bounded deterministic investigation loop: config controls, coordinator
+//! serving, budget/citation/omission accounting, and read-only parity.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,16 +7,13 @@ use std::sync::Arc;
 
 use codanna::config::Settings;
 use codanna::explain::adapter::source::canonical_evidence_id;
-use codanna::explain::drill::{ExplainLoopConfig, augment_bundle};
-use codanna::explain::investigation::Candidate;
+use codanna::explain::drill::ExplainLoopConfig;
 use codanna::explain::policy::{
-    DrillDecision, DrillFacts, EXPLAIN_LOOP_MAX_ROUND_CHARS, EXPLAIN_LOOP_MAX_ROUNDS,
-    EXPLAIN_LOOP_MIN_ROUND_CHARS, EXPLAIN_LOOP_ROUND_CHARS, drill_decision,
+    EXPLAIN_LOOP_MAX_ROUND_CHARS, EXPLAIN_LOOP_MAX_ROUNDS, EXPLAIN_LOOP_MIN_ROUND_CHARS,
+    EXPLAIN_LOOP_ROUND_CHARS,
 };
-use codanna::explain::retrieval::retrieve_candidates;
 use codanna::explain::{ExplainArgs, ExplainBody, answer_without_vector_precondition};
 use codanna::indexing::IndexFacade;
-use codanna::query::{Freshness, Intent};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -62,8 +58,6 @@ fn fixture() -> Fixture {
         ..Default::default()
     };
     settings.recall.explain_loop = false;
-    // Keep the base retrieval narrow so the wide survey exposes extra
-    // candidates in the hermetic fixture.
     settings.recall.max_candidates = 2;
     let settings = Arc::new(settings);
     let mut facade = IndexFacade::new(Arc::clone(&settings)).expect("facade builds");
@@ -83,95 +77,11 @@ fn fixture() -> Fixture {
     }
 }
 
-fn facts(overrides: impl FnOnce(&mut DrillFacts)) -> DrillFacts {
-    let mut facts = DrillFacts {
-        head_complete: false,
-        docs_present: false,
-        candidates: 4,
-        subject_terms: 2,
-        top_subject_matches: 2,
-        pool_max_subject: 2,
-        top_contentful: true,
-        top_fresh: true,
-        top_grounded_atoms: 2,
-        abstention_gap: false,
-    };
-    overrides(&mut facts);
-    facts
-}
-
-#[test]
-fn drill_decision_stops_on_subject_max_complete_and_abstention_controls() {
-    assert_eq!(
-        drill_decision(&facts(|_| {})),
-        DrillDecision::Stop("subject-max-confident")
-    );
-    for (label, mutate, expected) in [
-        (
-            "complete route",
-            Box::new(|facts: &mut DrillFacts| facts.head_complete = true)
-                as Box<dyn FnOnce(&mut DrillFacts)>,
-            DrillDecision::Stop("complete-route"),
-        ),
-        (
-            "no candidates",
-            Box::new(|facts: &mut DrillFacts| facts.candidates = 0),
-            DrillDecision::Stop("no-candidates"),
-        ),
-        (
-            "no subject terms",
-            Box::new(|facts: &mut DrillFacts| facts.subject_terms = 0),
-            DrillDecision::Stop("no-subject"),
-        ),
-        (
-            "no subject match (unanswerable control)",
-            Box::new(|facts: &mut DrillFacts| {
-                facts.top_subject_matches = 0;
-                facts.pool_max_subject = 0;
-            }),
-            DrillDecision::Stop("no-subject-match"),
-        ),
-        (
-            "docs only",
-            Box::new(|facts: &mut DrillFacts| facts.docs_present = true),
-            DrillDecision::Stop("docs-present"),
-        ),
-        (
-            "subject disagreement",
-            Box::new(|facts: &mut DrillFacts| {
-                facts.top_subject_matches = 1;
-                facts.pool_max_subject = 2;
-            }),
-            DrillDecision::Drill("subject-disagreement"),
-        ),
-        (
-            "incomplete evidence",
-            Box::new(|facts: &mut DrillFacts| facts.top_contentful = false),
-            DrillDecision::Drill("incomplete-evidence"),
-        ),
-        (
-            "stale evidence",
-            Box::new(|facts: &mut DrillFacts| facts.top_fresh = false),
-            DrillDecision::Drill("incomplete-evidence"),
-        ),
-        (
-            "abstention gap with subject seed",
-            Box::new(|facts: &mut DrillFacts| facts.abstention_gap = true),
-            DrillDecision::Drill("abstention-gap"),
-        ),
-    ] {
-        let facts = facts(mutate);
-        assert_eq!(drill_decision(&facts), expected, "{label}");
-    }
-    // Pure decisions never carry a numeric model/self-report confidence.
-    let debug = format!("{:?}", drill_decision(&facts(|_| {})));
-    assert!(!debug.contains("confidence"), "{debug}");
-}
-
 #[test]
 fn loop_config_is_default_off_and_round_budgets_are_bounded() {
     let defaults = Settings::default();
     assert!(!defaults.recall.explain_loop);
+    assert!(!defaults.recall.explain_loop_wide_only);
     assert_eq!(defaults.recall.explain_max_rounds, EXPLAIN_LOOP_MAX_ROUNDS);
     assert_eq!(
         defaults.recall.explain_round_chars,
@@ -180,6 +90,7 @@ fn loop_config_is_default_off_and_round_budgets_are_bounded() {
 
     let off = ExplainLoopConfig::resolve(&defaults, None, None);
     assert!(!off.active());
+    assert!(!off.wide_only_active());
     assert_eq!(
         off.retrieval_limit(8),
         8,
@@ -199,6 +110,15 @@ fn loop_config_is_default_off_and_round_budgets_are_bounded() {
     let raised = ExplainLoopConfig::resolve(&defaults, Some(2), Some(50_000));
     assert_eq!(raised.round_chars, EXPLAIN_LOOP_MAX_ROUND_CHARS);
     assert_eq!(raised.retrieval_limit(8), 30);
+
+    // Wide-only calibration arm: wide acquisition without follow-up lanes.
+    let mut wide_settings = Settings::default();
+    wide_settings.recall.explain_loop_wide_only = true;
+    let wide_only = ExplainLoopConfig::resolve(&wide_settings, None, None);
+    assert!(wide_only.wide_only);
+    assert!(wide_only.wide_only_active());
+    assert!(!wide_only.active(), "wide-only never plans follow-up lanes");
+    assert_eq!(wide_only.retrieval_limit(8), 30);
 }
 
 #[test]
@@ -250,127 +170,6 @@ fn cli_exposes_round_budget_controls_and_help_is_truthful() {
     );
 }
 
-#[test]
-fn augment_bundle_drills_with_budget_lockstep_and_trace_report() {
-    let fixture = fixture();
-    let query = "how does alpha telemetry work";
-    let mut bundle = retrieve_candidates(
-        &fixture.facade,
-        &fixture.settings,
-        Intent::Conceptual,
-        query,
-        8,
-    );
-    // Force the deterministic abstention path without touching model state.
-    bundle.facts.doctrine_abstained = true;
-    let config = ExplainLoopConfig {
-        enabled: true,
-        max_rounds: 3,
-        round_chars: 400,
-        report_stopped: true,
-    };
-    let before_rows = bundle.rows.len();
-    augment_bundle(
-        &fixture.facade,
-        &fixture.settings,
-        query,
-        Intent::Conceptual,
-        &mut bundle,
-        config,
-    );
-    let report = bundle
-        .investigation
-        .loop_report
-        .as_ref()
-        .expect("trace report present");
-    assert!(report.rounds_used <= 3);
-    assert!(
-        report.rounds_used >= 2,
-        "abstention with a subject seed drills: {report:?}"
-    );
-    assert_eq!(report.chars_per_round.len(), report.rounds_used - 1);
-    for used in &report.chars_per_round {
-        assert!(
-            *used <= config.round_chars,
-            "per-round raw retrieval stays in budget: {used} <= {}",
-            config.round_chars
-        );
-    }
-    assert!(bundle.rows.len() >= before_rows);
-    assert!(
-        bundle
-            .gaps
-            .iter()
-            .any(|gap| gap.kind.starts_with("drill") || gap.kind == "drill-round-cap"),
-        "drill filtering/caps are named in gaps: {:?}",
-        bundle.gaps
-    );
-    assert!(
-        bundle
-            .investigation
-            .omitted_candidates
-            .iter()
-            .all(|candidate| candidate.phase == "drilldown" || !candidate.phase.is_empty()),
-        "omission ledger entries keep phase accounting"
-    );
-    // Citation identity and freshness ride lockstep with every row.
-    for (item, citation) in &bundle.rows {
-        assert_eq!(citation.file, item.file);
-        assert_eq!(citation.symbol, item.symbol);
-        assert_eq!(citation.symbol_id, item.symbol_id);
-        assert_eq!(citation.freshness, item.freshness);
-    }
-    // All added rows come from the live-verified builders (fresh or
-    // explicitly stale, never invented identities).
-    let ids: HashSet<u32> = bundle.rows.iter().map(|(item, _)| item.symbol_id).collect();
-    assert!(!ids.is_empty());
-}
-
-#[test]
-fn augment_bundle_disabled_or_single_round_is_byte_identical_noop() {
-    let fixture = fixture();
-    let query = "how does alpha telemetry work";
-    for config in [
-        ExplainLoopConfig::disabled(),
-        ExplainLoopConfig {
-            enabled: true,
-            max_rounds: 1,
-            round_chars: 2_500,
-            report_stopped: true,
-        },
-    ] {
-        let mut bundle = retrieve_candidates(
-            &fixture.facade,
-            &fixture.settings,
-            Intent::Conceptual,
-            query,
-            8,
-        );
-        let rows_before: Vec<(String, String, u32)> = bundle
-            .rows
-            .iter()
-            .map(|(item, _)| (item.file.clone(), item.symbol.clone(), item.symbol_id))
-            .collect();
-        let gaps_before = bundle.gaps.clone();
-        augment_bundle(
-            &fixture.facade,
-            &fixture.settings,
-            query,
-            Intent::Conceptual,
-            &mut bundle,
-            config,
-        );
-        let rows_after: Vec<(String, String, u32)> = bundle
-            .rows
-            .iter()
-            .map(|(item, _)| (item.file.clone(), item.symbol.clone(), item.symbol_id))
-            .collect();
-        assert_eq!(rows_before, rows_after, "disabled/round-1 adds no rows");
-        assert_eq!(gaps_before.len(), bundle.gaps.len(), "no new gaps");
-        assert!(bundle.investigation.loop_report.is_none());
-    }
-}
-
 fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -400,12 +199,30 @@ fn answer_value(args: &ExplainArgs, facade: &IndexFacade) -> serde_json::Value {
     serde_json::from_str(&body).expect("answer json parses")
 }
 
+fn explain_args(
+    query: &str,
+    rounds: Option<usize>,
+    round_chars: Option<usize>,
+    limit: usize,
+) -> ExplainArgs {
+    ExplainArgs {
+        query: query.split_whitespace().map(str::to_string).collect(),
+        json: true,
+        plan_only: false,
+        limit: Some(limit),
+        chat: false,
+        trace: true,
+        rounds,
+        round_chars,
+    }
+}
+
 #[test]
 fn serving_loop_is_read_only_round_one_control_identical_and_models_off() {
     let fixture = fixture();
     // Move the live source out from under the index so the top candidate
-    // fails live freshness verification; the deterministic loop then drills
-    // on incomplete evidence without needing a model or a write.
+    // fails live freshness verification; the deterministic loop then
+    // plans lanes on incomplete evidence without needing a model/write.
     for name in ["alpha.rs", "callers.rs", "fillers.rs"] {
         write(
             &fixture._dir.path().join("src").join(name),
@@ -413,25 +230,15 @@ fn serving_loop_is_read_only_round_one_control_identical_and_models_off() {
         );
     }
     let query = "how does alpha telemetry pipeline curation work";
-    let args = |rounds: Option<usize>| ExplainArgs {
-        query: query.split_whitespace().map(str::to_string).collect(),
-        json: true,
-        plan_only: false,
-        limit: Some(8),
-        chat: false,
-        trace: true,
-        rounds,
-        round_chars: None,
-    };
     let before = snapshot_tree(fixture._dir.path());
-    let baseline = answer_value(&args(None), &fixture.facade);
-    let one_round = answer_value(&args(Some(1)), &fixture.facade);
+    let baseline = answer_value(&explain_args(query, None, None, 8), &fixture.facade);
+    let one_round = answer_value(&explain_args(query, Some(1), None, 8), &fixture.facade);
     assert_eq!(
         serde_json::to_string(&baseline).unwrap(),
         serde_json::to_string(&one_round).unwrap(),
         "round=1 is a byte-identical single-pass control"
     );
-    let drilled = answer_value(&args(Some(3)), &fixture.facade);
+    let drilled = answer_value(&explain_args(query, Some(3), None, 8), &fixture.facade);
     let after = snapshot_tree(fixture._dir.path());
     assert_eq!(before, after, "read-only: no workspace/index/cache writes");
     assert!(
@@ -440,7 +247,6 @@ fn serving_loop_is_read_only_round_one_control_identical_and_models_off() {
             .all(|(path, _)| !path.to_string_lossy().contains("interpret-cache")),
         "serving creates no interpret cache"
     );
-    // Models stay off: deterministic path serves with disabled model legs.
     assert_eq!(drilled["provenance"]["model_status"], "disabled");
     assert!(drilled["provenance"]["model_audit"].is_null());
     let report = drilled["investigation"]["loop_report"]
@@ -458,7 +264,15 @@ fn serving_loop_is_read_only_round_one_control_identical_and_models_off() {
                 .is_some_and(|citation| citation.contains(" :: "))),
         "served rows keep file :: symbol citations"
     );
-    // Every omitted drill/round row is accounted for by the ledger or gaps.
+    let gaps = drilled["gaps"].as_array().expect("gaps");
+    for gap in gaps {
+        let kind = gap["kind"].as_str().expect("gap kind");
+        assert!(
+            !matches!(kind, "drilldown-filtered" | "drilldown-docs-filtered"),
+            "filter noise never reaches the answer surface: {kind}"
+        );
+    }
+    // Every omitted candidate is accounted with identity, phase, reason.
     let omitted = drilled["investigation"]["omitted_candidates"]
         .as_array()
         .expect("omitted candidates");
@@ -466,138 +280,87 @@ fn serving_loop_is_read_only_round_one_control_identical_and_models_off() {
         assert!(candidate["citation"].is_string());
         assert!(candidate["phase"].is_string());
         assert!(candidate["reason"].is_string());
-    }
-    assert!(
-        drilled["gaps"].as_array().expect("gaps").iter().any(|gap| {
-            gap["kind"]
-                .as_str()
-                .is_some_and(|kind| kind.starts_with("drill"))
-        }) || !omitted.is_empty(),
-        "round filtering/caps are visible in gaps or the omission ledger: report={} gaps={} omitted={}",
-        drilled["investigation"]["loop_report"],
-        drilled["gaps"],
-        omitted.len()
-    );
-}
-
-#[test]
-fn round_budget_and_row_cap_drop_candidates_into_the_omission_ledger_for_trace() {
-    let fixture = fixture();
-    let query = "how does alpha telemetry work";
-    let mut bundle = retrieve_candidates(
-        &fixture.facade,
-        &fixture.settings,
-        Intent::Conceptual,
-        query,
-        8,
-    );
-    let weak = bundle
-        .rows
-        .iter()
-        .find(|(item, _)| item.symbol.starts_with("filler_"))
-        .cloned()
-        .expect("filler row present in fixture pool");
-    bundle.rows = vec![weak];
-    bundle.docs.clear();
-    bundle.facts.doctrine_abstained = true;
-    let config = ExplainLoopConfig {
-        enabled: true,
-        max_rounds: 3,
-        round_chars: EXPLAIN_LOOP_MIN_ROUND_CHARS,
-        report_stopped: true,
-    };
-    augment_bundle(
-        &fixture.facade,
-        &fixture.settings,
-        query,
-        Intent::Conceptual,
-        &mut bundle,
-        config,
-    );
-    let report = bundle
-        .investigation
-        .loop_report
-        .as_ref()
-        .expect("trace report");
-    assert!(
-        report.rows_added >= 1,
-        "higher-ranked wide candidate enters the weak pool: {report:?}"
-    );
-    assert!(
-        report
-            .chars_per_round
-            .iter()
-            .all(|used| *used <= config.round_chars),
-        "every round respects the raw retrieval budget: {report:?}"
-    );
-    assert!(
-        bundle
-            .investigation
-            .omitted_candidates
-            .iter()
-            .any(|candidate| {
-                candidate.phase == "drilldown"
-                    && matches!(candidate.reason, "round-budget" | "round-row-cap")
-            })
-            || bundle
-                .gaps
-                .iter()
-                .any(|gap| gap.kind.starts_with("drilldown")),
-        "over-budget/over-cap rows are named in the ledger or gaps"
-    );
-    for (item, citation) in &bundle.rows {
-        assert_eq!(citation.file, item.file);
-        assert_eq!(citation.symbol, item.symbol);
-        assert_eq!(citation.symbol_id, item.symbol_id);
-        assert_eq!(citation.freshness, item.freshness);
-    }
-}
-
-#[test]
-fn omission_candidate_identity_matches_canonical_source() {
-    // Guard the ledger identity helper used by drill filtering stays aligned
-    // with the shared canonical evidence id owner (no second identity key).
-    let fixture = fixture();
-    let query = "how does alpha telemetry work";
-    let mut bundle = retrieve_candidates(
-        &fixture.facade,
-        &fixture.settings,
-        Intent::Conceptual,
-        query,
-        8,
-    );
-    bundle.facts.doctrine_abstained = true;
-    augment_bundle(
-        &fixture.facade,
-        &fixture.settings,
-        query,
-        Intent::Conceptual,
-        &mut bundle,
-        ExplainLoopConfig {
-            enabled: true,
-            max_rounds: 3,
-            round_chars: 400,
-            report_stopped: true,
-        },
-    );
-    for candidate in &bundle.investigation.omitted_candidates {
-        let expected: Candidate = Candidate {
-            evidence_id: canonical_evidence_id("", candidate.symbol_id),
-            citation: candidate.citation.clone(),
-            symbol_id: candidate.symbol_id,
-            kind: candidate.kind.clone(),
-            freshness: candidate.freshness,
-            phase: candidate.phase,
-            reason: candidate.reason,
-        };
+        let citation = candidate["citation"].as_str().expect("citation");
+        let file = citation.split(" :: ").next().unwrap_or("");
         assert_eq!(
-            candidate.evidence_id,
+            candidate["evidence_id"].as_str().expect("evidence id"),
             canonical_evidence_id(
-                candidate.citation.split(" :: ").next().unwrap_or(""),
-                expected.symbol_id
+                file,
+                candidate["symbol_id"].as_u64().expect("symbol id") as u32
             ),
             "omission evidence_id uses the shared canonical owner"
         );
     }
-    let _ = Freshness::Fresh;
+    // Limit invariant holds under the coordinator.
+    assert!(
+        drilled["evidence"].as_array().expect("evidence").len() <= 8,
+        "served rows respect the limit"
+    );
+    let _ = &fixture.settings;
+}
+
+#[test]
+fn round_budget_bounds_inspected_chars_and_reports_typed_rounds() {
+    let fixture = fixture();
+    let drilled = answer_value(
+        &explain_args(
+            "how does alpha telemetry work",
+            Some(3),
+            Some(EXPLAIN_LOOP_MIN_ROUND_CHARS),
+            8,
+        ),
+        &fixture.facade,
+    );
+    let report = drilled["investigation"]["loop_report"]
+        .as_object()
+        .expect("trace loop report");
+    assert!(report["rounds_used"].as_u64().expect("rounds") <= 3);
+    for used in report["chars_per_round"].as_array().expect("chars") {
+        assert!(
+            used.as_u64().expect("chars") <= EXPLAIN_LOOP_MIN_ROUND_CHARS as u64,
+            "per-round inspected chars stay in budget: {used}"
+        );
+    }
+    if let Some(rounds) = report.get("rounds").and_then(|v| v.as_array()) {
+        for round in rounds {
+            assert!(round["actions"].is_array());
+            assert!(round["chars_inspected"].is_number());
+        }
+    }
+    assert!(drilled["evidence"].as_array().expect("evidence").len() <= 8);
+    // Citation identity rides lockstep with every served row.
+    let cited: HashSet<String> = drilled["evidence"]
+        .as_array()
+        .expect("evidence")
+        .iter()
+        .filter_map(|row| row["citation"].as_str().map(str::to_string))
+        .collect();
+    assert!(!cited.is_empty());
+}
+
+#[test]
+fn gate_off_serving_has_no_loop_report_and_no_loop_gaps() {
+    let fixture = fixture();
+    let plain = answer_value(
+        &explain_args("how does alpha telemetry work", None, None, 8),
+        &fixture.facade,
+    );
+    assert!(
+        plain["investigation"]["loop_report"].is_null(),
+        "gate-off output carries no loop report: {}",
+        plain["investigation"]["loop_report"]
+    );
+    let one = answer_value(
+        &explain_args("how does alpha telemetry work", Some(1), None, 8),
+        &fixture.facade,
+    );
+    assert!(
+        one["investigation"]["loop_report"].is_null(),
+        "single round carries no loop report"
+    );
+    assert_eq!(
+        serde_json::to_string(&plain).unwrap(),
+        serde_json::to_string(&one).unwrap(),
+        "single round is the gate-off byte stream"
+    );
 }

@@ -1,0 +1,156 @@
+{
+  "cases": [
+    {
+      "id": "lookup-multi-long",
+      "intent": "definition",
+      "scope": "multi-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 0,
+      "expect_smaller": true,
+      "items": [
+        {"file": "src/config/mod.rs", "symbol": "alpha_lookup", "kind": "Function", "signature": "pub fn alpha_lookup(first_parameter: &Settings, second_parameter: &IndexFacade, third_parameter: &mut PipelineContext) -> LayeredConfig", "doc": "Resolve the alpha lookup value from layered configuration sources in priority order.", "freshness": "fresh"},
+        {"file": "src/config/paths.rs", "symbol": "beta_lookup", "kind": "Function", "signature": "pub fn beta_lookup(path: &Path) -> Result<PathBuf, ConfigError>", "doc": "Beta lookup resolves a configuration path.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "caller-seeking",
+      "intent": "caller_seeking",
+      "scope": "multi-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/engine.rs", "symbol": "target_worker", "kind": "Function", "signature": "pub fn target_worker(input: &str) -> Result<()>", "doc": "Runs one indexed worker step.", "freshness": "fresh", "callers": ["caller_alpha", "caller_beta"]},
+        {"file": "src/workers.rs", "symbol": "caller_alpha", "kind": "Function", "signature": "fn caller_alpha(ctx: &Ctx) -> Result<()>", "doc": "Calls the target worker path.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "mechanism-long-code",
+      "intent": "conceptual",
+      "scope": "multi-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 40,
+      "expect_smaller": true,
+      "items": [
+        {"file": "src/pipeline.rs", "symbol": "stage_runner", "kind": "Function", "signature": "pub fn stage_runner(batch: &IndexWriteBatch, settings: &Settings, ctx: &mut PipelineCtx) -> PipelineResult<ParsedFile>", "doc": "Stage runner handles one pipeline stage with a long explanatory sentence that keeps going.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "orientation",
+      "intent": "orientation",
+      "scope": "project",
+      "body_source": "project card",
+      "body": "Project card body.\n",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/lib.rs", "symbol": "root_module", "kind": "Module", "signature": "pub mod root_module;", "doc": "Root module organizes the crate.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "single-symbol-card",
+      "intent": "definition",
+      "scope": "single-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 30,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/widget.rs", "symbol": "Widget", "kind": "Struct", "signature": "pub struct Widget { value: u32 }", "doc": "Widget keeps one value.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "docs-led",
+      "intent": "conceptual",
+      "scope": "multi-symbol",
+      "body_source": "deterministic excerpt",
+      "body": "README.md :: Install\nInstall the alpha engine with the standard setup steps detailed in this guide.",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [],
+      "docs": [
+        {"file": "README.md", "heading": "Install", "heading_path": ["Guide", "Install"], "start_line": 3, "end_line": 5, "total_lines": 3, "text": "# Install\nInstall the alpha engine with the standard setup steps detailed in this introductory guide for new users.", "store_verified": true}
+      ],
+      "gaps": []
+    },
+    {
+      "id": "chat-related",
+      "intent": "conceptual",
+      "scope": "multi-symbol",
+      "body_source": "chat synthesis",
+      "body": "The engine is `src/engine.rs :: alpha_engine` — see the cited row for the entry point.",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/engine.rs", "symbol": "alpha_engine", "kind": "Function", "signature": "pub fn alpha_engine() -> u32", "doc": "Alpha engine entry point.", "freshness": "fresh"},
+        {"file": "src/step.rs", "symbol": "alpha_step", "kind": "Function", "signature": "pub fn alpha_step() -> u32", "doc": "Alpha step does the work.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "ambiguous-list",
+      "intent": "definition",
+      "scope": "multi-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/a.rs", "symbol": "collect", "kind": "Function", "signature": "pub fn collect() -> u32", "doc": "Collects in a.", "freshness": "fresh"},
+        {"file": "src/b.rs", "symbol": "collect", "kind": "Function", "signature": "pub fn collect() -> u32", "doc": "Collects in b.", "freshness": "fresh"}
+      ],
+      "docs": [],
+      "gaps": [
+        {"kind": "ambiguity", "detail": "'collect' matches 2 symbol(s): symbol_id:1, symbol_id:2"}
+      ]
+    },
+    {
+      "id": "stale-and-unverified",
+      "intent": "definition",
+      "scope": "multi-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/old.rs", "symbol": "stale_row", "kind": "Function", "signature": "pub fn stale_row() -> u32", "doc": "Stale row documentation.", "freshness": "stale"},
+        {"file": "src/new.rs", "symbol": "fresh_row", "kind": "Function", "signature": "pub fn fresh_row() -> u32", "doc": "Fresh row documentation.", "freshness": "unverified"}
+      ],
+      "docs": [],
+      "gaps": []
+    },
+    {
+      "id": "long-docs",
+      "intent": "conceptual",
+      "scope": "multi-symbol",
+      "body_source": "deterministic digest",
+      "body": "### heading\n",
+      "snippet_lines": 0,
+      "expect_smaller": false,
+      "items": [
+        {"file": "src/engine.rs", "symbol": "alpha_engine", "kind": "Function", "signature": "pub fn alpha_engine() -> u32", "doc": "Alpha engine entry point.", "freshness": "fresh"}
+      ],
+      "docs": [
+        {"file": "guide.md", "heading": "Alpha", "heading_path": ["Guide", "Alpha"], "start_line": 1, "end_line": 9, "total_lines": 9, "text": "# Alpha\nFirst prose line about alpha with a great deal of introductory scene setting that goes on and on.\nSecond prose line.\nThird prose line.\nFourth prose line.\nFifth prose line with alpha details and configuration guidance for operators.\nSixth prose line.", "store_verified": false},
+        {"file": "guide.md", "heading": "Beta", "heading_path": ["Guide", "Beta"], "start_line": 11, "end_line": 13, "total_lines": 3, "text": "# Beta\nBeta prose line one.\nBeta prose line two.", "store_verified": false},
+        {"file": "guide.md", "heading": "Gamma", "heading_path": ["Guide", "Gamma"], "start_line": 15, "end_line": 17, "total_lines": 3, "text": "# Gamma\nGamma prose line one.", "store_verified": false},
+        {"file": "guide.md", "heading": "Delta", "heading_path": ["Guide", "Delta"], "start_line": 19, "end_line": 21, "total_lines": 3, "text": "# Delta\nDelta prose line one.", "store_verified": false}
+      ],
+      "gaps": []
+    }
+  ]
+}

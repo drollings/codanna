@@ -962,6 +962,8 @@ impl IndexFacade {
                 .map(|module| module.to_string())
                 .unwrap_or_default(),
             language_id: symbol.language_id.map(|lang| lang.as_str().to_string()),
+            is_test: symbol.is_test,
+            visibility: Some(symbol.visibility as u8),
             score,
             highlights: Vec::new(),
             context: None,
@@ -1074,6 +1076,7 @@ impl IndexFacade {
             project_name_tokens: crate::explain::project::project_name_tokens(
                 self.settings.workspace_root.as_deref(),
             ),
+            is_test_attribution: self.settings.recall.is_test_attribution,
             ..Default::default()
         };
         let mut results = self
@@ -1101,6 +1104,35 @@ impl IndexFacade {
     ) -> FacadeResult<Vec<SearchResult>> {
         self.document_index
             .search_name_segments(segments, limit)
+            .map_err(IndexError::from)
+    }
+
+    /// True when the index supports the bounded name-supplement projection.
+    #[must_use]
+    pub fn supports_name_supplement(&self) -> bool {
+        self.document_index.supports_name_supplement()
+    }
+
+    /// Bounded existing-field name-supplement query using shared scoring.
+    pub fn search_name_supplement(
+        &self,
+        terms: &[String],
+        limit: usize,
+    ) -> FacadeResult<Vec<SearchResult>> {
+        let request = crate::query::SearchRequest::parse(&terms.join(" "), limit);
+        let config = crate::query::HybridSearchConfig {
+            project_name_tokens: crate::explain::project::project_name_tokens(
+                self.settings.workspace_root.as_deref(),
+            ),
+            is_test_attribution: self.settings.recall.is_test_attribution,
+            ..Default::default()
+        };
+        self.document_index
+            .search_name_supplement(
+                &request,
+                &config,
+                crate::query::search::DEFAULT_MAX_CHANNEL_CANDIDATES,
+            )
             .map_err(IndexError::from)
     }
 
@@ -2151,6 +2183,58 @@ impl IndexFacade {
         Ok(stats)
     }
 
+    /// Explicit capability-tree sync (write path only): rebuilds only
+    /// changed owners and persists nodes plus state atomically into
+    /// the existing index. Gate-off is a no-op returning `None`;
+    /// serving paths never call this.
+    pub fn sync_capability_tree(
+        &self,
+    ) -> FacadeResult<Option<crate::capability_tree::CapabilityTreeState>> {
+        if !self.settings.recall.capability_tree {
+            return Ok(None);
+        }
+        let root = crate::query::workspace_dir(self.settings.workspace_root.as_deref());
+        let extensions: Vec<String> = [
+            "md", "markdown", "mdx", "txt", "rst", "rs", "py", "pyi", "js", "jsx", "mjs", "cjs",
+            "ts", "tsx", "mts", "cts", "php", "go", "c", "h", "clj", "cljs", "cljc", "edn", "cpp",
+            "hpp", "cc", "cxx", "hxx", "cs", "csx", "gd", "java", "kt", "kts", "lua", "swift",
+        ]
+        .iter()
+        .map(|ext| ext.to_string())
+        .collect();
+        let mut markdown_files: Vec<String> = Vec::new();
+        let mut code_files: Vec<(String, crate::parsing::Language)> = Vec::new();
+        for path in crate::indexing::walker::walk_files(&root, &extensions) {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let rel = relative.to_string_lossy().replace('\\', "/");
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "md" | "markdown" | "mdx" | "txt" | "rst" => markdown_files.push(rel),
+                _ => {
+                    if let Some(language) = crate::parsing::Language::from_extension(&ext) {
+                        code_files.push((rel, language));
+                    }
+                }
+            }
+        }
+        let scope = crate::capability_tree::CapabilitySyncScope {
+            workspace_root: root,
+            markdown_files,
+            code_files,
+        };
+        crate::capability_tree::sync_capability_tree(self.document_index(), &self.settings, &scope)
+            .map(Some)
+            .map_err(|error| IndexError::PersistenceError {
+                path: self.settings.index_path.clone(),
+                source: Box::new(std::io::Error::other(error)),
+            })
+    }
+
     fn sync_purpose_for_file(&self, rel: &Path) -> FacadeResult<PurposeSyncStats> {
         let mut stats = PurposeSyncStats::default();
         let Some(store) = self.purpose_store() else {
@@ -2749,6 +2833,9 @@ impl IndexFacade {
 
         if let Err(error) = self.sync_purpose_metadata() {
             tracing::warn!("purpose sync after config sync: {error}");
+        }
+        if let Err(error) = self.sync_capability_tree() {
+            tracing::warn!("capability tree sync after config sync: {error}");
         }
 
         Ok(stats)

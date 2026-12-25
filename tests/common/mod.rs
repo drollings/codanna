@@ -47,6 +47,9 @@ pub fn make_item(
         kind: kind.to_string(),
         signature: signature.to_string(),
         doc: doc.to_string(),
+        is_test: None,
+        visibility: None,
+        language_id: None,
         callers: Vec::new(),
         callees: Vec::new(),
         gaps: Vec::new(),
@@ -124,6 +127,7 @@ pub fn fixture_items() -> Vec<EvidenceItem> {
 pub fn fixture_docs() -> Vec<DocSection> {
     vec![
         DocSection {
+            heading_path: Vec::new(),
             file: "README.md".to_string(),
             heading: "Foo".to_string(),
             start_line: 1,
@@ -138,6 +142,7 @@ pub fn fixture_docs() -> Vec<DocSection> {
             branch: None,
         },
         DocSection {
+            heading_path: Vec::new(),
             file: "NOTES.md".to_string(),
             heading: "Misc".to_string(),
             start_line: 1,
@@ -158,6 +163,7 @@ pub fn fixture_docs() -> Vec<DocSection> {
 #[must_use]
 pub fn qualified_doc() -> DocSection {
     DocSection {
+        heading_path: Vec::new(),
         file: "README.md".to_string(),
         heading: "Foo".to_string(),
         start_line: 1,
@@ -501,7 +507,7 @@ pub fn fixed_plan(question_words: &[String]) -> codanna::explain::plan::ExplainP
 ///
 /// Reuses the pinned serving point (`recall.relevance` v1) so prompt
 /// identity, ballot, thresholds, and cache keys twin serving bytes.
-/// Production judgment wiring (M10) calls the decision point directly
+/// Production judgment wiring calls the decision point directly
 /// with live settings; this fixed-settings helper is test-only.
 #[must_use]
 pub fn relevance_spec() -> fluent_decision::decision::QuestionSpec {
@@ -994,4 +1000,243 @@ pub async fn run_generic_end_to_end(
     let chars = answer.records.iter().map(|r| r.text.len()).sum::<usize>()
         + answer.docs.iter().map(|d| d.text.len()).sum::<usize>();
     (answer, calls_n, chars, latency_ms)
+}
+
+/// Fixed-seed generator for deterministic generated fixtures (plain Rust).
+pub struct FixedSeedRng {
+    state: u64,
+}
+
+impl FixedSeedRng {
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed.max(1) }
+    }
+
+    /// Next pseudo-random value in `..bound` (LCG; deterministic).
+    pub fn below(&mut self, bound: u64) -> u64 {
+        debug_assert!(bound > 0);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.state >> 33) % bound
+    }
+}
+
+/// Generated evidence rows from a fixed seed: same seed, same rows.
+#[must_use]
+pub fn generated_items(seed: u64, count: usize) -> Vec<EvidenceItem> {
+    let mut rng = FixedSeedRng::new(seed);
+    let freshness = [Freshness::Fresh, Freshness::Stale, Freshness::Unverified];
+    (0..count)
+        .map(|index| {
+            let symbol = format!("generated_{index}");
+            let pick = rng.below(3) as usize;
+            make_item(
+                &format!("src/generated_{}.rs", rng.below(4)),
+                &symbol,
+                (index + 1) as u32,
+                (index + 1) as u32,
+                "Function",
+                &format!("pub fn {symbol}(value: u32) -> u32"),
+                &format!("Generated row {index} handles value."),
+                freshness[pick],
+                ((count - index) * 10) as u16,
+                None,
+                false,
+            )
+        })
+        .collect()
+}
+
+/// Generated documentation sections from a fixed seed.
+#[must_use]
+pub fn generated_docs(seed: u64, count: usize) -> Vec<DocSection> {
+    let mut rng = FixedSeedRng::new(seed ^ 0x5eed);
+    (0..count)
+        .map(|_index| {
+            let heading = format!("Topic {}", rng.below(16));
+            DocSection {
+                heading_path: Vec::new(),
+                file: format!("docs/topic_{}.md", rng.below(4)),
+                heading: heading.clone(),
+                start_line: 1,
+                end_line: 4,
+                total_lines: 4,
+                text: format!("# {heading}\nGenerated prose for {heading} with alpha detail."),
+                truncated: false,
+                coverage: 1,
+                heading_hit: true,
+                heading_focus: 1.0,
+                store_verified: false,
+                branch: None,
+            }
+        })
+        .collect()
+}
+
+/// Build a deterministic render answer over given rows/docs/gaps.
+#[must_use]
+pub fn make_answer(
+    intent: &str,
+    body: &str,
+    items: Vec<EvidenceItem>,
+    docs: Vec<DocSection>,
+    gaps: Vec<codanna::query::Gap>,
+) -> codanna::explain::render::Answer {
+    use codanna::explain::render::{Answer, DoctrineProvenance, Provenance, Substantiation};
+    use codanna::explain::synthesize::ModelIdentity;
+    let terms: Vec<String> = items.iter().map(|row| row.symbol.clone()).collect();
+    let mut row_labels = std::collections::BTreeMap::new();
+    if !items.is_empty() {
+        row_labels.insert("unjudged".to_string(), items.len());
+    }
+    Answer {
+        investigation: Default::default(),
+        query: "generated question".to_string(),
+        intent: intent.to_string(),
+        confidence: 0.5,
+        subject: terms.clone(),
+        terms,
+        domain: "general".to_string(),
+        scope: "multi-symbol".to_string(),
+        planned_searches: Vec::new(),
+        body: body.to_string(),
+        evidence: items,
+        docs,
+        gaps,
+        provenance: Provenance {
+            route: "ladder recall (lexical)".to_string(),
+            body_source: "deterministic digest".to_string(),
+            auth: "disabled".to_string(),
+            judged: 0,
+            rungs: Vec::new(),
+            degraded: false,
+            model: None,
+            model_identity: ModelIdentity::from_settings(
+                &codanna::config::Settings::default(),
+                false,
+            ),
+            reranked: false,
+            followup: Vec::new(),
+            interpreted: false,
+            doctrine: DoctrineProvenance {
+                abstained: false,
+                reasons: Vec::new(),
+            },
+            row_labels,
+            substantiation: Substantiation::Grounded,
+        },
+    }
+}
+
+/// Ordered caveat lines extracted from Markdown (`> Caveat: ` prefix).
+#[must_use]
+pub fn markdown_caveat_lines(markdown: &str) -> Vec<String> {
+    markdown
+        .lines()
+        .filter_map(|line| line.strip_prefix("> Caveat: "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ordered caveat strings from a rendered JSON twin value.
+#[must_use]
+pub fn json_caveat_lines(json: &serde_json::Value) -> Vec<String> {
+    json["caveats"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Deduped served citation sequence (`file :: symbol`) in served order.
+#[must_use]
+pub fn served_citations(items: &[EvidenceItem]) -> Vec<String> {
+    let mut seen = Vec::new();
+    for item in items {
+        let citation = format!("{} :: {}", item.file, item.symbol);
+        if !seen.contains(&citation) {
+            seen.push(citation);
+        }
+    }
+    seen
+}
+
+/// Citation identities (`file :: symbol`) in Markdown row bullets, in order.
+#[must_use]
+pub fn markdown_row_citations(markdown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim_start_matches("- ").trim_start_matches("**");
+        let Some(rest) = trimmed.strip_prefix('`') else {
+            continue;
+        };
+        let Some(citation) = rest.strip_suffix('`').or_else(|| rest.split('`').next()) else {
+            continue;
+        };
+        if citation.contains(" :: ") && !out.iter().any(|seen: &String| seen == citation) {
+            out.push(citation.to_string());
+        }
+    }
+    out
+}
+
+/// Snapshot every directory and file under `root` as sorted
+/// `(path, is_dir, size, sha256)` records. Directories carry size 0 and an
+/// empty digest; files carry their byte length and SHA-256 hex digest.
+#[must_use]
+pub fn snapshot_tree_inventory(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, bool, u64, String)> {
+    use sha2::{Digest, Sha256};
+
+    let mut entries = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            if path.is_dir() {
+                entries.push((relative.clone(), true, 0, String::new()));
+                stack.push(path);
+            } else if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let digest = hex::encode(Sha256::digest(&bytes));
+                entries.push((relative, false, bytes.len() as u64, digest));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// Snapshot every file under `root` as sorted `(path, bytes)` pairs.
+#[must_use]
+pub fn snapshot_tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                files.push((path.clone(), std::fs::read(&path).unwrap_or_default()));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
 }

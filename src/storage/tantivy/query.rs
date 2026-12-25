@@ -261,14 +261,8 @@ impl DocumentIndex {
         bm25_scale: f32,
     ) -> StorageResult<(SearchCandidate, SearchResult)> {
         let result = self.search_result_from_document(doc, raw_score)?;
-        let is_test = doc
-            .get_first(self.schema.is_test)
-            .and_then(|v| v.as_u64())
-            .map(|v| v != 0);
-        let visibility = doc
-            .get_first(self.schema.visibility)
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3) as u8;
+        let is_test = result.is_test;
+        let visibility = result.visibility.unwrap_or(3);
         let channels = channel.into_iter().collect();
         let score = if channel.is_some() {
             weight + raw_score.max(0.0) * bm25_scale
@@ -596,6 +590,115 @@ impl DocumentIndex {
             .collect())
     }
 
+    /// True when this index carries the name-supplement projection fields.
+    #[must_use]
+    pub fn supports_name_supplement(&self) -> bool {
+        let schema = self.index.schema();
+        [
+            "doc_type",
+            "name_lower",
+            "name_segments",
+            "name",
+            "module_text",
+        ]
+        .iter()
+        .all(|field| schema.get_field(field).is_ok())
+    }
+
+    /// Bounded existing-field name-supplement query: matches terms across
+    /// `name_lower`, `name_segments`, `name`, and `module_text`, then runs
+    /// the shared candidate scoring owner over the bounded pool. Read-only.
+    pub fn search_name_supplement(
+        &self,
+        request: &SearchRequest,
+        config: &HybridSearchConfig,
+        depth: usize,
+    ) -> StorageResult<Vec<SearchResult>> {
+        if request.terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let depth = depth.max(1).min(config.max_channel_candidates.max(1));
+        let searcher = self.reader.searcher();
+        let mut should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for term in request.terms.iter().take(24) {
+            let cleaned = term.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let normalized = normalize_search_token(cleaned);
+            if !normalized.is_empty()
+                && let Ok(regex) = RegexQuery::from_pattern(
+                    &format!(".*{}.*", regex::escape(&normalized)),
+                    self.schema.name_lower,
+                )
+            {
+                should.push((Occur::Should, Box::new(regex)));
+            }
+            should.push((
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.name_segments, &normalized),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ));
+            should.push((
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.schema.module_text, cleaned),
+                    IndexRecordOption::WithFreqsAndPositions,
+                )) as Box<dyn Query>,
+            ));
+        }
+        for raw in request.text.split_whitespace().take(24) {
+            let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if !trimmed.is_empty() && trimmed != trimmed.to_lowercase() {
+                should.push((
+                    Occur::Should,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.schema.name, trimmed),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                ));
+            }
+        }
+        if should.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = Box::new(BooleanQuery::new(should));
+        let query = self.wrap_hybrid_filters(&request.filters, base);
+        let top_docs = searcher.search(&*query, &TopDocs::with_limit(depth).order_by_score())?;
+        let mut pairs: Vec<(SearchCandidate, SearchResult)> = Vec::new();
+        for (raw_score, address) in top_docs {
+            let doc: Document = searcher.doc(address)?;
+            let (candidate, result) =
+                self.hybrid_candidate_from_document(&doc, raw_score, None, 0.0, config.bm25_scale)?;
+            if !matches_hybrid_filters(&result, &request.filters) {
+                continue;
+            }
+            pairs.push((candidate, result));
+        }
+        let mut candidates: Vec<SearchCandidate> = pairs
+            .iter()
+            .map(|(candidate, _)| candidate.clone())
+            .collect();
+        score_search_candidates(request, &mut candidates, config);
+        let mut results_by_id: HashMap<u32, SearchResult> = pairs
+            .drain(..)
+            .map(|(_, result)| (result.symbol_id.value(), result))
+            .collect();
+        let mut out = Vec::new();
+        for candidate in candidates {
+            if let Some(mut result) = results_by_id.remove(&candidate.symbol_id) {
+                result.score = candidate.score;
+                out.push(result);
+                if out.len() >= request.limit.max(1) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Query the materialized identifier-segment dictionary directly.
     pub fn search_name_segments(
         &self,
@@ -758,6 +861,14 @@ impl DocumentIndex {
             .get_first(self.schema.language)
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let is_test = doc
+            .get_first(self.schema.is_test)
+            .and_then(|v| v.as_u64())
+            .map(|v| v != 0);
+        let visibility = doc
+            .get_first(self.schema.visibility)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u8);
 
         Ok(SearchResult {
             symbol_id,
@@ -767,6 +878,8 @@ impl DocumentIndex {
             line: line + 1,
             column,
             language_id,
+            is_test,
+            visibility,
             doc_comment,
             signature,
             module_path,

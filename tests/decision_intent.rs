@@ -759,12 +759,16 @@ fn procedure_frame_shape_has_one_shared_owner() {
 
 #[test]
 fn route_controls_fixture_has_zero_regressions() {
-    use codanna::query::{Operation, Subject, classify, interpret_structure};
+    use codanna::query::{Operation, Subject, classify, classify_with_gates, interpret_structure};
     #[derive(serde::Deserialize)]
     struct Case {
         id: String,
         cohort: String,
         query: String,
+        #[serde(default)]
+        gate: Option<String>,
+        #[serde(default)]
+        legacy_intent: Option<String>,
         expected_intent: String,
         expected_operation: String,
         #[serde(default)]
@@ -792,7 +796,19 @@ fn route_controls_fixture_has_zero_regressions() {
     let mut target_total = 0usize;
     let mut control_mismatches = Vec::new();
     for case in &fixture.cases {
-        let verdict = classify(&case.query);
+        let verdict = match case.gate.as_deref() {
+            Some("orientation_artifact_guard") => classify_with_gates(&case.query, true, true),
+            Some(other) => panic!("unexpected route gate {other}"),
+            None => classify(&case.query),
+        };
+        if let Some(legacy_intent) = case.legacy_intent.as_deref() {
+            assert_eq!(
+                intent_name(classify_with_gates(&case.query, true, false).intent),
+                legacy_intent,
+                "{}: gate-off intent preserved",
+                case.id
+            );
+        }
         let parsed = interpret_structure(&case.query);
         let intent_ok = intent_name(verdict.intent) == case.expected_intent;
         let operation_ok = operation_name(parsed.operation) == case.expected_operation;

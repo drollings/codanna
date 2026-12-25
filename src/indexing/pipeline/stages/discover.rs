@@ -408,6 +408,10 @@ mod tests {
     #[test]
     fn test_discover_examples_directory() {
         let (sender, receiver) = bounded(1000);
+        // Drain concurrently: run() blocks on the bounded channel once
+        // more than capacity paths are in flight, so collecting only
+        // after run() returns deadlocks once the tree grows past it.
+        let collector = std::thread::spawn(move || receiver.iter().collect::<Vec<PathBuf>>());
 
         let stage = DiscoverStage::new("examples", 4);
         let result = stage.run(sender);
@@ -416,7 +420,7 @@ mod tests {
         let count = result.unwrap();
 
         // Collect all discovered paths
-        let paths: Vec<PathBuf> = receiver.iter().collect();
+        let paths: Vec<PathBuf> = collector.join().expect("collector thread");
 
         println!("Discovered {count} files:");
         for path in &paths {
@@ -443,11 +447,15 @@ mod tests {
     #[test]
     fn test_discover_respects_gitignore() {
         let (sender, receiver) = bounded(1000);
+        // Drain concurrently (see test_discover_examples_directory):
+        // the repository root now discovers more paths than the channel
+        // capacity, so a synchronous collect after run() deadlocks.
+        let collector = std::thread::spawn(move || receiver.iter().collect::<Vec<PathBuf>>());
 
         let stage = DiscoverStage::new(".", 4);
         let _count = stage.run(sender);
 
-        let paths: Vec<PathBuf> = receiver.iter().collect();
+        let paths: Vec<PathBuf> = collector.join().expect("collector thread");
 
         // Should not include target/ directory contents
         for path in &paths {

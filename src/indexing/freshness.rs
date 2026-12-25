@@ -325,6 +325,17 @@ impl FreshnessStore {
         self.files.get(key).map(|receipt| receipt.hash.as_str())
     }
 
+    /// Read-only cached hash when the stored receipt still matches the
+    /// live file stature (mtime/size); serving skips re-reading unchanged
+    /// bytes and never writes receipts.
+    #[must_use]
+    pub fn cached_file_hash(&self, root: &Path, key: &str) -> Option<&str> {
+        let receipt = self.files.get(key)?;
+        let meta = std::fs::metadata(root.join(key)).ok()?;
+        (receipt.mtime_ns == mtime_ns(&meta) && receipt.size == meta.len())
+            .then_some(receipt.hash.as_str())
+    }
+
     pub fn forget(&mut self, keys: &[String]) {
         for key in keys {
             self.files.remove(key);
@@ -386,4 +397,38 @@ pub fn forget_indexed_files(index_dir: &Path, files: &[String]) -> Result<(), Fr
     store.forget(files);
     store.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cached_hash_tests {
+    use super::*;
+
+    #[test]
+    fn cached_file_hash_reuses_matching_stature_without_writing() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let index_dir = tempfile::tempdir().expect("index");
+        std::fs::write(workspace.path().join("worker.rs"), "pub fn worker() {}\n").expect("write");
+        let mut store = FreshnessStore::open_for_write(index_dir.path());
+        store
+            .record_file(workspace.path(), "worker.rs")
+            .expect("record");
+        store.commit().expect("commit");
+        let before = std::fs::read(index_dir.path().join(RECEIPTS_FILE)).expect("receipts");
+        let reopened = match FreshnessStore::open(index_dir.path(), true) {
+            StoreState::Clean(store) => store,
+            StoreState::Dirty(reason) => panic!("receipts dirty: {reason}"),
+        };
+        let hash = reopened.cached_file_hash(workspace.path(), "worker.rs");
+        assert!(hash.is_some());
+        assert_eq!(hash, reopened.file_hash("worker.rs"));
+        assert!(
+            reopened
+                .cached_file_hash(workspace.path(), "missing.rs")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read(index_dir.path().join(RECEIPTS_FILE)).expect("receipts"),
+            before
+        );
+    }
 }

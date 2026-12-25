@@ -18,6 +18,7 @@ pub mod project_intro;
 pub mod rank;
 pub mod render;
 pub mod retrieval;
+pub mod shadow_probe;
 pub mod snippet;
 pub mod source_policy;
 pub mod syntax;
@@ -25,8 +26,11 @@ pub mod synthesize;
 pub mod vectors_gate;
 
 pub use plan::{
-    ExplainPlan, intent_label, plan, plan_with_intent, planned_searches, render_json, render_text,
+    ExplainPlan, intent_label, plan, plan_with_gates, plan_with_intent, plan_with_recall_config,
+    planned_searches, render_json, render_text,
 };
+// The pure routing helpers stay exported through `query`; plan re-exports
+// their planning wrappers for callers that classify with settings.
 
 use std::sync::Arc;
 
@@ -40,7 +44,9 @@ pub use vectors_gate::{
 use crate::indexing::IndexFacade;
 
 use evidence::{EXPLAIN_DEFAULT_LIMIT, EXPLAIN_MAX_ITEMS, Evidence};
-use render::{render_answer_json, render_markdown};
+use render::{
+    presentation_policy, render_answer_json_with_policy_and_trace, render_markdown_with_policy,
+};
 
 /// Arguments for the explain command.
 pub struct ExplainArgs {
@@ -143,7 +149,13 @@ async fn answer_generic_with_vector_check(
     let query = args.query.join(" ");
     if query.trim().is_empty() && !args.plan_only {
         let answer = crate::explain::project_intro::project_intro_answer(indexer.settings());
-        return Ok(finish_native_from_generic(args, answer, Vec::new()));
+        return Ok(finish_native_from_generic_with_concise(
+            args,
+            answer,
+            Vec::new(),
+            indexer.settings().recall.concise_markdown,
+            &indexer.settings().presentation,
+        ));
     }
     if query.trim().is_empty() {
         return Err("explain requires a question".to_string());
@@ -171,7 +183,8 @@ async fn answer_generic_with_vector_check(
         let generic_plan = engine
             .plan(&generic_query)
             .map_err(|error| format!("generic plan failed: {error:?}"))?;
-        let native_plan = crate::explain::plan::plan(&args.query)?;
+        let native_plan =
+            crate::explain::plan::plan_with_recall_config(&args.query, &indexer.settings().recall)?;
         let (json_body, text_body) =
             crate::explain::adapter::render::render_native_plan_twins_with_searches(
                 &generic_plan,
@@ -210,8 +223,12 @@ async fn answer_generic_with_vector_check(
     }
     let settings = Arc::clone(indexer.settings());
     let intent_enabled = settings.recall.intent;
-    let verdict = crate::query::classify_with_enabled(&query, intent_enabled);
-    let planned = plan_with_intent(&args.query, intent_enabled)?;
+    let verdict = crate::query::classify_with_gates(
+        &query,
+        intent_enabled,
+        settings.recall.orientation_artifact_guard,
+    );
+    let planned = plan_with_recall_config(&args.query, &settings.recall)?;
     let limit = args
         .limit
         .unwrap_or(EXPLAIN_DEFAULT_LIMIT)
@@ -281,7 +298,13 @@ async fn answer_generic_with_vector_check(
             });
         }
     }
-    Ok(finish_native_from_generic(args, native_answer, notes))
+    Ok(finish_native_from_generic_with_concise(
+        args,
+        native_answer,
+        notes,
+        settings.recall.concise_markdown,
+        &settings.presentation,
+    ))
 }
 
 /// Blocking wrapper for sync CLI call sites.
@@ -313,15 +336,23 @@ pub fn answer_generic_without_vector_precondition_blocking(
 ///
 /// Notes mirror the native capability channel (same probes, same lines),
 /// computed from the generic provenance by the caller.
-fn finish_native_from_generic(
+/// Finish step with the presentation gate resolved from settings:
+/// `recall.concise_markdown` selects the bounded concise Markdown
+/// policy; JSON rendering is identical either way.
+fn finish_native_from_generic_with_concise(
     args: &ExplainArgs,
     answer: crate::explain::render::Answer,
     notes: Vec<String>,
+    concise_markdown: bool,
+    presentation: &crate::config::PresentationConfig,
 ) -> ExplainOutput {
+    let policy = presentation_policy(concise_markdown, presentation);
     let body = if args.json {
-        ExplainBody::Json(render_answer_json(&answer).to_string())
+        ExplainBody::Json(
+            render_answer_json_with_policy_and_trace(&answer, &policy, args.trace).to_string(),
+        )
     } else {
-        ExplainBody::Markdown(render_markdown(&answer, args.trace))
+        ExplainBody::Markdown(render_markdown_with_policy(&answer, args.trace, &policy))
     };
     ExplainOutput { body, notes }
 }
@@ -365,8 +396,19 @@ pub fn answer_without_vector_precondition(
 /// future label never collapses into another bucket silently.
 #[must_use]
 pub fn row_label_counts(evidence: &Evidence) -> std::collections::BTreeMap<String, usize> {
+    served_row_labels(&evidence.items)
+}
+
+/// Served-row projection for label tallies: the one place label counts
+/// are derived from the rows that actually serve, shared by native and
+/// generic answer mapping so `row_labels`, `judged`, and per-row rungs
+/// can never disagree with the served set.
+#[must_use]
+pub fn served_row_labels(
+    items: &[crate::explain::evidence::EvidenceItem],
+) -> std::collections::BTreeMap<String, usize> {
     let mut counts = std::collections::BTreeMap::new();
-    for item in &evidence.items {
+    for item in items {
         let label = item
             .judge
             .as_ref()
@@ -375,4 +417,34 @@ pub fn row_label_counts(evidence: &Evidence) -> std::collections::BTreeMap<Strin
         *counts.entry(label.to_string()).or_insert(0) += 1;
     }
     counts
+}
+
+/// Per-row rung labels in served order, derived from the served rows'
+/// own marks (`deterministic` when unmarked). The served projection
+/// behind `provenance.rungs` and `evidence[].rung` alike.
+#[must_use]
+pub fn served_rungs(items: &[crate::explain::evidence::EvidenceItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| {
+            item.judge
+                .as_ref()
+                .map(|mark| mark.rung.clone())
+                .unwrap_or_else(|| "deterministic".to_string())
+        })
+        .collect()
+}
+
+/// Count of served rows carrying a usable verdict (`relevant`,
+/// `partial`, or `irrelevant`) — judged rows, not judgment batches.
+#[must_use]
+pub fn judged_row_count(items: &[crate::explain::evidence::EvidenceItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            item.judge.as_ref().is_some_and(|mark| {
+                crate::explain::adapter::substantiation::is_verdict(&mark.label)
+            })
+        })
+        .count()
 }

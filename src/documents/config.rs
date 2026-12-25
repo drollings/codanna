@@ -40,6 +40,23 @@ pub struct DocumentsConfig {
     #[serde(default)]
     pub tree_fallback: bool,
 
+    /// Prefer verified indexed document-tree/store candidates for explain
+    /// documentation retrieval before live grep, with live grep as bounded
+    /// fallback; default off until calibrated.
+    #[serde(default = "crate::config::defaults::default_documents_explain_gate")]
+    pub explain_tree_candidates: bool,
+
+    /// Allow frame-aware structural docs admission expansion and bounded
+    /// sibling-section expansion under the same heading parent; default off
+    /// until calibrated.
+    #[serde(default = "crate::config::defaults::default_documents_explain_gate")]
+    pub explain_section_expansion: bool,
+
+    /// Use deterministic task-value docs precedence instead of judge labels
+    /// in the cleared-docs decision; default off until calibrated.
+    #[serde(default = "crate::config::defaults::default_documents_explain_gate")]
+    pub explain_precedence: bool,
+
     /// Build configured document collections after a successful code
     /// index (`codanna index`); explicit write command only.
     #[serde(default)]
@@ -90,6 +107,9 @@ impl Default for DocumentsConfig {
             store_fallback: true,
             tree_primary: false,
             tree_fallback: false,
+            explain_tree_candidates: crate::config::defaults::default_documents_explain_gate(),
+            explain_section_expansion: crate::config::defaults::default_documents_explain_gate(),
+            explain_precedence: crate::config::defaults::default_documents_explain_gate(),
             build_on_index: false,
             defaults: ChunkingConfig::default(),
             search: SearchConfig::default(),

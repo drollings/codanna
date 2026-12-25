@@ -15,6 +15,7 @@ use tantivy::{
     tokenizer::{NgramTokenizer, TextAnalyzer},
 };
 
+mod capability_node;
 mod codec;
 mod purpose;
 mod query;
@@ -42,6 +43,13 @@ pub struct SearchResult {
     /// Stored language identifier (e.g. "rust", "java"); None on rows
     /// persisted before the language field existed
     pub language_id: Option<String>,
+    /// Stored test attribution; None on older indexes or unknown rows.
+    #[serde(skip)]
+    pub is_test: Option<bool>,
+    /// Stored visibility code (0 public, 1 crate, 2 module, 3 private);
+    /// None on older indexes.
+    #[serde(skip)]
+    pub visibility: Option<u8>,
     pub score: f32,
     pub highlights: Vec<TextHighlight>,
     pub context: Option<String>,

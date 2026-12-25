@@ -65,7 +65,9 @@ fn hydrate_payloads(
     } else {
         crate::explain::evidence::EXPLAIN_ENRICH_ROWS
     };
-    crate::explain::evidence::enrich_edges(facade, &mut items, enrich_limit);
+    for item in items.iter_mut().take(enrich_limit) {
+        crate::explain::evidence::enrich_item_edges(facade, item);
+    }
     crate::explain::evidence::enrich_sources(facade, settings, &mut items, terms);
     let mut patches = Vec::with_capacity(decoded.len());
     for ((index, mut payload), item) in decoded.into_iter().zip(items) {

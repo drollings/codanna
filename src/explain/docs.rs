@@ -46,6 +46,12 @@ pub const EXPLAIN_DOC_ROWS: usize = 3;
 pub const EXPLAIN_DOC_SECTION_LINES: usize = 12;
 /// Chars kept per served section; truncation is labelled, never silent.
 pub const EXPLAIN_DOC_SECTION_CHARS: usize = 600;
+/// Adjacent sibling sections expanded under one matched heading parent.
+pub const EXPLAIN_DOC_SIBLING_LIMIT: usize = 2;
+/// Minimum query content terms required for heading-path ancestor admission.
+const EXPANSION_MIN_CONTENT_TERMS: usize = 2;
+/// Minimum content-term coverage required alongside an ancestor-path match.
+const EXPANSION_MIN_CONTENT_COVERAGE: usize = 1;
 /// Branches summarised in model/decision context.
 pub const BRANCH_CONTEXT_BRANCHES: usize = 3;
 /// Outline lines shown per branch in bounded context.
@@ -55,7 +61,7 @@ pub const BRANCH_CONTEXT_MATCHED: usize = 3;
 /// Character cap for the bounded branch context summary.
 pub const BRANCH_CONTEXT_CHARS: usize = 320;
 
-pub(super) fn read_bounded_text(path: &Path) -> Option<String> {
+pub(crate) fn read_bounded_text(path: &Path) -> Option<String> {
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
@@ -74,6 +80,11 @@ pub struct DocSection {
     pub file: String,
     /// Heading text without markup; the section's identity.
     pub heading: String,
+    /// Full heading path from document root through this section
+    /// (empty for purpose metadata and synthetic sections). Repeated
+    /// leaf headings under different parents stay distinct through it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heading_path: Vec<String>,
     /// 1-based first line in the live file (the heading line).
     pub start_line: u32,
     /// 1-based last line served.
@@ -138,11 +149,122 @@ pub fn branch_context_summary(branches: &[DocBranchContext]) -> Option<String> {
     (!bounded.trim().is_empty()).then_some(bounded)
 }
 
+/// Stable identity for one doc section: file, full heading path, leaf
+/// heading, and start line, length-prefixed so segments can never bleed
+/// into each other. The one doc-identity owner for dedupe and generic
+/// record ids; the external citation string stays `file :: heading`.
+#[must_use]
+pub fn doc_identity_key(
+    file: &str,
+    heading_path: &[String],
+    heading: &str,
+    start_line: u32,
+) -> String {
+    let mut key = String::new();
+    let mut push = |part: &str| {
+        key.push_str(&part.len().to_string());
+        key.push(':');
+        key.push_str(part);
+        key.push('|');
+    };
+    push(file);
+    for segment in heading_path {
+        push(segment);
+    }
+    push(heading);
+    push(&start_line.to_string());
+    key
+}
+
+/// Decoded fields of one doc identity key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocIdentity {
+    /// Workspace-relative file path.
+    pub file: String,
+    /// Full heading path from document root through this section.
+    pub heading_path: Vec<String>,
+    /// Leaf heading text.
+    pub heading: String,
+    /// 1-indexed start line of the section.
+    pub start_line: u32,
+}
+
+/// Decode one length-prefixed doc identity key from the front of `input`,
+/// returning the decoded fields and the bytes consumed. A key carries at
+/// least file, heading, and start line; heading-path segments sit between
+/// file and the leaf heading.
+#[must_use]
+pub fn decode_doc_identity_key_prefix(input: &str) -> Option<(DocIdentity, usize)> {
+    let mut offset = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    loop {
+        let rest = &input[offset..];
+        let colon = rest.find(':')?;
+        let digits = &rest[..colon];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let len: usize = digits.parse().ok()?;
+        let start = offset + colon + 1;
+        if !input.is_char_boundary(start) {
+            return None;
+        }
+        let end = start.checked_add(len)?;
+        if end > input.len() || !input.is_char_boundary(end) {
+            return None;
+        }
+        let part = &input[start..end];
+        if input.as_bytes().get(end).copied() != Some(b'|') {
+            return None;
+        }
+        parts.push(part);
+        offset = end + 1;
+        let boundary = offset == input.len() || input[offset..].starts_with(", ");
+        if boundary && parts.len() >= 3 {
+            break;
+        }
+    }
+    let start_line: u32 = parts.last()?.parse().ok()?;
+    let file = parts[0].to_string();
+    let heading = parts[parts.len() - 2].to_string();
+    let heading_path = parts[1..parts.len() - 2]
+        .iter()
+        .map(|part| (*part).to_string())
+        .collect();
+    Some((
+        DocIdentity {
+            file,
+            heading_path,
+            heading,
+            start_line,
+        },
+        offset,
+    ))
+}
+
+/// Decode one complete length-prefixed doc identity key.
+#[must_use]
+pub fn decode_doc_identity_key(input: &str) -> Option<DocIdentity> {
+    let (fields, consumed) = decode_doc_identity_key_prefix(input)?;
+    (consumed == input.len()).then_some(fields)
+}
+
 impl DocSection {
     /// Citation identity: `file :: heading`, matching the code rows' shape.
     #[must_use]
     pub fn citation(&self) -> String {
-        format!("{} :: {}", self.file, self.heading)
+        crate::query::citation_label(&self.file, &self.heading)
+    }
+
+    /// Stable identity of this section (see [`doc_identity_key`]).
+    #[must_use]
+    pub fn identity_key(&self) -> String {
+        doc_identity_key(
+            &self.file,
+            &self.heading_path,
+            &self.heading,
+            self.start_line,
+        )
     }
 }
 
@@ -181,6 +303,7 @@ pub fn sections(file: &str, body: &str) -> Vec<DocSection> {
         }
         let total_lines = lines.len() as u32;
         out.push(DocSection {
+            heading_path: raw.heading_path,
             file: file.to_string(),
             heading: raw.heading,
             start_line: raw.start_line,
@@ -307,7 +430,10 @@ fn focus_section(section: &mut DocSection, lines: &[&str], terms: &[String]) {
             break;
         }
         text.push('\n');
-        let line_end = line.floor_char_boundary(available.min(line.len()));
+        let mut line_end = available.min(line.len());
+        while line_end > 0 && !line.is_char_boundary(line_end) {
+            line_end -= 1;
+        }
         text.push_str(&line[..line_end]);
         section.end_line = (line_index + 1) as u32;
     }
@@ -368,6 +494,193 @@ pub fn frame_admitted(section: &DocSection, query: &str, terms: &[String]) -> bo
         || (crate::query::is_procedure_frame_query(query) && qualifies(section, terms))
 }
 
+/// Pure task-value facts for structural docs admission expansion: content
+/// terms after procedure-frame stripping, their whole-word coverage across
+/// heading, text, and heading-path ancestors, and whether the leaf heading
+/// or an ancestor heading named a content term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocExpansionFacts {
+    /// Required content terms remaining after procedure-frame stripping.
+    pub content_terms: usize,
+    /// Distinct content terms grounded in the section or its heading path.
+    pub content_coverage: usize,
+    /// A content term appears in the leaf heading itself.
+    pub heading_hit: bool,
+    /// A content term appears in an ancestor heading path segment.
+    pub ancestor_hit: bool,
+}
+
+fn doc_content_terms(terms: &[String]) -> Vec<&String> {
+    terms
+        .iter()
+        .filter(|term| !is_procedure_frame(term))
+        .collect()
+}
+
+fn heading_path_ancestor_tokens(section: &DocSection) -> HashSet<String> {
+    let Some((_, ancestors)) = section.heading_path.split_last() else {
+        return HashSet::new();
+    };
+    if ancestors.is_empty() {
+        return HashSet::new();
+    }
+    text_token_forms(&ancestors.join(" ")).into_iter().collect()
+}
+
+/// Compute deterministic expansion facts over one section. Pure: no I/O.
+#[must_use]
+pub fn doc_expansion_facts(section: &DocSection, terms: &[String]) -> DocExpansionFacts {
+    let content = doc_content_terms(terms);
+    if content.is_empty() {
+        return DocExpansionFacts {
+            content_terms: 0,
+            content_coverage: 0,
+            heading_hit: false,
+            ancestor_hit: false,
+        };
+    }
+    let heading: HashSet<String> = text_token_forms(&section.heading).into_iter().collect();
+    let body: HashSet<String> = text_token_forms(&section.text).into_iter().collect();
+    let ancestors = heading_path_ancestor_tokens(section);
+    let mut content_coverage = 0usize;
+    let mut heading_hit = false;
+    let mut ancestor_hit = false;
+    for term in &content {
+        let in_heading = term_grounded_in_forms(term, &heading);
+        let in_body = term_grounded_in_forms(term, &body);
+        let in_ancestor = !ancestors.is_empty() && term_grounded_in_forms(term, &ancestors);
+        heading_hit |= in_heading;
+        ancestor_hit |= in_ancestor;
+        if in_heading || in_body || in_ancestor {
+            content_coverage += 1;
+        }
+    }
+    DocExpansionFacts {
+        content_terms: content.len(),
+        content_coverage,
+        heading_hit,
+        ancestor_hit,
+    }
+}
+
+/// Gated structural expansion: multi-term mechanism/feature asks may admit a
+/// subsection whose heading-path ancestor names a content term while the
+/// section content covers at least one content term. Legacy calls pass
+/// `enabled = false` and use the original admission untouched.
+#[must_use]
+pub fn doc_expansion_admitted(facts: &DocExpansionFacts) -> bool {
+    facts.content_terms >= EXPANSION_MIN_CONTENT_TERMS
+        && facts.ancestor_hit
+        && facts.content_coverage >= EXPANSION_MIN_CONTENT_COVERAGE
+}
+
+/// Admission with the gated structural expansion path.
+#[must_use]
+pub fn admits_with_expansion(
+    section: &DocSection,
+    query: &str,
+    terms: &[String],
+    expansion_enabled: bool,
+) -> bool {
+    if !expansion_enabled {
+        return frame_admitted(section, query, terms);
+    }
+    frame_admitted(section, query, terms)
+        || doc_expansion_admitted(&doc_expansion_facts(section, terms))
+}
+
+/// Task-qualified check with the gated structural expansion path.
+#[must_use]
+pub fn qualifies_with_expansion(
+    section: &DocSection,
+    terms: &[String],
+    expansion_enabled: bool,
+) -> bool {
+    if !expansion_enabled {
+        return qualifies(section, terms);
+    }
+    qualifies(section, terms) || doc_expansion_admitted(&doc_expansion_facts(section, terms))
+}
+
+/// Adapter policy admission with the gated structural expansion path.
+#[must_use]
+pub fn admits_section_policy_with_expansion(
+    section: &DocSection,
+    terms: &[String],
+    expansion_enabled: bool,
+) -> bool {
+    let base = admits_section_policy(
+        section.coverage,
+        section.heading_hit,
+        section.heading_focus,
+        section.store_verified,
+        terms,
+    );
+    if !expansion_enabled {
+        return base;
+    }
+    base || doc_expansion_admitted(&doc_expansion_facts(section, terms))
+}
+
+/// Bounded adjacent siblings under the same non-empty parent heading path.
+/// Pure over already-parsed sections; callers score the returned copies and
+/// enforce the existing doc row/char caps. Ordering is nearest neighbour by
+/// document line distance, then document order.
+#[must_use]
+pub fn sibling_sections_under_parent(
+    seed: &DocSection,
+    all: &[DocSection],
+    terms: &[String],
+    limit: usize,
+) -> Vec<DocSection> {
+    if limit == 0 || seed.heading_path.len() < 2 {
+        return Vec::new();
+    }
+    let parent = &seed.heading_path[..seed.heading_path.len() - 1];
+    let seed_id = seed.identity_key();
+    let parent_tokens: HashSet<String> = text_token_forms(&parent.join(" ")).into_iter().collect();
+    let content = doc_content_terms(terms);
+    let parent_grounds = content
+        .iter()
+        .any(|term| term_grounded_in_forms(term, &parent_tokens));
+    let mut siblings: Vec<(u32, u32, DocSection)> = all
+        .iter()
+        .filter(|section| {
+            if section.identity_key() == seed_id || section.heading_path.len() < 2 {
+                return false;
+            }
+            if section.heading_path[..section.heading_path.len() - 1] != *parent {
+                return false;
+            }
+            if parent_grounds {
+                return true;
+            }
+            let facts = doc_expansion_facts(section, terms);
+            facts.ancestor_hit || facts.content_coverage > 0 || facts.heading_hit
+        })
+        .map(|section| {
+            (
+                section.start_line.abs_diff(seed.start_line),
+                section.start_line,
+                section.clone(),
+            )
+        })
+        .collect();
+    siblings.sort_by_key(|(distance, start, section)| {
+        (
+            *distance,
+            *start,
+            section.file.clone(),
+            section.heading.clone(),
+        )
+    });
+    siblings.truncate(limit);
+    siblings
+        .into_iter()
+        .map(|(_, _, section)| section)
+        .collect()
+}
+
 fn qualifies_facts(
     coverage: usize,
     heading_hit: bool,
@@ -405,6 +718,23 @@ pub fn admit_verified_section(section: &mut DocSection, terms: &[String]) -> boo
         section.store_verified = true;
     }
     admitted
+}
+
+/// Shared admission decision for a live-byte-verified indexed section with
+/// optional structural expansion admission.
+pub fn admit_verified_section_with_expansion(
+    section: &mut DocSection,
+    terms: &[String],
+    expansion_enabled: bool,
+) -> bool {
+    if admit_verified_section(section, terms) {
+        return true;
+    }
+    if expansion_enabled && doc_expansion_admitted(&doc_expansion_facts(section, terms)) {
+        section.store_verified = true;
+        return true;
+    }
+    false
 }
 
 /// Share of a heading's significant words that name the query terms.
@@ -547,7 +877,7 @@ pub fn select_answer<'a>(docs: &'a [DocSection], terms: &[String]) -> Option<&'a
 /// section text, whole and labelled when truncated. No model prose.
 #[must_use]
 pub fn digest_excerpt(doc: &DocSection) -> String {
-    let mut out = format!("{} :: {}\n{}", doc.file, doc.heading, doc.text);
+    let mut out = format!("{}\n{}", doc.citation(), doc.text);
     if doc.truncated {
         out.push_str("\n(section truncated to the served budget)");
     }
@@ -762,6 +1092,23 @@ fn verify_store_candidate(
     if live.is_empty() {
         return None;
     }
+    // Full-path anchor: when the stored hierarchy names parents, only
+    // live sections under that exact path (or a path ending in it) can
+    // verify. A stored hit under the wrong parent declines instead of
+    // matching a same-leaf heading elsewhere in the file.
+    let context = candidate.heading_context;
+    if context.len() > 1 {
+        let path_matches = |section: &DocSection| {
+            section.heading_path == context
+                || (section.heading_path.len() > context.len()
+                    && section.heading_path[section.heading_path.len() - context.len()..]
+                        == *context)
+        };
+        live.retain(path_matches);
+        if live.is_empty() {
+            return None;
+        }
+    }
     // Overlapping arrivals from the same file collapse to the widest span
     // to avoid crossed prose; a repeated heading with distinct live spans
     // is ambiguous and declines rather than guessing which one matched.
@@ -795,6 +1142,8 @@ pub struct TreeCandidateSet {
     pub branches: Vec<DocBranchContext>,
     /// Distinct verified sections seen before the serving cap.
     pub total_verified: usize,
+    /// Raw matched hits seen before live verification (stale/scope check).
+    pub total_matched: usize,
 }
 
 fn collect_tree_candidates_inner(
@@ -808,7 +1157,7 @@ fn collect_tree_candidates_inner(
 ) -> TreeCandidateSet {
     let cap = limit.max(1);
     let mut out = TreeCandidateSet::default();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for (collection, paths) in collections {
         let Ok(result) = store.search_tree(&crate::documents::tree::TreeSearchQuery {
             text: query.to_string(),
@@ -828,12 +1177,13 @@ fn collect_tree_candidates_inner(
             let mut branch_ctx: Option<DocBranchContext> = None;
             let mut added_from_branch = false;
             for hit in &branch.matched {
+                out.total_matched += 1;
                 let Some(mut section) =
                     from_tree_hit_with_workspace(hit, paths, workspace_root, terms)
                 else {
                     continue;
                 };
-                if !seen.insert((section.file.clone(), section.heading.clone())) {
+                if !seen.insert(section.identity_key()) {
                     continue;
                 }
                 out.total_verified += 1;
@@ -1017,11 +1367,37 @@ pub fn grep_scoped(
     grep_scoped_with_gaps(root, allowed, query, limit).0
 }
 
+/// Gated live documentation grep: disabled reproduces [`grep_scoped`]
+/// exactly; enabled adds structural admission and bounded sibling expansion.
+#[must_use]
+pub fn grep_scoped_with_gate(
+    root: &Path,
+    allowed: Option<&[PathBuf]>,
+    query: &str,
+    limit: usize,
+    expansion_enabled: bool,
+) -> Vec<DocSection> {
+    grep_scoped_with_gaps_and_gate(root, allowed, query, limit, expansion_enabled).0
+}
+
 pub(crate) fn grep_scoped_with_gaps(
     root: &Path,
     allowed: Option<&[PathBuf]>,
     query: &str,
     limit: usize,
+) -> (Vec<DocSection>, Vec<crate::query::Gap>) {
+    grep_scoped_with_gaps_and_gate(root, allowed, query, limit, false)
+}
+
+/// Live documentation grep with the optional gated structural admission and
+/// bounded sibling expansion. Legacy callers pass `false` and get the exact
+/// pre-gate path and bytes.
+pub(crate) fn grep_scoped_with_gaps_and_gate(
+    root: &Path,
+    allowed: Option<&[PathBuf]>,
+    query: &str,
+    limit: usize,
+    expand_sections: bool,
 ) -> (Vec<DocSection>, Vec<crate::query::Gap>) {
     let terms = required_terms(query);
     if terms.is_empty() || limit == 0 {
@@ -1067,22 +1443,57 @@ pub(crate) fn grep_scoped_with_gaps(
             .unwrap_or(path.as_path());
         let file = relative.to_string_lossy().replace('\\', "/");
         let lines: Vec<_> = body.lines().collect();
-        for mut section in sections(&file, &body) {
-            score(&mut section, &terms);
+        let mut file_sections = sections(&file, &body);
+        for section in &mut file_sections {
+            score(section, &terms);
             // A category heading may not name the query, but its relevant
             // paragraphs can still lie beyond the initial excerpt window.
             // Refocus before the existing admission check; this changes
             // recall only, not the stricter direct-answer qualification.
-            if !qualifies(&section, &terms) {
+            if !qualifies(section, &terms) {
                 let mut focused = section.clone();
                 focus_section(&mut focused, &lines, &terms);
                 score(&mut focused, &terms);
                 if focused.coverage > section.coverage {
-                    section = focused;
+                    *section = focused;
                 }
             }
-            if frame_admitted(&section, query, &terms) {
-                pool.push(section);
+        }
+        if !expand_sections {
+            for section in file_sections {
+                if frame_admitted(&section, query, &terms) {
+                    pool.push(section);
+                }
+            }
+        } else {
+            let mut selected = vec![false; file_sections.len()];
+            let mut admitted = Vec::new();
+            for (index, section) in file_sections.iter().enumerate() {
+                if admits_with_expansion(section, query, &terms, true) {
+                    selected[index] = true;
+                    admitted.push(index);
+                }
+            }
+            for index in admitted {
+                let seed = &file_sections[index];
+                for sibling in sibling_sections_under_parent(
+                    seed,
+                    &file_sections,
+                    &terms,
+                    EXPLAIN_DOC_SIBLING_LIMIT,
+                ) {
+                    if let Some(position) = file_sections
+                        .iter()
+                        .position(|section| section.identity_key() == sibling.identity_key())
+                    {
+                        selected[position] = true;
+                    }
+                }
+            }
+            for (index, section) in file_sections.into_iter().enumerate() {
+                if selected[index] {
+                    pool.push(section);
+                }
             }
         }
     }

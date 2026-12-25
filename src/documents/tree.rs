@@ -224,6 +224,63 @@ fn file_stem(file: &str) -> Option<String> {
         .filter(|stem| !stem.is_empty())
 }
 
+/// Line-level fence delimiter marker (` ``` ` or `~~~`) when a line opens or
+/// closes a fenced code block.
+#[must_use]
+pub fn fence_marker_for_line(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+/// Marker of the still-open fenced block in `text`, if any. Line-level scan
+/// shared by the markdown parser and card budget closure.
+#[must_use]
+pub fn open_fence_marker(text: &str) -> Option<&'static str> {
+    let mut open: Option<&'static str> = None;
+    for line in text.lines() {
+        if let Some(marker) = fence_marker_for_line(line) {
+            open = match open {
+                Some(_) => None,
+                None => Some(marker),
+            };
+        }
+    }
+    open
+}
+
+/// Close a still-open fenced code block, optionally trimming trailing text
+/// to keep the result within `cap` characters. Returns `text` unchanged
+/// when all fences are balanced.
+#[must_use]
+pub fn close_open_fences(text: &str, cap: Option<usize>) -> String {
+    let mut out = text.to_string();
+    loop {
+        let Some(marker) = open_fence_marker(&out) else {
+            return out;
+        };
+        let suffix = if out.is_empty() || out.ends_with('\n') {
+            marker.to_string()
+        } else {
+            format!("\n{marker}")
+        };
+        if let Some(cap) = cap {
+            let total = out.chars().count() + suffix.chars().count();
+            if total > cap && !out.is_empty() {
+                out.pop();
+                continue;
+            }
+        }
+        out.push_str(&suffix);
+        return out;
+    }
+}
+
 /// Parse a markdown/text document into preamble plus heading sections.
 ///
 /// Headings inside fenced code blocks are ignored. Preamble prose before
@@ -244,8 +301,7 @@ pub fn parse_markdown(file: &str, body: &str) -> MarkdownDoc {
     let mut events = Vec::new();
     let mut fence = false;
     for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.text.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if fence_marker_for_line(line.text).is_some() {
             fence = !fence;
             continue;
         }

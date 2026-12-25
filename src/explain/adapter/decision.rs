@@ -386,6 +386,10 @@ pub struct CodannaChoiceStage {
     settings: Arc<Settings>,
     list_only: bool,
     analysis: Option<super::analysis::AnalysisSlot>,
+    /// Explicit structured-analyst mode (protocol behavior: fresh-pool
+    /// filter and keep-all shadow outcome), separate from the slot's
+    /// hypothesis presence (state composition and disambiguation).
+    structured_analyst: bool,
     context_hint: Option<String>,
     branches: Vec<crate::documents::tree::DocBranchContext>,
     service: Arc<crate::explain::ExplainService>,
@@ -401,10 +405,27 @@ impl CodannaChoiceStage {
             settings,
             list_only,
             analysis: None,
+            structured_analyst: false,
             context_hint: None,
             branches: Vec::new(),
             service: Arc::new(crate::explain::ExplainService::default()),
         }
+    }
+
+    /// Attach the analyst slot and enable structured-analyst mode (the
+    /// historical live wiring: slot present means structured).
+    #[must_use]
+    pub fn with_analysis(mut self, analysis: super::analysis::AnalysisSlot) -> Self {
+        self.analysis = Some(analysis);
+        self.structured_analyst = true;
+        self
+    }
+
+    /// Set structured-analyst mode explicitly, independent of the slot.
+    #[must_use]
+    pub fn with_structured_analyst(mut self, structured: bool) -> Self {
+        self.structured_analyst = structured;
+        self
     }
 
     fn winner_mark(
@@ -450,7 +471,7 @@ impl ChoiceStage for CodannaChoiceStage {
             .records
             .iter()
             .enumerate()
-            .filter(|(_, record)| self.analysis.is_none() || record.freshness.is_fresh())
+            .filter(|(_, record)| !self.structured_analyst || record.freshness.is_fresh())
             .take(6)
             .collect();
         if pool.len() < 2 {
@@ -483,13 +504,14 @@ impl ChoiceStage for CodannaChoiceStage {
                 })
                 .await;
             let Ok(position) = position else {
-                let mut outcome = ChoiceOutcome::default();
-                outcome.degraded = true;
-                outcome.gaps.push(Gap::new(
-                    GapKind::new("choice-declined"),
-                    "decision task failed; deterministic order kept",
-                ));
-                return outcome;
+                return ChoiceOutcome {
+                    degraded: true,
+                    gaps: vec![Gap::new(
+                        GapKind::new("choice-declined"),
+                        "decision task failed; deterministic order kept",
+                    )],
+                    ..ChoiceOutcome::default()
+                };
             };
             let remote = self.backend.kind() == "remote";
             let mapped = position.and_then(|position| pool.get(position).map(|(index, _)| *index));
@@ -497,18 +519,17 @@ impl ChoiceStage for CodannaChoiceStage {
             let mut outcome = ChoiceOutcome::default();
             match action {
                 ChoiceAction::Float { position } | ChoiceAction::Shadow { position }
-                    if self.analysis.is_some() =>
+                    if self.structured_analyst =>
                 {
                     outcome.gaps.push(Gap::new(
                         GapKind::new("choice-shadow"),
                         format!(
-                            "advisory {} selected {} ({}); deterministic order kept",
+                            "advisory {} selected {}; deterministic order kept",
                             if disambiguate {
                                 "disambiguation"
                             } else {
                                 "relevance choice"
                             },
-                            input.records[position].id.as_str(),
                             input.records[position].citation.key
                         ),
                     ));
@@ -587,6 +608,7 @@ pub(crate) fn choice_stage_with_context(
     }
     let backend = backend_for(ModelRole::Decision, settings)?;
     let mut stage = CodannaChoiceStage::new(backend, Arc::new(settings.clone()), list_only);
+    stage.structured_analyst = analysis.is_some();
     stage.analysis = analysis;
     stage.context_hint = context_hint;
     stage.branches = branches;

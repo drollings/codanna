@@ -70,12 +70,51 @@ pub fn supplement_kind_rank(kind: &str) -> u8 {
     }
 }
 
+/// Count terms grounded in a row name: legacy substring matching when the
+/// whole-token gate is off, shared vocabulary forms when it is on.
+pub(crate) fn covered_term_count(terms: &[String], name: &str, whole_token: bool) -> usize {
+    if whole_token {
+        // Whole tokens from the shared tokenizer; only the query term is
+        // stem-expanded, so `builder` never matches `build` while
+        // `configuration` still reaches `load_config` through `config`.
+        let tokens: std::collections::HashSet<String> =
+            crate::query::tokens_with_camel_subtokens(name)
+                .into_iter()
+                .collect();
+        terms
+            .iter()
+            .filter(|term| crate::query::term_grounded_in_forms(term, &tokens))
+            .count()
+    } else {
+        let lower = name.to_lowercase();
+        terms
+            .iter()
+            .filter(|term| lower.contains(term.to_lowercase().as_str()))
+            .count()
+    }
+}
+
+fn name_covers_all_terms(terms: &[String], name: &str, whole_token: bool) -> bool {
+    covered_term_count(terms, name, whole_token) == terms.len()
+}
+
 /// Bounded descriptive-subject probe: one candidate lookup, exact identity.
 /// Returns the symbol id when a single gated hit covers the descriptive
 /// terms; ambiguous (two ids sharing a display name), missing, or unresolved
 /// subjects return `None` with no graph walk. Existing caps only.
 #[must_use]
 pub fn probe_subject_target(facade: &IndexFacade, terms: &[String], depth: usize) -> Option<u32> {
+    probe_subject_target_with_gate(facade, terms, depth, false)
+}
+
+/// Subject probe with explicit whole-token name matching gate.
+#[must_use]
+pub fn probe_subject_target_with_gate(
+    facade: &IndexFacade,
+    terms: &[String],
+    depth: usize,
+    whole_token: bool,
+) -> Option<u32> {
     if terms.is_empty() {
         return None;
     }
@@ -96,11 +135,7 @@ pub fn probe_subject_target(facade: &IndexFacade, terms: &[String], depth: usize
     // sharing a display name never resolve to a convenient pick.
     let mut candidates = Vec::new();
     for hit in hits {
-        let lower = hit.name.to_lowercase();
-        if terms
-            .iter()
-            .all(|term| lower.contains(&term.to_lowercase()))
-        {
+        if name_covers_all_terms(terms, &hit.name, whole_token) {
             candidates.push(hit.symbol_id.value());
         }
     }
@@ -153,7 +188,13 @@ pub fn probe_caller_target(
         }
         let name = symbol.name.to_string();
         let file = symbol.file_path.to_string();
-        if path_penalty(&file, &name) > 0 {
+        if path_penalty_with_attribution(
+            &file,
+            &name,
+            symbol.is_test,
+            config.recall.is_test_attribution,
+        ) > 0
+        {
             continue;
         }
         // Source-verified incoming calls only: the call line must still
@@ -175,7 +216,10 @@ pub fn probe_caller_target(
             continue;
         }
         let covers = |term: &str, candidate: &str| -> bool {
-            let candidate_forms = crate::query::text_token_forms(candidate);
+            let candidate_forms: std::collections::HashSet<String> =
+                crate::query::tokens_with_camel_subtokens(candidate)
+                    .into_iter()
+                    .collect();
             crate::query::vocabulary::term_grounded_in_forms(term, &candidate_forms)
         };
         let covered = terms.iter().all(|term| {
@@ -217,6 +261,31 @@ pub fn supplement_names(
     excerpt_cap: usize,
     rows: &mut Vec<(EvidenceItem, Citation)>,
 ) -> Vec<u32> {
+    supplement_names_with_cap(
+        facade,
+        config,
+        query,
+        extra,
+        seen,
+        excerpt_cap,
+        rows,
+        EXPLAIN_NAME_ROWS,
+    )
+}
+
+/// Name supplement under an explicit row cap (the default reproduces the
+/// historical constant exactly).
+#[allow(clippy::too_many_arguments)]
+pub fn supplement_names_with_cap(
+    facade: &IndexFacade,
+    config: &Settings,
+    query: &str,
+    extra: &[String],
+    seen: &mut std::collections::HashSet<u32>,
+    excerpt_cap: usize,
+    rows: &mut Vec<(EvidenceItem, Citation)>,
+    max_rows: usize,
+) -> Vec<u32> {
     // The question's own atoms first, then the grounded follow-up terms.
     // Each group keeps its own budget, so an interpreted term can never
     // crowd a question term out of the probe.
@@ -247,16 +316,22 @@ pub fn supplement_names(
             .map(|term| crate::query::term_forms(term))
             .collect()
     };
+    let whole_token = config.recall.name_supplement_whole_token;
     let query_variants = variants_of(&query_terms);
     let extra_variants = variants_of(&extra_terms);
-    let matched_in = |variants: &[Vec<String>], lower_name: &str| -> usize {
-        variants
-            .iter()
-            .filter(|forms| forms.iter().any(|form| lower_name.contains(form.as_str())))
-            .count()
+    let matched_in = |terms: &[String], variants: &[Vec<String>], name: &str| -> usize {
+        if whole_token {
+            covered_term_count(terms, name, true)
+        } else {
+            let lower = name.to_lowercase();
+            variants
+                .iter()
+                .filter(|forms| forms.iter().any(|form| lower.contains(form.as_str())))
+                .count()
+        }
     };
-    let query_cov = |lower_name: &str| matched_in(&query_variants, lower_name);
-    let extra_cov = |lower_name: &str| matched_in(&extra_variants, lower_name);
+    let query_cov = |name: &str| matched_in(&query_terms, &query_variants, name);
+    let extra_cov = |name: &str| matched_in(&extra_terms, &extra_variants, name);
     // Original-case tokens earn the case-sensitive preference below.
     let cased = case_tokens(query);
     // Deep probe: component matches sink hundreds deep under dilution,
@@ -299,6 +374,7 @@ pub fn supplement_names(
         id: u32,
         name: String,
         file: String,
+        is_test: Option<bool>,
         query_cov: usize,
         cov: usize,
         case_hit: bool,
@@ -307,8 +383,7 @@ pub fn supplement_names(
     }
     let mut pool: Vec<Candidate> = Vec::new();
     for hit in hits.iter() {
-        let lower = hit.name.to_lowercase();
-        let cov = query_cov(&lower) + extra_cov(&lower);
+        let cov = query_cov(&hit.name) + extra_cov(&hit.name);
         if cov == 0 {
             continue;
         }
@@ -335,7 +410,8 @@ pub fn supplement_names(
             id: hit.symbol_id.value(),
             name: hit.name.clone(),
             file: hit.file_path.clone(),
-            query_cov: query_cov(&lower),
+            is_test: hit.is_test,
+            query_cov: query_cov(&hit.name),
             cov,
             case_hit,
             kind,
@@ -345,6 +421,7 @@ pub fn supplement_names(
     let mut consider = |id: u32,
                         name: String,
                         file: String,
+                        is_test: Option<bool>,
                         kind: String,
                         start_line: u32,
                         signature: Option<&str>,
@@ -352,8 +429,7 @@ pub fn supplement_names(
         if seen.contains(&id) || pool.iter().any(|c| c.id == id) {
             return;
         }
-        let lower = name.to_lowercase();
-        let cov = query_cov(&lower) + extra_cov(&lower);
+        let cov = query_cov(&name) + extra_cov(&name);
         if cov < 2 {
             return;
         }
@@ -370,7 +446,8 @@ pub fn supplement_names(
             id,
             name,
             file,
-            query_cov: query_cov(&lower),
+            is_test,
+            query_cov: query_cov(&identity.symbol),
             cov,
             case_hit,
             kind,
@@ -389,12 +466,36 @@ pub fn supplement_names(
                     hit.symbol_id.value(),
                     hit.name.clone(),
                     hit.file_path.clone(),
+                    hit.is_test,
                     format!("{:?}", hit.kind),
                     hit.line.saturating_sub(1),
                     hit.signature.as_deref(),
                     hit.doc_comment.as_deref(),
                 );
             }
+        }
+    } else if config.recall.name_segment_lookup
+        && facade.supports_name_supplement()
+        && let Ok(hits) = facade.search_name_supplement(
+            &query_terms
+                .iter()
+                .chain(extra_terms.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+            1000,
+        )
+    {
+        for hit in hits {
+            consider(
+                hit.symbol_id.value(),
+                hit.name.clone(),
+                hit.file_path.clone(),
+                hit.is_test,
+                format!("{:?}", hit.kind),
+                hit.line.saturating_sub(1),
+                hit.signature.as_deref(),
+                hit.doc_comment.as_deref(),
+            );
         }
     } else {
         let _ = facade.for_each_symbol(
@@ -403,6 +504,7 @@ pub fn supplement_names(
                     symbol.id.value(),
                     symbol.name.to_string(),
                     symbol.file_path.to_string(),
+                    symbol.is_test,
                     format!("{:?}", symbol.kind),
                     symbol.range.start_line,
                     symbol.signature.as_deref(),
@@ -416,7 +518,20 @@ pub fn supplement_names(
         b.query_cov
             .cmp(&a.query_cov)
             .then_with(|| b.cov.cmp(&a.cov))
-            .then_with(|| path_penalty(&a.file, &a.name).cmp(&path_penalty(&b.file, &b.name)))
+            .then_with(|| {
+                path_penalty_with_attribution(
+                    &a.file,
+                    &a.name,
+                    a.is_test,
+                    config.recall.is_test_attribution,
+                )
+                .cmp(&path_penalty_with_attribution(
+                    &b.file,
+                    &b.name,
+                    b.is_test,
+                    config.recall.is_test_attribution,
+                ))
+            })
             .then_with(|| (b.case_hit as u8).cmp(&(a.case_hit as u8)))
             .then_with(|| supplement_kind_rank(&a.kind).cmp(&supplement_kind_rank(&b.kind)))
             .then_with(|| a.name.len().cmp(&b.name.len()))
@@ -424,7 +539,7 @@ pub fn supplement_names(
             .then_with(|| a.id.cmp(&b.id))
     });
     let mut added = Vec::new();
-    for cand in pool.into_iter().take(EXPLAIN_NAME_ROWS) {
+    for cand in pool.into_iter().take(max_rows) {
         if !seen.insert(cand.id) {
             continue;
         }
@@ -451,16 +566,16 @@ pub(crate) fn collect_resolved(
     evidence: &mut Evidence,
     omitted: &mut Vec<crate::Symbol>,
 ) {
-    use crate::mcp::service::{SymbolResolution, resolve_symbol_or_id};
+    use crate::query::resolve::{SymbolResolution, resolve_symbol_or_id};
     let trimmed = query.trim();
     if let Some(rest) = trimmed.strip_prefix("symbol_id:") {
         match rest.trim().parse::<u32>() {
             Ok(id) => {
                 match resolve_symbol_or_id(
                     facade,
-                    &crate::mcp::service::SymbolTarget {
+                    &crate::query::resolve::SymbolTarget {
                         name: None,
-                        symbol_id: Some(crate::mcp::service::LenientId(id)),
+                        symbol_id: Some(crate::query::resolve::LenientId(id)),
                     },
                     None,
                 ) {
@@ -508,7 +623,12 @@ pub(crate) fn collect_resolved(
         let structured = interpret_structure(query);
         if structured.operation == Operation::Locate {
             if let Subject::Descriptive(terms) = structured.subject {
-                if let Some(id) = probe_subject_target(facade, &terms, limit) {
+                if let Some(id) = probe_subject_target_with_gate(
+                    facade,
+                    &terms,
+                    limit,
+                    config.recall.name_supplement_whole_token,
+                ) {
                     if let Some(symbol) = facade.get_symbol(crate::SymbolId(id)) {
                         // Exact identity only: the probed id must still resolve.
                         collect_single(
@@ -609,7 +729,7 @@ pub(crate) fn collect_resolved(
     for name in attempts {
         match resolve_symbol_or_id(
             facade,
-            &crate::mcp::service::SymbolTarget {
+            &crate::query::resolve::SymbolTarget {
                 name: Some(name.clone()),
                 symbol_id: None,
             },
@@ -694,7 +814,12 @@ pub(crate) fn collect_single(
         indexed_callers.sort_by_key(|caller| {
             (
                 caller.is_test == Some(true),
-                path_penalty(&caller.file_path, &caller.name),
+                path_penalty_with_attribution(
+                    &caller.file_path,
+                    &caller.name,
+                    caller.is_test,
+                    config.recall.is_test_attribution,
+                ),
                 caller.id.value(),
             )
         });
@@ -738,7 +863,12 @@ pub(crate) fn collect_ambiguous(
     candidates.sort_by_key(|s| {
         (
             s.is_test == Some(true),
-            path_penalty(&s.file_path, &s.name),
+            path_penalty_with_attribution(
+                &s.file_path,
+                &s.name,
+                s.is_test,
+                config.recall.is_test_attribution,
+            ),
             s.id.value(),
         )
     });
@@ -1213,7 +1343,10 @@ fn fanout_relation_symbols(
         FanoutRelation::Tests => facade
             .get_calling_functions(seed_id)
             .into_iter()
-            .filter(|symbol| symbol.is_test == Some(true) || is_fixture_path(&symbol.file_path))
+            .filter(|symbol| {
+                test_attribution(&symbol.file_path, &symbol.name, symbol.is_test)
+                    .is_test_or_fixture()
+            })
             .collect(),
     }
 }
@@ -1258,10 +1391,24 @@ pub fn collect_operation_fanout(
             symbols.extend(fanout_relation_symbols(facade, relation, seed_id));
         }
         symbols.sort_by(|left, right| {
-            (path_penalty(&left.file_path, &left.name), left.id.value()).cmp(&(
-                path_penalty(&right.file_path, &right.name),
-                right.id.value(),
-            ))
+            (
+                path_penalty_with_attribution(
+                    &left.file_path,
+                    &left.name,
+                    left.is_test,
+                    config.recall.is_test_attribution,
+                ),
+                left.id.value(),
+            )
+                .cmp(&(
+                    path_penalty_with_attribution(
+                        &right.file_path,
+                        &right.name,
+                        right.is_test,
+                        config.recall.is_test_attribution,
+                    ),
+                    right.id.value(),
+                ))
         });
         symbols.dedup_by_key(|symbol| symbol.id.value());
         let mut per_relation = 0usize;

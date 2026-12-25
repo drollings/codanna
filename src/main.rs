@@ -316,8 +316,8 @@ async fn main() {
     } = &cli.command
     {
         if *plan {
-            use codanna::explain::{plan_with_intent, render_json, render_text};
-            match plan_with_intent(query, config.recall.intent) {
+            use codanna::explain::{plan_with_recall_config, render_json, render_text};
+            match plan_with_recall_config(query, &config.recall) {
                 Err(detail) => {
                     eprintln!("Error: {detail}");
                     std::process::exit(codanna::io::ExitCode::GeneralError as i32);

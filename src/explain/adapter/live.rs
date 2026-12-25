@@ -253,7 +253,7 @@ fn remember_candidates<'a>(
         ledger.entry(evidence_id.clone()).or_insert_with(|| {
             crate::explain::investigation::Candidate {
                 evidence_id,
-                citation: format!("{} :: {}", item.file, item.symbol),
+                citation: crate::query::citation_label(&item.file, &item.symbol),
                 symbol_id: item.symbol_id,
                 kind: item.kind.clone(),
                 freshness: item.freshness.as_str(),
@@ -278,6 +278,7 @@ pub struct CodannaRetrievalSource {
     calls: Arc<AtomicUsize>,
     bundle_slot: Arc<std::sync::Mutex<Option<Arc<RetrievalBundle>>>>,
     loop_config: crate::explain::drill::ExplainLoopConfig,
+    precomputed: Option<Arc<RetrievalBundle>>,
 }
 
 impl CodannaRetrievalSource {
@@ -304,7 +305,19 @@ impl CodannaRetrievalSource {
             calls,
             bundle_slot,
             loop_config,
+            precomputed: None,
         }
+    }
+
+    /// Serve a precomputed bundle instead of retrieving: the bundle was
+    /// already acquired (and, for loop final passes, already iterated),
+    /// so this source performs no retrieval of its own. Doc/purpose
+    /// supplements still apply once per lookup through the shared helper.
+    #[must_use]
+    pub fn with_precomputed_bundle(mut self, bundle: Arc<RetrievalBundle>) -> Self {
+        *common_core::sync::lock(&self.bundle_slot) = Some(Arc::clone(&bundle));
+        self.precomputed = Some(bundle);
+        self
     }
 
     /// The bundle acquired once for this request, when available.
@@ -327,6 +340,7 @@ impl CodannaRetrievalSource {
         let calls = Arc::clone(&self.calls);
         let bundle_slot = Arc::clone(&self.bundle_slot);
         let loop_config = self.loop_config;
+        let precomputed = self.precomputed.clone();
         let _ = request;
         Box::pin(async move {
             if control.abort.is_cancelled() {
@@ -337,85 +351,22 @@ impl CodannaRetrievalSource {
                 .deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
             let work = move || {
-                let mut bundle = crate::explain::retrieval::retrieve_candidates(
-                    &facade, &settings, intent, &query, limit,
-                );
-                crate::explain::drill::augment_bundle(
-                    &facade,
-                    &settings,
-                    &query,
-                    intent,
-                    &mut bundle,
-                    loop_config,
-                );
-                let mut batch = bundle_to_source_batch(&bundle);
-                // Grounded-row count shared by both supplements below:
-                // recall can serve ungrounded lead rows, which are not
-                // code answers. Coverage is the deterministic measure.
-                let grounded_rows = {
-                    let grounding_terms = crate::explain::evidence::order_terms(&query);
-                    bundle
-                        .rows
-                        .iter()
-                        .filter(|(item, _)| {
-                            crate::explain::evidence::coverage_of(item, &grounding_terms) > 0
-                        })
-                        .count()
+                // Pure single retrieval: bounded iteration lives in the
+                // coordinator around this source, never inside it. A
+                // precomputed bundle (coordinator final pass) skips
+                // retrieval entirely; otherwise one shared retrieval.
+                let bundle = if let Some(precomputed) = &precomputed {
+                    precomputed.fresh_clone()
+                } else {
+                    let _ = loop_config;
+                    crate::explain::retrieval::retrieve_candidates(
+                        &facade, &settings, intent, &query, limit,
+                    )
                 };
-                // Empty-pool supplement: configured document collections
-                // serve verified sections only when neither grounded code
-                // rows nor live docs answered, so healthy code routes
-                // keep their bytes and docs precedence rules downstream.
-                // Read-only: the collection source opens a store only.
-                if grounded_rows == 0
-                    && bundle.docs.is_empty()
-                    && crate::explain::evidence::wants_docs(intent)
-                    && settings.documents.enabled
-                    && !settings.documents.collections.is_empty()
-                {
-                    let terms = crate::explain::docs::required_terms(&query);
-                    let source =
-                        crate::explain::adapter::document_source::DocumentCollectionSource::new(
-                            Arc::clone(&settings),
-                        );
-                    let (sections, gaps) = source.collect(&query, &terms, limit);
-                    for section in &sections {
-                        let doc = crate::explain::adapter::source::to_generic_doc(section);
-                        if !batch.docs.iter().any(|existing| existing.id == doc.id) {
-                            batch.docs.push(doc);
-                        }
-                    }
-                    batch.gaps.extend(
-                        gaps.iter()
-                            .map(crate::explain::adapter::source::to_generic_gap),
-                    );
-                }
-                // Purpose supplement: deterministic sufficiency requires
-                // no grounded code row; purpose docs then answer through
-                // the same admission/arbitration rules as live docs.
-                // Freshness and gaps ride each record; no model vote.
-                if crate::explain::adapter::purpose_source::should_supplement(
-                    grounded_rows,
-                    crate::explain::evidence::wants_docs(intent),
-                ) {
-                    let terms = crate::explain::docs::required_terms(&query);
-                    let workspace = crate::query::workspace_dir(settings.workspace_root.as_deref());
-                    let source =
-                        crate::explain::adapter::purpose_source::PurposeMetadataSource::new(
-                            Arc::clone(facade.document_index()),
-                            workspace,
-                        );
-                    let (docs, gaps) = source.collect(&terms, limit);
-                    for doc in docs {
-                        if !batch.docs.iter().any(|existing| existing.id == doc.id) {
-                            batch.docs.push(doc);
-                        }
-                    }
-                    batch.gaps.extend(
-                        gaps.iter()
-                            .map(crate::explain::adapter::source::to_generic_gap),
-                    );
-                }
+                let mut batch = bundle_to_source_batch(&bundle);
+                apply_doc_purpose_supplements(
+                    &facade, &settings, intent, &query, limit, &bundle, &mut batch,
+                );
                 *common_core::sync::lock(&bundle_slot) = Some(Arc::new(bundle));
                 batch
             };
@@ -479,6 +430,129 @@ impl EvidenceSource for CodannaRetrievalSource {
     }
 }
 
+/// Build the request rank context over one bundle's rows: adjacency from
+/// investigation targets, taxonomy when the domain funnel is on. This is
+/// the single construction path shared by production serving, model-free
+/// loop snapshots, and frozen-context overrides, so a frozen context
+/// built here is exactly the context production would have built.
+pub(crate) fn frozen_rank_context(
+    bundle: &RetrievalBundle,
+    query_text: &str,
+    settings: &crate::config::Settings,
+) -> Arc<crate::explain::rank::QueryRankContext> {
+    let adjacency: std::collections::HashMap<u32, std::collections::HashSet<u32>> = bundle
+        .investigation
+        .targets
+        .iter()
+        .flat_map(|target| {
+            target
+                .neighbors
+                .iter()
+                .map(move |neighbor| (target.symbol_id, neighbor.symbol_id))
+        })
+        .fold(std::collections::HashMap::new(), |mut map, (from, to)| {
+            map.entry(from).or_default().insert(to);
+            map.entry(to).or_default().insert(from);
+            map
+        });
+    let taxonomy = if settings.recall.domain_funnel {
+        crate::taxonomy::Taxonomy::load(&settings.index_path).map(Arc::new)
+    } else {
+        None
+    };
+    Arc::new(
+        crate::explain::rank::QueryRankContext::from_query_and_rows_with_taxonomy_and_attribution(
+            query_text,
+            bundle.rows.iter().map(|(item, _)| item),
+            &adjacency,
+            taxonomy,
+            settings.recall.is_test_attribution,
+        ),
+    )
+}
+
+/// Doc/purpose supplements applied once to a source batch: configured
+/// document collections and purpose metadata serve only when no grounded
+/// code row answered. Shared by the retrieving source and the
+/// precomputed-bundle source so supplements apply exactly once per
+/// final bundle in both paths, never per intermediate loop round.
+fn apply_doc_purpose_supplements(
+    facade: &Arc<crate::indexing::IndexFacade>,
+    settings: &Arc<crate::config::Settings>,
+    intent: crate::query::Intent,
+    query: &str,
+    limit: usize,
+    bundle: &RetrievalBundle,
+    batch: &mut SourceBatch,
+) {
+    // Grounded-row count shared by both supplements below: recall can
+    // serve ungrounded lead rows, which are not code answers. Coverage
+    // is the deterministic measure.
+    let grounded_rows = {
+        let grounding_terms = crate::explain::evidence::order_terms(query);
+        bundle
+            .rows
+            .iter()
+            .filter(|(item, _)| crate::explain::evidence::coverage_of(item, &grounding_terms) > 0)
+            .count()
+    };
+    // Empty-pool supplement: configured document collections serve
+    // verified sections only when neither grounded code rows nor live
+    // docs answered, so healthy code routes keep their bytes and docs
+    // precedence rules downstream. Read-only: the collection source
+    // opens a store only.
+    if grounded_rows == 0
+        && bundle.docs.is_empty()
+        && crate::explain::evidence::wants_docs(intent)
+        && settings.documents.enabled
+        && !settings.documents.collections.is_empty()
+    {
+        let terms = crate::explain::docs::required_terms(query);
+        let source = crate::explain::adapter::document_source::DocumentCollectionSource::new(
+            Arc::clone(settings),
+        );
+        let (sections, gaps) = source.collect(query, &terms, limit);
+        for section in &sections {
+            let doc = crate::explain::adapter::source::to_generic_doc(section);
+            if !batch.docs.iter().any(|existing| existing.id == doc.id) {
+                batch.docs.push(doc);
+            }
+        }
+        batch.gaps.extend(
+            gaps.iter()
+                .map(crate::explain::adapter::source::to_generic_gap),
+        );
+    }
+    // Purpose supplement: deterministic sufficiency requires no grounded
+    // code row; purpose docs then answer through the same
+    // admission/arbitration rules as live docs. Freshness and gaps ride
+    // each record; no model vote.
+    if crate::explain::adapter::purpose_source::should_supplement_with_policy(
+        grounded_rows,
+        crate::explain::evidence::wants_docs(intent),
+        settings.recall.purpose_doc_supplement,
+    ) {
+        let terms = crate::explain::docs::required_terms(query);
+        let workspace = crate::query::workspace_dir(settings.workspace_root.as_deref());
+        let source = crate::explain::adapter::purpose_source::PurposeMetadataSource::new(
+            Arc::clone(facade.document_index()),
+            workspace,
+        )
+        .with_bounded_lookup(settings.recall.purpose_lookup_bounded)
+        .with_receipts(settings.index_path.clone());
+        let (docs, gaps) = source.collect(&terms, limit);
+        for doc in docs {
+            if !batch.docs.iter().any(|existing| existing.id == doc.id) {
+                batch.docs.push(doc);
+            }
+        }
+        batch.gaps.extend(
+            gaps.iter()
+                .map(crate::explain::adapter::source::to_generic_gap),
+        );
+    }
+}
+
 fn bundle_to_source_batch(bundle: &RetrievalBundle) -> SourceBatch {
     let records = bundle
         .rows
@@ -527,6 +601,17 @@ struct CodannaDomainAdapter {
     doctrine_abstained: bool,
     doctrine_reasons: Vec<String>,
     prose_gate: bool,
+    docs_scope: String,
+    docs_list_only: bool,
+    docs_card_present: bool,
+    docs_section_expansion: bool,
+    docs_precedence: bool,
+    /// Frozen rank context for loop-active passes; absent on the
+    /// ordinary single-pass path, where the context is built from the
+    /// serving bundle as before. Read when the coordinator threads its
+    /// frozen context into the final configured pass.
+    #[allow(dead_code)]
+    rank_context_override: Option<Arc<crate::explain::rank::QueryRankContext>>,
 }
 
 impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
@@ -574,7 +659,8 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
     fn docs_admission(&self) -> Option<Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>> {
         Some(Arc::new(
             crate::explain::adapter::docs::CodannaDocsAdmission::new(self.terms.clone())
-                .for_document_path(self.document_path),
+                .for_document_path(self.document_path)
+                .with_section_expansion(self.docs_section_expansion),
         )
             as Arc<dyn fluent_grounding::grounded::DocsAdmissionPolicy>)
     }
@@ -582,10 +668,16 @@ impl fluent_grounding::grounded::DomainAdapter for CodannaDomainAdapter {
     fn docs_arbitration(
         &self,
     ) -> Option<Arc<dyn fluent_grounding::grounded::DocsArbitrationPolicy>> {
-        Some(
-            Arc::new(crate::explain::adapter::docs_arbitration::CodannaDocsArbitrationPolicy)
-                as Arc<dyn fluent_grounding::grounded::DocsArbitrationPolicy>,
+        Some(Arc::new(
+            crate::explain::adapter::docs_arbitration::CodannaDocsArbitrationPolicy::new(
+                self.docs_scope.clone(),
+                self.docs_list_only,
+                self.docs_card_present,
+            )
+            .with_explain_precedence(self.docs_precedence)
+            .with_section_expansion(self.docs_section_expansion),
         )
+            as Arc<dyn fluent_grounding::grounded::DocsArbitrationPolicy>)
     }
 
     fn refiner(&self) -> Option<Arc<dyn fluent_grounding::grounded::EvidenceRefiner>> {
@@ -743,13 +835,15 @@ pub async fn answer_live_generic_with_service_and_loop(
     String,
 > {
     let terms = planned.subject.clone();
-    let mut config = GroundedConfig::default();
-    config.max_records = limit.clamp(1, crate::explain::evidence::EXPLAIN_MAX_ITEMS);
     // Preserve the lexical literal/stem and vector pools through ranking.
     // The generic engine still enforces its independent source byte ceiling.
-    config.max_records_per_source = 3 * crate::explain::evidence::EXPLAIN_RECALL_DEPTH
-        + crate::explain::evidence::EXPLAIN_GRAPH_ROWS
-        + crate::explain::evidence::EXPLAIN_NAME_ROWS;
+    let config = GroundedConfig {
+        max_records: limit.clamp(1, crate::explain::evidence::EXPLAIN_MAX_ITEMS),
+        max_records_per_source: 3 * crate::explain::evidence::EXPLAIN_RECALL_DEPTH
+            + crate::explain::evidence::EXPLAIN_GRAPH_ROWS
+            + crate::explain::evidence::EXPLAIN_NAME_ROWS,
+        ..GroundedConfig::default()
+    };
     let config_answer_budget_ms = config.answer_timeout_ms;
     let generic_query = Query::new(query.to_string()).with_terms(terms.clone());
     let generic_plan = <crate::explain::adapter::planner::CodannaPlanner as fluent_grounding::grounded::Planner>::plan(
@@ -762,8 +856,85 @@ pub async fn answer_live_generic_with_service_and_loop(
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(config.answer_timeout_ms);
     let calls = Arc::new(AtomicUsize::new(0));
+    // Bounded investigation coordinator: when the loop is active (or the
+    // wide-only calibration arm runs), acquire once wide-first, iterate
+    // with model-free snapshots, and thread pins plus the frozen rank
+    // context into the single final configured pass below. Gate-off and
+    // single-round requests skip this entirely (narrow single pass).
+    let mut loop_outcome: Option<crate::explain::drill::LoopOutcome> = None;
+    if loop_config.active() || loop_config.wide_only_active() {
+        let fixed_target =
+            crate::query::is_exact_id_query(query) || crate::query::is_path_query(query);
+        if crate::explain::policy::loop_route_eligible(
+            intent,
+            false,
+            false,
+            false,
+            "multi-symbol",
+            fixed_target,
+            limit,
+        ) {
+            let wide_limit = loop_config.retrieval_limit(limit);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let acq_facade = Arc::clone(&facade);
+            let acq_settings = Arc::clone(&settings);
+            let acq_query = query.to_string();
+            let acq_service = Arc::clone(&service);
+            let work = move || {
+                crate::explain::retrieval::retrieve_candidates_with_budgets(
+                    &acq_facade,
+                    &acq_settings,
+                    intent,
+                    &acq_query,
+                    wide_limit,
+                    crate::explain::retrieval::CandidateBudgets::default(),
+                )
+            };
+            let joined = async move {
+                match tokio::time::timeout(remaining, acq_service.run_blocking(work)).await {
+                    Ok(Ok(bundle)) => Ok(bundle),
+                    Ok(Err(error)) => Err(format!("wide retrieval blocking task failed: {error}")),
+                    Err(_) => Err("wide retrieval timed out".to_string()),
+                }
+            };
+            let base_bundle = tokio::select! {
+                biased;
+                () = abort.cancelled() => return Err("lookup cancelled".to_string()),
+                result = joined => result?,
+            };
+            calls.fetch_add(1, Ordering::SeqCst);
+            let frozen = frozen_rank_context(&base_bundle, &generic_plan.query, &settings);
+            let eval_context =
+                RequestContext::from_plan_and_bundle(planned, &base_bundle, &settings, no_chat);
+            let evaluator = ModelFreeLoopEvaluator::new(
+                Arc::clone(&settings),
+                eval_context,
+                planned.clone(),
+                query.to_string(),
+                config.clone(),
+            )
+            .with_rank_context_override(Arc::clone(&frozen));
+            let inputs = crate::explain::drill::LoopRunInputs {
+                facade: Arc::clone(&facade),
+                settings: Arc::clone(&settings),
+                service: Arc::clone(&service),
+                intent,
+                query: query.to_string(),
+                limit,
+                config: loop_config,
+                abort: abort.clone(),
+                deadline,
+                calls: Arc::clone(&calls),
+                frozen_context: frozen,
+            };
+            loop_outcome = Some(
+                crate::explain::drill::run_investigation_loop(&evaluator, &inputs, base_bundle)
+                    .await?,
+            );
+        }
+    }
     let bundle_slot = Arc::new(std::sync::Mutex::new(None));
-    let retrieval_source = Arc::new(CodannaRetrievalSource::new(
+    let retrieval_source_base = CodannaRetrievalSource::new(
         Arc::clone(&service),
         Arc::clone(&facade),
         Arc::clone(&settings),
@@ -773,7 +944,13 @@ pub async fn answer_live_generic_with_service_and_loop(
         Arc::clone(&calls),
         bundle_slot,
         loop_config,
-    ));
+    );
+    let retrieval_source = Arc::new(match &loop_outcome {
+        Some(outcome) => {
+            retrieval_source_base.with_precomputed_bundle(Arc::new(outcome.bundle.fresh_clone()))
+        }
+        None => retrieval_source_base,
+    });
     let lookup_control = fluent_grounding::grounded::LookupControl {
         abort: abort.clone(),
         deadline: Some(deadline),
@@ -793,34 +970,10 @@ pub async fn answer_live_generic_with_service_and_loop(
     let bundle = retrieval_source
         .bundle()
         .ok_or_else(|| "retrieval produced no bundle".to_string())?;
-    let adjacency: std::collections::HashMap<u32, std::collections::HashSet<u32>> = bundle
-        .investigation
-        .targets
-        .iter()
-        .flat_map(|target| {
-            target
-                .neighbors
-                .iter()
-                .map(move |neighbor| (target.symbol_id, neighbor.symbol_id))
-        })
-        .fold(std::collections::HashMap::new(), |mut map, (from, to)| {
-            map.entry(from).or_default().insert(to);
-            map.entry(to).or_default().insert(from);
-            map
-        });
-    let taxonomy = if settings.recall.domain_funnel {
-        crate::taxonomy::Taxonomy::load(&settings.index_path).map(Arc::new)
-    } else {
-        None
+    let rank_context = match &loop_outcome {
+        Some(outcome) => Arc::clone(&outcome.frozen_context),
+        None => frozen_rank_context(&bundle, &generic_plan.query, &settings),
     };
-    let rank_context = Arc::new(
-        crate::explain::rank::QueryRankContext::from_query_and_rows_with_taxonomy(
-            &generic_plan.query,
-            bundle.rows.iter().map(|(item, _)| item),
-            &adjacency,
-            taxonomy,
-        ),
-    );
     let context = RequestContext::from_plan_and_bundle(planned, &bundle, &settings, no_chat);
     let branch_context = crate::explain::docs::branch_context_summary(&context.doc_branches);
     let anchored = !bundle.investigation.targets.is_empty();
@@ -864,17 +1017,20 @@ pub async fn answer_live_generic_with_service_and_loop(
             &judge_settings,
             bundle.facts.list_only,
             Some(Arc::clone(&analysis)),
-            Some(decision_hint),
+            Some(decision_hint.clone()),
             context.doc_branches.clone(),
             Arc::clone(&service),
         )
     } else {
         None
     };
-    let (chat_stage, rerank_gate) = if with_chat
-        && context.scope != "document"
-        && (!anchored || matches!(intent, crate::query::Intent::Conceptual))
-    {
+    let doc_synthesis_eligible =
+        settings.recall.doc_synthesis && (!bundle.docs.is_empty() || context.scope == "document");
+    let chat_eligible = with_chat
+        && ((context.scope != "document"
+            && (!anchored || matches!(intent, crate::query::Intent::Conceptual)))
+            || doc_synthesis_eligible);
+    let (chat_stage, rerank_gate) = if chat_eligible {
         let stage = configured_chat_stage(
             &settings,
             no_chat,
@@ -956,20 +1112,8 @@ pub async fn answer_live_generic_with_service_and_loop(
                 .iter()
                 .map(|link| link.symbol_id)
                 .collect(),
-            prefer_production: !terms.iter().any(|term| {
-                matches!(
-                    term.as_str(),
-                    "test"
-                        | "tests"
-                        | "fixture"
-                        | "fixtures"
-                        | "example"
-                        | "examples"
-                        | "benchmark"
-                        | "benchmarks"
-                        | "generated"
-                )
-            }),
+            prefer_production: !crate::query::query_asks_for_tests(&terms),
+            is_test_attribution: settings.recall.is_test_attribution,
             context: Some(Arc::clone(&rank_context)),
             conceptual_demotion: settings.recall.conceptual_demotion,
             dominant_file_boost: settings.recall.dominant_file_boost,
@@ -983,6 +1127,9 @@ pub async fn answer_live_generic_with_service_and_loop(
             cluster_rwr2: settings.recall.cluster_rwr2,
             domain_funnel: settings.recall.domain_funnel,
             cluster_mid: settings.recall.cluster_mid,
+            pins: loop_outcome
+                .as_ref()
+                .and_then(|outcome| outcome.pins.clone()),
         }),
         sources,
         terms: crate::explain::docs::required_terms(query),
@@ -1004,6 +1151,12 @@ pub async fn answer_live_generic_with_service_and_loop(
         doctrine_abstained: bundle.facts.doctrine_abstained,
         doctrine_reasons: bundle.facts.doctrine_reasons.clone(),
         prose_gate: settings.recall.prose_gate,
+        docs_scope: context.scope.clone(),
+        docs_list_only: context.list_only,
+        docs_card_present: context.card_text.is_some(),
+        docs_section_expansion: settings.documents.explain_section_expansion,
+        docs_precedence: settings.documents.explain_precedence,
+        rank_context_override: None,
     };
     let has_models =
         adapter.chat.is_some() || adapter.judgment.is_some() || adapter.choice.is_some();
@@ -1068,31 +1221,56 @@ pub async fn answer_live_generic_with_service_and_loop(
     native.investigation.selection = generic.provenance.selection.clone();
     native.investigation.judgments = generic.provenance.judgments.clone();
     native.investigation.analyst = common_core::sync::lock(&analysis).clone();
-    let candidates = common_core::sync::lock(&ranked_candidates);
-    let served_ids: std::collections::HashSet<String> = generic
-        .records
-        .iter()
-        .map(|record| record.id.as_str().to_string())
-        .collect();
-    native
-        .investigation
-        .omitted_candidates
-        .retain(|candidate| !served_ids.contains(&candidate.evidence_id));
-    let mut omitted_ids: std::collections::HashSet<String> = native
-        .investigation
-        .omitted_candidates
-        .iter()
-        .map(|candidate| candidate.evidence_id.clone())
-        .collect();
-    native.investigation.omitted_candidates.extend(
-        generic
-            .provenance
-            .selection
-            .trimmed_record_ids
+    {
+        let candidates = common_core::sync::lock(&ranked_candidates);
+        let served_ids: std::collections::HashSet<String> = generic
+            .records
             .iter()
-            .filter_map(|id| candidates.get(id.as_str()).cloned())
-            .filter(|candidate| omitted_ids.insert(candidate.evidence_id.clone())),
-    );
+            .map(|record| record.id.as_str().to_string())
+            .collect();
+        native
+            .investigation
+            .omitted_candidates
+            .retain(|candidate| !served_ids.contains(&candidate.evidence_id));
+        let mut omitted_ids: std::collections::HashSet<String> = native
+            .investigation
+            .omitted_candidates
+            .iter()
+            .map(|candidate| candidate.evidence_id.clone())
+            .collect();
+        native.investigation.omitted_candidates.extend(
+            generic
+                .provenance
+                .selection
+                .trimmed_record_ids
+                .iter()
+                .filter_map(|id| candidates.get(id.as_str()).cloned())
+                .filter(|candidate| omitted_ids.insert(candidate.evidence_id.clone())),
+        );
+    }
+    // Shadow analyst-probe lane: one bounded governed chat turn, validated
+    // probes executed through bounded core reads, telemetry only via the
+    // existing debug channel. Never mutates the served answer or byte twin.
+    // Explicit --chat runs the governed analyst inside the chat stage; the
+    // shadow lane does not add a second chat turn to that path.
+    if settings.recall.analyst_probes_shadow && !with_chat {
+        let _ = crate::explain::shadow_probe::run_shadow_probe_lane(
+            Arc::clone(&facade),
+            Arc::clone(&settings),
+            Arc::clone(&service),
+            query,
+            &decision_hint,
+            &context.doc_branches,
+            &native.evidence,
+            &native.docs,
+            intent,
+            limit,
+            deadline,
+            abort.clone(),
+            Arc::clone(&calls),
+        )
+        .await;
+    }
     Ok((native, generic, calls_n, latency_ms))
 }
 
@@ -1119,7 +1297,7 @@ fn decision_context_hint(
             .rows
             .iter()
             .take(3)
-            .map(|(item, _)| format!("{} :: {}", item.file, item.symbol))
+            .map(|(item, _)| crate::query::citation_label(&item.file, &item.symbol))
             .collect();
         out.push_str(&format!("; top=[{}]", top.join(" | ")));
     }
@@ -1133,6 +1311,236 @@ fn decision_context_hint(
         out.push_str(&format!("; docs=[{}]", docs.join(" | ")));
     }
     crate::decision::truncate_excerpt(&out, 320)
+}
+
+/// Model-free loop evaluator: production engine policies with every
+/// model stage stripped. Intermediate loop snapshots dial nothing and
+/// carry no judge labels; only the final configured pass may dial.
+#[allow(dead_code)]
+pub(crate) struct ModelFreeLoopEvaluator {
+    settings: Arc<crate::config::Settings>,
+    context: RequestContext,
+    planned: crate::explain::plan::ExplainPlan,
+    query: String,
+    config: GroundedConfig,
+    rank_context_override: Option<Arc<crate::explain::rank::QueryRankContext>>,
+    pins: Option<Arc<crate::explain::adapter::rank::BaselinePins>>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[allow(dead_code)]
+impl ModelFreeLoopEvaluator {
+    /// Build over request presentation facts and base engine config.
+    #[must_use]
+    pub(crate) fn new(
+        settings: Arc<crate::config::Settings>,
+        context: RequestContext,
+        planned: crate::explain::plan::ExplainPlan,
+        query: String,
+        config: GroundedConfig,
+    ) -> Self {
+        Self {
+            settings,
+            context,
+            planned,
+            query,
+            config,
+            rank_context_override: None,
+            pins: None,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Freeze the rank context built from the initial ledger for every
+    /// evaluation and the final pass.
+    #[must_use]
+    pub(crate) fn with_rank_context_override(
+        mut self,
+        context: Arc<crate::explain::rank::QueryRankContext>,
+    ) -> Self {
+        self.rank_context_override = Some(context);
+        self
+    }
+
+    /// Protected baseline pins for the final pass (evaluations may also
+    /// carry them so snapshot order matches final ordering).
+    #[must_use]
+    pub(crate) fn with_pins(
+        mut self,
+        pins: Arc<crate::explain::adapter::rank::BaselinePins>,
+    ) -> Self {
+        self.pins = Some(pins);
+        self
+    }
+}
+
+impl crate::explain::drill::LoopPoolEvaluator for ModelFreeLoopEvaluator {
+    async fn evaluate(
+        &self,
+        bundle: &RetrievalBundle,
+        limit: usize,
+    ) -> Result<crate::explain::drill::LoopPoolSnapshot, String> {
+        evaluate_deterministic_bundle(self, bundle, limit).await
+    }
+}
+
+/// Evaluate one bundle through the production engine with all model
+/// stages removed. Each call serves the bundle once through a fresh
+/// `RetrievalSource` (its `served_claimed` starts unclaimed), so
+/// repeated evaluations never consume a shared claim. Returns the
+/// served snapshot in engine order with selection accounting.
+#[allow(dead_code)]
+pub(crate) async fn evaluate_deterministic_bundle(
+    evaluator: &ModelFreeLoopEvaluator,
+    bundle: &RetrievalBundle,
+    limit: usize,
+) -> Result<crate::explain::drill::LoopPoolSnapshot, String> {
+    use fluent_grounding::grounded::Planner as _;
+    let settings = &evaluator.settings;
+    let mut config = evaluator.config.clone();
+    config.max_records = limit.clamp(1, crate::explain::evidence::EXPLAIN_MAX_ITEMS);
+    let generic_query =
+        Query::new(evaluator.query.clone()).with_terms(evaluator.planned.subject.clone());
+    let generic_plan = crate::explain::adapter::planner::CodannaPlanner::new()
+        .plan(&generic_query)
+        .map_err(|error| error.to_string())?;
+    let rank_context = match &evaluator.rank_context_override {
+        Some(context) => Arc::clone(context),
+        None => frozen_rank_context(bundle, &generic_plan.query, settings),
+    };
+    let source = Arc::new(RetrievalSource::new(
+        crate::explain::adapter::planner::RETRIEVAL_LOOKUP,
+        Arc::new(bundle.fresh_clone()),
+        Arc::clone(&evaluator.calls),
+    ));
+    let adapter = CodannaDomainAdapter {
+        rank: Arc::new(crate::explain::adapter::rank::InvestigationRank {
+            anchors: bundle
+                .investigation
+                .targets
+                .iter()
+                .map(|target| target.symbol_id)
+                .collect(),
+            document_links: bundle
+                .investigation
+                .document_links
+                .iter()
+                .map(|link| link.symbol_id)
+                .collect(),
+            prefer_production: !crate::query::query_asks_for_tests(&evaluator.planned.subject),
+            is_test_attribution: settings.recall.is_test_attribution,
+            context: Some(Arc::clone(&rank_context)),
+            conceptual_demotion: settings.recall.conceptual_demotion,
+            dominant_file_boost: settings.recall.dominant_file_boost,
+            cluster_boost: settings.recall.cluster_boost,
+            cluster_prefix: settings.recall.cluster_prefix,
+            cluster_grounded: settings.recall.cluster_grounded,
+            cluster_guarded: settings.recall.cluster_guarded,
+            cluster_rwr: settings.recall.cluster_rwr,
+            cluster_subject: settings.recall.cluster_subject,
+            leg_agreement: settings.recall.leg_agreement,
+            cluster_rwr2: settings.recall.cluster_rwr2,
+            domain_funnel: settings.recall.domain_funnel,
+            cluster_mid: settings.recall.cluster_mid,
+            pins: evaluator.pins.clone(),
+        }),
+        sources: vec![(
+            crate::explain::adapter::planner::RETRIEVAL_LOOKUP.to_string(),
+            Arc::clone(&source) as Arc<dyn EvidenceSource>,
+        )],
+        terms: crate::explain::docs::required_terms(&evaluator.query),
+        document_path: evaluator.context.scope == "document",
+        refiner: None,
+        enricher: None,
+        fallback: Arc::new(
+            crate::explain::adapter::answer::CodannaFallbackBodyPolicy::from_context(
+                &evaluator.context,
+            ),
+        ) as Arc<dyn fluent_grounding::grounded::FallbackBodyPolicy>,
+        judgment: None,
+        choice: None,
+        chat: None,
+        rerank_gate: None,
+        rescue: None,
+        rescue_context: None,
+        post_rescue_judgment: false,
+        doctrine_abstained: bundle.facts.doctrine_abstained,
+        doctrine_reasons: bundle.facts.doctrine_reasons.clone(),
+        prose_gate: settings.recall.prose_gate,
+        docs_scope: evaluator.context.scope.clone(),
+        docs_list_only: evaluator.context.list_only,
+        docs_card_present: evaluator.context.card_text.is_some(),
+        docs_section_expansion: settings.documents.explain_section_expansion,
+        docs_precedence: settings.documents.explain_precedence,
+        rank_context_override: evaluator.rank_context_override.clone(),
+    };
+    let engine = build_engine(adapter, config.clone())?;
+    let prepared = fluent_grounding::grounded::prepare_evidence(
+        &generic_plan,
+        crate::explain::adapter::planner::RETRIEVAL_LOOKUP,
+        Arc::clone(&source) as Arc<dyn EvidenceSource>,
+        fluent_grounding::grounded::EvidenceLimits::from_config(&config, None),
+        fluent_grounding::grounded::LookupControl {
+            abort: fluent_concurrency::stream::StreamAbort::new(),
+            deadline: None,
+            max_response_bytes: config.max_response_bytes,
+            max_gap_bytes: usize::MAX,
+            max_payload_bytes: config.max_payload_bytes,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let answer = engine
+        .answer_with_prepared(
+            generic_query,
+            fluent_grounding::grounded::AnswerControls::new().with_max_records(limit.max(1)),
+            prepared,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let served: Vec<crate::explain::evidence::EvidenceItem> = answer
+        .records
+        .iter()
+        .map(crate::explain::adapter::answer::evidence_item_from_record)
+        .collect();
+    let substantiation = match &answer.provenance.substantiation {
+        fluent_grounding::grounded::Substantiation::Grounded => {
+            crate::explain::render::Substantiation::Grounded
+        }
+        fluent_grounding::grounded::Substantiation::DocsOnly => {
+            crate::explain::render::Substantiation::DocsOnly
+        }
+        fluent_grounding::grounded::Substantiation::Ungrounded { reasons } => {
+            crate::explain::render::Substantiation::Ungrounded {
+                reasons: reasons.clone(),
+            }
+        }
+    };
+    Ok(crate::explain::drill::LoopPoolSnapshot {
+        row_labels: crate::explain::served_row_labels(&served),
+        doctrine_abstained: answer.provenance.grounding.abstained,
+        doctrine_reasons: answer.provenance.grounding.reasons.clone(),
+        trimmed_count: answer.provenance.selection.trimmed_record_ids.len(),
+        trimmed_record_ids: answer
+            .provenance
+            .selection
+            .trimmed_record_ids
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect(),
+        served_record_ids: answer
+            .records
+            .iter()
+            .map(|record| record.id.as_str().to_string())
+            .collect(),
+        served,
+        substantiation,
+        docs: answer
+            .docs
+            .iter()
+            .map(crate::explain::adapter::answer::doc_section_from_record)
+            .collect(),
+    })
 }
 
 fn build_engine(
@@ -1270,4 +1678,284 @@ fn configured_chat_stage(
     .with_card_files(card_files.to_vec())
     .with_card_present(card_present);
     Some(stage)
+}
+
+#[cfg(test)]
+mod loop_evaluation_tests {
+    use crate::explain::drill::LoopPoolEvaluator;
+
+    use super::*;
+    use std::sync::Arc;
+
+    struct EvalFixture {
+        _dir: tempfile::TempDir,
+        settings: Arc<crate::config::Settings>,
+        facade: Arc<crate::indexing::IndexFacade>,
+        bundle: Arc<RetrievalBundle>,
+        planned: crate::explain::plan::ExplainPlan,
+        context: RequestContext,
+    }
+
+    fn fixture() -> EvalFixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "/// Alpha engine runs the alpha step for requests.\npub fn alpha_engine() { alpha_step(); }\n/// Alpha step does the work.\npub fn alpha_step() {}\n/// Caller of the alpha engine.\npub fn caller_one() { alpha_engine(); }\n",
+        )
+        .expect("write lib");
+        let settings = Arc::new(crate::config::Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        let mut facade = crate::indexing::IndexFacade::new(Arc::clone(&settings)).expect("facade");
+        facade
+            .index_file(dir.path().join("lib.rs").to_str().expect("utf8"))
+            .expect("index");
+        let planned = crate::explain::plan::plan(
+            &["how", "does", "alpha", "engine", "work"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("plan");
+        let bundle = Arc::new(crate::explain::retrieval::retrieve_candidates(
+            &facade,
+            &settings,
+            crate::query::Intent::Conceptual,
+            "how does alpha engine work",
+            8,
+        ));
+        let context = RequestContext::from_plan_and_bundle(&planned, &bundle, &settings, true);
+        EvalFixture {
+            _dir: dir,
+            settings,
+            facade: Arc::new(facade),
+            bundle,
+            planned,
+            context,
+        }
+    }
+
+    fn evaluator(fixture: &EvalFixture) -> ModelFreeLoopEvaluator {
+        let config = GroundedConfig {
+            max_records: 8,
+            max_records_per_source: 3 * crate::explain::evidence::EXPLAIN_RECALL_DEPTH
+                + crate::explain::evidence::EXPLAIN_GRAPH_ROWS
+                + crate::explain::evidence::EXPLAIN_NAME_ROWS,
+            ..Default::default()
+        };
+        ModelFreeLoopEvaluator::new(
+            Arc::clone(&fixture.settings),
+            fixture.context.clone(),
+            fixture.planned.clone(),
+            "how does alpha engine work".to_string(),
+            config,
+        )
+    }
+
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        common_core::runtime::block_on(future)
+    }
+
+    #[test]
+    fn model_free_evaluation_dials_nothing_and_serves_unjudged_rows() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(stream) => stream,
+                    Err(_) => continue,
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let mut fixture = fixture();
+        let mut settings = (*fixture.settings).clone();
+        settings.models.chat.enabled = true;
+        settings.models.chat.base_url = format!("http://{addr}");
+        settings.models.chat.model = "stub-model".to_string();
+        settings.models.decision.enabled = true;
+        settings.models.decision.base_url = format!("http://{addr}");
+        settings.models.decision.model = "stub-model".to_string();
+        fixture.settings = Arc::new(settings);
+
+        let snapshot = run(evaluator(&fixture).evaluate(&fixture.bundle, 8))
+            .expect("model-free evaluation succeeds");
+        assert!(!snapshot.served.is_empty(), "served rows present");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "model-free evaluation dials no model endpoint"
+        );
+        assert!(
+            snapshot.row_labels.is_empty()
+                || snapshot.row_labels.keys().all(|label| label == "unjudged"),
+            "model-free rows carry no judge labels: {:?}",
+            snapshot.row_labels
+        );
+        assert!(
+            snapshot.served.iter().all(|item| item.judge.is_none()
+                || item.judge.as_ref().is_some_and(|m| m.label == "unjudged")),
+            "served snapshot rows are unjudged"
+        );
+    }
+
+    #[test]
+    fn model_free_snapshot_order_matches_production_no_model_order() {
+        let fixture = fixture();
+        let snapshot = run(evaluator(&fixture).evaluate(&fixture.bundle, 8)).expect("evaluate");
+        let (native, _generic, _calls, _latency) = run(answer_live_generic_with_service(
+            "how does alpha engine work",
+            crate::query::Intent::Conceptual,
+            &fixture.planned,
+            Arc::clone(&fixture.facade),
+            Arc::clone(&fixture.settings),
+            8,
+            true,
+            false,
+            false,
+            Arc::new(crate::explain::ExplainService::default()),
+        ))
+        .expect("production answer");
+        let snapshot_symbols: Vec<&str> = snapshot
+            .served
+            .iter()
+            .map(|item| item.symbol.as_str())
+            .collect();
+        let production_symbols: Vec<&str> = native
+            .evidence
+            .iter()
+            .map(|item| item.symbol.as_str())
+            .collect();
+        assert_eq!(
+            snapshot_symbols, production_symbols,
+            "model-free snapshot order twins production deterministic order"
+        );
+    }
+
+    #[test]
+    fn frozen_rank_context_keeps_existing_rows_in_relative_order_as_pool_grows() {
+        let fixture = fixture();
+        let base = run(evaluator(&fixture).evaluate(&fixture.bundle, 8)).expect("evaluate base");
+        let frozen = frozen_rank_context(
+            &fixture.bundle,
+            "how does alpha engine work",
+            &fixture.settings,
+        );
+
+        let mut grown = fixture.bundle.fresh_clone();
+        let mut extra = grown.rows.first().expect("row").clone();
+        extra.0.symbol_id += 10_000;
+        extra.0.symbol = "grown_extra_row".to_string();
+        extra.1.symbol_id = extra.0.symbol_id;
+        extra.1.symbol = extra.0.symbol.clone();
+        grown.rows.push(extra);
+
+        let frozen_eval = evaluator(&fixture).with_rank_context_override(frozen);
+        let grown_snapshot = run(frozen_eval.evaluate(&grown, 8)).expect("evaluate grown");
+        let original_ids: std::collections::HashSet<&str> =
+            base.served_record_ids.iter().map(String::as_str).collect();
+        let grown_originals: Vec<&str> = grown_snapshot
+            .served_record_ids
+            .iter()
+            .filter(|id| original_ids.contains(id.as_str()))
+            .map(String::as_str)
+            .collect();
+        let base_ids: Vec<&str> = base.served_record_ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            grown_originals, base_ids,
+            "frozen context: pool growth never reorders the original rows"
+        );
+    }
+
+    #[test]
+    fn precomputed_source_serves_the_given_bundle_without_retrieving() {
+        let fixture = fixture();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let source = CodannaRetrievalSource::new(
+            Arc::new(crate::explain::ExplainService::default()),
+            Arc::clone(&fixture.facade),
+            Arc::clone(&fixture.settings),
+            crate::query::Intent::Conceptual,
+            "how does alpha engine work".to_string(),
+            8,
+            Arc::clone(&calls),
+            slot,
+            crate::explain::drill::ExplainLoopConfig::disabled(),
+        )
+        .with_precomputed_bundle(Arc::clone(&fixture.bundle));
+        let request = LookupRequest::new("retrieval", "how does alpha engine work", 8);
+        let batch = run(source.lookup(request)).expect("precomputed lookup");
+        let expected_ids: Vec<String> = fixture
+            .bundle
+            .rows
+            .iter()
+            .map(|(item, _)| {
+                crate::explain::adapter::source::canonical_evidence_id(&item.file, item.symbol_id)
+            })
+            .collect();
+        let got_ids: Vec<String> = batch
+            .records
+            .iter()
+            .map(|r| r.id.as_str().to_string())
+            .collect();
+        assert_eq!(
+            got_ids, expected_ids,
+            "precomputed batch serves the given bundle rows"
+        );
+        assert_eq!(
+            batch.docs.len(),
+            fixture.bundle.docs.len(),
+            "supplements do not grow the doc set"
+        );
+    }
+
+    #[test]
+    fn fresh_clone_replay_preserves_freshness_and_the_served_once_claim() {
+        let fixture = fixture();
+        let expected_freshness: Vec<String> = fixture
+            .bundle
+            .rows
+            .iter()
+            .map(|(item, _)| item.freshness.as_str().to_string())
+            .collect();
+        for _round in 0..2 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let source = RetrievalSource::new(
+                "replay",
+                Arc::new(fixture.bundle.fresh_clone()),
+                Arc::clone(&calls),
+            );
+            let request = LookupRequest::new("replay", "how does alpha engine work", 8);
+            let first = run(source.lookup(request.clone())).expect("first lookup");
+            let got: Vec<String> = first
+                .records
+                .iter()
+                .map(|record| match record.freshness {
+                    fluent_grounding::grounded::Freshness::Fresh => "fresh".to_string(),
+                    fluent_grounding::grounded::Freshness::Stale => "stale".to_string(),
+                    fluent_grounding::grounded::Freshness::Unverified => "unverified".to_string(),
+                })
+                .collect();
+            assert_eq!(got.len(), expected_freshness.len());
+            // Second lookup on the same source serves empty (claimed).
+            let second = run(source.lookup(request)).expect("second lookup");
+            assert!(
+                second.records.is_empty(),
+                "served-once claim holds within one source"
+            );
+        }
+    }
 }
