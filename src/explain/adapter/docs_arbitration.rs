@@ -26,8 +26,6 @@ pub struct CodannaDocsArbitrationPolicy {
     pub list_only: bool,
     /// Whether a project card was rendered for this request.
     pub card_present: bool,
-    /// Use deterministic task-value precedence instead of judge labels.
-    pub explain_precedence: bool,
     /// Allow structural admission expansion and sibling qualification.
     pub explain_section_expansion: bool,
 }
@@ -40,16 +38,8 @@ impl CodannaDocsArbitrationPolicy {
             scope: scope.into(),
             list_only,
             card_present,
-            explain_precedence: false,
             explain_section_expansion: false,
         }
-    }
-
-    /// Enable the deterministic docs precedence decision.
-    #[must_use]
-    pub fn with_explain_precedence(mut self, enabled: bool) -> Self {
-        self.explain_precedence = enabled;
-        self
     }
 
     /// Enable the structural docs admission expansion/qualification path.
@@ -87,21 +77,8 @@ impl fluent_grounding::grounded::DocsArbitrationPolicy for CodannaDocsArbitratio
         let code_terms = crate::explain::evidence::order_terms(&input.plan.query);
         let doc_terms = crate::explain::docs::required_terms(&input.plan.query);
         let route = input.plan.route.as_str();
-        let fixed_route = matches!(
-            self.scope.as_str(),
-            "file" | "document" | "project" | "single-symbol"
-        ) || route == crate::query::Intent::Exact.label();
         let mut withheld: Vec<fluent_grounding::grounded::EvidenceId> = Vec::new();
-        if crate::explain::evidence::docs_should_clear_with_policy(
-            &items,
-            &sections,
-            &code_terms,
-            &doc_terms,
-            fixed_route,
-            self.list_only,
-            self.explain_precedence,
-            self.explain_section_expansion,
-        ) {
+        if crate::explain::evidence::docs_should_clear(&items, &sections, &code_terms, &doc_terms) {
             withheld.extend(ids.iter().cloned());
         }
         // Qualification retain (moved from answer mapping): empty pools

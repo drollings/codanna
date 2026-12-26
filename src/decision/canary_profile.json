@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "model": "liquidai/d1-omni-2b",
+      "tolerance": 0.05,
+      "cases": [
+        {
+          "id": "forced-a",
+          "expected": [
+            {"label": "A", "mass": 0.7213407596499131},
+            {"label": "B", "mass": 0.2786592403500868}
+          ]
+        },
+        {
+          "id": "forced-yes",
+          "expected": [
+            {"label": "Yes", "mass": 0.5304754684767142},
+            {"label": "No", "mass": 0.4695245315232858}
+          ]
+        }
+      ]
+    }
+  ]
+}

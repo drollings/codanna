@@ -384,8 +384,10 @@ fn explain_tree_candidates_gate_prefers_verified_store_and_stays_read_only() {
     );
     assert!(off_docs.iter().all(|doc| doc.branch.is_none()));
 
-    // Index an existing store, then add an unindexed live doc: the gated
-    // explain path serves verified store candidates and skips live grep.
+    // Index an existing store, then add an unindexed live doc: the
+    // unified tree path serves verified store candidates merged with
+    // live-grep candidates (deduped by section identity), instead of
+    // preempting live grep with the tree result alone.
     build_store(&off);
     std::fs::write(
         root.path().join("docs/extra.md"),
@@ -402,12 +404,31 @@ fn explain_tree_candidates_gate_prefers_verified_store_and_stays_read_only() {
         bundle
             .docs
             .iter()
-            .all(|doc| doc.file == "docs/guide.md" && doc.store_verified),
-        "only verified indexed candidates serve before live grep: {:?}",
+            .any(|doc| doc.file == "docs/guide.md" && doc.store_verified),
+        "verified indexed candidates serve first: {:?}",
         bundle.docs
     );
     assert!(
-        bundle.docs.iter().all(|doc| doc.branch.is_some()),
+        bundle
+            .docs
+            .iter()
+            .any(|doc| doc.file == "docs/extra.md" && !doc.store_verified),
+        "live-grep candidates merge in instead of being preempted: {:?}",
+        bundle.docs
+    );
+    let identities: std::collections::HashSet<String> =
+        bundle.docs.iter().map(|doc| doc.identity_key()).collect();
+    assert_eq!(
+        identities.len(),
+        bundle.docs.len(),
+        "merged docs deduplicated"
+    );
+    assert!(
+        bundle
+            .docs
+            .iter()
+            .filter(|doc| doc.store_verified)
+            .all(|doc| doc.branch.is_some()),
         "tree candidates carry branch context: {:?}",
         bundle.docs
     );
@@ -417,16 +438,23 @@ fn explain_tree_candidates_gate_prefers_verified_store_and_stays_read_only() {
         "gated candidate reads never mutate the store"
     );
 
-    // Legacy tree_primary behavior remains untouched when the new gate is off.
+    // Canonical tree_primary selects the same unified flow as its
+    // deprecated alias: identical merged candidates either way.
     let mut legacy_tree = on.clone();
     legacy_tree.documents.explain_tree_candidates = false;
     legacy_tree.documents.tree_primary = true;
     let legacy_docs = doc_evidence(&legacy_tree, &indexer, query);
-    assert!(
+    assert_eq!(
         legacy_docs
             .iter()
-            .all(|doc| doc.file == "docs/guide.md" && doc.store_verified),
-        "existing opt-in tree path unchanged: {legacy_docs:?}"
+            .map(|doc| doc.identity_key())
+            .collect::<Vec<_>>(),
+        bundle
+            .docs
+            .iter()
+            .map(|doc| doc.identity_key())
+            .collect::<Vec<_>>(),
+        "tree_primary and its alias select one unified flow: {legacy_docs:?}"
     );
 }
 
@@ -618,6 +646,76 @@ fn explain_section_expansion_gate_adds_bounded_sibling_alternatives() {
 }
 
 #[test]
+fn section_expansion_never_admits_unqualified_siblings_on_negative_controls() {
+    use codanna::explain::docs::{EXPLAIN_DOC_ROWS, grep_scoped_with_gate};
+    let root = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("docs")).expect("docs dir");
+    std::fs::write(
+        root.path().join("docs/README.md"),
+        "# Guide\n\n## Slack integration\n\n### Slack webhook\n\nCodanna slack webhook posts alerts to a channel.\n\n### Redis caching\n\nRedis cache layer for sessions.\n\n### Postgres storage\n\nPostgres storage for records.\n",
+    )
+    .expect("readme writes");
+
+    // The Slack sibling qualifies on its own; its Redis/Postgres
+    // siblings share the parent heading but ground no query term, so
+    // expansion must not admit them merely for sharing the parent.
+    let on = grep_scoped_with_gate(
+        root.path(),
+        None,
+        "how does codanna integrate with slack?",
+        EXPLAIN_DOC_ROWS,
+        true,
+    );
+    assert!(
+        on.iter().any(|doc| doc.heading.contains("Slack")),
+        "qualified sibling serves: {on:?}"
+    );
+    assert!(
+        on.iter()
+            .all(|doc| !doc.heading.contains("Redis") && !doc.heading.contains("Postgres")),
+        "unqualified siblings never expand in: {on:?}"
+    );
+
+    // Fully negative control: nothing grounds the asked entity, so no
+    // section (seed or sibling) is admitted at all.
+    let none = grep_scoped_with_gate(
+        root.path(),
+        None,
+        "how does codanna integrate with telegram?",
+        EXPLAIN_DOC_ROWS,
+        true,
+    );
+    assert!(
+        none.iter().all(|doc| !doc.heading.contains("Redis")
+            && !doc.heading.contains("Postgres")
+            && !doc.heading.contains("Slack")),
+        "negative control admits no sibling by parentage: {none:?}"
+    );
+}
+
+#[test]
+fn docs_index_stale_gap_skips_admission_misses() {
+    let (root, _doc) = tree_doc_fixture();
+    let mut settings = settings_for(&root, false);
+    settings.documents.explain_tree_candidates = true;
+    build_store(&settings);
+    let indexer = build_index(&root, &settings);
+    // The store matches and live-verifies the guide (both tree hits
+    // verify), but no section admits this query (torpedo/margin/pencil
+    // ground nowhere): that is an admission miss, not a stale index,
+    // so no stale gap may fire.
+    let bundle = bundle_for(&settings, &indexer, "widget torpedo margin pencil");
+    assert!(
+        bundle
+            .doc_gaps
+            .iter()
+            .all(|gap| gap.kind != "docs-index-stale"),
+        "admission miss is not staleness: {:?}",
+        bundle.doc_gaps
+    );
+}
+
+#[test]
 fn explain_section_expansion_gate_serves_old_index_changelog_and_env_docs() {
     use codanna::explain::docs::{EXPLAIN_DOC_ROWS, grep_scoped_with_gate};
     let root = TempDir::new().expect("tempdir");
@@ -666,4 +764,67 @@ fn explain_section_expansion_gate_serves_old_index_changelog_and_env_docs() {
                     .any(|part| part.contains("Environment Variables"))),
         "gated ancestor admission serves env docs: {env_on:?}"
     );
+}
+
+#[test]
+fn shadow_store_probe_uses_read_only_reader_and_preserves_served_bytes() {
+    let doc = padded(
+        "# Widget guide\n\n## Initialize (Northwind, Contoso)\n\nRun `curl https://init.example.test/widget | sh` to initialize the widget.\n",
+    );
+    let root = docs_fixture(
+        &[("guide.md", &doc)],
+        "pub fn parse_input(text: &str) -> usize { text.len() }\n",
+    );
+    let mut settings = settings_for(&root, true);
+    build_store(&settings);
+    let indexer = build_index(&root, &settings);
+    let query = "what are the ways to initialize the widget?";
+    let store_path = settings.index_path.join("documents");
+    let before = snapshot_dir(&store_path);
+    settings.recall.debug_flow = false;
+    let quiet = doc_evidence(&settings, &indexer, query);
+    settings.recall.debug_flow = true;
+    let probed = doc_evidence(&settings, &indexer, query);
+    assert_eq!(
+        quiet
+            .iter()
+            .map(|section| (section.identity_key(), section.text.clone()))
+            .collect::<Vec<_>>(),
+        probed
+            .iter()
+            .map(|section| (section.identity_key(), section.text.clone()))
+            .collect::<Vec<_>>(),
+        "shadow probe telemetry never changes served docs"
+    );
+    assert_eq!(
+        before,
+        snapshot_dir(&store_path),
+        "shadow probe shares the read-only store reader"
+    );
+
+    // Missing store: the probe declines without creating anything.
+    let empty_root = docs_fixture(
+        &[("guide.md", &doc)],
+        "pub fn parse_input(text: &str) -> usize { text.len() }\n",
+    );
+    let empty_settings = settings_for(&empty_root, true);
+    let mut debug_settings = empty_settings.clone();
+    debug_settings.recall.debug_flow = true;
+    let mut indexer =
+        IndexFacade::new(std::sync::Arc::new(debug_settings.clone())).expect("facade builds");
+    indexer
+        .index_file(
+            empty_root
+                .path()
+                .join("sample.rs")
+                .to_str()
+                .expect("utf8 path"),
+        )
+        .expect("index code");
+    let missing = doc_evidence(&debug_settings, &indexer, query);
+    assert!(
+        missing.iter().all(|section| !section.store_verified),
+        "absent store probe declines without creating a store"
+    );
+    assert!(!debug_settings.index_path.join("documents").exists());
 }

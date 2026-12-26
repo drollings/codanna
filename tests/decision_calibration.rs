@@ -220,3 +220,52 @@ fn decision_calibration_local_backend_unmet_without_model() {
 fn decision_calibration_enforcement_battery_live_only() {
     panic!("requires a live backend and earned thresholds; see the calibration report");
 }
+
+#[test]
+fn choice_battery_is_frozen_with_controls_and_improves_top1() {
+    use codanna::decision::{load_choice_goldens, sweep_choice_report};
+    let goldens = load_choice_goldens().expect("choice battery parses");
+    assert!(goldens.cases.len() >= 8);
+    assert!(goldens.cases.iter().any(|c| c.control));
+    assert!(goldens.cases.iter().any(|c| !c.control));
+    // Synthetic oracle: each case's first acceptable winner at high confidence.
+    let observed: Vec<Option<(usize, f32)>> = goldens
+        .cases
+        .iter()
+        .map(|case| Some((case.acceptable[0], 0.95)))
+        .collect();
+    let report = sweep_choice_report(&goldens, &observed, "scripted", "decision");
+    assert!(report.bars_met, "{}", report.postmortem);
+    let selected = report.selected.as_ref().expect("act selected");
+    assert_eq!(selected.act, 0.4, "first passing ascending act bracket");
+    assert!(selected.review <= selected.act);
+    assert!(report.candidates.iter().all(|row| row.harmful_floats == 0));
+    assert!(report.candidates.iter().all(|row| row.control_fires == 0));
+    let winning = report
+        .candidates
+        .iter()
+        .find(|row| row.act == selected.act)
+        .unwrap();
+    assert!(winning.top1 > winning.baseline_top1);
+    assert!(winning.helpful_floats > 0);
+    // Flipping a control's acceptable first row to an unacceptable winner
+    // fails closed at every act bar.
+    let mut bad = observed.clone();
+    let control_index = goldens
+        .cases
+        .iter()
+        .position(|case| case.control)
+        .expect("control case");
+    let control = &goldens.cases[control_index];
+    let bad_position = (0..control.excerpts.len())
+        .find(|index| !control.acceptable.contains(index))
+        .expect("control has a non-acceptable position");
+    bad[control_index] = Some((bad_position, 0.99));
+    let rejected = sweep_choice_report(&goldens, &bad, "scripted", "decision");
+    assert!(!rejected.bars_met);
+    assert!(rejected.selected.is_none());
+    // Missing verdicts fail closed too.
+    let missing: Vec<Option<(usize, f32)>> = vec![None; goldens.cases.len()];
+    let rejected = sweep_choice_report(&goldens, &missing, "scripted", "decision");
+    assert!(!rejected.bars_met);
+}

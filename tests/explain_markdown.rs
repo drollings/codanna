@@ -796,6 +796,88 @@ fn ambiguity_identity_adds_symbol_id_and_distinguisher_only_behind_gate() {
 }
 
 #[test]
+fn promoted_presentation_defaults_render_absence_and_identity() {
+    // Default presentation config: inline absence caveats and ambiguity
+    // identity are on; rollback settings turn them back off.
+    let config = codanna::config::PresentationConfig::default();
+    assert!(config.inline_absence_gap && config.ambiguous_identity);
+    assert!(!config.card_closed_fences && !config.docs_lead_suppresses_related);
+    let policy = codanna::explain::render::presentation_policy(false, &config);
+
+    let mut absent_answer = answer(
+        "conceptual",
+        "body prose",
+        vec![item("alpha", "src/lib.rs", "Function")],
+        Vec::new(),
+        vec![Gap {
+            kind: "unresolved-reference".to_string(),
+            detail: "'MissingThing' did not resolve in the indexed workspace".to_string(),
+        }],
+    );
+    absent_answer.subject = vec!["missingthing".to_string()];
+    let md = render_markdown_with_policy(&absent_answer, false, &policy);
+    assert!(
+        md.contains("Unresolved reference:"),
+        "default inline caveat rides: {md}"
+    );
+    let json = render_answer_json_with_policy(&absent_answer, &policy);
+    assert!(
+        json["caveats"]
+            .as_array()
+            .expect("caveats")
+            .iter()
+            .any(|c| c
+                .as_str()
+                .is_some_and(|s| s.contains("Unresolved reference:"))),
+        "JSON twin carries the same caveat: {json:?}"
+    );
+    assert_eq!(
+        json["evidence"],
+        render_answer_json_with_policy(&absent_answer, &PRESENTATION_LEGACY)["evidence"],
+        "JSON evidence unchanged by the presentation default"
+    );
+
+    let mut first = item("collect", "src/a.rs", "Function");
+    first.symbol_id = 11;
+    first.signature = "pub fn collect(items: &[u32]) -> u32".to_string();
+    let mut second = item("collect", "src/b.rs", "Struct");
+    second.symbol_id = 22;
+    second.signature = "pub struct collect".to_string();
+    let ambiguous = answer(
+        "definition",
+        "body prose",
+        vec![first, second],
+        Vec::new(),
+        vec![Gap {
+            kind: "ambiguity".to_string(),
+            detail: "'collect' matches 2 symbol(s): symbol_id:11, symbol_id:22".to_string(),
+        }],
+    );
+    let md = render_markdown_with_policy(&ambiguous, false, &policy);
+    assert!(
+        md.contains("symbol_id:11") && md.contains("symbol_id:22"),
+        "default identity suffixes ride: {md}"
+    );
+    assert!(
+        !md.contains("src/a.rs:") && !md.contains("src/b.rs:"),
+        "no line numbers in citations: {md}"
+    );
+    // Control: a plain answer with no absence/ambiguity is unchanged.
+    let plain = answer(
+        "conceptual",
+        "body prose",
+        vec![item("alpha", "src/lib.rs", "Function")],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(
+        render_markdown_with_policy(&plain, false, &policy),
+        render_markdown_with_policy(&plain, false, &PRESENTATION_LEGACY),
+        "non-absence/non-ambiguity control bytes unchanged"
+    );
+}
+
+#[test]
 fn citation_label_is_the_single_display_formatter() {
     assert_eq!(
         codanna::query::citation_label("src/lib.rs", "alpha"),

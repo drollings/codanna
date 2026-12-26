@@ -5,7 +5,7 @@
 //! harness judges one excerpt set through two backends and tallies
 //! agreement without serving anything.
 
-use super::client::{DecideBackend, DecideClient, ProbeOutcome};
+use super::client::{DecideBackend, DecideClient, ProbeOutcome, ScoreVerdict};
 use super::local::LocalDecideBackend;
 use super::points::DecisionPoint;
 use crate::config::Settings;
@@ -188,6 +188,18 @@ pub fn judge_choice_best(
     state: &str,
     excerpts: &[String],
 ) -> Option<usize> {
+    judge_choice_best_verdict(backend, settings, state, excerpts).map(|(position, _)| position)
+}
+
+/// Choice winner plus the measured verdict that selected it: the verdict is
+/// what a calibrated registry gate authorizes before any order move.
+#[must_use]
+pub fn judge_choice_best_verdict(
+    backend: &JudgeBackend,
+    settings: &Settings,
+    state: &str,
+    excerpts: &[String],
+) -> Option<(usize, ScoreVerdict)> {
     choice_best_for_point(
         backend,
         settings,
@@ -209,6 +221,17 @@ pub fn disambiguate_best(
     state: &str,
     excerpts: &[String],
 ) -> Option<usize> {
+    disambiguate_best_verdict(backend, settings, state, excerpts).map(|(position, _)| position)
+}
+
+/// Disambiguation winner plus its measured verdict (calibrated gate input).
+#[must_use]
+pub fn disambiguate_best_verdict(
+    backend: &JudgeBackend,
+    settings: &Settings,
+    state: &str,
+    excerpts: &[String],
+) -> Option<(usize, ScoreVerdict)> {
     choice_best_for_point(
         backend,
         settings,
@@ -230,7 +253,7 @@ fn choice_best_for_point(
     state: &str,
     excerpts: &[String],
     point: DecisionPoint,
-) -> Option<usize> {
+) -> Option<(usize, ScoreVerdict)> {
     let spec = point.spec(settings);
     choice_best_for_spec(backend, state, excerpts, &spec)
 }
@@ -240,7 +263,7 @@ fn choice_best_for_spec(
     state: &str,
     excerpts: &[String],
     spec: &fluent_decision::decision::QuestionSpec,
-) -> Option<usize> {
+) -> Option<(usize, ScoreVerdict)> {
     if excerpts.len() < 2 {
         return None;
     }
@@ -272,9 +295,9 @@ fn choice_best_for_spec(
     let outcome = client
         .judge_choice(state, &candidates, &spec.prompt_template)
         .ok()?;
-    let winner = outcome.verdicts.first()?;
+    let winner = outcome.verdicts.first()?.clone();
     let position = keys.iter().position(|key| key == &winner.label)?;
-    order.get(position).copied()
+    order.get(position).copied().map(|index| (index, winner))
 }
 
 /// Build this role's judge, if any. The decision leg follows

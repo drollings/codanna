@@ -1,12 +1,13 @@
-//! Substantiation precedence: one shared rule, two render homes.
+//! Substantiation precedence: one shared rule and one adapter policy.
 //!
-//! `decide_pool` owns the native `substantiation_of` precedence exactly:
+//! `decide_pool` owns the substantiation precedence exactly:
 //! documentation substantiates on its own, an unjudged pool falls back to
 //! top-row content, otherwise the grounding gate's own doubt vetoes even a
 //! partial row, and judge labels rank rows without overriding gate
-//! abstention. Native `explain::substantiation_of` and the generic
-//! `CodannaSubstantiationPolicy` below both run this helper; neither keeps
-//! a second precedence table.
+//! abstention. `CodannaSubstantiationPolicy` is the only policy: serving
+//! adds the live-witness/abstention vetoes and optional prose gate before
+//! delegating to the same helper; measuring fixtures construct it without
+//! those serving checks. No second policy or precedence table exists.
 
 /// Outcome kinds shared by both homes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,10 +86,37 @@ pub fn is_verdict(label: &str) -> bool {
 
 /// Adapter substantiation policy: native precedence over the generic pool.
 ///
-/// Effective labels (last relevance advisory, else payload snapshot mark)
-/// reproduce `substantiation_of` exactly, including the unjudged-pool
-/// top-row rule and gate-abstention veto. No second precedence table.
-pub struct CodannaSubstantiationPolicy;
+/// One policy owns both homes: serving adds the live-witness/abstention
+/// vetoes and optional prose gate, then every home runs the shared
+/// [`decide_pool`] precedence. Measuring fixtures construct with
+/// [`CodannaSubstantiationPolicy::measuring`]; serving constructs with
+/// [`CodannaSubstantiationPolicy::serving`]. Effective labels (last
+/// relevance advisory, else payload snapshot mark) reproduce
+/// `substantiation_of` exactly, including the unjudged-pool top-row rule
+/// and gate-abstention veto. No second policy or precedence table.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodannaSubstantiationPolicy {
+    require_verified: bool,
+    prose_gate: bool,
+}
+
+impl CodannaSubstantiationPolicy {
+    /// Legacy measuring policy for synthetic/calibration fixtures.
+    #[must_use]
+    pub fn measuring() -> Self {
+        Self::default()
+    }
+
+    /// Serving policy: live-witness requirement, abstention veto, and the
+    /// opt-in prose gate over the shared precedence.
+    #[must_use]
+    pub fn serving(prose_gate: bool) -> Self {
+        Self {
+            require_verified: true,
+            prose_gate,
+        }
+    }
+}
 
 impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationPolicy {
     fn substantiate(
@@ -96,6 +124,27 @@ impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationP
         input: fluent_grounding::grounded::SubstantiationInput<'_>,
     ) -> fluent_grounding::grounded::Substantiation {
         use crate::explain::adapter::payload::CodannaPayloadCodec;
+        use fluent_grounding::grounded::Substantiation;
+
+        if self.require_verified {
+            if input.docs.is_empty()
+                && !input.records.is_empty()
+                && !input
+                    .records
+                    .iter()
+                    .any(|record| record.freshness.is_fresh())
+            {
+                return Substantiation::Ungrounded {
+                    reasons: vec!["no served code citation verified against live bytes".into()],
+                };
+            }
+            if input.docs.is_empty() && input.grounding.abstained {
+                return Substantiation::Ungrounded {
+                    reasons: input.grounding.reasons.clone(),
+                };
+            }
+        }
+
         let labels: Vec<Option<String>> = input
             .records
             .iter()
@@ -106,6 +155,42 @@ impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationP
             .iter()
             .flatten()
             .any(|label| matches!(label.as_str(), "relevant" | "partial"));
+
+        if self.prose_gate {
+            use crate::explain::policy::{ProseDecision, ProseFacts, gated_prose_decision};
+            let mut relevant = 0usize;
+            let mut partial = 0usize;
+            let mut has_verdicts = false;
+            for label in labels.iter().flatten() {
+                match label.as_str() {
+                    "relevant" => {
+                        relevant += 1;
+                        has_verdicts = true;
+                    }
+                    "partial" => {
+                        partial += 1;
+                        has_verdicts = true;
+                    }
+                    "irrelevant" => {
+                        has_verdicts = true;
+                    }
+                    _ => {}
+                }
+            }
+            let facts = ProseFacts {
+                relevant,
+                partial,
+                docs_present: !input.docs.is_empty(),
+                doctrine_abstained: input.grounding.abstained,
+                has_verdicts,
+            };
+            if let ProseDecision::Withhold { reason } = gated_prose_decision(true, &facts) {
+                return Substantiation::Ungrounded {
+                    reasons: vec![reason.to_string()],
+                };
+            }
+        }
+
         let top_contentful = input
             .records
             .first()
@@ -121,69 +206,9 @@ impl fluent_grounding::grounded::SubstantiationPolicy for CodannaSubstantiationP
         };
         let (kind, reasons) = decide_pool(&facts);
         match kind {
-            PoolKind::Grounded => fluent_grounding::grounded::Substantiation::Grounded,
-            PoolKind::DocsOnly => fluent_grounding::grounded::Substantiation::DocsOnly,
-            PoolKind::Ungrounded => {
-                fluent_grounding::grounded::Substantiation::Ungrounded { reasons }
-            }
+            PoolKind::Grounded => Substantiation::Grounded,
+            PoolKind::DocsOnly => Substantiation::DocsOnly,
+            PoolKind::Ungrounded => Substantiation::Ungrounded { reasons },
         }
-    }
-}
-
-/// Serving requires a verified witness for narrative. The legacy policy
-/// remains available to calibration fixtures with synthetic records. The
-/// optional prose gate additionally requires the named relevant-row floor
-/// from `crate::explain::policy`; disabled reproduces legacy exactly.
-pub(crate) struct VerifiedSubstantiation {
-    pub(crate) prose_gate: bool,
-}
-
-impl fluent_grounding::grounded::SubstantiationPolicy for VerifiedSubstantiation {
-    fn substantiate(
-        &self,
-        input: fluent_grounding::grounded::SubstantiationInput<'_>,
-    ) -> fluent_grounding::grounded::Substantiation {
-        use fluent_grounding::grounded::Substantiation;
-        if input.docs.is_empty()
-            && !input.records.is_empty()
-            && !input
-                .records
-                .iter()
-                .any(|record| record.freshness.is_fresh())
-        {
-            return Substantiation::Ungrounded {
-                reasons: vec!["no served code citation verified against live bytes".into()],
-            };
-        }
-        if input.docs.is_empty() && input.grounding.abstained {
-            return Substantiation::Ungrounded {
-                reasons: input.grounding.reasons.clone(),
-            };
-        }
-        if self.prose_gate {
-            use crate::explain::adapter::payload::CodannaPayloadCodec;
-            use crate::explain::policy::{ProseDecision, ProseFacts, gated_prose_decision};
-            let mut relevant = 0usize;
-            let mut partial = 0usize;
-            for record in input.records.iter() {
-                match CodannaPayloadCodec::effective_judge_label(record).as_deref() {
-                    Some("relevant") => relevant += 1,
-                    Some("partial") => partial += 1,
-                    _ => {}
-                }
-            }
-            let facts = ProseFacts {
-                relevant,
-                partial,
-                docs_present: !input.docs.is_empty(),
-                doctrine_abstained: input.grounding.abstained,
-            };
-            if let ProseDecision::Withhold { reason } = gated_prose_decision(true, &facts) {
-                return Substantiation::Ungrounded {
-                    reasons: vec![reason.to_string()],
-                };
-            }
-        }
-        CodannaSubstantiationPolicy.substantiate(input)
     }
 }

@@ -1,8 +1,197 @@
 //! Documentation-store fallback and doc-candidate collection.
 
+use std::path::{Path, PathBuf};
+
 use crate::documents::tree::DocBranchContext;
 
 use super::*;
+
+/// One read-only accessor for existing document stores. All lexical
+/// fallback/probe readers resolve collection scope, open the store, search,
+/// and live-verify through this type; no caller keeps its own store policy.
+struct DocStoreReader<'a> {
+    config: &'a Settings,
+    root: &'a Path,
+}
+
+/// One bounded lexical scan request shared by tree and fallback readers.
+struct LexicalScanRequest<'a> {
+    collections: &'a [(String, Vec<PathBuf>)],
+    search_text: &'a str,
+    terms: &'a [String],
+    hits_per_collection: usize,
+    section_cap: usize,
+    candidate_cap: Option<usize>,
+    time_budget: Option<(&'a std::time::Instant, u128)>,
+}
+
+/// Bounded lexical scan result; callers map caps onto their own gaps.
+struct LexicalScanOutcome {
+    sections: Vec<DocSection>,
+    timed_out: bool,
+    candidate_cap_hit: bool,
+}
+
+impl<'a> DocStoreReader<'a> {
+    fn new(config: &'a Settings, root: &'a Path) -> Self {
+        Self { config, root }
+    }
+
+    fn store_path(&self) -> PathBuf {
+        self.config.index_path.join("documents")
+    }
+
+    fn store_has_meta(&self) -> bool {
+        self.store_path().join("tantivy").join("meta.json").exists()
+    }
+
+    fn open_existing(&self) -> Result<crate::documents::DocumentStore, String> {
+        crate::documents::DocumentStore::open_existing(self.store_path())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Canonical collection scope in deterministic name order, skipping
+    /// collections whose configured paths do not resolve.
+    fn scoped_collections(&self) -> Vec<(String, Vec<PathBuf>)> {
+        let mut names: Vec<&String> = self.config.documents.collections.keys().collect();
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            let Some(collection) = self.config.documents.collections.get(name) else {
+                continue;
+            };
+            let paths: Vec<PathBuf> = collection
+                .paths
+                .iter()
+                .filter_map(|path| configured_doc_path(self.root, path))
+                .collect();
+            if !paths.is_empty() {
+                out.push((name.clone(), paths));
+            }
+        }
+        out
+    }
+
+    /// Shadow-probe scope: all collection names plus existing raw roots and
+    /// the workspace root (diagnostic containment, never serving scope).
+    fn shadow_scope(&self) -> (Vec<String>, Vec<PathBuf>) {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut collections: Vec<String> = Vec::new();
+        for (name, collection) in &self.config.documents.collections {
+            collections.push(name.clone());
+            for path in &collection.paths {
+                if path.exists() {
+                    roots.push(path.clone());
+                }
+            }
+        }
+        if let Some(workspace) = self.config.workspace_root.as_deref() {
+            if workspace.exists() {
+                roots.push(workspace.to_path_buf());
+            }
+        }
+        (collections, roots)
+    }
+
+    fn search_lexical(
+        &self,
+        store: &crate::documents::DocumentStore,
+        collection: &str,
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::documents::store::SearchResult>, String> {
+        store
+            .search_lexical(&crate::documents::SearchQuery {
+                text: text.to_string(),
+                collection: Some(collection.to_string()),
+                limit,
+                ..Default::default()
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn verify_lexical_hit(
+        &self,
+        hit: &crate::documents::store::SearchResult,
+        paths: &[PathBuf],
+        terms: &[String],
+    ) -> Option<DocSection> {
+        crate::explain::docs::from_store_hit_with_workspace(hit, paths, Some(self.root), terms)
+    }
+
+    fn verify_shadow_hit(
+        &self,
+        hit: &crate::documents::store::SearchResult,
+        roots: &[PathBuf],
+        terms: &[String],
+    ) -> Option<DocSection> {
+        crate::explain::docs::from_store_hit(hit, roots, terms)
+    }
+
+    /// The one bounded lexical reader: per collection, search, live-verify
+    /// each hit, and apply the caller's admission/expansion filter with
+    /// identity dedupe and explicit caps.
+    fn scan_lexical(
+        &self,
+        store: &crate::documents::DocumentStore,
+        request: &LexicalScanRequest<'_>,
+        mut accept: impl FnMut(&mut DocSection) -> bool,
+    ) -> LexicalScanOutcome {
+        let mut sections = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut checked = 0usize;
+        let mut timed_out = false;
+        let mut candidate_cap_hit = false;
+        'collections: for (collection, paths) in request.collections {
+            if sections.len() >= request.section_cap {
+                break;
+            }
+            if let Some((started, budget)) = request.time_budget
+                && started.elapsed().as_millis() > budget
+            {
+                timed_out = true;
+                break;
+            }
+            let Ok(found) = self.search_lexical(
+                store,
+                collection,
+                request.search_text,
+                request.hits_per_collection,
+            ) else {
+                continue;
+            };
+            for hit in found.iter().take(request.hits_per_collection) {
+                if sections.len() >= request.section_cap {
+                    break 'collections;
+                }
+                if let Some(cap) = request.candidate_cap
+                    && checked >= cap
+                {
+                    candidate_cap_hit = true;
+                    break 'collections;
+                }
+                checked += 1;
+                let Some(mut section) = self.verify_lexical_hit(hit, paths, request.terms) else {
+                    continue;
+                };
+                if !accept(&mut section) {
+                    continue;
+                }
+                if seen.insert(section.identity_key()) {
+                    sections.push(section);
+                    if sections.len() >= request.section_cap {
+                        break 'collections;
+                    }
+                }
+            }
+        }
+        LexicalScanOutcome {
+            sections,
+            timed_out,
+            candidate_cap_hit,
+        }
+    }
+}
 
 /// Serve the documentation sections that ground the question, and let the
 /// composed prose cite them: a doc citation is evidence like any other.
@@ -38,9 +227,10 @@ fn shadow_store_probe(config: &Settings, query: &str) {
         );
         return;
     }
-    let store_path = config.index_path.join("documents");
+    let root = workspace_dir(config.workspace_root.as_deref());
+    let reader = DocStoreReader::new(config, &root);
     let started = std::time::Instant::now();
-    let store = match crate::documents::DocumentStore::open_existing(&store_path) {
+    let store = match reader.open_existing() {
         Ok(store) => store,
         Err(detail) => {
             debug_emit(
@@ -56,23 +246,10 @@ fn shadow_store_probe(config: &Settings, query: &str) {
         }
     };
     let terms = doc_required_terms(query);
-    // Allowed roots: configured collection paths (existing dirs/files only).
-    // Reads never widen outside these roots; the adapter enforces containment.
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    let mut collections: Vec<String> = Vec::new();
-    for (name, collection) in &config.documents.collections {
-        collections.push(name.clone());
-        for path in &collection.paths {
-            if path.exists() {
-                roots.push(path.clone());
-            }
-        }
-    }
-    if let Some(workspace) = config.workspace_root.as_deref() {
-        if workspace.exists() {
-            roots.push(workspace.to_path_buf());
-        }
-    }
+    // Allowed roots come from the shared shadow scope: existing configured
+    // collection paths plus an existing workspace root; reads never widen
+    // outside these roots (the adapter enforces containment).
+    let (collections, roots) = reader.shadow_scope();
     if roots.is_empty() {
         debug_emit(
             true,
@@ -89,18 +266,13 @@ fn shadow_store_probe(config: &Settings, query: &str) {
     let mut checked = 0usize;
     // One lookup per eligible request: try collections in sorted order,
     // stop at the first verified section to bound work.
-    let mut sorted = collections.clone();
+    let mut sorted = collections;
     sorted.sort();
     for collection in sorted.iter().take(2) {
         if started.elapsed().as_millis() > SHADOW_TIME_MS {
             break;
         }
-        let found = match store.search_lexical(&crate::documents::SearchQuery {
-            text: query.to_string(),
-            collection: Some(collection.clone()),
-            limit: SHADOW_LIMIT,
-            ..Default::default()
-        }) {
+        let found = match reader.search_lexical(&store, collection, query, SHADOW_LIMIT) {
             Ok(found) => found,
             Err(detail) => {
                 debug_emit(
@@ -110,7 +282,7 @@ fn shadow_store_probe(config: &Settings, query: &str) {
                     &[
                         ("eligible", "true".to_string()),
                         ("collection", collection.clone()),
-                        ("fault", format!("{detail}")),
+                        ("fault", detail),
                     ],
                 );
                 continue;
@@ -118,7 +290,7 @@ fn shadow_store_probe(config: &Settings, query: &str) {
         };
         for hit in found.iter().take(SHADOW_LIMIT) {
             checked += 1;
-            if crate::explain::docs::from_store_hit(hit, &roots, &terms).is_some() {
+            if reader.verify_shadow_hit(hit, &roots, &terms).is_some() {
                 verified += 1;
                 break;
             }
@@ -263,14 +435,21 @@ impl<'a> DocumentTreeFirst<'a> {
 
     pub(crate) fn enabled(&self, allowed: Option<&[PathBuf]>) -> bool {
         self.config.documents.enabled
-            && (self.config.documents.tree_primary || self.config.documents.explain_tree_candidates)
+            && self.tree_requested()
             && !self.config.documents.collections.is_empty()
             && allowed.is_some_and(|paths| !paths.is_empty())
     }
 
+    /// One tree-activation decision: `tree_primary` is canonical and
+    /// `explain_tree_candidates` is its deprecated compatibility
+    /// alias; both select the same unified collection flow.
+    fn tree_requested(&self) -> bool {
+        self.config.documents.tree_primary || self.config.documents.explain_tree_candidates
+    }
+
     fn live_siblings(&self, seed: &DocSection, terms: &[String]) -> Vec<DocSection> {
         let mut bases = vec![self.root.to_path_buf()];
-        for (_, paths) in self.collections() {
+        for (_, paths) in DocStoreReader::new(self.config, self.root).scoped_collections() {
             for path in paths {
                 if path.is_dir() {
                     bases.push(path);
@@ -301,42 +480,21 @@ impl<'a> DocumentTreeFirst<'a> {
         Vec::new()
     }
 
-    fn collections(&self) -> Vec<(String, Vec<PathBuf>)> {
-        let mut names: Vec<&String> = self.config.documents.collections.keys().collect();
-        names.sort();
-        let mut out = Vec::new();
-        for name in names {
-            let Some(collection) = self.config.documents.collections.get(name) else {
-                continue;
-            };
-            let paths: Vec<PathBuf> = collection
-                .paths
-                .iter()
-                .filter_map(|path| configured_doc_path(self.root, path))
-                .collect();
-            if !paths.is_empty() {
-                out.push((name.clone(), paths));
-            }
-        }
-        out
-    }
-
     fn collect(
         &self,
         terms: &[String],
         query: &str,
         limit: usize,
     ) -> Result<DocCandidateCollection, Gap> {
-        let store_path = self.config.index_path.join("documents");
-        if !store_path.join("tantivy").join("meta.json").exists() {
+        let reader = DocStoreReader::new(self.config, self.root);
+        if !reader.store_has_meta() {
             return Ok(DocCandidateCollection::default());
         }
-        let store =
-            crate::documents::DocumentStore::open_existing(&store_path).map_err(|error| Gap {
-                kind: "docs-index-unavailable".into(),
-                detail: format!("indexed document tree unavailable: {error}"),
-            })?;
-        let collections = self.collections();
+        let store = reader.open_existing().map_err(|error| Gap {
+            kind: "docs-index-unavailable".into(),
+            detail: format!("indexed document tree unavailable: {error}"),
+        })?;
+        let collections = reader.scoped_collections();
         if collections.is_empty() {
             return Ok(DocCandidateCollection::default());
         }
@@ -377,56 +535,34 @@ impl<'a> DocumentTreeFirst<'a> {
             terms,
             cap,
         );
-        let mut attempted = set.total_matched;
+        let unverified = set.total_unverified;
         let mut sections = set.sections;
         sections.retain_mut(|section| {
             crate::explain::docs::admit_verified_section_with_expansion(section, terms, expansion)
         });
-        // Bounded existing-store lexical fallback for the gated explain
+        // Bounded existing-store lexical fallback for the tree
         // candidate path: legacy chunk-only stores have no tree branches.
-        if self.config.documents.explain_tree_candidates && sections.is_empty() {
-            let mut seen: std::collections::HashSet<String> =
-                sections.iter().map(DocSection::identity_key).collect();
-            for (collection, paths) in &scoped {
-                if sections.len() >= cap {
-                    break;
-                }
-                let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
-                    text: search_text.clone(),
-                    collection: Some(collection.clone()),
-                    limit: STORE_FALLBACK_HITS,
-                    ..Default::default()
-                }) else {
-                    continue;
-                };
-                attempted += found.len();
-                for hit in found.iter().take(STORE_FALLBACK_HITS) {
-                    if sections.len() >= cap {
-                        break;
-                    }
-                    let Some(mut section) = crate::explain::docs::from_store_hit_with_workspace(
-                        hit,
-                        paths,
-                        Some(self.root),
-                        terms,
-                    ) else {
-                        continue;
-                    };
-                    if !crate::explain::docs::admit_verified_section_with_expansion(
-                        &mut section,
-                        terms,
-                        expansion,
-                    ) {
-                        continue;
-                    }
-                    if !seen.insert(section.identity_key()) {
-                        continue;
-                    }
-                    sections.push(section);
-                }
-            }
+        if self.tree_requested() && sections.is_empty() {
+            let outcome = reader.scan_lexical(
+                &store,
+                &LexicalScanRequest {
+                    collections: &scoped,
+                    search_text: &search_text,
+                    terms,
+                    hits_per_collection: STORE_FALLBACK_HITS,
+                    section_cap: cap,
+                    candidate_cap: None,
+                    time_budget: None,
+                },
+                |section| {
+                    crate::explain::docs::admit_verified_section_with_expansion(
+                        section, terms, expansion,
+                    )
+                },
+            );
+            sections.extend(outcome.sections);
         }
-        if self.config.documents.explain_tree_candidates && attempted > 0 && sections.is_empty() {
+        if self.tree_requested() && unverified > 0 && sections.is_empty() {
             gaps.push(Gap {
                 kind: "docs-index-stale".into(),
                 detail: "indexed document candidates failed live verification or scope; serving live documentation"
@@ -533,26 +669,12 @@ fn store_fallback_sections(
     root: &std::path::Path,
     terms: &[String],
 ) -> Result<Vec<DocSection>, Gap> {
-    let store_path = config.index_path.join("documents");
-    let store =
-        crate::documents::DocumentStore::open_existing(&store_path).map_err(|error| Gap {
-            kind: "docs-index-unavailable".into(),
-            detail: format!("indexed documentation fallback unavailable: {error}"),
-        })?;
-    let mut collections: Vec<(String, Vec<std::path::PathBuf>)> = config
-        .documents
-        .collections
-        .iter()
-        .filter_map(|(name, collection)| {
-            let paths: Vec<_> = collection
-                .paths
-                .iter()
-                .filter_map(|path| configured_doc_path(root, path))
-                .collect();
-            (!paths.is_empty()).then_some((name.clone(), paths))
-        })
-        .collect();
-    collections.sort_by_key(|(name, _)| name.clone());
+    let reader = DocStoreReader::new(config, root);
+    let store = reader.open_existing().map_err(|error| Gap {
+        kind: "docs-index-unavailable".into(),
+        detail: format!("indexed documentation fallback unavailable: {error}"),
+    })?;
+    let collections = reader.scoped_collections();
     // Query the lookup with content terms only: generic how-to frame nouns
     // and question fillers would otherwise dominate the literal-term match
     // with chunks that merely repeat them.
@@ -587,45 +709,43 @@ fn store_fallback_sections(
         section.store_verified = true;
         return Ok(vec![section]);
     }
-    let mut checked = 0usize;
-    for (collection, paths) in collections.iter().take(STORE_FALLBACK_COLLECTIONS) {
-        if started.elapsed().as_millis() > STORE_FALLBACK_TIME_MS {
-            return Err(Gap {
-                kind: "docs-index-cap".into(),
-                detail: format!(
-                    "indexed documentation lookup reached its {STORE_FALLBACK_TIME_MS} ms budget"
-                ),
-            });
-        }
-        let Ok(found) = store.search_lexical(&crate::documents::SearchQuery {
-            text: search_text.clone(),
-            collection: Some(collection.clone()),
-            limit: STORE_FALLBACK_HITS,
-            ..Default::default()
-        }) else {
-            continue;
-        };
-        for hit in found.iter().take(STORE_FALLBACK_HITS) {
-            if checked >= STORE_FALLBACK_CANDIDATES {
-                return Err(Gap {
-                    kind: "docs-index-cap".into(),
-                    detail: format!(
-                        "checked {STORE_FALLBACK_CANDIDATES} indexed document leads without a verified answer"
-                    ),
-                });
-            }
-            checked += 1;
-            let Some(mut section) =
-                crate::explain::docs::from_store_hit_with_workspace(hit, paths, Some(root), terms)
-            else {
-                continue;
-            };
-            if !admits_store_direct(&section, terms) {
-                continue;
+    let outcome = reader.scan_lexical(
+        &store,
+        &LexicalScanRequest {
+            collections: &scoped,
+            search_text: &search_text,
+            terms,
+            hits_per_collection: STORE_FALLBACK_HITS,
+            section_cap: 1,
+            candidate_cap: Some(STORE_FALLBACK_CANDIDATES),
+            time_budget: Some((&started, STORE_FALLBACK_TIME_MS)),
+        },
+        |section| {
+            if !admits_store_direct(section, terms) {
+                return false;
             }
             section.store_verified = true;
-            return Ok(vec![section]);
-        }
+            true
+        },
+    );
+    if outcome.candidate_cap_hit {
+        return Err(Gap {
+            kind: "docs-index-cap".into(),
+            detail: format!(
+                "checked {STORE_FALLBACK_CANDIDATES} indexed document leads without a verified answer"
+            ),
+        });
+    }
+    if outcome.timed_out {
+        return Err(Gap {
+            kind: "docs-index-cap".into(),
+            detail: format!(
+                "indexed documentation lookup reached its {STORE_FALLBACK_TIME_MS} ms budget"
+            ),
+        });
+    }
+    if let Some(section) = outcome.sections.into_iter().next() {
+        return Ok(vec![section]);
     }
     if collections.len() > STORE_FALLBACK_COLLECTIONS {
         return Err(Gap {
@@ -677,12 +797,46 @@ pub(crate) fn collect_doc_candidates(
                     .docs
                     .retain(|doc| !evidence.card_files.contains(&doc.file));
                 if !collected.docs.is_empty() {
+                    // Unified flow: tree/store candidates never preempt
+                    // live grep. Live candidates merge after verified
+                    // tree candidates, deduped by section identity and
+                    // bounded by the same row cap.
+                    let (live_docs, live_gaps) =
+                        crate::explain::docs::grep_scoped_with_gaps_and_gate(
+                            &root,
+                            allowed.as_deref(),
+                            query,
+                            EXPLAIN_DOC_ROWS,
+                            config.documents.explain_section_expansion,
+                        );
+                    let mut gaps = collected.gaps;
+                    gaps.extend(live_gaps);
+                    let mut seen: std::collections::HashSet<String> = collected
+                        .docs
+                        .iter()
+                        .map(DocSection::identity_key)
+                        .collect();
+                    for doc in live_docs {
+                        if collected.docs.len() >= EXPLAIN_DOC_ROWS {
+                            break;
+                        }
+                        if evidence.card_files.contains(&doc.file) {
+                            continue;
+                        }
+                        if seen.insert(doc.identity_key()) {
+                            collected.docs.push(doc);
+                        }
+                    }
                     let files: std::collections::HashSet<&str> =
                         collected.docs.iter().map(|doc| doc.file.as_str()).collect();
                     collected
                         .branches
                         .retain(|branch| files.contains(branch.file.as_str()));
-                    return collected;
+                    return DocCandidateCollection {
+                        docs: collected.docs,
+                        gaps,
+                        branches: collected.branches,
+                    };
                 }
                 tree_gaps.extend(collected.gaps);
             }
@@ -786,83 +940,6 @@ pub fn docs_should_clear(
     code_answers && !maximally_on_topic
 }
 
-/// Deterministic docs-precedence facts from row/section structure only.
-/// No judge label, confidence, or margin participates.
-#[must_use]
-pub fn docs_precedence_facts(
-    items: &[EvidenceItem],
-    docs: &[DocSection],
-    code_terms: &[String],
-    doc_terms: &[String],
-    fixed_route: bool,
-    list_only: bool,
-    expansion_enabled: bool,
-) -> crate::explain::policy::DocsPrecedenceFacts {
-    let mut grounded = 0usize;
-    let mut fresh_grounded = 0usize;
-    let mut definition_grounded = 0usize;
-    for item in items {
-        if coverage_of(item, code_terms) == 0 {
-            continue;
-        }
-        grounded += 1;
-        if item.freshness == Freshness::Fresh {
-            fresh_grounded += 1;
-        }
-        if is_definition_kind(&item.kind) {
-            definition_grounded += 1;
-        }
-    }
-    let doc_qualified = docs.iter().any(|doc| {
-        crate::explain::docs::qualifies_with_expansion(doc, doc_terms, expansion_enabled)
-    });
-    let doc_max_coverage = docs.iter().map(|doc| doc.coverage).max().unwrap_or(0);
-    let doc_heading_hit = docs.iter().any(|doc| doc.heading_hit);
-    crate::explain::policy::DocsPrecedenceFacts {
-        code_rows: items.len(),
-        grounded_code_rows: grounded,
-        fresh_grounded_code_rows: fresh_grounded,
-        definition_grounded_code_rows: definition_grounded,
-        code_terms: code_terms.len(),
-        doc_terms: doc_terms.len(),
-        doc_max_coverage,
-        doc_heading_hit,
-        doc_qualified,
-        fixed_route,
-        list_only,
-    }
-}
-
-/// Post-judgment docs clearing with the optional deterministic precedence
-/// gate. Disabled reproduces [`docs_should_clear`] byte-for-byte; enabled
-/// replaces judge labels with structural task-value facts.
-#[must_use]
-pub fn docs_should_clear_with_policy(
-    items: &[EvidenceItem],
-    docs: &[DocSection],
-    code_terms: &[String],
-    doc_terms: &[String],
-    fixed_route: bool,
-    list_only: bool,
-    precedence_enabled: bool,
-    expansion_enabled: bool,
-) -> bool {
-    let legacy = docs_should_clear(items, docs, code_terms, doc_terms);
-    if !precedence_enabled {
-        return legacy;
-    }
-    let facts = docs_precedence_facts(
-        items,
-        docs,
-        code_terms,
-        doc_terms,
-        fixed_route,
-        list_only,
-        expansion_enabled,
-    );
-    crate::explain::policy::gated_docs_precedence_decision(true, legacy, &facts)
-}
-
 pub(crate) fn collect_docs(
     config: &Settings,
     intent: Intent,
@@ -885,20 +962,7 @@ pub(crate) fn collect_docs(
     // the question is commentary at best, and concision is the point. A
     // code row clears docs only when it both grounds a term and was
     // judged relevant or partial: lexical coincidence is not an answer.
-    let fixed_route = matches!(
-        evidence.scope.as_str(),
-        "file" | "document" | "project" | "single-symbol"
-    ) || evidence.card_text.is_some();
-    if docs_should_clear_with_policy(
-        &evidence.items,
-        &evidence.docs,
-        &code_terms,
-        &doc_terms,
-        fixed_route,
-        evidence.list_only,
-        config.documents.explain_precedence,
-        config.documents.explain_section_expansion,
-    ) {
+    if docs_should_clear(&evidence.items, &evidence.docs, &code_terms, &doc_terms) {
         evidence.docs.clear();
         evidence.doc_branches.clear();
         return;
@@ -907,4 +971,3 @@ pub(crate) fn collect_docs(
         .answer_keys
         .extend(evidence.docs.iter().map(DocSection::citation));
 }
-use std::path::{Path, PathBuf};

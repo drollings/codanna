@@ -44,140 +44,11 @@ pub struct Investigation {
     pub judgments: Vec<fluent_grounding::grounded::JudgmentAudit>,
     pub analyst: Option<super::adapter::analysis::AnalysisReport>,
     pub omitted_candidates: Vec<Candidate>,
-    /// Bounded investigation-loop report; omitted from JSON while the loop
-    /// is inactive so single-pass output bytes stay unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loop_report: Option<LoopReport>,
     /// Full symbol card for an expressly resolved single-symbol lookup:
     /// metadata and all relationship lists shared with `retrieve describe`.
     /// Omitted for other routes so existing output bytes stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_context: Option<crate::symbol::context::SymbolContext>,
-}
-
-/// Deterministic accounting for one bounded investigation loop. Records
-/// only structural decisions, counts, and budgets — never model output or
-/// confidence scores.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct LoopReport {
-    /// `stop` or `drill` for the final decision.
-    pub decision: String,
-    /// Machine-readable deterministic reason.
-    pub reason: String,
-    /// Configured maximum total rounds.
-    pub max_rounds: usize,
-    /// Total rounds used, including the initial retrieval.
-    pub rounds_used: usize,
-    /// Candidate limit used for the initial wide retrieval.
-    pub retrieval_limit: usize,
-    /// Per-follow-up-round raw retrieval character budget.
-    pub round_chars: usize,
-    /// Raw retrieval characters used by each follow-up round.
-    pub chars_per_round: Vec<usize>,
-    /// Seed citations drilled, in order.
-    pub seeds: Vec<String>,
-    /// Follow-up rows appended to the candidate pool.
-    pub rows_added: usize,
-    /// Follow-up documentation sections appended to the pool.
-    pub docs_added: usize,
-    /// Per-round typed accounting; empty on the single-pass path.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rounds: Vec<LoopRoundRecord>,
-    /// Closed-reason reject counts across all lanes.
-    #[serde(default, skip_serializing_if = "LoopRejectCounts::is_zero")]
-    pub reject_counts: LoopRejectCounts,
-    /// Rows inspected by the initial wide survey acquisition.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub wide_survey_rows_inspected: usize,
-    /// Pre-ledger omission identities retained in the ledger.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omissions_retained: usize,
-    /// Pre-ledger omissions beyond the retention cap (exact count).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omissions_overflow: usize,
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-/// One follow-up round's typed accounting. Charges are raw inspected
-/// characters counted before dedupe/filter admission.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct LoopRoundRecord {
-    /// Round number (initial acquisition is round one).
-    pub round: usize,
-    /// Lanes executed this round, in execution order.
-    pub actions: Vec<super::policy::LoopActionKind>,
-    /// Planned lanes not started because a budget, row, inspect, abort,
-    /// or deadline stop fired first; omitted while empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub actions_not_run: Vec<super::policy::LoopActionKind>,
-    /// Raw characters inspected across lanes this round.
-    pub chars_inspected: usize,
-    /// Raw characters of admitted rows this round.
-    pub chars_admitted: usize,
-    /// Candidate rows inspected across lanes this round.
-    pub rows_inspected: usize,
-    /// Rows appended to the ledger this round.
-    pub rows_added: usize,
-    /// Documentation sections appended this round.
-    pub docs_added: usize,
-    /// Candidates skipped when budget/row/inspect caps bound the round.
-    pub budget_skipped: usize,
-}
-
-/// Closed-reason reject tallies for follow-up candidates. Reasons are
-/// the admission closed set plus accounting-bound reasons.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct LoopRejectCounts {
-    /// Stale or unverified candidates.
-    pub stale: usize,
-    /// Fixture/test-path candidates on non-test asks.
-    pub fixture: usize,
-    /// Kind-demoted candidates.
-    pub kind_demoted: usize,
-    /// Candidates with no subject/grounded/explicit relevance.
-    pub unrelated: usize,
-    /// Candidates beyond the candidate-pool cap.
-    pub pool_cap: usize,
-    /// Candidates beyond the per-round row cap.
-    pub row_cap: usize,
-    /// Candidates beyond char/inspect budgets.
-    pub round_budget: usize,
-    /// Candidates already in the ledger (or already rejected).
-    pub duplicate: usize,
-}
-
-impl LoopRejectCounts {
-    /// Whether every count is zero (serde omission predicate).
-    #[must_use]
-    pub fn is_zero(&self) -> bool {
-        self.stale == 0
-            && self.fixture == 0
-            && self.kind_demoted == 0
-            && self.unrelated == 0
-            && self.pool_cap == 0
-            && self.row_cap == 0
-            && self.round_budget == 0
-            && self.duplicate == 0
-    }
-
-    /// Increment the named closed reason; unknown reasons are ignored
-    /// by construction of the closed set at call sites.
-    pub fn record(&mut self, reason: &str) {
-        match reason {
-            "stale" => self.stale += 1,
-            "fixture" => self.fixture += 1,
-            "kind-demoted" => self.kind_demoted += 1,
-            "unrelated" => self.unrelated += 1,
-            "pool-cap" => self.pool_cap += 1,
-            "row-cap" => self.row_cap += 1,
-            "round-budget" => self.round_budget += 1,
-            "duplicate" => self.duplicate += 1,
-            _ => {}
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,6 +84,24 @@ impl Candidate {
             reason,
         }
     }
+}
+
+/// Canonical total order for omitted-candidate audits: evidence id,
+/// citation, symbol id, then the remaining descriptive fields. Sorting
+/// at assembly and at projection keeps the audit identical regardless
+/// of pool insertion or hash iteration order, so capped prefixes are
+/// stable across runs.
+pub fn sort_omitted_candidates(candidates: &mut [Candidate]) {
+    candidates.sort_by(|a, b| {
+        a.evidence_id
+            .cmp(&b.evidence_id)
+            .then_with(|| a.citation.cmp(&b.citation))
+            .then_with(|| a.symbol_id.cmp(&b.symbol_id))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.phase.cmp(b.phase))
+            .then_with(|| a.reason.cmp(b.reason))
+            .then_with(|| a.freshness.cmp(b.freshness))
+    });
 }
 
 #[derive(Debug, Clone, Serialize)]

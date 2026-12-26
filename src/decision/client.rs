@@ -911,6 +911,21 @@ pub fn truncate_excerpt(text: &str, cap: usize) -> String {
     fluent_llm::truncate_excerpt(text, cap)
 }
 
+/// Headroom reserved from the whole-answer deadline for non-judge stages.
+pub const JUDGE_DEADLINE_RESERVE_MS: u64 = 3_000;
+
+/// Whole-answer-bounded per-attempt judge timeout: keep a configured budget
+/// (cold model loads are legitimate) while never letting one attempt outlive
+/// the answer budget minus the fixed reserve. Mirrors the working deadline
+/// the live adapter already gives model stages.
+#[must_use]
+pub fn bounded_judge_timeout_ms(configured_ms: u64, answer_timeout_ms: u64) -> u64 {
+    let ceiling = answer_timeout_ms
+        .saturating_sub(JUDGE_DEADLINE_RESERVE_MS)
+        .max(1);
+    configured_ms.max(1).min(ceiling)
+}
+
 /// Estimated-token budget per systemone POST in [`DecideClient::judge_batch`].
 /// Under the llama-server physical batch default (1024 tokens) with
 /// headroom for state and server-side prompt assembly. The shared

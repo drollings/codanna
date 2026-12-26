@@ -15,7 +15,6 @@ use tantivy::{
     tokenizer::{NgramTokenizer, TextAnalyzer},
 };
 
-mod capability_node;
 mod codec;
 mod purpose;
 mod query;

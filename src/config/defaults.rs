@@ -132,6 +132,18 @@ pub(super) fn default_recall_syntax_navigation() -> bool {
 pub(super) fn default_recall_policy_gate() -> bool {
     false
 }
+pub(super) fn default_recall_absent_subject_admission() -> bool {
+    true
+}
+pub(super) fn default_recall_prose_gate() -> bool {
+    true
+}
+pub(super) fn default_recall_premise_admission() -> bool {
+    true
+}
+pub(super) fn default_recall_enrich_all_edges() -> bool {
+    true
+}
 
 /// Documentation retrieval/policy gates default off until calibrated.
 pub(crate) fn default_documents_explain_gate() -> bool {
@@ -144,6 +156,12 @@ pub(super) fn default_capability_tree_gate() -> bool {
 }
 pub(super) fn default_presentation_flag() -> bool {
     false
+}
+pub(super) fn default_presentation_inline_absence_gap() -> bool {
+    true
+}
+pub(super) fn default_presentation_ambiguous_identity() -> bool {
+    true
 }
 /// Compact default JSON audit projection after same-index calibration
 /// (median default JSON chars reduced, zero row/citation/caveat drift).

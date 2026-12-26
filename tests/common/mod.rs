@@ -760,17 +760,17 @@ fn decision_stub_reply(body: &str, winner: &str, label: &str) -> String {
                     }),
                 );
             } else {
-                let (num, name) = match label {
-                    "partial" => ("1", "partial"),
-                    "irrelevant" => ("0", "irrelevant"),
-                    _ => ("2", "relevant"),
+                let (num, alt, name) = match label {
+                    "partial" => ("1", "0", "partial"),
+                    "irrelevant" => ("0", "1", "irrelevant"),
+                    _ => ("2", "1", "relevant"),
                 };
                 answers.insert(
                     key.clone(),
                     serde_json::json!({
                         "type": "score",
-                        "probabilities": { num: 0.9, "0": 0.1 },
-                        "legend": { num: {"label": name}, "0": {"label": "irrelevant"} },
+                        "probabilities": { num: 0.9, alt: 0.1 },
+                        "legend": { num: {"label": name}, alt: {"label": "alternate"} },
                     }),
                 );
             }

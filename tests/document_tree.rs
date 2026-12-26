@@ -705,8 +705,9 @@ fn tree_primary_uses_verified_tree_first_and_skips_live_grep_on_hit() {
     let root = tree_first_fixture();
     let settings = tree_settings_with_flag(&root, true);
     index_collection(&settings);
-    // Add a matching live file after indexing: tree-first must serve only
-    // the verified tree branch and skip the live walk on a tree hit.
+    // Add a matching live file after indexing: the unified flow serves
+    // verified tree candidates first, then merges live-grep candidates
+    // (deduped by identity) instead of skipping the live walk on a hit.
     std::fs::write(
         root.path().join("docs/extra.md"),
         "# Extra Guide\n\n## Initialize Widget\n\nRun the installer to initialize the widget component.\n",
@@ -718,15 +719,21 @@ fn tree_primary_uses_verified_tree_first_and_skips_live_grep_on_hit() {
     let bundle = retrieve_docs(&settings, &indexer, query);
     assert!(!bundle.docs.is_empty(), "tree docs serve");
     assert!(
-        bundle.docs.iter().all(|doc| doc.file == "docs/guide.md"),
-        "tree hit skips live grep, so the unindexed extra file never serves: {:?}",
+        bundle.docs.iter().any(|doc| doc.file == "docs/extra.md"),
+        "live candidates merge after tree candidates: {:?}",
+        bundle.docs
+    );
+    assert!(
+        bundle.docs[0].file == "docs/guide.md",
+        "verified tree candidates keep the lead: {:?}",
         bundle.docs
     );
     assert!(
         bundle
             .docs
             .iter()
-            .all(|doc| doc.store_verified && doc.branch.is_some()),
+            .filter(|doc| doc.store_verified)
+            .all(|doc| doc.branch.is_some()),
         "tree docs are verified with branch context: {:?}",
         bundle.docs
     );

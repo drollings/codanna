@@ -1285,7 +1285,6 @@ fn docs_arbitration_precedence_gate_ignores_judge_labels_and_preserves_fixed_rou
             .expect("arbitrates")
     };
     let legacy = CodannaDocsArbitrationPolicy::default();
-    let gated = CodannaDocsArbitrationPolicy::default().with_explain_precedence(true);
     let relevant = [make_item(Some("relevant"))];
     let irrelevant = [make_item(Some("irrelevant"))];
     let unjudged = [make_item(None)];
@@ -1301,21 +1300,6 @@ fn docs_arbitration_precedence_gate_ignores_judge_labels_and_preserves_fixed_rou
     assert!(
         run(&legacy, &unjudged).withheld.is_empty(),
         "legacy unjudged retains weak docs"
-    );
-    // Deterministic precedence withholds the same docs under opposite labels.
-    let gated_relevant = run(&gated, &relevant).withheld;
-    let gated_irrelevant = run(&gated, &irrelevant).withheld;
-    let gated_unjudged = run(&gated, &unjudged).withheld;
-    assert!(!gated_relevant.is_empty(), "healthy code clears weak docs");
-    assert_eq!(gated_relevant, gated_irrelevant);
-    assert_eq!(gated_relevant, gated_unjudged);
-
-    // Fixed document scope never clears docs even with healthy code.
-    let fixed =
-        CodannaDocsArbitrationPolicy::new("document", false, false).with_explain_precedence(true);
-    assert!(
-        run(&fixed, &relevant).withheld.is_empty(),
-        "fixed scope retains docs deterministically"
     );
 }
 
@@ -2626,9 +2610,11 @@ async fn rerank_permutes_keep_all_over_loopback() {
 
 #[test]
 fn live_engine_keeps_chat_reranker_disabled_and_rerank_seam_isolated() {
-    let live = std::fs::read_to_string("src/explain/adapter/live.rs").expect("live source");
+    let live = std::fs::read_to_string("src/explain/adapter/live.rs").expect("live root source");
+    let live_engine =
+        std::fs::read_to_string("src/explain/adapter/live/engine.rs").expect("live engine source");
     assert!(
-        live.contains(".without_chat_reranker()"),
+        live.contains("mod engine;") && live_engine.contains(".without_chat_reranker()"),
         "live engine wiring keeps rerank structurally disabled"
     );
     let chat = std::fs::read_to_string("src/explain/adapter/chat.rs").expect("chat source");
@@ -3340,6 +3326,102 @@ async fn serving_writes_nothing_with_model_legs_enabled() {
     assert!(
         !adapter_text.contains("interpret-cache"),
         "no cache paths in adapter"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_lane_dials_once_without_serving_stage_and_never_twice_with_one() {
+    // Shadow eligibility follows the constructed serving stage, not
+    // the chat request flag: with chat configured + requested, a
+    // definition route builds no serving stage and the shadow lane
+    // dials exactly one telemetry turn; a conceptual route builds the
+    // serving stage and the shadow lane adds no second turn. Served
+    // bytes are identical either way.
+    let live = common::live_workspace();
+    let mut results: Vec<(usize, serde_json::Value)> = Vec::new();
+    for (shadow, question) in [
+        (false, "what is multiply"),
+        (true, "what is multiply"),
+        (false, "how does multiply work"),
+        (true, "how does multiply work"),
+    ] {
+        let stub = common::ChatStub::canned(
+            r#"{"nature":"callable","operation":"mechanism","question":"relevance","probes":["multiply"]}"#,
+        );
+        let mut settings = (*live.settings).clone();
+        settings.models.chat.enabled = true;
+        settings.models.chat.base_url = stub.url.clone();
+        settings.models.chat.model = "test-model".to_string();
+        settings.recall.analyst_probes_shadow = shadow;
+        let settings = std::sync::Arc::new(settings);
+        let planned = codanna::explain::plan(&words(question)).expect("plans");
+        let intent = codanna::query::classify(question).intent;
+        let facade = std::sync::Arc::new(
+            codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
+                .expect("facade re-opens"),
+        );
+        let (native, _generic, _calls, _) = codanna::explain::adapter::live::answer_live_generic(
+            question, intent, &planned, facade, settings, 8, true, true,
+        )
+        .await
+        .expect("live answer");
+        let json = codanna::explain::render::render_answer_json(&native);
+        results.push((stub.dials(), json));
+    }
+    let (off_dials, off_json) = &results[0];
+    let (on_dials, on_json) = &results[1];
+    assert_eq!(
+        *on_dials,
+        *off_dials + 1,
+        "definition route: shadow dials exactly one telemetry turn (off={off_dials} on={on_dials})"
+    );
+    assert_eq!(on_json, off_json, "shadow lane never changes served bytes");
+
+    let (off_dials, off_json) = &results[2];
+    let (on_dials, on_json) = &results[3];
+    assert_eq!(
+        *on_dials, *off_dials,
+        "conceptual route: serving stage exists, shadow adds no second turn (off={off_dials} on={on_dials})"
+    );
+    assert_eq!(on_json, off_json, "shadow skip never changes served bytes");
+}
+
+#[test]
+fn chat_execution_plan_resolves_once_for_all_surfaces() {
+    use codanna::explain::ChatExecutionPlan;
+    let mut off = codanna::config::Settings::default();
+    off.models.chat.enabled = false;
+    off.models.chat.base_url = "http://localhost:9".to_string();
+    let mut on = off.clone();
+    on.models.chat.enabled = true;
+
+    let unconfigured = ChatExecutionPlan::resolve(&off, false);
+    assert!(!unconfigured.serving_requested && !unconfigured.transport_usable);
+    assert!(
+        !unconfigured.shadow_may_run(true, false),
+        "no transport, no dial"
+    );
+
+    let explicit_only = ChatExecutionPlan::resolve(&off, true);
+    assert!(explicit_only.serving_requested, "explicit --chat wins");
+    assert!(
+        !explicit_only.shadow_may_run(true, false),
+        "explicit request without usable transport still cannot dial shadow"
+    );
+
+    let configured = ChatExecutionPlan::resolve(&on, false);
+    assert!(configured.serving_requested && configured.transport_usable);
+    assert!(
+        configured.shadow_may_run(true, false),
+        "configured transport + no serving stage reaches the shadow lane"
+    );
+    assert!(
+        !configured.shadow_may_run(true, true),
+        "a built serving stage suppresses the shadow lane (one turn max)"
+    );
+    assert!(
+        !configured.shadow_may_run(false, false),
+        "gate off never runs the shadow lane"
     );
 }
 

@@ -393,7 +393,13 @@ fn is_known_path(path: &[String]) -> bool {
                 | "overlap_chars"
         ),
         ["capability_tree", key] => matches!(*key, "keyed_lookup"),
-        ["models", key] => matches!(*key, "chat" | "decision" | "embedding" | "points"),
+        ["models", key] => matches!(
+            *key,
+            "chat" | "decision" | "embedding" | "points" | "decision_gates"
+        ),
+        ["models", "decision_gates", key] => {
+            matches!(*key, "demote" | "suppress" | "choice")
+        }
         ["models", "chat", key] | ["models", "embedding", key] => {
             matches!(*key, "enabled" | "base_url" | "model" | "timeout_ms")
         }
@@ -1111,6 +1117,7 @@ fn apply_env_overrides(
                 | ["models", "chat"]
                 | ["models", "decision"]
                 | ["models", "embedding"]
+                | ["models", "decision_gates"]
                 | ["models", "points"]
                 | ["models", "points", _]
                 | ["languages", _]

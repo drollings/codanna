@@ -26,10 +26,33 @@ use fluent_grounding::grounded::{
 
 use crate::config::Settings;
 use crate::decision::{
-    DecisionPoint, JudgeBackend, ModelRole, backend_for, backend_for_relevance_spec,
+    DecisionPoint, JudgeBackend, ModelRole, PointAuthority, backend_for,
+    backend_for_relevance_spec,
     ladder::{LADDER_BREAKER_COOLDOWN_MS, LADDER_BREAKER_THRESHOLD, LADDER_CACHE_CAPACITY},
     truncate_excerpt,
 };
+
+/// Resolve the serving authority for one decision point: an earned,
+/// dataset-pinned registry entry for its exact model/prompt triple, and an
+/// explicit enforce posture in settings. Everything else stays shadow.
+pub(crate) fn point_authority(settings: &Settings, point: DecisionPoint) -> Option<PointAuthority> {
+    let decision = &settings.models.decision;
+    if decision.mode != "enforce" || !decision.is_active() {
+        return None;
+    }
+    let registry = crate::decision::load_registry(settings);
+    crate::decision::authorize_gate(
+        registry.as_ref(),
+        point,
+        point.version(),
+        &crate::decision::model_fingerprint(&decision.model),
+    )
+}
+
+/// Relevance-point authority for the serving judgment stage.
+pub(crate) fn relevance_authority(settings: &Settings) -> Option<PointAuthority> {
+    point_authority(settings, DecisionPoint::RecallRelevance)
+}
 
 /// Thin bridge: a Codanna judge backend behind the shared decide contract.
 ///
@@ -298,6 +321,26 @@ pub(crate) fn judgment_stage_with_context(
     context_hint: Option<String>,
     branches: Vec<crate::documents::tree::DocBranchContext>,
 ) -> Option<Arc<dyn JudgmentStage>> {
+    let authority =
+        relevance_authority(settings).filter(|_| settings.models.decision_gates.suppress);
+    judgment_stage_with_authority(
+        settings,
+        service,
+        analysis,
+        context_hint,
+        branches,
+        authority,
+    )
+}
+
+pub(crate) fn judgment_stage_with_authority(
+    settings: &Settings,
+    service: Arc<crate::explain::ExplainService>,
+    analysis: Option<super::analysis::AnalysisSlot>,
+    context_hint: Option<String>,
+    branches: Vec<crate::documents::tree::DocBranchContext>,
+    authority: Option<PointAuthority>,
+) -> Option<Arc<dyn JudgmentStage>> {
     use fluent_grounding::grounded::JudgmentMode;
     let decision = &settings.models.decision;
     if !decision.enabled || decision.validate().is_err() {
@@ -339,7 +382,68 @@ pub(crate) fn judgment_stage_with_context(
     .with_candidate_limit(decision.max_candidates)
     .with_excerpt_chars(decision.max_excerpt_chars)
     .with_projection(Arc::new(projection));
-    Some(Arc::new(stage) as Arc<dyn JudgmentStage>)
+    let stage: Arc<dyn JudgmentStage> = Arc::new(stage);
+    match authority {
+        Some(authority) => Some(Arc::new(CalibratedJudgmentStage {
+            inner: stage,
+            act: authority.act,
+            review: authority.review,
+        })),
+        None => Some(stage),
+    }
+}
+
+/// Applies one earned relevance point to the shared shadow stage's marks:
+/// keep-all except rows classified `Drop` by the calibrated threshold pair.
+/// Unregistered/shadow requests never construct this wrapper, so shadow bytes
+/// stay identical to the shared stage.
+struct CalibratedJudgmentStage {
+    inner: Arc<dyn JudgmentStage>,
+    act: f32,
+    review: f32,
+}
+
+impl JudgmentStage for CalibratedJudgmentStage {
+    fn judge(
+        &self,
+        input: fluent_grounding::grounded::JudgmentInput<'_>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = fluent_grounding::grounded::JudgmentOutcome>
+                + Send
+                + '_,
+        >,
+    > {
+        let inner = Arc::clone(&self.inner);
+        let act = self.act;
+        let review = self.review;
+        let query = input.query.clone();
+        let plan = input.plan.clone();
+        let records = input.records.to_vec();
+        Box::pin(async move {
+            let borrowed = fluent_grounding::grounded::JudgmentInput {
+                query: &query,
+                plan: &plan,
+                records: &records,
+            };
+            let mut outcome = inner.judge(borrowed).await;
+            let mut drops: Vec<EvidenceId> = Vec::new();
+            for (id, mark) in &outcome.marks {
+                if crate::decision::classify_verdict(
+                    &mark.label,
+                    mark.confidence.unwrap_or(0.0) as f32,
+                    act,
+                    review,
+                ) == crate::decision::RowKind::Drop
+                    && !drops.contains(id)
+                {
+                    drops.push(id.clone());
+                }
+            }
+            outcome.authorized_drops.extend(drops);
+            outcome
+        })
+    }
 }
 
 /// Pure position mapping for one choice proposal: float, shadow, decline,
@@ -390,6 +494,9 @@ pub struct CodannaChoiceStage {
     /// filter and keep-all shadow outcome), separate from the slot's
     /// hypothesis presence (state composition and disambiguation).
     structured_analyst: bool,
+    /// Earned choice-point authorities; absent means shadow keep-all.
+    rerank_authority: Option<PointAuthority>,
+    disambiguate_authority: Option<PointAuthority>,
     context_hint: Option<String>,
     branches: Vec<crate::documents::tree::DocBranchContext>,
     service: Arc<crate::explain::ExplainService>,
@@ -400,12 +507,25 @@ impl CodannaChoiceStage {
     /// (recall/list multi-row pools), so construction never dials.
     #[must_use]
     pub fn new(backend: JudgeBackend, settings: Arc<Settings>, list_only: bool) -> Self {
+        let choice_enabled = settings.models.decision_gates.choice;
+        let rerank_authority = if choice_enabled {
+            point_authority(&settings, DecisionPoint::RecallRerank)
+        } else {
+            None
+        };
+        let disambiguate_authority = if choice_enabled {
+            point_authority(&settings, DecisionPoint::SteerDisambiguate)
+        } else {
+            None
+        };
         Self {
             backend: Arc::new(backend),
             settings,
             list_only,
             analysis: None,
             structured_analyst: false,
+            rerank_authority,
+            disambiguate_authority,
             context_hint: None,
             branches: Vec::new(),
             service: Arc::new(crate::explain::ExplainService::default()),
@@ -492,18 +612,35 @@ impl ChoiceStage for CodannaChoiceStage {
             });
         let backend = Arc::clone(&self.backend);
         let settings = Arc::clone(&self.settings);
+        let blocking_settings = Arc::clone(&settings);
+        let authority = if disambiguate {
+            self.disambiguate_authority.clone()
+        } else {
+            self.rerank_authority.clone()
+        };
+        let structured_analyst = self.structured_analyst;
         Box::pin(async move {
-            let position = self
+            let chosen = self
                 .service
                 .run_blocking(move || {
                     if disambiguate {
-                        crate::decision::disambiguate_best(&backend, &settings, &state, &excerpts)
+                        crate::decision::disambiguate_best_verdict(
+                            &backend,
+                            &blocking_settings,
+                            &state,
+                            &excerpts,
+                        )
                     } else {
-                        crate::decision::judge_choice_best(&backend, &settings, &state, &excerpts)
+                        crate::decision::judge_choice_best_verdict(
+                            &backend,
+                            &blocking_settings,
+                            &state,
+                            &excerpts,
+                        )
                     }
                 })
                 .await;
-            let Ok(position) = position else {
+            let Ok(chosen) = chosen else {
                 return ChoiceOutcome {
                     degraded: true,
                     gaps: vec![Gap::new(
@@ -513,13 +650,52 @@ impl ChoiceStage for CodannaChoiceStage {
                     ..ChoiceOutcome::default()
                 };
             };
+            let (position, verdict) = match chosen {
+                Some((position, verdict)) => (Some(position), Some(verdict)),
+                None => (None, None),
+            };
             let remote = self.backend.kind() == "remote";
             let mapped = position.and_then(|position| pool.get(position).map(|(index, _)| *index));
-            let action = resolve_choice_position(mapped, input.records.len(), remote);
+            let authorized = authority.is_some();
             let mut outcome = ChoiceOutcome::default();
+            if let (Some(authority), Some(verdict)) = (&authority, &verdict)
+                && position.is_some()
+            {
+                let distribution: Vec<(String, f64)> = verdict
+                    .distribution
+                    .iter()
+                    .map(|(label, mass)| (label.clone(), f64::from(*mass)))
+                    .collect();
+                let allowed = Decision::from_distribution(
+                    &verdict.label,
+                    distribution,
+                    settings.models.decision.model.clone(),
+                    authority.point.version(),
+                    0,
+                    false,
+                )
+                .ok()
+                .map(|decision| decision.with_question_id(authority.point.id()))
+                .is_some_and(|decision| authority.gate.authorizes(&decision));
+                if !allowed {
+                    let citation = position
+                        .and_then(|position| pool.get(position))
+                        .map(|(index, _)| input.records[*index].citation.key.as_str())
+                        .unwrap_or("candidate");
+                    outcome.gaps.push(Gap::new(
+                        GapKind::new("choice-shadow"),
+                        format!(
+                            "choice proposal below the calibrated act threshold for {}: {citation}; deterministic order kept",
+                            authority.point.id()
+                        ),
+                    ));
+                    return outcome;
+                }
+            }
+            let action = resolve_choice_position(mapped, input.records.len(), remote);
             match action {
                 ChoiceAction::Float { position } | ChoiceAction::Shadow { position }
-                    if self.structured_analyst =>
+                    if structured_analyst && !authorized =>
                 {
                     outcome.gaps.push(Gap::new(
                         GapKind::new("choice-shadow"),

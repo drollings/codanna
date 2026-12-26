@@ -442,7 +442,7 @@ fn supplement_name_scan_and_segment_paths_agree() {
             index_path: root.path().join("index"),
             workspace_root: Some(root.path().to_path_buf()),
             recall: RecallConfig {
-                hybrid_search: flag,
+                name_segment_lookup: flag,
                 ..Default::default()
             },
             ..Default::default()
@@ -509,6 +509,77 @@ fn stored_test_attribution_gate_changes_post_score_only() {
         "gated stored production attribution avoids the name penalty"
     );
     assert_eq!(off.len(), on.len(), "post-scoring never drops candidates");
+}
+
+#[test]
+fn hybrid_supplement_preserves_legacy_prefix_and_gate_rows() {
+    use codanna::config::RecallConfig;
+    use codanna::indexing::facade::IndexFacade;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let run = |hybrid: bool, query: &str, limit: usize| {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "/// configuration settings configuration settings loaded from disk settings.\npub fn zeta_loader() {}\n/// configuration.\npub fn settings_reader() {}\n/// settings.\npub fn config_alpha() {}\n/// plain helper.\npub fn parse_json() {}\n/// json json json parsing.\npub fn other_beta() {}\n/// watches files for changes.\npub fn file_watcher() {}\n",
+        )
+        .unwrap();
+        let settings = Settings {
+            index_path: root.path().join("index"),
+            workspace_root: Some(root.path().to_path_buf()),
+            recall: RecallConfig {
+                hybrid_search: hybrid,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut facade = IndexFacade::new(Arc::new(settings)).unwrap();
+        facade
+            .index_file(root.path().join("src/lib.rs").to_str().unwrap())
+            .expect("index file");
+        let hits = facade
+            .search(query, limit, None, None, None)
+            .expect("search");
+        let gated = facade
+            .search_gated(query, limit, None, None, None)
+            .expect("gated search");
+        (
+            hits.iter().map(|h| h.symbol_id.value()).collect::<Vec<_>>(),
+            gated.doctrine_abstained,
+        )
+    };
+
+    for query in [
+        "configuration settings",
+        "settings",
+        "parse json",
+        "wobble nonexistent",
+    ] {
+        let limit = 16;
+        let (legacy_ids, legacy_abstained) = run(false, query, limit);
+        let (hybrid_ids, hybrid_abstained) = run(true, query, limit);
+        // No displacement: every legacy row survives, legacy order is a
+        // prefix of the hybrid-on result when the legacy pool fits the
+        // primary budget.
+        let legacy_set: HashSet<u32> = legacy_ids.iter().copied().collect();
+        let hybrid_set: HashSet<u32> = hybrid_ids.iter().copied().collect();
+        assert!(
+            legacy_set.is_subset(&hybrid_set),
+            "{query}: hybrid-on keeps every legacy row: legacy={legacy_ids:?} hybrid={hybrid_ids:?}"
+        );
+        let prefix_len = legacy_ids.len().min(hybrid_ids.len());
+        assert_eq!(
+            &hybrid_ids[..prefix_len.min(legacy_ids.len())],
+            &legacy_ids[..prefix_len.min(legacy_ids.len())],
+            "{query}: legacy prefix order preserved (no top-1 displacement)"
+        );
+        assert_eq!(
+            hybrid_abstained, legacy_abstained,
+            "{query}: gate/doctrine sees the same rows on both paths"
+        );
+    }
 }
 
 #[test]

@@ -177,6 +177,8 @@ pub fn map_answer(
     // otherwise claim no judging happened.
     let auth = if answer.provenance.judgments.is_empty() {
         context.auth.clone()
+    } else if let Some(calibrated) = &context.judge_auth {
+        calibrated.clone()
     } else {
         "shadow: advisory keep-all, no drops".to_string()
     };

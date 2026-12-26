@@ -40,9 +40,11 @@ pub struct DocumentsConfig {
     #[serde(default)]
     pub tree_fallback: bool,
 
-    /// Prefer verified indexed document-tree/store candidates for explain
-    /// documentation retrieval before live grep, with live grep as bounded
-    /// fallback; default off until calibrated.
+    /// Deprecated compatibility alias for `tree_primary`: both keys
+    /// select the same unified tree collection flow (verified tree
+    /// candidates merged with live grep, deduped by section identity).
+    /// Kept parseable for existing settings files; prefer
+    /// `tree_primary` in new configuration.
     #[serde(default = "crate::config::defaults::default_documents_explain_gate")]
     pub explain_tree_candidates: bool,
 
@@ -52,8 +54,10 @@ pub struct DocumentsConfig {
     #[serde(default = "crate::config::defaults::default_documents_explain_gate")]
     pub explain_section_expansion: bool,
 
-    /// Use deterministic task-value docs precedence instead of judge labels
-    /// in the cleared-docs decision; default off until calibrated.
+    /// Deprecated no-op: deterministic docs precedence was retired
+    /// after its calibration bracket regressed (withheld docs carried
+    /// scored claims). Key remains parseable; clearing uses the legacy
+    /// judge-label rule.
     #[serde(default = "crate::config::defaults::default_documents_explain_gate")]
     pub explain_precedence: bool,
 

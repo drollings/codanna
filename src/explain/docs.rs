@@ -502,7 +502,8 @@ pub fn frame_admitted(section: &DocSection, query: &str, terms: &[String]) -> bo
 pub struct DocExpansionFacts {
     /// Required content terms remaining after procedure-frame stripping.
     pub content_terms: usize,
-    /// Distinct content terms grounded in the section or its heading path.
+    /// Distinct content terms grounded in the section's own heading or
+    /// body (ancestor heading tokens never count as coverage).
     pub content_coverage: usize,
     /// A content term appears in the leaf heading itself.
     pub heading_hit: bool,
@@ -551,7 +552,11 @@ pub fn doc_expansion_facts(section: &DocSection, terms: &[String]) -> DocExpansi
         let in_ancestor = !ancestors.is_empty() && term_grounded_in_forms(term, &ancestors);
         heading_hit |= in_heading;
         ancestor_hit |= in_ancestor;
-        if in_heading || in_body || in_ancestor {
+        // Coverage counts only the section's own heading/body.
+        // Ancestor tokens set `ancestor_hit` but never coverage:
+        // otherwise every section under a grounding parent would
+        // inherit the parent's coverage and admit on parentage alone.
+        if in_heading || in_body {
             content_coverage += 1;
         }
     }
@@ -638,11 +643,11 @@ pub fn sibling_sections_under_parent(
     }
     let parent = &seed.heading_path[..seed.heading_path.len() - 1];
     let seed_id = seed.identity_key();
-    let parent_tokens: HashSet<String> = text_token_forms(&parent.join(" ")).into_iter().collect();
-    let content = doc_content_terms(terms);
-    let parent_grounds = content
-        .iter()
-        .any(|term| term_grounded_in_forms(term, &parent_tokens));
+    // A sibling earns expansion only by qualifying on its own under
+    // the same structural bars as a top-level section (normal
+    // admission, task qualification, or gated structural expansion).
+    // Sharing the seed's parent heading — even when that parent names
+    // a query term — never admits a section that grounds nothing.
     let mut siblings: Vec<(u32, u32, DocSection)> = all
         .iter()
         .filter(|section| {
@@ -652,11 +657,9 @@ pub fn sibling_sections_under_parent(
             if section.heading_path[..section.heading_path.len() - 1] != *parent {
                 return false;
             }
-            if parent_grounds {
-                return true;
-            }
-            let facts = doc_expansion_facts(section, terms);
-            facts.ancestor_hit || facts.content_coverage > 0 || facts.heading_hit
+            admits(section, terms)
+                || qualifies(section, terms)
+                || doc_expansion_admitted(&doc_expansion_facts(section, terms))
         })
         .map(|section| {
             (
@@ -1144,6 +1147,9 @@ pub struct TreeCandidateSet {
     pub total_verified: usize,
     /// Raw matched hits seen before live verification (stale/scope check).
     pub total_matched: usize,
+    /// Matched hits that failed live verification or scope. Admission
+    /// misses (verified but declined) never count here.
+    pub total_unverified: usize,
 }
 
 fn collect_tree_candidates_inner(
@@ -1181,6 +1187,7 @@ fn collect_tree_candidates_inner(
                 let Some(mut section) =
                     from_tree_hit_with_workspace(hit, paths, workspace_root, terms)
                 else {
+                    out.total_unverified += 1;
                     continue;
                 };
                 if !seen.insert(section.identity_key()) {

@@ -7,7 +7,6 @@
 pub mod adapter;
 pub mod admission;
 pub mod docs;
-pub mod drill;
 pub mod evidence;
 pub mod investigation;
 pub mod plan;
@@ -65,11 +64,10 @@ pub struct ExplainArgs {
     pub chat: bool,
     /// Include routing and judge provenance.
     pub trace: bool,
-    /// Optional bounded investigation rounds override (1 = single pass,
-    /// up to the named maximum); `Some` opts into the bounded loop for this
-    /// request even when the config gate is off.
+    /// Deprecated no-op (the drill-down loop was retired); accepted
+    /// for caller compatibility and ignored — single pass always serves.
     pub rounds: Option<usize>,
-    /// Optional per-follow-up-round raw retrieval character budget override.
+    /// Deprecated no-op (see `rounds`).
     pub round_chars: Option<usize>,
 }
 
@@ -93,6 +91,42 @@ pub struct ExplainOutput {
 #[must_use]
 pub fn chat_configured(settings: &crate::config::Settings) -> bool {
     crate::explain::synthesize::chat_usable(settings)
+}
+
+/// One shared chat execution plan for every explain surface (CLI, MCP,
+/// and the serving adapter). Resolves the serving-chat request once:
+/// explicit `--chat` wins, otherwise a usable configured
+/// `[models.chat]` endpoint enables the serving stages. The shadow
+/// analyst lane keys off this plan plus whether a serving stage was
+/// actually constructed for the request — never off the request flag
+/// alone — so at most one governed chat turn runs per answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatExecutionPlan {
+    /// Serving chat stages were requested (explicit flag or configured
+    /// endpoint availability).
+    pub serving_requested: bool,
+    /// A usable governed chat transport exists in configuration.
+    pub transport_usable: bool,
+}
+
+impl ChatExecutionPlan {
+    /// Resolve from settings and the caller's explicit chat request.
+    #[must_use]
+    pub fn resolve(settings: &crate::config::Settings, explicit_chat: bool) -> Self {
+        let transport_usable = chat_configured(settings);
+        Self {
+            serving_requested: explicit_chat || transport_usable,
+            transport_usable,
+        }
+    }
+
+    /// Shadow-lane eligibility: gate on, transport usable, and no
+    /// serving chat stage was constructed for this request. When a
+    /// serving stage exists the lane must not add a second turn.
+    #[must_use]
+    pub fn shadow_may_run(&self, gate_on: bool, serving_stage_built: bool) -> bool {
+        gate_on && self.transport_usable && !serving_stage_built
+    }
 }
 
 /// Answer a question without printing: the shared pipeline behind the CLI
@@ -251,11 +285,8 @@ async fn answer_generic_with_vector_check(
     // backends are missing or misconfigured.
     let with_judgment = true;
     let with_chat = args.chat;
-    let mut loop_config =
-        crate::explain::drill::ExplainLoopConfig::resolve(&settings, args.rounds, args.round_chars);
-    loop_config.report_stopped = args.trace;
     let (mut native_answer, generic_answer, calls, latency_ms) =
-        generic_live::answer_live_generic_with_service_and_loop(
+        generic_live::answer_live_generic_with_service(
             &query,
             verdict.intent,
             &planned,
@@ -265,7 +296,6 @@ async fn answer_generic_with_vector_check(
             with_judgment,
             with_chat,
             service,
-            loop_config,
         )
         .await?;
     let _ = (calls, latency_ms);

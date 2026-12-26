@@ -1184,7 +1184,8 @@ async fn main() {
             rounds,
             round_chars,
         } => {
-            let chat = chat || codanna::explain::chat_configured(&config);
+            let chat =
+                codanna::explain::ChatExecutionPlan::resolve(&config, chat).serving_requested;
             let code = codanna::cli::commands::explain::run(
                 codanna::explain::ExplainArgs {
                     query,
@@ -1314,13 +1315,21 @@ async fn main() {
             language,
             file,
             decision_report,
+            choice_report,
             backend,
             by_spec,
             promote,
             chat_probe,
             recall_report,
         } => {
-            if decision_report {
+            if choice_report {
+                codanna::cli::commands::benchmark::run_choice_calibration_report(
+                    &config,
+                    backend.as_deref(),
+                    by_spec,
+                    promote,
+                );
+            } else if decision_report {
                 codanna::cli::commands::benchmark::run_decision_report(
                     &config,
                     backend.as_deref(),

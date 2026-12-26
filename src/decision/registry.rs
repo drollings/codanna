@@ -9,17 +9,109 @@
 use std::path::PathBuf;
 
 use fluent_decision::decision::{
-    CalibrationRegistry, DecisionKind, DecisionOption, DecisionTransport, RegistryEntry,
-    SystemOneBackend, ThresholdSet, anonymize_hook, canary_suite, verify_canary,
+    CalibratedGate, CalibrationRegistry, CanaryCase, DecisionKind, DecisionOption,
+    DecisionTransport, RegistryEntry, SystemOneBackend, ThresholdSet, anonymize_hook, canary_suite,
+    verify_canary,
 };
 
-use super::calibration::{CalibrationReport, GOLDENS_JSON};
+use super::calibration::{
+    CHOICE_BATTERY_JSON, CalibrationReport, ChoiceCalibrationReport, GOLDENS_JSON,
+};
 use super::client::model_fingerprint;
 use super::points::DecisionPoint;
 use crate::config::{DecisionModelConfig, Settings};
 
 /// Registry filename beside the index directory.
 const REGISTRY_FILENAME: &str = "decision-registry.json";
+
+/// Frozen per-model canary profiles. Models without a profile use the shared
+/// suite expectations; a profile pins the calibrated model's measured baseline
+/// so an alias weight swap still fails closed loudly.
+const CANARY_PROFILE_JSON: &str = include_str!("canary_profile.json");
+
+#[derive(serde::Deserialize)]
+struct CanaryProfileFile {
+    version: u32,
+    profiles: Vec<CanaryProfile>,
+}
+
+#[derive(serde::Deserialize)]
+struct CanaryProfile {
+    model: String,
+    tolerance: f64,
+    cases: Vec<CanaryProfileCase>,
+}
+
+#[derive(serde::Deserialize)]
+struct CanaryProfileCase {
+    id: String,
+    expected: Vec<CanaryProfileExpectation>,
+}
+
+#[derive(serde::Deserialize)]
+struct CanaryProfileExpectation {
+    label: String,
+    mass: f64,
+}
+
+fn canary_cases_for_model(model: &str) -> Result<Vec<CanaryCase>, String> {
+    let parsed: CanaryProfileFile =
+        serde_json::from_str(CANARY_PROFILE_JSON).map_err(|error| error.to_string())?;
+    if parsed.version != 1 {
+        return Err(format!(
+            "canary profile version {} unsupported",
+            parsed.version
+        ));
+    }
+    let Some(profile) = parsed.profiles.iter().find(|entry| entry.model == model) else {
+        return Ok(canary_suite());
+    };
+    if !profile.tolerance.is_finite() || !(0.0..=1.0).contains(&profile.tolerance) {
+        return Err(format!(
+            "model {model:?} canary tolerance {} invalid",
+            profile.tolerance
+        ));
+    }
+    let mut suite = canary_suite();
+    for case in &mut suite {
+        let Some(pinned) = profile.cases.iter().find(|entry| entry.id == case.id) else {
+            return Err(format!(
+                "model {model:?} canary profile missing case {:?}",
+                case.id
+            ));
+        };
+        let mut expected = Vec::with_capacity(pinned.expected.len());
+        for item in &pinned.expected {
+            if !item.mass.is_finite() || !(0.0..=1.0).contains(&item.mass) {
+                return Err(format!(
+                    "model {model:?} case {:?} mass {} invalid",
+                    case.id, item.mass
+                ));
+            }
+            expected.push((item.label.clone(), item.mass));
+        }
+        if expected.is_empty() {
+            return Err(format!(
+                "model {model:?} case {:?} has no expected labels",
+                case.id
+            ));
+        }
+        case.expected = expected;
+        case.tolerance = profile.tolerance;
+    }
+    let unknown: Vec<&str> = profile
+        .cases
+        .iter()
+        .filter(|entry| !suite.iter().any(|case| case.id == entry.id))
+        .map(|entry| entry.id.as_str())
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "model {model:?} canary profile has unknown cases {unknown:?}"
+        ));
+    }
+    Ok(suite)
+}
 
 /// Registry path: beside the index, never inside it.
 #[must_use]
@@ -41,6 +133,23 @@ pub fn goldens_hash() -> String {
     hex::encode(Sha256::digest(GOLDENS_JSON.as_bytes()))
 }
 
+/// Stable hash of the frozen choice battery; pins the choice points.
+#[must_use]
+pub fn choice_battery_hash() -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(CHOICE_BATTERY_JSON.as_bytes()))
+}
+
+/// Dataset pin for one decision point: relevance goldens for scoring points,
+/// the frozen choice battery for choice points.
+#[must_use]
+pub fn point_dataset_hash(point: DecisionPoint) -> String {
+    match point {
+        DecisionPoint::RecallRerank | DecisionPoint::SteerDisambiguate => choice_battery_hash(),
+        DecisionPoint::RecallRelevance | DecisionPoint::TriageClass => goldens_hash(),
+    }
+}
+
 /// Canary probe outcome; drift fails closed, never silent.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CanaryOutcome {
@@ -54,12 +163,21 @@ pub struct CanaryOutcome {
 /// fault, a decode fault, or a drifted distribution all fail closed.
 #[must_use]
 pub fn probe_canary(base_url: &str, model: &str, timeout_ms: u64) -> CanaryOutcome {
+    let cases = match canary_cases_for_model(model) {
+        Ok(cases) => cases,
+        Err(detail) => {
+            return CanaryOutcome {
+                green: false,
+                drifts: vec![format!("canary profile: {detail}")],
+            };
+        }
+    };
     let transport = DecisionTransport::local_only()
         .with_allow_remote(true)
         .with_redact(anonymize_hook());
     let backend = SystemOneBackend::new(base_url.to_string(), transport);
     let timeout = std::time::Duration::from_millis(timeout_ms.max(1));
-    let requests: Vec<fluent_decision::decision::DecideRequest> = canary_suite()
+    let requests: Vec<fluent_decision::decision::DecideRequest> = cases
         .iter()
         .map(|case| fluent_decision::decision::DecideRequest {
             prompt: case.prompt.clone(),
@@ -87,7 +205,7 @@ pub fn probe_canary(base_url: &str, model: &str, timeout_ms: u64) -> CanaryOutco
         backend.decide_batch(requests).await
     });
     let mut drifts = Vec::new();
-    for (case, outcome) in canary_suite().iter().zip(outcomes.iter()) {
+    for (case, outcome) in cases.iter().zip(outcomes.iter()) {
         match outcome {
             Ok(decided) => {
                 if let Err(drift) = verify_canary(decided, case) {
@@ -98,11 +216,11 @@ pub fn probe_canary(base_url: &str, model: &str, timeout_ms: u64) -> CanaryOutco
         }
     }
     // A short reply leaves cases unjudged: claim nothing for them.
-    if outcomes.len() < canary_suite().len() {
+    if outcomes.len() < cases.len() {
         drifts.push("canary short reply: unjudged cases".to_string());
     }
     CanaryOutcome {
-        green: drifts.is_empty() && outcomes.len() == canary_suite().len(),
+        green: drifts.is_empty() && outcomes.len() == cases.len(),
         drifts,
     }
 }
@@ -173,6 +291,81 @@ pub fn promote_entry(
     })
 }
 
+/// Assemble a choice-point registry entry from a passing choice report and
+/// a green canary. Fails closed on unmet bars, a red canary, or a non-choice
+/// point; returns the pinned entry over the frozen choice battery dataset.
+pub fn promote_choice_entry(
+    point: DecisionPoint,
+    report: &ChoiceCalibrationReport,
+    fingerprint: &str,
+    canary: &CanaryOutcome,
+) -> Result<RegistryEntry, String> {
+    if !matches!(
+        point,
+        DecisionPoint::RecallRerank | DecisionPoint::SteerDisambiguate
+    ) {
+        return Err(format!(
+            "no promotion: {} is not a choice point",
+            point.id()
+        ));
+    }
+    if !report.bars_met {
+        return Err(format!("no promotion: bars unmet ({})", report.postmortem));
+    }
+    if !canary.green {
+        return Err(format!("no promotion: canary red ({:?})", canary.drifts));
+    }
+    let selected = report
+        .selected
+        .as_ref()
+        .ok_or_else(|| "no promotion: bars met but no threshold selected".to_string())?;
+    let row = report
+        .candidates
+        .iter()
+        .find(|row| (row.act - selected.act).abs() < f32::EPSILON)
+        .ok_or_else(|| "no promotion: selected act has no sweep row".to_string())?;
+    let thresholds = ThresholdSet {
+        act: f64::from(selected.act),
+        review: f64::from(selected.review),
+    };
+    thresholds
+        .validate()
+        .map_err(|detail| format!("no promotion: {detail}"))?;
+    let judged = row.judged.max(1) as f64;
+    let targets = row.target_cases.max(1) as f64;
+    let precision = (row.top1 as f64 / targets).clamp(0.0, 1.0);
+    let recall = if row.target_cases > 0 {
+        (row.top1 as f64 / row.target_cases as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fpr = (row.harmful_floats as f64 / judged).clamp(0.0, 1.0);
+    let dataset = choice_battery_hash();
+    Ok(RegistryEntry {
+        point: point.id().to_string(),
+        model_fingerprint: fingerprint.to_string(),
+        question_version: point.version(),
+        thresholds,
+        gate: fluent_decision::decision::GateReport {
+            threshold: f64::from(selected.act),
+            precision,
+            recall,
+            fpr,
+            support: row.judged,
+            control_fires: row.control_fires,
+            passed: true,
+            date: "choice-v1".to_string(),
+        },
+        provenance: fluent_decision::decision::CorpusProvenance {
+            source: "codanna frozen choice battery".to_string(),
+            labeller: "golden set".to_string(),
+            date: "choice-v1".to_string(),
+            dataset: dataset.clone(),
+        },
+        dataset,
+    })
+}
+
 /// Load the registry beside the index, if one was ever promoted.
 pub fn load_registry(settings: &Settings) -> Option<CalibrationRegistry> {
     CalibrationRegistry::load(&registry_path(settings)).ok()
@@ -205,6 +398,50 @@ pub fn authorize_point(
     authorize_versioned_point(registry, point, point.version(), fingerprint)
 }
 
+/// Per-point authority summary for serving stages: the registry-earned
+/// thresholds plus the pinned gate that authorizes decisions for the point.
+#[derive(Debug, Clone)]
+pub struct PointAuthority {
+    /// Authorized decision point.
+    pub point: DecisionPoint,
+    /// Earned act threshold.
+    pub act: f32,
+    /// Earned review threshold.
+    pub review: f32,
+    /// Pinned calibrated gate over the same registry snapshot.
+    pub gate: CalibratedGate,
+}
+
+/// Build one point's calibrated gate when the registry holds a passing,
+/// dataset-pinned entry for its exact triple. Anything else is shadow.
+#[must_use]
+pub fn authorize_gate(
+    registry: Option<&CalibrationRegistry>,
+    point: DecisionPoint,
+    version: u64,
+    fingerprint: &str,
+) -> Option<PointAuthority> {
+    let registry = registry?;
+    let AuthOutcome::Authorized { act, review } =
+        authorize_versioned_point(Some(registry), point, version, fingerprint)
+    else {
+        return None;
+    };
+    let gate = CalibratedGate::new(
+        point.id().to_string(),
+        fingerprint.to_string(),
+        version,
+        registry.clone(),
+    )
+    .with_dataset(point_dataset_hash(point));
+    Some(PointAuthority {
+        point,
+        act,
+        review,
+        gate,
+    })
+}
+
 /// Versioned authorization: the registry triple must match the exact
 /// question/prompt version requested; an older version's entry fails
 /// closed to shadow for a newer spec.
@@ -221,12 +458,13 @@ pub fn authorize_versioned_point(
             reason: "no registry promoted".to_string(),
         };
     };
+    let dataset = point_dataset_hash(point);
     match fluent_decision::decision::authorize_pinned(
         registry,
         point.id(),
         fingerprint,
         version,
-        &goldens_hash(),
+        &dataset,
     ) {
         CalibrationStatus::Calibrated(thresholds) => AuthOutcome::Authorized {
             act: thresholds.act as f32,

@@ -342,63 +342,6 @@ pub const POOL_CONCENTRATION_TRIGGER: usize = 2;
 pub const POOL_CONCENTRATION_DOMAIN_TRIGGER: usize = 4;
 pub const POOL_CONCENTRATION_MAX: u8 = 3;
 
-/// Random-walk-with-restart mass over pooled rows using true graph
-/// adjacency by symbol id (undirected closure, alpha 0.25, 25
-/// iterations, dangling mass redistributed uniformly).
-fn random_walk_restart_ids(
-    descriptors: &[(super::evidence::RowIdentity, Vec<String>, usize, u32)],
-    adjacency: &HashMap<u32, HashSet<u32>>,
-) -> (HashMap<super::evidence::RowIdentity, f64>, f64) {
-    let nodes = descriptors.len();
-    if nodes <= 1 {
-        return (HashMap::new(), 0.0);
-    }
-    let mut id_to_indices: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (index, (_, _, _, symbol_id)) in descriptors.iter().enumerate() {
-        id_to_indices.entry(*symbol_id).or_default().push(index);
-    }
-    let mut neighbors: Vec<HashSet<usize>> = vec![HashSet::new(); nodes];
-    for (index, (_, _, _, symbol_id)) in descriptors.iter().enumerate() {
-        if let Some(linked_ids) = adjacency.get(symbol_id) {
-            for linked in linked_ids {
-                if let Some(targets) = id_to_indices.get(linked) {
-                    for &target in targets {
-                        if target != index {
-                            neighbors[index].insert(target);
-                            neighbors[target].insert(index);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let degrees: Vec<usize> = neighbors.iter().map(HashSet::len).collect();
-    let uniform = 1.0 / nodes as f64;
-    let mut mass = vec![uniform; nodes];
-    for _ in 0..25 {
-        let dangling: f64 = mass
-            .iter()
-            .zip(&degrees)
-            .filter(|(_, degree)| **degree == 0)
-            .map(|(value, _)| *value)
-            .sum();
-        let mut next = vec![0.25 * uniform + 0.75 * dangling * uniform; nodes];
-        for (index, links) in neighbors.iter().enumerate() {
-            for &neighbor in links {
-                next[index] += 0.75 * mass[neighbor] / degrees[neighbor] as f64;
-            }
-        }
-        mass = next;
-    }
-    let max_mass = mass.iter().copied().fold(0.0f64, f64::max);
-    let keyed = descriptors
-        .iter()
-        .map(|(identity, _, _, _)| identity.clone())
-        .zip(mass)
-        .collect();
-    (keyed, max_mass)
-}
-
 /// Shared cluster tier table over (edge links to pooled rows, file
 /// mates): two or more links (or one link plus two mates) earn the top
 /// tier; a lone link or three mates earn the middle tier; any mate (or
@@ -413,68 +356,6 @@ fn cluster_tier(edge_links: usize, file_mates: usize) -> u8 {
     } else {
         0
     }
-}
-
-/// Random-walk-with-restart mass over the pooled name-link graph:
-/// parameters mirror the explore-style walk (restart alpha 0.25 toward
-/// uniform, 25 power iterations, undirected adjacency, dangling mass
-/// redistributed uniformly). Returns per-row mass keyed by content
-/// identity plus the pool maximum. Pure over construction descriptors.
-fn random_walk_restart_tiers(
-    descriptors: &[(super::evidence::RowIdentity, Vec<String>, usize, u32)],
-    pooled_names: &HashSet<String>,
-) -> (HashMap<super::evidence::RowIdentity, f64>, f64) {
-    let nodes = descriptors.len();
-    if nodes <= 1 {
-        return (HashMap::new(), 0.0);
-    }
-    let mut name_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, (identity, _, _, _)) in descriptors.iter().enumerate() {
-        name_to_indices
-            .entry(identity.symbol.to_lowercase())
-            .or_default()
-            .push(index);
-    }
-    let mut adjacency: Vec<HashSet<usize>> = vec![HashSet::new(); nodes];
-    for (index, (_, links, _, _)) in descriptors.iter().enumerate() {
-        for link in links {
-            if pooled_names.contains(link)
-                && let Some(targets) = name_to_indices.get(link.as_str())
-            {
-                for &target in targets {
-                    if target != index {
-                        adjacency[index].insert(target);
-                        adjacency[target].insert(index);
-                    }
-                }
-            }
-        }
-    }
-    let degrees: Vec<usize> = adjacency.iter().map(HashSet::len).collect();
-    let uniform = 1.0 / nodes as f64;
-    let mut mass = vec![uniform; nodes];
-    for _ in 0..25 {
-        let dangling: f64 = mass
-            .iter()
-            .zip(&degrees)
-            .filter(|(_, degree)| **degree == 0)
-            .map(|(value, _)| *value)
-            .sum();
-        let mut next = vec![0.25 * uniform + 0.75 * dangling * uniform; nodes];
-        for (index, neighbors) in adjacency.iter().enumerate() {
-            for &neighbor in neighbors {
-                next[index] += 0.75 * mass[neighbor] / degrees[neighbor] as f64;
-            }
-        }
-        mass = next;
-    }
-    let max_mass = mass.iter().copied().fold(0.0f64, f64::max);
-    let keyed = descriptors
-        .iter()
-        .map(|(identity, _, _, _)| identity.clone())
-        .zip(mass)
-        .collect();
-    (keyed, max_mass)
 }
 
 fn pool_concentration_fit_values(file_count: usize, domain_count: usize) -> u8 {
@@ -513,18 +394,11 @@ pub struct QueryRankContext {
     domain_counts: HashMap<String, usize>,
     dominant_file: Option<String>,
     pooled_names: HashSet<String>,
-    file_grounded_counts: HashMap<String, usize>,
     file_max_subject_counts: HashMap<String, usize>,
     pool_max_subject: usize,
-    rwr_mass: HashMap<super::evidence::RowIdentity, f64>,
-    rwr_max: f64,
-    rwr_nodes: usize,
     file_leg_counts: HashMap<String, usize>,
     taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
     query_paths: Vec<crate::taxonomy::SegmentPath>,
-    rwr2_mass: HashMap<super::evidence::RowIdentity, f64>,
-    rwr2_max: f64,
-    rwr2_nodes: usize,
 }
 
 impl QueryRankContext {
@@ -608,7 +482,7 @@ impl QueryRankContext {
     pub fn from_shape_and_rows_full<'a>(
         shape: QueryShape,
         rows: impl IntoIterator<Item = &'a EvidenceItem>,
-        adjacency: &HashMap<u32, HashSet<u32>>,
+        _adjacency: &HashMap<u32, HashSet<u32>>,
         taxonomy: Option<std::sync::Arc<crate::taxonomy::Taxonomy>>,
     ) -> Self {
         let term_groups = query_term_groups(&shape.terms);
@@ -618,7 +492,6 @@ impl QueryRankContext {
         let mut domain_counts: HashMap<String, usize> = HashMap::new();
         let mut seen_rows = HashSet::new();
         let mut pooled_names = HashSet::new();
-        let mut file_grounded_counts: HashMap<String, usize> = HashMap::new();
         let mut descriptors: Vec<(super::evidence::RowIdentity, Vec<String>, usize, u32)> =
             Vec::new();
         let mut file_leg_counts: HashMap<String, usize> = HashMap::new();
@@ -633,10 +506,6 @@ impl QueryRankContext {
             }
             pooled_names.insert(item.symbol.to_lowercase());
             *file_counts.entry(item.file.clone()).or_insert(0) += 1;
-            let (atoms, _) = coverage_with_groups(&term_groups, None, &grounded_hit(item));
-            if atoms > 0 {
-                *file_grounded_counts.entry(item.file.clone()).or_insert(0) += 1;
-            }
             let subject_matches = subject_witnesses(item, &shape.subject_terms).matches;
             let mut links: Vec<String> = item
                 .callers
@@ -711,8 +580,6 @@ impl QueryRankContext {
                 }
             }
         }
-        let (rwr_mass, rwr_max) = random_walk_restart_tiers(&descriptors, &pooled_names);
-        let (rwr2_mass, rwr2_max) = random_walk_restart_ids(&descriptors, adjacency);
         let query_paths: Vec<crate::taxonomy::SegmentPath> = match &taxonomy {
             Some(taxonomy) => {
                 let mut paths = Vec::new();
@@ -737,21 +604,14 @@ impl QueryRankContext {
             term_weights,
             row_domains,
             file_counts,
-            file_grounded_counts,
             file_max_subject_counts,
             pool_max_subject,
             domain_counts,
             dominant_file,
             pooled_names,
-            rwr_mass,
-            rwr_max,
-            rwr_nodes: descriptors.len(),
             file_leg_counts,
             taxonomy,
             query_paths,
-            rwr2_mass,
-            rwr2_max,
-            rwr2_nodes: descriptors.len(),
         }
     }
 
@@ -884,34 +744,6 @@ impl QueryRankContext {
         linked.len()
     }
 
-    /// Grounded cluster fit: file mates count only when the mate row
-    /// itself matches query term groups (grounded atoms > 0), mirroring
-    /// distinct-matched-symbol co-location rather than raw pool density.
-    #[must_use]
-    pub fn cluster_fit_grounded(&self, item: &EvidenceItem) -> u8 {
-        let (own_atoms, _) = coverage_with_groups(&self.term_groups, None, &grounded_hit(item));
-        let grounded_in_file = self
-            .file_grounded_counts
-            .get(&item.file)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(usize::from(own_atoms > 0));
-        cluster_tier(self.cluster_edge_links(item), grounded_in_file)
-    }
-
-    /// Guarded cluster fit: the plain fit, withheld entirely from rows
-    /// with no query grounding (no grounded atoms and no subject match),
-    /// so isolated-but-relevant rows are not demoted below clustered
-    /// noise.
-    #[must_use]
-    pub fn cluster_fit_guarded(&self, item: &EvidenceItem) -> u8 {
-        let (atoms, _) = coverage_with_groups(&self.term_groups, None, &grounded_hit(item));
-        if atoms == 0 && subject_witnesses(item, &self.shape.subject_terms).matches == 0 {
-            return 0;
-        }
-        self.cluster_fit(item)
-    }
-
     /// Subject cluster fit: plain tiers computed over file mates that
     /// themselves match structured subject terms, withheld entirely
     /// when the row itself has no subject match. This separates
@@ -932,31 +764,6 @@ impl QueryRankContext {
         cluster_tier(self.cluster_edge_links(item), subject_mates)
     }
 
-    /// Random-walk concentration tier for one row: mass from a
-    /// restart-walk (alpha 0.25 toward uniform restart, 25 iterations)
-    /// over the pooled name-link graph, tiered against the pool max.
-    #[must_use]
-    pub fn cluster_rwr_fit(&self, item: &EvidenceItem) -> u8 {
-        if self.rwr_nodes <= 1 || self.rwr_max <= 0.0 {
-            return 0;
-        }
-        let mass = self
-            .rwr_mass
-            .get(&row_identity_key(item))
-            .copied()
-            .unwrap_or(1.0 / self.rwr_nodes as f64);
-        let uniform = 1.0 / self.rwr_nodes as f64;
-        if mass >= 0.5 * self.rwr_max {
-            CLUSTER_FIT_MAX
-        } else if mass >= 0.25 * self.rwr_max {
-            CLUSTER_FIT_MAX - 1
-        } else if mass > uniform {
-            1
-        } else {
-            0
-        }
-    }
-
     /// Leg-agreement fit: rows in files where multiple recall legs
     /// landed at least two rows (each row itself multi-leg) earn the
     /// top tier; a multi-leg row with one multi-leg mate earns the
@@ -973,31 +780,6 @@ impl QueryRankContext {
         if mates >= 2 || (self_multi && mates >= 1) {
             2
         } else if mates >= 1 {
-            1
-        } else {
-            0
-        }
-    }
-
-    /// Id-adjacency walk tier for one row (true graph edges among
-    /// pooled rows, tiered against the pool maximum like the name-link
-    /// walk).
-    #[must_use]
-    pub fn cluster_rwr2_fit(&self, item: &EvidenceItem) -> u8 {
-        if self.rwr2_nodes <= 1 || self.rwr2_max <= 0.0 {
-            return 0;
-        }
-        let mass = self
-            .rwr2_mass
-            .get(&row_identity_key(item))
-            .copied()
-            .unwrap_or(1.0 / self.rwr2_nodes as f64);
-        let uniform = 1.0 / self.rwr2_nodes as f64;
-        if mass >= 0.5 * self.rwr2_max {
-            CLUSTER_FIT_MAX
-        } else if mass >= 0.25 * self.rwr2_max {
-            CLUSTER_FIT_MAX - 1
-        } else if mass > uniform {
             1
         } else {
             0
@@ -1709,6 +1491,24 @@ pub fn judge_tier(item: &EvidenceItem) -> u8 {
         Some("relevant") => 2,
         Some("partial") => 1,
         _ => 0,
+    }
+}
+
+/// Calibrated demotion stage for one row under an earned `(act, review)`
+/// threshold pair: Keep outranks Demote outranks Unjudged; Drop rows are
+/// withheld by the judgment stage before ranking and sort below any
+/// surviving row here if they ever reach it. The thresholds come from a
+/// registry entry; absent authority never calls this function.
+#[must_use]
+pub fn judge_demotion_tier(item: &EvidenceItem, act: f32, review: f32) -> i64 {
+    let Some(mark) = item.judge.as_ref() else {
+        return 1;
+    };
+    match crate::decision::classify_verdict(&mark.label, mark.confidence, act, review) {
+        crate::decision::RowKind::Keep => 3,
+        crate::decision::RowKind::Demote => 2,
+        crate::decision::RowKind::Unjudged => 1,
+        crate::decision::RowKind::Drop => 0,
     }
 }
 

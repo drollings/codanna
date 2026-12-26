@@ -277,7 +277,7 @@ pub enum Commands {
     /// Explain a codebase question through intent-routed searches (read-only)
     #[command(
         about = "Explain a codebase question with cited evidence (read-only)",
-        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Chat stages follow configured [models.chat] availability by default (off when unconfigured); --chat enables them explicitly. Without a question, introduce the project from a root README snippet, key documentation files, and drill-down terms. With a question, include documentation only after processing its hits and finding specific relevant references. A bounded read-only drill-down loop is off by default; --rounds and --round-chars opt in and bound follow-up rounds. Never writes, never persists.",
+        long_about = "Classify a natural-language question, collect cited evidence through intent-routed searches with an advisory relevance judge, and compose an answer with the local chat model when configured — otherwise a deterministic digest. Chat stages follow configured [models.chat] availability by default (off when unconfigured); --chat enables them explicitly. Without a question, introduce the project from a root README snippet, key documentation files, and drill-down terms. With a question, include documentation only after processing its hits and finding specific relevant references. Never writes, never persists.",
         after_help = "Examples:\n  codanna explain\n  codanna explain \"who calls process_file\"\n  codanna explain \"where does auth live\" --json\n  codanna explain \"how does the ladder work\" --chat --trace\n  codanna explain \"how does indexing work\" --rounds 3 --round-chars 2500"
     )]
     Explain {
@@ -308,11 +308,11 @@ pub enum Commands {
         #[arg(long)]
         trace: bool,
 
-        /// Maximum investigation rounds (1 = single pass, up to 3); opts into the bounded drill-down loop
+        /// Maximum investigation rounds (deprecated no-op; accepted for compatibility, single pass always serves)
         #[arg(long, value_name = "N")]
         rounds: Option<usize>,
 
-        /// Raw retrieval character budget per follow-up round (default 2500)
+        /// Raw retrieval character budget per follow-up round (deprecated no-op)
         #[arg(long, value_name = "CHARS")]
         round_chars: Option<usize>,
     },
@@ -477,6 +477,10 @@ pub enum Commands {
         /// Emit the decision relevance calibration report instead of parser benchmarks
         #[arg(long)]
         decision_report: bool,
+
+        /// Emit the recall.rerank choice calibration report instead of parser benchmarks
+        #[arg(long)]
+        choice_report: bool,
 
         /// Backend for the calibration report (auto, local, remote)
         #[arg(long)]

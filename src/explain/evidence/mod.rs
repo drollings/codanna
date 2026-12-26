@@ -236,6 +236,22 @@ pub fn is_thin(evidence: &Evidence) -> bool {
     }
 }
 
+/// True when the route is structurally fixed: a fixed scope label
+/// (`file`, `document`, `project`, `single-symbol`, or the
+/// `document-path` route label) or a rendered project card. Fixed
+/// routes own their answer set, so caps, rescues, and arbitration
+/// policies must never truncate, pad, or clear them. Single owner for
+/// every fixed-route check; callers pass card presence explicitly so
+/// scope-only sites keep their historical results.
+#[must_use]
+pub fn is_fixed_scope(scope: &str, card_present: bool) -> bool {
+    card_present
+        || matches!(
+            scope,
+            "file" | "document" | "project" | "single-symbol" | "document-path"
+        )
+}
+
 pub fn scope_of(intent: Intent, items: usize, single: bool) -> &'static str {
     if intent == Intent::Orientation {
         return "project";
@@ -620,13 +636,11 @@ pub(crate) fn wants_docs(intent: Intent) -> bool {
     )
 }
 
-mod capability_tree;
 mod collapse;
 mod collect;
 mod docs_store;
 mod recall;
 
-pub(crate) use capability_tree::*;
 pub use collapse::*;
 pub use collect::*;
 pub use docs_store::*;

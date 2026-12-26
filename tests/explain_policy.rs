@@ -2,18 +2,17 @@
 //! boundaries, gate-off parity, and independence from producer labels.
 
 use codanna::config::{RecallConfig, Settings};
-use codanna::explain::evidence::EvidenceItem;
+use codanna::explain::evidence::{EvidenceItem, is_fixed_scope};
 use codanna::explain::policy::{
     ABSENT_SUBJECT_SERVING_CAP, AbsentSubjectFacts, AmbiguityFacts, OrientationFacts,
     PREMISE_ENTITY_TERMS, PROSE_RELEVANT_FLOOR, PROSE_USABLE_FLOOR, PremiseFacts, ProseDecision,
-    ProseFacts, UNANSWERABLE_SERVING_CAP, UnanswerableFacts, absent_subject_decision,
-    ambiguity_steer_index, gated_absent_subject_decision, gated_ambiguity_steer_index,
-    gated_orientation_fallback, gated_premise_unavailable, gated_prose_decision,
-    gated_unanswerable_cap, named_entity_terms, orientation_fallback_needed, premise_unavailable,
-    prose_decision, unanswerable_cap,
+    ProseFacts, absent_subject_decision, ambiguity_steer_index, gated_absent_subject_decision,
+    gated_ambiguity_steer_index, gated_orientation_fallback, gated_premise_unavailable,
+    gated_prose_decision, named_entity_terms, orientation_fallback_needed, premise_unavailable,
+    prose_decision,
 };
 use codanna::explain::rank::{
-    QueryShape, TaskValueKey, conceptual_demotion_fit, task_value_features,
+    QueryShape, TaskValueKey, conceptual_demotion_fit, judge_demotion_tier, task_value_features,
 };
 use codanna::query::{Freshness, Intent, Operation};
 
@@ -56,6 +55,45 @@ fn conceptual_shape(terms: &[&str]) -> QueryShape {
 }
 
 #[test]
+fn fixed_scope_table_matches_every_label_and_card_flag() {
+    // Every scope label the pipeline can carry, plus the document-path
+    // route label, crossed with card presence. The fixed set is exactly
+    // the labels the former duplicated predicates named; card presence
+    // makes any route fixed.
+    let labels = [
+        "",
+        "none",
+        "multi-symbol",
+        "project",
+        "file",
+        "document",
+        "document-path",
+        "single-symbol",
+        "unknown",
+    ];
+    for label in labels {
+        for card_present in [false, true] {
+            let expected = card_present
+                || matches!(
+                    label,
+                    "file" | "document" | "project" | "single-symbol" | "document-path"
+                );
+            assert_eq!(
+                is_fixed_scope(label, card_present),
+                expected,
+                "scope={label:?} card_present={card_present}"
+            );
+        }
+    }
+    // Non-fixed routes stay non-fixed without a card: ambiguity
+    // (multi-symbol) and empty (none) pools are recall pools.
+    assert!(!is_fixed_scope("multi-symbol", false));
+    assert!(!is_fixed_scope("none", false));
+    // A card makes even a recall-shaped label a fixed route.
+    assert!(is_fixed_scope("multi-symbol", true));
+}
+
+#[test]
 fn prose_gate_requires_relevant_row_or_usable_floor() {
     let cases: Vec<(ProseFacts, bool)> = vec![
         // (relevant, partial, docs, abstained) -> allowed
@@ -65,6 +103,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: 0,
                 docs_present: false,
                 doctrine_abstained: false,
+                has_verdicts: true,
             },
             true,
         ),
@@ -74,6 +113,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: PROSE_USABLE_FLOOR,
                 docs_present: false,
                 doctrine_abstained: false,
+                has_verdicts: true,
             },
             true,
         ),
@@ -83,6 +123,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: PROSE_USABLE_FLOOR - 1,
                 docs_present: false,
                 doctrine_abstained: false,
+                has_verdicts: true,
             },
             false,
         ),
@@ -92,6 +133,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: 0,
                 docs_present: false,
                 doctrine_abstained: false,
+                has_verdicts: true,
             },
             false,
         ),
@@ -101,6 +143,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: 0,
                 docs_present: true,
                 doctrine_abstained: false,
+                has_verdicts: true,
             },
             true,
         ),
@@ -110,6 +153,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: 0,
                 docs_present: false,
                 doctrine_abstained: true,
+                has_verdicts: true,
             },
             false,
         ),
@@ -119,6 +163,7 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
                 partial: 0,
                 docs_present: false,
                 doctrine_abstained: false,
+                has_verdicts: true,
             },
             true,
         ),
@@ -136,10 +181,45 @@ fn prose_gate_requires_relevant_row_or_usable_floor() {
             relevant: 0,
             partial: 0,
             docs_present: false,
-            doctrine_abstained: false
+            doctrine_abstained: false,
+            has_verdicts: true,
         }),
         ProseDecision::Withhold { reason } if !reason.is_empty()
     ));
+}
+
+#[test]
+fn prose_gate_defers_unjudged_pools_instead_of_withholding() {
+    // No verdicts exist (judge offline): the floor must not apply; the
+    // shared pool rules decide downstream. Judged pools keep the floor.
+    let unjudged = ProseFacts {
+        relevant: 0,
+        partial: 0,
+        docs_present: false,
+        doctrine_abstained: false,
+        has_verdicts: false,
+    };
+    assert_eq!(prose_decision(&unjudged), ProseDecision::Allow);
+    assert_eq!(gated_prose_decision(true, &unjudged), ProseDecision::Allow);
+    // A judged pool with zero usable rows still withholds.
+    let judged_none_usable = ProseFacts {
+        has_verdicts: true,
+        ..unjudged
+    };
+    assert!(matches!(
+        prose_decision(&judged_none_usable),
+        ProseDecision::Withhold { .. }
+    ));
+    // Verdict presence, not counts alone, re-engages the abstention veto.
+    let abstained_unjudged = ProseFacts {
+        doctrine_abstained: true,
+        ..unjudged
+    };
+    assert_eq!(
+        prose_decision(&abstained_unjudged),
+        ProseDecision::Allow,
+        "unjudged pools defer even under abstention; the serving wrapper vetoes abstention first"
+    );
 }
 
 #[test]
@@ -207,30 +287,6 @@ fn ambiguity_steering_requires_definition_shape_and_a_sole_definition_candidate(
 }
 
 #[test]
-fn unanswerable_cap_bounds_serving_and_names_the_envelope() {
-    let facts = |rows: usize, relevant: usize, docs: bool| UnanswerableFacts {
-        served_rows: rows,
-        relevant,
-        docs_present: docs,
-    };
-    let capped = unanswerable_cap(&facts(UNANSWERABLE_SERVING_CAP + 5, 0, false));
-    assert_eq!(capped.served, UNANSWERABLE_SERVING_CAP);
-    assert!(capped.envelope.is_some(), "omission is named, never silent");
-    // Boundary: exactly at the cap is unchanged; relevant/docs bypass it.
-    let at_cap = unanswerable_cap(&facts(UNANSWERABLE_SERVING_CAP, 0, false));
-    assert_eq!(
-        (at_cap.served, at_cap.envelope),
-        (UNANSWERABLE_SERVING_CAP, None)
-    );
-    assert_eq!(unanswerable_cap(&facts(99, 1, false)).served, 99);
-    assert_eq!(unanswerable_cap(&facts(99, 0, true)).served, 99);
-    // Prefix identity: capping keeps the first rows in order.
-    let rows: Vec<u32> = (0..10).collect();
-    let kept = &rows[..capped.served];
-    assert_eq!(kept, &[0, 1, 2]);
-}
-
-#[test]
 fn conceptual_demotion_demotes_test_fixture_and_field_rows_only_for_concept_questions() {
     let shape = conceptual_shape(&["reranking", "works"]);
     let production = item("rerank", "src/rank.rs", "Function");
@@ -285,21 +341,19 @@ fn conceptual_demotion_feature_is_excluded_from_the_ordered_task_value_key() {
 fn policy_gates_default_off_and_disabled_wrappers_preserve_legacy_decisions() {
     let recall = RecallConfig::default();
     assert!(
-        !recall.prose_gate
-            && !recall.orientation_fallback
-            && !recall.ambiguity_steering
-            && !recall.conceptual_demotion
-            && !recall.unanswerable_cap,
-        "every policy gate defaults off: {recall:?}"
+        !recall.orientation_fallback && !recall.ambiguity_steering && !recall.conceptual_demotion,
+        "remaining policy gates default off: {recall:?}"
     );
+    assert!(recall.prose_gate, "prose gate calibrated on by default");
     let settings = Settings::default();
-    assert!(!settings.recall.prose_gate);
+    assert!(settings.recall.prose_gate);
 
     let prose = ProseFacts {
         relevant: 0,
         partial: 0,
         docs_present: false,
         doctrine_abstained: false,
+        has_verdicts: true,
     };
     assert_eq!(gated_prose_decision(false, &prose), ProseDecision::Allow);
     assert_eq!(gated_prose_decision(true, &prose), prose_decision(&prose));
@@ -319,16 +373,6 @@ fn policy_gates_default_off_and_disabled_wrappers_preserve_legacy_decisions() {
     };
     assert_eq!(gated_ambiguity_steer_index(false, &ambiguity), None);
     assert_eq!(gated_ambiguity_steer_index(true, &ambiguity), Some(0));
-
-    let unanswerable = UnanswerableFacts {
-        served_rows: 99,
-        relevant: 0,
-        docs_present: false,
-    };
-    let off = gated_unanswerable_cap(false, &unanswerable);
-    assert_eq!((off.served, off.envelope), (99, None));
-    let on = gated_unanswerable_cap(true, &unanswerable);
-    assert_eq!(on.served, UNANSWERABLE_SERVING_CAP);
 }
 
 #[test]
@@ -382,6 +426,7 @@ fn policy_labeled_fixture_measures_precision_recall_and_zero_control_fires() {
             partial: case["partial"].as_u64().expect("partial") as usize,
             docs_present: case["docs"].as_bool().expect("docs"),
             doctrine_abstained: case["abstained"].as_bool().expect("abstained"),
+            has_verdicts: case["verdicts"].as_bool().unwrap_or(true),
         };
         let expected = case["expected_allow"].as_bool().expect("expected_allow");
         let allowed = matches!(prose_decision(&facts), ProseDecision::Allow);
@@ -441,28 +486,6 @@ fn policy_labeled_fixture_measures_precision_recall_and_zero_control_fires() {
         }
     }
     let _ = stats("ambiguity", ambiguity.len(), positives, pf, correct);
-
-    // Unanswerable cap: served below the pool size with an envelope fires.
-    let unanswerable = fixture["unanswerable"]
-        .as_array()
-        .expect("unanswerable cases");
-    let (mut pf, mut correct, mut positives) = (0usize, 0usize, 0usize);
-    for case in unanswerable {
-        let facts = UnanswerableFacts {
-            served_rows: case["rows"].as_u64().expect("rows") as usize,
-            relevant: case["relevant"].as_u64().expect("relevant") as usize,
-            docs_present: case["docs"].as_bool().expect("docs"),
-        };
-        let expected = case["expected_served"].as_u64().expect("expected_served") as usize;
-        let decision = unanswerable_cap(&facts);
-        let fired = decision.envelope.is_some();
-        positives += usize::from(fired && decision.served == expected);
-        correct += usize::from(decision.served == expected);
-        if case["control"].as_bool() == Some(true) && fired {
-            pf += 1;
-        }
-    }
-    let _ = stats("unanswerable", unanswerable.len(), positives, pf, correct);
 }
 
 #[test]
@@ -538,59 +561,6 @@ fn wired_ambiguity_steering_serves_sole_definition_only_when_enabled() {
 }
 
 #[test]
-fn seed_only_hybrid_expansion_adds_graph_neighbors_after_legacy_primary() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
-    std::fs::write(
-        dir.path().join("src/seed.rs"),
-        "pub fn alpha_anchor() -> i32 {\n    beta_helper()\n}\n\npub fn beta_helper() -> i32 {\n    1\n}\n",
-    )
-    .expect("fixture writes");
-    let make = |seed_only: bool| {
-        let mut settings = Settings {
-            index_path: dir.path().join("index"),
-            workspace_root: Some(dir.path().to_path_buf()),
-            ..Default::default()
-        };
-        settings.recall.hybrid_search = true;
-        settings.recall.hybrid_seed_only = seed_only;
-        let mut facade = codanna::indexing::IndexFacade::new(std::sync::Arc::new(settings))
-            .expect("facade builds");
-        facade
-            .index_file(dir.path().join("src/seed.rs").to_str().expect("utf8"))
-            .expect("index fixture");
-        facade
-    };
-    let plain = make(false);
-    let plain_names: Vec<String> = plain
-        .search("beta_helper", 20, None, None, None)
-        .expect("plain hybrid search")
-        .iter()
-        .map(|hit| hit.name.clone())
-        .collect();
-    assert!(
-        !plain_names.iter().any(|name| name == "alpha_anchor"),
-        "hybrid alone does not surface the caller: {plain_names:?}"
-    );
-    let seeded = make(true);
-    let seeded_names: Vec<String> = seeded
-        .search("beta_helper", 20, None, None, None)
-        .expect("seeded search")
-        .iter()
-        .map(|hit| hit.name.clone())
-        .collect();
-    assert_eq!(
-        seeded_names.first().map(String::as_str),
-        Some("beta_helper"),
-        "legacy primary stays first: {seeded_names:?}"
-    );
-    assert!(
-        seeded_names.iter().any(|name| name == "alpha_anchor"),
-        "seed expansion adds the graph neighbor caller: {seeded_names:?}"
-    );
-}
-
-#[test]
 fn dominant_file_fit_marks_only_the_dominant_file() {
     use codanna::explain::rank::QueryRankContext;
     let mut rows: Vec<EvidenceItem> = (0..6)
@@ -634,72 +604,6 @@ fn dominant_file_feature_is_excluded_from_the_ordered_task_value_key() {
     assert_eq!(key, TaskValueKey::from_features(features));
 }
 
-#[test]
-fn per_file_cap_keeps_earliest_rows_per_file_at_twenty_percent() {
-    use codanna::explain::policy::per_file_cap_indices;
-    let one_file: Vec<&str> = vec!["src/a.rs"; 10];
-    assert_eq!(per_file_cap_indices(&one_file), vec![0, 1]);
-    let spread: Vec<&str> = vec!["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"];
-    assert_eq!(per_file_cap_indices(&spread), vec![0, 1, 2, 3, 4]);
-    let mut mixed: Vec<&str> = vec!["src/a.rs"; 15];
-    mixed.extend(vec!["src/b.rs"; 5]);
-    assert_eq!(
-        per_file_cap_indices(&mixed),
-        vec![0, 1, 2, 3, 15, 16, 17, 18]
-    );
-    assert!(per_file_cap_indices(&[]).is_empty());
-    assert_eq!(per_file_cap_indices(&["src/a.rs"]), vec![0]);
-}
-
-#[test]
-fn unanswerable_cap_wiring_truncates_served_records_and_names_the_gap() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
-    // Rows enter the pool through doc-text lexical hits for "wobble"
-    // but no row name subject-matches it: the pre-synthesis cap bounds
-    // the pool and names itself, keeping items/citations in lockstep.
-    let body: String = (0..8)
-        .map(|i| format!("/// Does wibble {i} things with wobble handling.\npub fn wibble_{i}() -> i32 {{ {i} }}\n"))
-        .collect();
-    std::fs::write(dir.path().join("src/mixed.rs"), body).expect("fixture writes");
-    let mut settings = Settings {
-        index_path: dir.path().join("index"),
-        workspace_root: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    };
-    settings.recall.unanswerable_cap = true;
-    let mut facade = codanna::indexing::IndexFacade::new(std::sync::Arc::new(settings.clone()))
-        .expect("facade builds");
-    facade
-        .index_file(dir.path().join("src/mixed.rs").to_str().expect("utf8"))
-        .expect("index fixture");
-    let bundle = codanna::explain::retrieval::retrieve_candidates(
-        &facade,
-        &settings,
-        Intent::Definition,
-        "what is wobble",
-        8,
-    );
-    assert!(
-        bundle.rows.len() <= 3,
-        "unanswerable pool capped pre-synthesis: {} rows",
-        bundle.rows.len()
-    );
-    assert!(
-        bundle.gaps.iter().any(|gap| gap.kind == "unanswerable-cap"),
-        "cap is named in gaps, never silent: {:?}",
-        bundle.gaps
-    );
-    assert_eq!(
-        bundle.rows.len(),
-        bundle
-            .rows
-            .iter()
-            .filter(|(item, citation)| citation.symbol_id == item.symbol_id)
-            .count(),
-        "citations stay in lockstep with truncated rows"
-    );
-}
 #[test]
 fn cluster_fit_rewards_file_and_edge_concentration() {
     use codanna::explain::rank::QueryRankContext;
@@ -850,97 +754,6 @@ fn cluster_gates_default_off() {
 }
 
 #[test]
-fn grounded_cluster_counts_only_query_matching_file_mates() {
-    use codanna::explain::rank::QueryRankContext;
-    let mut target = item("target_fn", "src/big.rs", "Function");
-    target.signature = "fn target_fn(hub: u32)".to_string();
-    let mut ungrounded_mate = item("filler_one", "src/big.rs", "Function");
-    ungrounded_mate.signature = "fn filler_one()".to_string();
-    let mut grounded_mate = item("hub_mate", "src/big.rs", "Function");
-    grounded_mate.signature = "fn hub_mate(hub: u32)".to_string();
-    let rows = vec![target.clone(), ungrounded_mate, grounded_mate];
-    let context = QueryRankContext::from_query_and_rows("hub", &rows);
-    let plain = context.cluster_fit(&target);
-    let grounded = context.cluster_fit_grounded(&target);
-    assert!(plain > 0, "plain fit sees file mates: {plain}");
-    assert!(grounded > 0, "one grounded mate still credits: {grounded}");
-    // A pool whose mates never match the query earns no grounded credit.
-    let mut lone = item("target_fn", "src/big.rs", "Function");
-    lone.signature = "fn target_fn(hub: u32)".to_string();
-    let filler_rows: Vec<EvidenceItem> = vec![
-        lone.clone(),
-        item("filler_one", "src/big.rs", "Function"),
-        item("filler_two", "src/big.rs", "Function"),
-    ];
-    let context = QueryRankContext::from_query_and_rows("hub", &filler_rows);
-    assert_eq!(
-        context.cluster_fit_grounded(&lone),
-        0,
-        "ungrounded mates earn no grounded cluster credit"
-    );
-    assert!(
-        context.cluster_fit(&lone) > 0,
-        "plain fit still counts them"
-    );
-}
-
-#[test]
-fn guarded_cluster_zeroes_rows_without_query_grounding() {
-    use codanna::explain::rank::QueryRankContext;
-    let mut ungrounded = item("filler_fn", "src/big.rs", "Function");
-    ungrounded.signature = "fn filler_fn()".to_string();
-    let mate = item("mate_fn", "src/big.rs", "Function");
-    let mut grounded = item("hub_fn", "src/big.rs", "Function");
-    grounded.signature = "fn hub_fn(hub: u32)".to_string();
-    let rows = vec![ungrounded.clone(), mate, grounded.clone()];
-    let context = QueryRankContext::from_query_and_rows("hub", &rows);
-    assert_eq!(
-        context.cluster_fit_guarded(&ungrounded),
-        0,
-        "unguarded cluster credit is withheld from ungrounded rows"
-    );
-    assert!(
-        context.cluster_fit_guarded(&grounded) > 0,
-        "grounded clustered rows keep their credit"
-    );
-}
-
-#[test]
-fn rwr_cluster_ranks_linked_hub_above_isolated_rows() {
-    use codanna::explain::rank::QueryRankContext;
-    let mut hub = item("hub_fn", "src/hub.rs", "Function");
-    hub.callees = vec!["spoke_one".to_string(), "spoke_two".to_string()];
-    let mut spoke_one = item("spoke_one", "src/one.rs", "Function");
-    spoke_one.callers = vec!["hub_fn".to_string()];
-    let mut spoke_two = item("spoke_two", "src/two.rs", "Function");
-    spoke_two.callers = vec!["hub_fn".to_string()];
-    let isolated = item("alone_fn", "src/alone.rs", "Function");
-    let rows = vec![hub, spoke_one, spoke_two, isolated];
-    let context = QueryRankContext::from_query_and_rows("hub", &rows);
-    assert!(
-        context.cluster_rwr_fit(&rows[0]) > context.cluster_rwr_fit(&rows[3]),
-        "RWR mass concentrates on the linked hub"
-    );
-    assert_eq!(
-        context.cluster_rwr_fit(&rows[3]),
-        0,
-        "isolated row holds no extra mass"
-    );
-}
-
-#[test]
-fn refined_cluster_gates_default_off() {
-    let recall = RecallConfig::default();
-    assert!(
-        !recall.cluster_grounded
-            && !recall.cluster_guarded
-            && !recall.cluster_rwr
-            && recall.cluster_mid,
-        "variant gates off; mid placement on after calibration: {recall:?}"
-    );
-}
-
-#[test]
 fn subject_cluster_credits_only_subject_matching_self_and_mates() {
     use codanna::explain::rank::QueryRankContext;
     // Query shape with an explicit subject via from_query_and_rows on a
@@ -995,37 +808,6 @@ fn leg_agreement_rewards_files_where_multiple_legs_landed() {
 }
 
 #[test]
-fn rwr2_ranks_rows_connected_by_true_adjacency_ids() {
-    use codanna::explain::rank::QueryRankContext;
-    use std::collections::{HashMap, HashSet};
-    let hub = item("hub_fn", "src/hub.rs", "Function");
-    let spoke = item("spoke_fn", "src/spoke.rs", "Function");
-    let isolated = item("alone_fn", "src/alone.rs", "Function");
-    // item() helper assigns symbol_id 7 to all; override for adjacency.
-    let mut hub = hub;
-    hub.symbol_id = 10;
-    let mut spoke = spoke;
-    spoke.symbol_id = 20;
-    let mut isolated = isolated;
-    isolated.symbol_id = 30;
-    let rows = vec![hub, spoke, isolated];
-    let mut adjacency: HashMap<u32, HashSet<u32>> = HashMap::new();
-    adjacency.insert(10, HashSet::from([20]));
-    adjacency.insert(20, HashSet::from([10]));
-    let context = QueryRankContext::from_query_and_rows_with_adjacency("hub", &rows, &adjacency);
-    assert!(
-        context.cluster_rwr2_fit(&rows[0]) > context.cluster_rwr2_fit(&rows[2]),
-        "id-linked hub outranks isolated row: {} vs {}",
-        context.cluster_rwr2_fit(&rows[0]),
-        context.cluster_rwr2_fit(&rows[2])
-    );
-    assert!(
-        context.cluster_rwr2_fit(&rows[2]) < context.cluster_rwr2_fit(&rows[0]),
-        "isolated row strictly below the linked hub"
-    );
-}
-
-#[test]
 fn new_retrieval_gates_default_off() {
     let recall = RecallConfig::default();
     assert!(
@@ -1042,30 +824,21 @@ fn new_retrieval_gates_default_off() {
 fn new_task_value_gates_default_off_and_disabled_wrappers_reproduce_legacy() {
     let recall = RecallConfig::default();
     assert!(
-        !recall.prose_gate
-            && !recall.orientation_fallback
-            && !recall.ambiguity_steering
-            && !recall.conceptual_demotion
-            && !recall.unanswerable_cap
-            && !recall.absent_subject_admission
-            && !recall.premise_admission,
-        "task-value policy gates default off: {recall:?}"
+        !recall.orientation_fallback && !recall.ambiguity_steering && !recall.conceptual_demotion,
+        "remaining task-value policy gates default off: {recall:?}"
+    );
+    assert!(
+        recall.prose_gate && recall.premise_admission,
+        "prose/premise gates calibrated on by default: {recall:?}"
     );
     let presentation = Settings::default().presentation;
     assert!(
-        !presentation.inline_absence_gap && !presentation.ambiguous_identity,
-        "presentation gates default off: {presentation:?}"
+        presentation.inline_absence_gap && presentation.ambiguous_identity,
+        "additive presentation gates default on: {presentation:?}"
     );
-    let unanswerable = UnanswerableFacts {
-        served_rows: 9,
-        relevant: 0,
-        docs_present: false,
-    };
-    let off = gated_unanswerable_cap(false, &unanswerable);
-    assert_eq!(
-        (off.served, off.envelope),
-        (unanswerable.served_rows, None),
-        "disabled wrapper reproduces legacy serving unchanged"
+    assert!(
+        !presentation.card_closed_fences && !presentation.docs_lead_suppresses_related,
+        "other presentation gates stay off: {presentation:?}"
     );
     let parsed = Settings::from_toml_value(
         toml::from_str(
@@ -1091,10 +864,38 @@ ambiguous_identity = true
 #[test]
 fn absence_premise_and_presentation_gates_stay_off_after_neutral_calibration() {
     let settings = Settings::default();
-    assert!(!settings.recall.absent_subject_admission);
-    assert!(!settings.recall.premise_admission);
-    assert!(!settings.presentation.inline_absence_gap);
-    assert!(!settings.presentation.ambiguous_identity);
+    // Absent-subject admission, whole-pool edge enrichment, prose gate,
+    // and premise admission are promoted defaults (each calibration
+    // passed zero-regression); explicit false remains the rollback.
+    assert!(settings.recall.absent_subject_admission);
+    assert!(settings.recall.enrich_all_edges);
+    assert!(settings.recall.prose_gate);
+    assert!(settings.recall.premise_admission);
+    assert!(settings.presentation.inline_absence_gap);
+    assert!(settings.presentation.ambiguous_identity);
+    let rolled_back = Settings::from_toml_value(
+        toml::from_str(
+            r#"
+[recall]
+absent_subject_admission = false
+enrich_all_edges = false
+prose_gate = false
+premise_admission = false
+
+[presentation]
+inline_absence_gap = false
+ambiguous_identity = false
+"#,
+        )
+        .expect("toml parses"),
+    )
+    .expect("settings parse");
+    assert!(!rolled_back.recall.absent_subject_admission);
+    assert!(!rolled_back.recall.enrich_all_edges);
+    assert!(!rolled_back.recall.prose_gate);
+    assert!(!rolled_back.recall.premise_admission);
+    assert!(!rolled_back.presentation.inline_absence_gap);
+    assert!(!rolled_back.presentation.ambiguous_identity);
 }
 
 #[test]
@@ -1152,7 +953,7 @@ fn absent_subject_policy_caps_only_unwitnessed_unresolved_leads() {
     let capped = absent_subject_decision(&base);
     assert_eq!(capped.cap, Some(ABSENT_SUBJECT_SERVING_CAP));
     assert_eq!(capped.envelope, Some("absent-subject-capped"));
-    assert_eq!(ABSENT_SUBJECT_SERVING_CAP, UNANSWERABLE_SERVING_CAP);
+    assert_eq!(ABSENT_SUBJECT_SERVING_CAP, 3);
     for facts in [
         AbsentSubjectFacts {
             exact_unresolved_reference: false,
@@ -1236,7 +1037,7 @@ fn absent_subject_policy_fixture_has_zero_control_fires() {
 fn premise_policy_requires_named_entity_zero_coverage_and_open_route() {
     let base = PremiseFacts {
         content_terms: vec!["graph".to_string(), "database".to_string()],
-        max_row_content_coverage: 0,
+        max_row_entity_coverage: 0,
         qualified_docs_present: false,
         operation: Operation::Explain,
         fixed_route: false,
@@ -1245,7 +1046,7 @@ fn premise_policy_requires_named_entity_zero_coverage_and_open_route() {
     assert!(premise_unavailable(&base));
     for facts in [
         PremiseFacts {
-            max_row_content_coverage: 1,
+            max_row_entity_coverage: 1,
             ..base.clone()
         },
         PremiseFacts {
@@ -1323,7 +1124,7 @@ fn premise_policy_fixture_matches_expected_decisions() {
                 .iter()
                 .map(|value| value.as_str().expect("term").to_string())
                 .collect(),
-            max_row_content_coverage: case["max_row_content_coverage"].as_u64().expect("coverage")
+            max_row_entity_coverage: case["max_row_entity_coverage"].as_u64().expect("coverage")
                 as usize,
             qualified_docs_present: case["qualified_docs_present"].as_bool().expect("docs"),
             operation,
@@ -1435,8 +1236,8 @@ fn funnel_fit_grades_shared_leaf_over_shared_root() {
 fn funnel_and_new_retrieval_gates_default_off() {
     let recall = RecallConfig::default();
     assert!(
-        recall.domain_funnel && !recall.enrich_all_edges && !recall.operation_fanout,
-        "funnel defaults on (zero-regression calibrated); enrich/fanout stay off: {recall:?}"
+        recall.domain_funnel && recall.enrich_all_edges && !recall.operation_fanout,
+        "funnel and whole-pool enrich default on (calibrated); fanout stays off: {recall:?}"
     );
     assert!(
         !recall.is_test_attribution
@@ -1584,13 +1385,14 @@ fn test_attribution_helper_and_ranking_input_respect_gate_and_stay_post_rank_onl
 }
 
 #[test]
-fn explain_probe_depth_budget_decouples_from_max_candidates_only_when_gated() {
-    use codanna::explain::evidence::{EXPLAIN_RECALL_PROBE_DEPTH, explain_recall_requested_depth};
-    assert_eq!(EXPLAIN_RECALL_PROBE_DEPTH, 64);
+fn explain_probe_depth_flag_is_retired_and_depth_stays_legacy() {
+    use codanna::explain::evidence::explain_recall_requested_depth;
+    // The retired flag is ignored: depth is always the legacy
+    // max(max_candidates, limit) expression.
     assert_eq!(explain_recall_requested_depth(20, 8, false), 20);
-    assert_eq!(explain_recall_requested_depth(20, 8, true), 64);
+    assert_eq!(explain_recall_requested_depth(20, 8, true), 20);
     assert_eq!(explain_recall_requested_depth(1, 8, false), 8);
-    assert_eq!(explain_recall_requested_depth(1, 8, true), 64);
+    assert_eq!(explain_recall_requested_depth(1, 8, true), 8);
     assert_eq!(explain_recall_requested_depth(20, 128, true), 128);
 }
 
@@ -1618,172 +1420,79 @@ explain_precedence = true
 }
 
 #[test]
-fn docs_precedence_uses_structural_facts_and_ignores_judge_labels() {
-    use codanna::explain::evidence::docs_should_clear_with_policy;
-    use codanna::explain::policy::{
-        DocsPrecedenceFacts, docs_precedence_decision, gated_docs_precedence_decision,
+fn cluster_stage_composition_preserves_calibrated_defaults() {
+    use codanna::explain::adapter::rank::InvestigationRank;
+    use codanna::explain::rank::QueryRankContext;
+    use fluent_grounding::grounded::RankPolicy as _;
+    use std::sync::Arc;
+
+    // Hub + subject mate share a file; an ungrounded clustered row sits
+    // in the same file with links but no query grounding.
+    let mut hub = item("hub_fn", "src/hub.rs", "Function");
+    hub.doc = "hub cache".to_string();
+    hub.callees = vec!["mate_fn".to_string()];
+    let mut mate = item("mate_fn", "src/hub.rs", "Function");
+    mate.doc = "hub cache".to_string();
+    mate.callers = vec!["hub_fn".to_string()];
+    let mut noise = item("noise_fn", "src/hub.rs", "Function");
+    noise.doc = "unrelated zzz".to_string();
+    // No edges: plain credit comes from file mates alone, and no
+    // subject witness arrives through edge names.
+    noise.callees = Vec::new();
+    let rows = vec![hub, mate, noise];
+    let context = Arc::new(QueryRankContext::from_query_and_rows("hub cache", &rows));
+    let records: Vec<_> = rows
+        .iter()
+        .map(codanna::explain::adapter::source::to_generic_record)
+        .collect();
+    let plan = fluent_grounding::grounded::Plan::new("hub cache", "conceptual");
+    let calibrated = InvestigationRank {
+        context: Some(Arc::clone(&context)),
+        cluster_subject: true,
+        cluster_boost: true,
+        cluster_mid: true,
+        ..Default::default()
     };
-    let weak_doc = codanna::explain::docs::DocSection {
-        heading_path: Vec::new(),
-        file: "docs/misc.md".to_string(),
-        heading: "Misc".to_string(),
-        start_line: 1,
-        end_line: 2,
-        total_lines: 2,
-        text: "# Misc\nunrelated prose".to_string(),
-        truncated: false,
-        coverage: 0,
-        heading_hit: false,
-        heading_focus: 0.0,
-        store_verified: false,
-        branch: None,
+    let keys = |rank: &InvestigationRank| {
+        records
+            .iter()
+            .map(|r| rank.key(r, &plan))
+            .collect::<Vec<_>>()
     };
-    let qualified_doc = codanna::explain::docs::DocSection {
-        heading: "Configure".to_string(),
-        heading_path: vec!["Configure".to_string()],
-        text: "# Configure\nconfigure widget".to_string(),
-        coverage: 2,
-        heading_hit: true,
-        heading_focus: 1.0,
-        ..weak_doc.clone()
-    };
-    let code_terms = vec!["configure".to_string(), "widget".to_string()];
-    let doc_terms = vec!["configure".to_string(), "widget".to_string()];
-    let base_item = item("configure_widget", "src/lib.rs", "Function");
-    let mut fresh = base_item.clone();
-    fresh.doc = "configure widget".to_string();
-    let mut stale = fresh.clone();
-    stale.freshness = Freshness::Stale;
-    let with_label = |label: Option<&str>| {
-        let mut row = fresh.clone();
-        row.judge = label.map(|label| codanna::explain::evidence::JudgeMark {
-            label: label.to_string(),
-            confidence: 0.9,
-            rung: "judged".to_string(),
-        });
-        row
-    };
-    let legacy = |row: &EvidenceItem| {
-        codanna::explain::evidence::docs_should_clear(
-            std::slice::from_ref(row),
-            std::slice::from_ref(&weak_doc),
-            &code_terms,
-            &doc_terms,
-        )
-    };
-    assert!(legacy(&with_label(Some("relevant"))));
-    assert!(!legacy(&with_label(Some("irrelevant"))));
-    assert!(!legacy(&with_label(None)));
-    for label in [Some("relevant"), Some("irrelevant"), Some("partial"), None] {
-        let row = with_label(label);
-        assert!(
-            docs_should_clear_with_policy(
-                std::slice::from_ref(&row),
-                std::slice::from_ref(&weak_doc),
-                &code_terms,
-                &doc_terms,
-                false,
-                false,
-                true,
-                false,
-            ),
-            "label={label:?}: deterministic precedence clears weak docs"
-        );
-        assert!(
-            !docs_should_clear_with_policy(
-                std::slice::from_ref(&row),
-                std::slice::from_ref(&qualified_doc),
-                &code_terms,
-                &doc_terms,
-                false,
-                false,
-                true,
-                false,
-            ),
-            "label={label:?}: qualified docs are retained"
-        );
-        // Gate off reproduces the judge-label legacy decision exactly.
+    let base_keys = keys(&calibrated);
+    // Calibrated layout: 4 witness stages + task values with the subject
+    // fit inserted mid-key (index 4+6), then late [subject, plain].
+    let subject_fits: Vec<i64> = rows
+        .iter()
+        .map(|r| i64::from(context.cluster_fit_subject(r)))
+        .collect();
+    for (index, key) in base_keys.iter().enumerate() {
+        assert_eq!(key[10], subject_fits[index], "mid slot is the subject fit");
+    }
+
+    // Late calibrated stages sit after the mid slot: [subject, plain].
+    for (index, key) in base_keys.iter().enumerate() {
+        let plain = i64::from(context.cluster_fit(&rows[index]));
+        let subject = subject_fits[index];
         assert_eq!(
-            docs_should_clear_with_policy(
-                std::slice::from_ref(&row),
-                std::slice::from_ref(&weak_doc),
-                &code_terms,
-                &doc_terms,
-                false,
-                false,
-                false,
-                false,
-            ),
-            legacy(&row)
+            &key[15..17],
+            &[subject, plain],
+            "late stages are subject then plain"
         );
     }
-    let facts = DocsPrecedenceFacts {
-        code_rows: 3,
-        grounded_code_rows: 2,
-        fresh_grounded_code_rows: 2,
-        definition_grounded_code_rows: 2,
-        code_terms: 2,
-        doc_terms: 2,
-        doc_max_coverage: 0,
-        doc_heading_hit: false,
-        doc_qualified: false,
-        fixed_route: false,
-        list_only: false,
-    };
-    assert!(docs_precedence_decision(&facts).clear_docs);
-    assert!(gated_docs_precedence_decision(false, true, &facts));
-    assert!(!gated_docs_precedence_decision(false, false, &facts));
-    for changed in [
-        DocsPrecedenceFacts {
-            fresh_grounded_code_rows: 0,
-            ..facts
-        },
-        DocsPrecedenceFacts {
-            grounded_code_rows: 0,
-            ..facts
-        },
-        DocsPrecedenceFacts {
-            definition_grounded_code_rows: 0,
-            grounded_code_rows: 1,
-            code_rows: 3,
-            ..facts
-        },
-        DocsPrecedenceFacts {
-            fixed_route: true,
-            ..facts
-        },
-        DocsPrecedenceFacts {
-            list_only: true,
-            ..facts
-        },
-        DocsPrecedenceFacts {
-            doc_qualified: true,
-            ..facts
-        },
-        DocsPrecedenceFacts {
-            doc_qualified: false,
-            doc_heading_hit: true,
-            doc_max_coverage: 2,
-            ..facts
-        },
-    ] {
-        assert!(
-            !docs_precedence_decision(&changed).clear_docs,
-            "structural control must retain docs: {changed:?}"
-        );
-    }
-    assert!(
-        !docs_should_clear_with_policy(
-            std::slice::from_ref(&stale),
-            std::slice::from_ref(&weak_doc),
-            &code_terms,
-            &doc_terms,
-            false,
-            false,
-            true,
-            false,
-        ),
-        "stale code never clears docs"
+
+    // Judge labels never affect the deterministic key.
+    let mut labeled = rows[0].clone();
+    labeled.judge = Some(codanna::explain::evidence::JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.99,
+        rung: "judged".to_string(),
+    });
+    let labeled_record = codanna::explain::adapter::source::to_generic_record(&labeled);
+    assert_eq!(
+        calibrated.key(&labeled_record, &plan),
+        base_keys[0],
+        "judge label/confidence never change the cluster key"
     );
 }
 
@@ -1965,11 +1674,224 @@ fn model_labels_confidence_and_choices_never_change_deterministic_ranking_or_pol
     assert!(overview_ask_facts(&overview));
     let premise = PremiseFacts {
         content_terms: vec!["graph".to_string()],
-        max_row_content_coverage: 0,
+        max_row_entity_coverage: 0,
         qualified_docs_present: false,
         operation: Operation::Explain,
         fixed_route: false,
         named_entity_terms: vec!["graph".to_string()],
     };
     assert!(premise_unavailable(&premise));
+}
+
+#[test]
+fn judge_demotion_tier_follows_earned_thresholds_and_shadow_ignores_labels() {
+    use codanna::explain::evidence::JudgeMark;
+    let with_mark = |label: &str, confidence: f32| {
+        let mut row = item("row", "src/lib.rs", "Function");
+        row.judge = Some(JudgeMark {
+            label: label.to_string(),
+            confidence,
+            rung: "judged".to_string(),
+        });
+        row
+    };
+    let (act, review) = (0.75, 0.45);
+    let keep = with_mark("relevant", 0.90);
+    let demote = with_mark("relevant", 0.60);
+    let drop = with_mark("irrelevant", 0.80);
+    let unjudged = item("unjudged", "src/lib.rs", "Function");
+    assert_eq!(judge_demotion_tier(&keep, act, review), 3);
+    assert_eq!(judge_demotion_tier(&demote, act, review), 2);
+    assert_eq!(judge_demotion_tier(&drop, act, review), 0);
+    assert_eq!(judge_demotion_tier(&unjudged, act, review), 1);
+    // The stage is a pure threshold comparison: no raw-confidence scoring
+    // and no label effect without the authorized pair.
+    assert_eq!(
+        judge_demotion_tier(&with_mark("relevant", 0.99), 0.99, 0.98),
+        3
+    );
+    assert_eq!(
+        judge_demotion_tier(&with_mark("irrelevant", 0.99), 0.99, 0.98),
+        0
+    );
+    // Rank keys stay byte-identical without an earned pair.
+    use std::sync::Arc;
+    let context = Arc::new(
+        codanna::explain::rank::QueryRankContext::from_query_and_rows(
+            "alpha",
+            std::slice::from_ref(&keep),
+        ),
+    );
+    let plan = fluent_grounding::grounded::Plan::new("alpha", "definition");
+    let record = codanna::explain::adapter::source::to_generic_record(&keep);
+    let authoritative = codanna::explain::adapter::rank::InvestigationRank {
+        context: Some(Arc::clone(&context)),
+        judge_demote: Some((act, review)),
+        ..Default::default()
+    };
+    let shadow = codanna::explain::adapter::rank::InvestigationRank {
+        context: Some(context),
+        judge_demote: None,
+        ..Default::default()
+    };
+    use fluent_grounding::grounded::RankPolicy;
+    assert_eq!(
+        authoritative.key(&record, &plan).len(),
+        shadow.key(&record, &plan).len() + 1
+    );
+    assert_ne!(
+        authoritative.key(&record, &plan),
+        shadow.key(&record, &plan)
+    );
+}
+
+#[test]
+fn merged_substantiation_policy_keeps_serving_vetoes_and_measuring_precedence() {
+    use codanna::explain::adapter::projection::CodannaProjection;
+    use codanna::explain::adapter::source::{to_generic_doc, to_generic_record};
+    use codanna::explain::adapter::substantiation::CodannaSubstantiationPolicy;
+    use codanna::explain::docs::DocSection;
+    use fluent_grounding::grounded::{
+        AdvisoryMark, GroundingProvenance, Substantiation, SubstantiationInput,
+        SubstantiationPolicy,
+    };
+
+    let projection = CodannaProjection;
+    let clean = GroundingProvenance {
+        abstained: false,
+        reasons: Vec::new(),
+        rejected_ids: Vec::new(),
+    };
+    let abstained = GroundingProvenance {
+        abstained: true,
+        reasons: vec!["gate refused".to_string()],
+        rejected_ids: Vec::new(),
+    };
+    let mut relevant = item("foo", "src/lib.rs", "Function");
+    relevant.freshness = Freshness::Fresh;
+    relevant.judge = Some(codanna::explain::evidence::JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let relevant_record = to_generic_record(&relevant);
+
+    let mut stale = item("bar", "src/lib.rs", "Function");
+    stale.freshness = Freshness::Stale;
+    stale.judge = Some(codanna::explain::evidence::JudgeMark {
+        label: "relevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let stale_record = to_generic_record(&stale);
+
+    let mut irrelevant = item("baz", "src/lib.rs", "Function");
+    irrelevant.judge = Some(codanna::explain::evidence::JudgeMark {
+        label: "irrelevant".to_string(),
+        confidence: 0.9,
+        rung: "judged".to_string(),
+    });
+    let irrelevant_record = to_generic_record(&irrelevant);
+
+    let mut advisory = to_generic_record(&irrelevant);
+    advisory.advisories.push(
+        AdvisoryMark::new("relevance", "partial")
+            .with_confidence(0.8)
+            .with_rung("judged"),
+    );
+
+    let doc = to_generic_doc(&DocSection {
+        heading_path: Vec::new(),
+        file: "docs/guide.md".to_string(),
+        heading: "Guide".to_string(),
+        start_line: 1,
+        end_line: 2,
+        total_lines: 2,
+        text: "# Guide\n\nfoo".to_string(),
+        truncated: false,
+        coverage: 1,
+        heading_hit: true,
+        heading_focus: 1.0,
+        store_verified: true,
+        branch: None,
+    });
+
+    let evaluate = |policy: &CodannaSubstantiationPolicy,
+                    records: &[fluent_grounding::grounded::EvidenceRecord],
+                    docs: &[fluent_grounding::grounded::DocRecord],
+                    grounding: &GroundingProvenance| {
+        policy.substantiate(SubstantiationInput {
+            records,
+            docs,
+            grounding,
+            projection: &projection,
+        })
+    };
+
+    let serving = CodannaSubstantiationPolicy::serving(false);
+    assert_eq!(
+        evaluate(&serving, &[relevant_record.clone()], &[], &clean),
+        Substantiation::Grounded
+    );
+    // Serving vetoes stale-only pools and abstained pools; docs bypass both.
+    match evaluate(&serving, &[stale_record.clone()], &[], &clean) {
+        Substantiation::Ungrounded { reasons } => {
+            assert!(
+                reasons.iter().any(|r| r.contains("live bytes")),
+                "{reasons:?}"
+            );
+        }
+        other => panic!("stale pool must withhold prose: {other:?}"),
+    }
+    assert_eq!(
+        evaluate(&serving, &[stale_record.clone()], &[doc.clone()], &clean),
+        Substantiation::DocsOnly
+    );
+    match evaluate(&serving, &[irrelevant_record.clone()], &[], &abstained) {
+        Substantiation::Ungrounded { reasons } => {
+            assert_eq!(reasons, vec!["gate refused".to_string()]);
+        }
+        other => panic!("abstained pool must withhold prose: {other:?}"),
+    }
+    match evaluate(&serving, &[irrelevant_record.clone()], &[], &clean) {
+        Substantiation::Ungrounded { reasons } => {
+            assert_eq!(
+                reasons,
+                vec!["no served row was judged relevant".to_string()]
+            );
+        }
+        other => panic!("judged-unusable pool must withhold: {other:?}"),
+    }
+    // The prose gate consumes effective advisory labels over the same
+    // single label pass; one partial is below the named usable floor.
+    let gated = CodannaSubstantiationPolicy::serving(true);
+    match evaluate(&gated, &[advisory.clone()], &[], &clean) {
+        Substantiation::Ungrounded { reasons } => {
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("usable evidence below the named floor")),
+                "{reasons:?}"
+            );
+        }
+        other => panic!("prose gate must withhold below floor: {other:?}"),
+    }
+    assert_eq!(
+        evaluate(&gated, &[relevant_record.clone()], &[], &clean),
+        Substantiation::Grounded
+    );
+
+    // Measuring policy keeps legacy precedence for synthetic/calibration
+    // pools: no live-witness veto and no prose gate.
+    let measuring = CodannaSubstantiationPolicy::measuring();
+    assert_eq!(
+        evaluate(&measuring, &[stale_record], &[], &clean),
+        Substantiation::Grounded,
+        "measuring skips the serving live-witness veto and trusts judged labels"
+    );
+    assert_eq!(
+        evaluate(&measuring, &[advisory], &[], &clean),
+        Substantiation::Grounded,
+        "measuring admits a partial row without the prose floor"
+    );
 }

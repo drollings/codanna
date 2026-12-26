@@ -15,8 +15,8 @@ use super::docs::DocSection;
 use super::evidence::{
     EXPLAIN_GRAPH_ROWS, EXPLAIN_GRAPH_SEEDS, EXPLAIN_NAME_ROWS, EXPLAIN_RECALL_DEPTH, Evidence,
     EvidenceItem, collect_card, collect_docs, collect_file, collect_recall_with_depth,
-    collect_resolved, collect_single, enrich_sources, expand_graph_with_caps, new_evidence,
-    order_terms, probe_subject_target_with_gate, retain_grounded_appends, scope_of,
+    collect_resolved, collect_single, enrich_sources, expand_graph_with_caps, is_fixed_scope,
+    new_evidence, order_terms, probe_subject_target_with_gate, retain_grounded_appends, scope_of,
     supplement_names_with_cap, wants_docs,
 };
 use super::investigation::{self, Candidate, Investigation};
@@ -142,12 +142,8 @@ pub struct CandidateBudgets {
     pub enable_name: bool,
     /// Whether live doc collection runs at all.
     pub enable_docs: bool,
-    /// Whether operation fan-out may run (still ANDed with config).
-    pub enable_operation_fanout: bool,
     /// Whether targeted acquisition may run (still ANDed with config).
     pub enable_targeted: bool,
-    /// Whether hybrid rescue may run (still ANDed with config).
-    pub enable_hybrid_rescue: bool,
 }
 
 impl Default for CandidateBudgets {
@@ -162,9 +158,7 @@ impl Default for CandidateBudgets {
             enable_graph: true,
             enable_name: true,
             enable_docs: true,
-            enable_operation_fanout: true,
             enable_targeted: true,
-            enable_hybrid_rescue: true,
         }
     }
 }
@@ -185,9 +179,7 @@ impl CandidateBudgets {
             enable_graph: false,
             enable_name: false,
             enable_docs: true,
-            enable_operation_fanout: false,
             enable_targeted: false,
-            enable_hybrid_rescue: false,
         }
     }
 
@@ -701,7 +693,7 @@ pub fn retrieve_candidates_with_budgets(
     };
     let mut doc_candidates = doc_candidates_result.docs;
     let mut doc_candidate_gaps = doc_candidates_result.gaps;
-    let mut doc_branches = doc_candidates_result.branches;
+    let doc_branches = doc_candidates_result.branches;
     if doc_candidates.len() > budgets.doc_candidate_limit {
         let total = doc_candidates.len();
         doc_candidates.truncate(budgets.doc_candidate_limit);
@@ -731,70 +723,9 @@ pub fn retrieve_candidates_with_budgets(
             &mut investigation,
         );
     }
-    // Capability-tree lane (gate off by default): one read-only snapshot
-    // BFS over the synced tree, projecting only live-verified rows and
-    // sections through the shared admission owners. Gate-off and fixed
-    // routes skip it entirely, leaving the bundle untouched.
-    if config.recall.capability_tree
-        && budgets.enable_docs
-        && !evidence.list_only
-        && evidence.card_text.is_none()
-        && !matches!(
-            evidence.scope.as_str(),
-            "file" | "document" | "project" | "single-symbol"
-        )
-    {
-        let lane = super::evidence::collect_capability_tree_candidates(
-            facade, config, intent, query, limit,
-        );
-        let existing_ids: std::collections::HashSet<u32> =
-            evidence.items.iter().map(|item| item.symbol_id).collect();
-        let mut added = false;
-        for (item, citation) in lane.rows {
-            if !existing_ids.contains(&item.symbol_id) {
-                evidence.items.push(item);
-                evidence.citations.push(citation);
-                added = true;
-            }
-        }
-        let existing_docs: std::collections::HashSet<String> = doc_candidates
-            .iter()
-            .map(|doc| doc.identity_key())
-            .collect();
-        for doc in lane.docs {
-            if !existing_docs.contains(&doc.identity_key()) {
-                doc_candidates.push(doc);
-                added = true;
-            }
-        }
-        doc_branches.extend(lane.branches);
-        evidence.gaps.extend(lane.gaps);
-        if added {
-            investigation.rounds.push("capability-tree");
-            investigation
-                .document_candidates
-                .clone_from(&doc_candidates);
-            investigation.document_branches.clone_from(&doc_branches);
-        }
-    }
     // Optional thin-pool rescues, in order: targeted acquisition for
     // eligible conceptual/unknown pools, then hybrid seed rescue when
     // still thin. Both append live-verified rows only.
-    if config.recall.operation_fanout && budgets.enable_operation_fanout {
-        let operation = crate::query::interpret_structure(query).operation;
-        let seeds: Vec<EvidenceItem> = evidence.items.clone();
-        super::evidence::collect_operation_fanout(
-            facade,
-            config,
-            operation,
-            intent,
-            query,
-            excerpt_cap,
-            &seeds,
-            &mut evidence,
-            &mut investigation,
-        );
-    }
     let contentful_rows = evidence
         .items
         .iter()
@@ -812,76 +743,10 @@ pub fn retrieve_candidates_with_budgets(
             &mut investigation,
         );
     }
-    if config.recall.hybrid_rescue && budgets.enable_hybrid_rescue && evidence.items.len() < 2 {
-        if let Ok(hits) = facade.search_hybrid(query, 3, None, None, None) {
-            let existing: std::collections::HashSet<u32> =
-                evidence.items.iter().map(|item| item.symbol_id).collect();
-            for hit in hits {
-                if existing.contains(&hit.symbol_id.value()) {
-                    continue;
-                }
-                if let Some(symbol) = facade.get_symbol(hit.symbol_id) {
-                    let before = evidence.items.len();
-                    collect_single(
-                        facade,
-                        config,
-                        intent,
-                        limit,
-                        excerpt_cap,
-                        &mut evidence,
-                        &symbol,
-                    );
-                    for item in evidence.items.iter_mut().skip(before) {
-                        item.fused_standing = u16::MAX;
-                    }
-                }
-            }
-        }
-    }
-    // Unanswerable serving cap, applied pre-synthesis on the retrieval
-    // pool so served rows and citations stay in lockstep: relevant is
-    // proxied by any subject-matching row (judge labels do not exist
-    // yet at this stage).
-    if config.recall.unanswerable_cap {
-        let shape = super::rank::QueryShape::from_query(query, &order_terms(query))
-            .with_is_test_attribution(config.recall.is_test_attribution);
-        let relevant_proxy = evidence.items.iter().any(|item| {
-            let tokens = crate::query::text_token_forms(&item.symbol);
-            shape
-                .subject_terms
-                .iter()
-                .any(|term| crate::query::whole_token_match(term, &tokens))
-                || item
-                    .judge
-                    .as_ref()
-                    .is_some_and(|mark| mark.label == "relevant")
-        });
-        let facts = crate::explain::policy::UnanswerableFacts {
-            served_rows: evidence.items.len(),
-            relevant: usize::from(relevant_proxy),
-            docs_present: !evidence.docs.is_empty() || !doc_candidates.is_empty(),
-        };
-        let decision = crate::explain::policy::gated_unanswerable_cap(true, &facts);
-        if let Some(envelope) = decision.envelope {
-            let total = evidence.items.len();
-            evidence.items.truncate(decision.served);
-            evidence.citations.truncate(decision.served);
-            evidence.gaps.push(Gap {
-                kind: envelope.to_string(),
-                detail: format!(
-                    "serving {} of {total} rows; no subject-matching row or docs substantiate more",
-                    decision.served
-                ),
-            });
-        }
-    }
     // Unresolved-subject and false-premise admission gates. Both cap only
     // the lead prefix and name exact counts, keep items/citations in
     // lockstep, and never touch fixed routes, lists, or qualified docs.
-    let fixed_route = matches!(
-        evidence.scope.as_str(),
-        "file" | "document" | "project" | "single-symbol"
-    ) || evidence.card_text.is_some();
+    let fixed_route = is_fixed_scope(&evidence.scope, evidence.card_text.is_some());
     let doc_terms = super::docs::required_terms(query);
     let qualified_docs_present = doc_candidates
         .iter()
@@ -924,18 +789,42 @@ pub fn retrieve_candidates_with_budgets(
     if config.recall.premise_admission {
         let content =
             crate::query::query_content_with_gates(query, config.recall.focus_clause_interrogative);
-        let terms = order_terms(query);
-        let max_row_content_coverage = evidence
-            .items
-            .iter()
-            .map(|item| super::evidence::coverage_of(item, &terms))
-            .max()
-            .unwrap_or(0);
         let entity_terms =
             crate::explain::policy::named_entity_terms(query, &content.content_terms);
+        // Entity coverage only: a row grounds the premise when it
+        // fully grounds a named entity/technology term (every atom of
+        // a phrase). Generic content terms and the project name can
+        // never ground it, so they cannot block the gate.
+        let entity_atoms: Vec<Vec<String>> = entity_terms
+            .iter()
+            .map(|term| {
+                term.split(|c: char| c.is_whitespace() || c == '-')
+                    .filter(|atom| !atom.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let max_row_entity_coverage = evidence
+            .items
+            .iter()
+            .map(|item| {
+                let hit = super::rank::grounded_hit(item);
+                entity_atoms
+                    .iter()
+                    .filter(|atoms| {
+                        !atoms.is_empty()
+                            && atoms.iter().all(|atom| {
+                                crate::query::word_grounded_atoms(std::slice::from_ref(atom), &hit)
+                                    > 0
+                            })
+                    })
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
         let facts = crate::explain::policy::PremiseFacts {
             content_terms: content.content_terms.clone(),
-            max_row_content_coverage,
+            max_row_entity_coverage,
             qualified_docs_present,
             operation: crate::query::interpret_structure(query).operation,
             fixed_route,
@@ -988,6 +877,7 @@ pub fn retrieve_candidates_with_budgets(
         .investigation
         .omitted_candidates
         .extend(omitted_candidates);
+    investigation::sort_omitted_candidates(&mut bundle.investigation.omitted_candidates);
     bundle.docs = doc_candidates;
     bundle.doc_branches = doc_branches;
     bundle.doc_gaps = doc_candidate_gaps;
@@ -1022,36 +912,14 @@ fn bundle_from_head_complete(
 
 fn bundle_from(
     evidence: &mut Evidence,
-    config: &Settings,
+    _config: &Settings,
     graph_ids: Vec<u32>,
     name_ids: Vec<u32>,
 ) -> RetrievalBundle {
-    let mut rows: Vec<(EvidenceItem, Citation)> = std::mem::take(&mut evidence.items)
+    let rows: Vec<(EvidenceItem, Citation)> = std::mem::take(&mut evidence.items)
         .into_iter()
         .zip(std::mem::take(&mut evidence.citations))
         .collect();
-    if config.recall.per_file_cap && rows.len() > 1 {
-        let files: Vec<&str> = rows.iter().map(|(item, _)| item.file.as_str()).collect();
-        let kept = crate::explain::policy::per_file_cap_indices(&files);
-        if kept.len() < rows.len() {
-            let total = rows.len();
-            let kept_set: std::collections::HashSet<usize> = kept.iter().copied().collect();
-            let kept_rows: Vec<(EvidenceItem, Citation)> = rows
-                .into_iter()
-                .enumerate()
-                .filter(|(index, _)| kept_set.contains(index))
-                .map(|(_, row)| row)
-                .collect();
-            evidence.gaps.push(Gap {
-                kind: "per-file-cap".to_string(),
-                detail: format!(
-                    "serving capped at 20% of rows per file; {} of {total} rows held back",
-                    total - kept_rows.len()
-                ),
-            });
-            rows = kept_rows;
-        }
-    }
     let single_resolved = evidence.scope == "single-symbol";
     let doc_branches = std::mem::take(&mut evidence.doc_branches);
     RetrievalBundle {

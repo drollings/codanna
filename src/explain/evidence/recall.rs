@@ -107,19 +107,18 @@ pub(crate) fn collect_recall(
     );
 }
 
-/// Requested per-probe recall depth: gated probe-depth budget decoupled from
-/// judge `max_candidates`; disabled reproduces the legacy expression.
+/// Requested per-probe recall depth: the legacy expression
+/// (`max_candidates` decoupled only by the serving limit). The former
+/// probe-depth gate was retired after its calibration bracket
+/// regressed (4 fixes / 15 regressions); the parameter is retained
+/// for call-site compatibility and ignored.
 #[must_use]
 pub fn explain_recall_requested_depth(
     max_candidates: usize,
     limit: usize,
-    explain_probe_depth: bool,
+    _explain_probe_depth: bool,
 ) -> usize {
-    if explain_probe_depth {
-        EXPLAIN_RECALL_PROBE_DEPTH.max(limit).max(1)
-    } else {
-        max_candidates.max(limit).max(1)
-    }
+    max_candidates.max(limit).max(1)
 }
 
 /// Depth-aware recall collection; the default depth cap reproduces the

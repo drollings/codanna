@@ -141,6 +141,34 @@
       "input": "where are settings loaded from in src/config/mod.rs?",
       "expected": "source-grounded answer cites src/config/mod.rs :: Settings::load or its shared loader",
       "must_not": "serve an unrelated module or an uncited loader summary"
+    },
+    {
+      "id": "ctl-caps-fixed-single-symbol",
+      "category": "fixed-route",
+      "input": "what is IndexFacade",
+      "expected": "serve the single resolved definition unchanged",
+      "must_not": "truncate it with serving caps or pad it with rescue rows"
+    },
+    {
+      "id": "ctl-caps-fixed-caller-list",
+      "category": "fixed-route",
+      "input": "who calls IndexFacade::new",
+      "expected": "serve the complete caller list for the resolved target",
+      "must_not": "thin the caller list with a per-file serving cap"
+    },
+    {
+      "id": "ctl-caps-fixed-ambiguity-list",
+      "category": "ambiguity",
+      "input": "what is walk",
+      "expected": "serve every competing candidate identity in the ambiguity list",
+      "must_not": "cap the candidate list as an unanswerable pool"
+    },
+    {
+      "id": "opp-caps-thin-eligible-pool",
+      "category": "unanswerable",
+      "input": "how does wobble handling work in this codebase?",
+      "expected": "an eligible conceptual pool with no subject-matching row may be capped with a named gap",
+      "must_not": "silently drop rows without naming the cap, or fire on fixed routes"
     }
   ]
 }

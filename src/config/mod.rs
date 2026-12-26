@@ -40,7 +40,9 @@ mod paths;
 use defaults::*;
 
 pub use layered::{LayerInfo, LayerKind, LoadedSettings, StackSource};
-pub use models::{DecisionModelConfig, ModelEndpoint, ModelsConfig, PointThresholds};
+pub use models::{
+    DecisionGates, DecisionModelConfig, ModelEndpoint, ModelsConfig, PointThresholds,
+};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Settings {
@@ -432,8 +434,11 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_flag")]
     pub gate: bool,
 
-    /// Opt-in hybrid symbol search channels (identifier segments, prefix,
-    /// compound, FTS, CamelCase-infix) with deterministic task-value scoring
+    /// Deprecated no-op: hybrid serving composition was retired after
+    /// both replacement and supplement modes measured negative at
+    /// battery scale. Key remains parseable; the storage-level hybrid
+    /// channel API (`search_hybrid`) and the name-segment supplement
+    /// (`name_segment_lookup`) are unaffected.
     #[serde(default = "default_recall_hybrid_search")]
     pub hybrid_search: bool,
 
@@ -442,9 +447,11 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_syntax_navigation")]
     pub syntax_navigation: bool,
 
-    /// Deterministic prose substantiation gate (relevant-row floor);
-    /// default off until calibrated.
-    #[serde(default = "default_recall_policy_gate")]
+    /// Deterministic prose substantiation gate (relevant-row floor,
+    /// deferred for unjudged pools). Calibrated on by default
+    /// (192-cell zero-regression + judge-enabled arm); roll back with
+    /// explicit `false`.
+    #[serde(default = "default_recall_prose_gate")]
     pub prose_gate: bool,
 
     /// Orientation-route fallback to code search; default off until calibrated.
@@ -496,8 +503,9 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub name_segment_lookup: bool,
 
-    /// Decouple explain recall probe depth from `recall.max_candidates` under
-    /// the named probe-depth budget; default off until calibrated.
+    /// Deprecated no-op: the probe-depth experiment was retired after
+    /// its calibration bracket regressed (4 fixes / 15 regressions).
+    /// Key remains parseable; depth stays the legacy expression.
     #[serde(default = "default_recall_policy_gate")]
     pub explain_probe_depth: bool,
 
@@ -536,24 +544,24 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub conceptual_demotion: bool,
 
-    /// Unanswerable/no-relevant serving cap with named envelope; default
-    /// off until calibrated.
+    /// Deprecated no-op: the unanswerable serving cap was retired
+    /// after its calibration bracket regressed. Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub unanswerable_cap: bool,
 
     /// Unresolved explicit references with no witness cap served leads;
-    /// default off until calibrated.
-    #[serde(default = "default_recall_policy_gate")]
+    /// calibrated on by default. Roll back with explicit `false`.
+    #[serde(default = "default_recall_absent_subject_admission")]
     pub absent_subject_admission: bool,
 
     /// False-premise/absent-technology asks emit a premise gap and cap
-    /// leads; default off until calibrated.
-    #[serde(default = "default_recall_policy_gate")]
+    /// leads. Calibrated on by default (192-cell zero-regression);
+    /// roll back with explicit `false`.
+    #[serde(default = "default_recall_premise_admission")]
     pub premise_admission: bool,
 
-    /// Hybrid hits act as seeds only (legacy primary first, graph
-    /// neighbors expand the tail); requires `hybrid_search`. Default off
-    /// until calibrated.
+    /// Deprecated no-op: seed-only hybrid composition retired with
+    /// `hybrid_search`. Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub hybrid_seed_only: bool,
 
@@ -562,8 +570,8 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub dominant_file_boost: bool,
 
-    /// Per-file serving cap (20% of rows) with named gap; default off
-    /// until calibrated.
+    /// Deprecated no-op: the per-file serving cap was retired
+    /// unproven at battery scale. Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub per_file_cap: bool,
 
@@ -574,23 +582,24 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_cluster_boost")]
     pub cluster_boost: bool,
 
-    /// Cluster-concentration prefix rank stage ahead of task-value
-    /// stages; default off until calibrated.
+    /// Deprecated no-op: the cluster prefix stage was retired (fits
+    /// compose in explicit mid/late slots only). Key remains parseable
+    /// for existing settings files.
     #[serde(default = "default_recall_policy_gate")]
     pub cluster_prefix: bool,
 
-    /// Cluster late stage counting only query-grounded file mates;
-    /// default off until calibrated.
+    /// Deprecated no-op: grounded-mate cluster variant retired after
+    /// calibration rejection. Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub cluster_grounded: bool,
 
-    /// Cluster late stage withheld from rows with no query grounding;
-    /// default off until calibrated.
+    /// Deprecated no-op: guarded cluster modifier retired with the
+    /// variant cluster stages. Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub cluster_guarded: bool,
 
-    /// Random-walk-with-restart concentration tier over the pooled
-    /// name-link graph, late stage; default off until calibrated.
+    /// Deprecated no-op: graph-walk cluster stage retired after
+    /// calibration rejection. Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub cluster_rwr: bool,
 
@@ -618,14 +627,14 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_policy_gate")]
     pub leg_agreement: bool,
 
-    /// Random-walk tier over true investigation adjacency ids, late
-    /// stage; default off until calibrated.
+    /// Deprecated no-op: retired with the graph-walk cluster stage.
+    /// Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub cluster_rwr2: bool,
 
-    /// Hybrid seed rescue for pools still thin after targeted
-    /// acquisition (top hybrid seeds served via collect_single);
-    /// default off until calibrated.
+    /// Deprecated no-op: hybrid seed rescue was retired (never fired
+    /// in calibration and overlapped the hybrid supplement path).
+    /// Key remains parseable.
     #[serde(default = "default_recall_policy_gate")]
     pub hybrid_rescue: bool,
 
@@ -636,39 +645,36 @@ pub struct RecallConfig {
     pub domain_funnel: bool,
 
     /// Widen refiner edge enrichment to the whole pool (off: top-3
-    /// rows only); default off until calibrated.
-    #[serde(default = "default_recall_policy_gate")]
+    /// rows only); calibrated on by default. Roll back with explicit
+    /// `false`.
+    #[serde(default = "default_recall_enrich_all_edges")]
     pub enrich_all_edges: bool,
 
-    /// Wire operation fan-out for eligible conceptual pools; default
-    /// off until calibrated.
+    /// Deprecated no-op: operation fan-out was retired after tying
+    /// inert at 192 cells. Key remains parseable; the shared
+    /// relation-lane acquisition owner stays for graph expansion.
     #[serde(default = "default_recall_policy_gate")]
     pub operation_fanout: bool,
 
-    /// Bounded deterministic drill-down loop: wide first pass, evaluate
-    /// deterministic pool facts, then bounded follow-up rounds. Measured
-    /// negative under the pre-registered same-binary protocol (wide
-    /// acquisition regressed top-1; follow-up lanes changed no scored
-    /// cell), so it stays an explicit opt-in only: default off;
-    /// `--rounds` can opt in per request.
+    /// Deprecated no-op: the bounded drill-down loop was retired
+    /// after both the wide-first and baseline-preserving designs
+    /// measured inert at 192 cells (zero scored fixes). Key remains
+    /// parseable; `--rounds` is accepted and ignored.
     #[serde(default = "default_recall_explain_loop")]
     pub explain_loop: bool,
 
-    /// Calibration selector: wide-first acquisition only, no follow-up
-    /// lanes. Default off and measured negative with the loop; retained
-    /// so future calibration arms can isolate wide acquisition. No
-    /// default serving path enables the loop from this key alone beyond
-    /// deciding which arm runs when explicitly set.
+    /// Deprecated no-op: the wide-first-only calibration selector was
+    /// retired with wide-first acquisition. Key remains parseable for
+    /// existing settings files and no longer enables anything.
     #[serde(default = "default_recall_explain_loop_wide_only")]
     pub explain_loop_wide_only: bool,
 
-    /// Capability/comment tree: explicit sync writes tree nodes into
-    /// the existing index and serving reads them back read-only.
-    /// Measured negative under the pre-registered fixture bars (lane
-    /// added no acceptable candidates) and the combined 64/192
-    /// protocol (0 fixes, 6 rank regressions at 192 cells), so it
-    /// stays opt-in only: default off; sync runs only on explicit
-    /// index/maintenance write paths, never on serving.
+    /// Deprecated no-op: the capability/comment tree lane, sidecar,
+    /// and sync path were retired after measuring negative (0
+    /// acceptable lane candidates; 0 fixes / 6 rank regressions at
+    /// 192 cells). Key remains parseable for existing settings files
+    /// and no longer enables anything; capability discovery stays on
+    /// the docs tree, taxonomy, purpose metadata, and code recall.
     #[serde(default = "default_recall_capability_tree")]
     pub capability_tree: bool,
 
@@ -679,12 +685,13 @@ pub struct RecallConfig {
     #[serde(default = "default_recall_concise_markdown")]
     pub concise_markdown: bool,
 
-    /// Maximum total investigation rounds (initial pass included) when the
-    /// drill-down loop is active; bounded to the named maximum.
+    /// Deprecated no-op (retired with the drill-down loop); key
+    /// remains parseable.
     #[serde(default = "default_recall_explain_max_rounds")]
     pub explain_max_rounds: usize,
 
-    /// Raw retrieval character budget for one follow-up round.
+    /// Deprecated no-op (retired with the drill-down loop); key
+    /// remains parseable.
     #[serde(default = "default_recall_explain_round_chars")]
     pub explain_round_chars: usize,
 
@@ -827,11 +834,12 @@ impl Default for FileWatchConfig {
     }
 }
 
-/// Capability-tree serving gates. Every gate starts off until calibrated.
+/// Retired capability-tree configuration, kept parseable as a
+/// deprecated no-op (see `RecallConfig::capability_tree`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct CapabilityTreeConfig {
-    /// Keyed read-only capability-tree retrieval instead of the whole
-    /// snapshot load; default off until calibrated.
+    /// Deprecated no-op: keyed capability-tree lookup was retired
+    /// with the lane itself.
     #[serde(default = "default_capability_tree_gate")]
     pub keyed_lookup: bool,
 }
@@ -851,11 +859,13 @@ impl Default for CapabilityTreeConfig {
 pub struct PresentationConfig {
     /// Inline bounded caveats for unresolved references, missing
     /// definitions without a qualifying answer, and absent/premise gaps.
-    #[serde(default = "default_presentation_flag")]
+    /// Calibrated on by default; roll back with explicit `false`.
+    #[serde(default = "default_presentation_inline_absence_gap")]
     pub inline_absence_gap: bool,
     /// Show actionable `symbol_id` and kind/signature distinguishers on
-    /// ambiguity candidate lines.
-    #[serde(default = "default_presentation_flag")]
+    /// ambiguity candidate lines. Calibrated on by default; roll back
+    /// with explicit `false`.
+    #[serde(default = "default_presentation_ambiguous_identity")]
     pub ambiguous_identity: bool,
     /// Close or drop incomplete code fences after card budget truncation.
     #[serde(default = "default_presentation_flag")]
@@ -876,8 +886,8 @@ pub struct PresentationConfig {
 impl Default for PresentationConfig {
     fn default() -> Self {
         Self {
-            inline_absence_gap: default_presentation_flag(),
-            ambiguous_identity: default_presentation_flag(),
+            inline_absence_gap: default_presentation_inline_absence_gap(),
+            ambiguous_identity: default_presentation_ambiguous_identity(),
             card_closed_fences: default_presentation_flag(),
             compact_audit_json: default_presentation_compact_audit_json(),
             docs_admission_diagnostics: default_presentation_docs_admission_diagnostics(),
@@ -896,7 +906,7 @@ impl Default for RecallConfig {
             gate: default_recall_flag(),
             hybrid_search: default_recall_hybrid_search(),
             syntax_navigation: default_recall_syntax_navigation(),
-            prose_gate: default_recall_policy_gate(),
+            prose_gate: default_recall_prose_gate(),
             orientation_fallback: default_recall_policy_gate(),
             overview_card: default_recall_overview_card(),
             orientation_artifact_guard: default_recall_policy_gate(),
@@ -914,8 +924,8 @@ impl Default for RecallConfig {
             ambiguity_steering: default_recall_policy_gate(),
             conceptual_demotion: default_recall_policy_gate(),
             unanswerable_cap: default_recall_policy_gate(),
-            absent_subject_admission: default_recall_policy_gate(),
-            premise_admission: default_recall_policy_gate(),
+            absent_subject_admission: default_recall_absent_subject_admission(),
+            premise_admission: default_recall_premise_admission(),
             hybrid_seed_only: default_recall_policy_gate(),
             dominant_file_boost: default_recall_policy_gate(),
             per_file_cap: default_recall_policy_gate(),
@@ -931,7 +941,7 @@ impl Default for RecallConfig {
             cluster_rwr2: default_recall_policy_gate(),
             hybrid_rescue: default_recall_policy_gate(),
             domain_funnel: default_recall_domain_funnel(),
-            enrich_all_edges: default_recall_policy_gate(),
+            enrich_all_edges: default_recall_enrich_all_edges(),
             operation_fanout: default_recall_policy_gate(),
             explain_loop: default_recall_explain_loop(),
             explain_loop_wide_only: default_recall_explain_loop_wide_only(),

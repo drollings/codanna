@@ -235,3 +235,180 @@ async fn choice_mode_controls_fresh_filter_and_shadow_outcome() {
         .expect("criteria");
     assert_eq!(criteria2.len(), 3, "mode off includes the stale record");
 }
+
+fn settings_with_choice_registry(
+    root: &std::path::Path,
+    point: codanna::decision::DecisionPoint,
+    act: f64,
+    review: f64,
+    stub_url: &str,
+) -> Arc<codanna::config::Settings> {
+    use codanna::decision::{fingerprint_for, point_dataset_hash, registry_path};
+    use fluent_decision::decision::{
+        CalibrationRegistry, CorpusProvenance, GateReport, RegistryEntry, ThresholdSet,
+    };
+    let mut settings = codanna::config::Settings {
+        workspace_root: Some(root.to_path_buf()),
+        index_path: std::path::PathBuf::from(".codanna/index"),
+        ..Default::default()
+    };
+    settings.models.decision.enabled = true;
+    settings.models.decision.backend = "remote".to_string();
+    settings.models.decision.base_url = stub_url.to_string();
+    settings.models.decision.model = "test-model".to_string();
+    settings.models.decision.mode = "enforce".to_string();
+    settings.models.decision_gates.choice = true;
+    settings.models.decision.threshold_act = act as f32;
+    settings.models.decision.threshold_review = review as f32;
+    let dataset = point_dataset_hash(point);
+    let mut registry = CalibrationRegistry::empty();
+    registry.upsert(RegistryEntry {
+        point: point.id().to_string(),
+        model_fingerprint: fingerprint_for("test-model"),
+        question_version: point.version(),
+        thresholds: ThresholdSet { act, review },
+        gate: GateReport {
+            threshold: act,
+            precision: 1.0,
+            recall: 1.0,
+            fpr: 0.0,
+            support: 16,
+            control_fires: 0,
+            passed: true,
+            date: "test".to_string(),
+        },
+        provenance: CorpusProvenance {
+            source: "test".to_string(),
+            labeller: "test".to_string(),
+            date: "test".to_string(),
+            dataset: dataset.clone(),
+        },
+        dataset,
+    });
+    let path = registry_path(&settings);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("registry parent");
+    }
+    registry.save(&path).expect("registry saves");
+    Arc::new(settings)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn earned_choice_authority_floats_keep_all_inside_structured_mode() {
+    use fluent_grounding::grounded::{ChoiceInput, ChoiceStage};
+
+    let stub = common::DecisionStub::canned("second", "relevant");
+    let root = tempfile::tempdir().expect("tempdir");
+    let settings = settings_with_choice_registry(
+        root.path(),
+        codanna::decision::DecisionPoint::RecallRerank,
+        0.75,
+        0.45,
+        &stub.url,
+    );
+    let backend = codanna::decision::endpoints::backend_for(
+        codanna::decision::ModelRole::Decision,
+        &settings,
+    )
+    .expect("remote backend resolves");
+    let records: Vec<_> = (0..3)
+        .map(|i| {
+            let text = format!("alpha number {i}");
+            let mut item = common::make_item(
+                "src/lib.rs",
+                &format!("s{i}"),
+                i as u32 + 1,
+                10,
+                "Function",
+                &text,
+                &text,
+                codanna::query::Freshness::Fresh,
+                0,
+                None,
+                false,
+            );
+            item.judge = Some(codanna::explain::evidence::JudgeMark {
+                label: "relevant".to_string(),
+                confidence: 0.9,
+                rung: "judged".to_string(),
+            });
+            codanna::explain::adapter::source::to_generic_record(&item)
+        })
+        .collect();
+    let query = fluent_grounding::grounded::Query::new("what is foo");
+    let plan = fluent_grounding::grounded::Plan::new("what is foo", "definition");
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let stage = codanna::explain::adapter::decision::CodannaChoiceStage::new(
+        backend,
+        Arc::clone(&settings),
+        false,
+    )
+    .with_analysis(slot);
+    let outcome = stage
+        .choose(ChoiceInput {
+            query: &query,
+            plan: &plan,
+            records: &records,
+        })
+        .await;
+    assert_eq!(
+        outcome.position,
+        Some(1),
+        "earned authority floats the calibrated winner even in structured mode"
+    );
+    assert!(
+        outcome
+            .gaps
+            .iter()
+            .any(|gap| gap.kind.as_str() == "choice-floated"),
+        "floated outcome is named: {:?}",
+        outcome.gaps
+    );
+    assert!(
+        outcome
+            .marks
+            .iter()
+            .any(|(_, mark)| mark.rung.as_deref() == Some("choice")),
+        "winner carries the choice rung"
+    );
+    assert!(!outcome.degraded);
+
+    // An entry for a sibling point never authorizes rerank choice.
+    let other_root = tempfile::tempdir().expect("tempdir");
+    let other = settings_with_choice_registry(
+        other_root.path(),
+        codanna::decision::DecisionPoint::SteerDisambiguate,
+        0.75,
+        0.45,
+        &stub.url,
+    );
+    let backend =
+        codanna::decision::endpoints::backend_for(codanna::decision::ModelRole::Decision, &other)
+            .expect("remote backend resolves");
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let stage = codanna::explain::adapter::decision::CodannaChoiceStage::new(
+        backend,
+        Arc::clone(&other),
+        false,
+    )
+    .with_analysis(slot);
+    let outcome = stage
+        .choose(ChoiceInput {
+            query: &query,
+            plan: &plan,
+            records: &records,
+        })
+        .await;
+    assert!(
+        outcome.position.is_none(),
+        "unregistered point stays shadow keep-all"
+    );
+    assert!(
+        outcome
+            .gaps
+            .iter()
+            .any(|gap| gap.kind.as_str() == "choice-shadow"),
+        "shadow skip is named: {:?}",
+        outcome.gaps
+    );
+}

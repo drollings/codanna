@@ -1,4 +1,4 @@
-use codanna::decision::{DecideBackend, DecideClient, DecisionFault};
+use codanna::decision::{DecideBackend, DecideClient, DecisionFault, bounded_judge_timeout_ms};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -429,4 +429,13 @@ fn disabled_roles_send_zero_requests() {
     settings.models.decision.backend = "remote".to_string();
     settings.models.decision.base_url = String::new();
     assert!(probe_decision(&settings).is_none() || probe_decision(&settings).is_some());
+}
+
+#[test]
+fn bounded_judge_timeout_preserves_cold_load_headroom() {
+    assert_eq!(bounded_judge_timeout_ms(5_000, 30_000), 5_000);
+    assert_eq!(bounded_judge_timeout_ms(8_000, 30_000), 8_000);
+    assert_eq!(bounded_judge_timeout_ms(40_000, 30_000), 27_000);
+    assert_eq!(bounded_judge_timeout_ms(0, 30_000), 1);
+    assert_eq!(bounded_judge_timeout_ms(5_000, 1_000), 1);
 }

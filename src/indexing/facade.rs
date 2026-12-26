@@ -926,108 +926,6 @@ impl IndexFacade {
     // Search Methods
     // =========================================================================
 
-    /// Legacy primary search rows bounded for seed-only mode, or the
-    /// full limit otherwise.
-    fn primary_limit(&self, limit: usize) -> usize {
-        if self.seed_only_active() {
-            limit
-                .saturating_sub(crate::explain::policy::HYBRID_SEED_BUDGET)
-                .max(1)
-        } else {
-            limit
-        }
-    }
-
-    /// True when hybrid hits act as seeds expanding the legacy primary
-    /// tail instead of replacing the pool.
-    fn seed_only_active(&self) -> bool {
-        self.settings.recall.hybrid_search && self.settings.recall.hybrid_seed_only
-    }
-
-    /// Convert a graph-neighbor symbol to a search row inheriting the
-    /// seed's score; expansion rows never outrank the primary pool.
-    fn search_result_from_symbol(symbol: &crate::Symbol, score: f32) -> SearchResult {
-        SearchResult {
-            symbol_id: symbol.id,
-            name: symbol.name.to_string(),
-            kind: symbol.kind,
-            file_path: symbol.file_path.to_string(),
-            line: symbol.range.start_line + 1,
-            column: symbol.range.start_column,
-            doc_comment: symbol.doc_comment.as_ref().map(|doc| doc.to_string()),
-            signature: symbol.signature.as_ref().map(|sig| sig.to_string()),
-            module_path: symbol
-                .module_path
-                .as_ref()
-                .map(|module| module.to_string())
-                .unwrap_or_default(),
-            language_id: symbol.language_id.map(|lang| lang.as_str().to_string()),
-            is_test: symbol.is_test,
-            visibility: Some(symbol.visibility as u8),
-            score,
-            highlights: Vec::new(),
-            context: None,
-        }
-    }
-
-    /// Seed-only acquisition: legacy primary rows first, then for each
-    /// top hybrid seed (in hybrid order) the seed itself when new plus
-    /// its graph neighbors (callers then callees, id order), deduped,
-    /// bounded by the caller's limit.
-    fn seeded_search(
-        &self,
-        query: &str,
-        limit: usize,
-        kind_filter: Option<SymbolKind>,
-        module_filter: Option<&str>,
-        language_filter: Option<&str>,
-    ) -> FacadeResult<Vec<SearchResult>> {
-        let primary_limit = self.primary_limit(limit);
-        let mut results = self
-            .document_index
-            .search(
-                query,
-                primary_limit,
-                kind_filter,
-                module_filter,
-                language_filter,
-            )
-            .map_err(crate::IndexError::from)?;
-        let mut seen: std::collections::HashSet<u32> =
-            results.iter().map(|hit| hit.symbol_id.value()).collect();
-        let seeds = self.search_hybrid(
-            query,
-            crate::explain::policy::HYBRID_SEED_BUDGET,
-            kind_filter,
-            module_filter,
-            language_filter,
-        )?;
-        for seed in &seeds {
-            if results.len() >= limit {
-                break;
-            }
-            if seen.insert(seed.symbol_id.value()) {
-                results.push(seed.clone());
-            }
-            let mut neighbors = self.get_calling_functions(seed.symbol_id);
-            neighbors.extend(self.get_called_functions(seed.symbol_id));
-            neighbors.sort_by_key(|symbol| symbol.id.value());
-            neighbors.dedup_by_key(|symbol| symbol.id.value());
-            for neighbor in neighbors {
-                if results.len() >= limit {
-                    break;
-                }
-                if kind_filter.is_some_and(|kind| neighbor.kind != kind) {
-                    continue;
-                }
-                if seen.insert(neighbor.id.value()) {
-                    results.push(Self::search_result_from_symbol(&neighbor, seed.score));
-                }
-            }
-        }
-        Ok(results)
-    }
-
     /// Full-text search for symbols.
     pub fn search(
         &self,
@@ -1037,15 +935,10 @@ impl IndexFacade {
         module_filter: Option<&str>,
         language_filter: Option<&str>,
     ) -> FacadeResult<Vec<SearchResult>> {
-        let results = if self.seed_only_active() {
-            self.seeded_search(query, limit, kind_filter, module_filter, language_filter)
-        } else if self.settings.recall.hybrid_search {
-            self.search_hybrid(query, limit, kind_filter, module_filter, language_filter)
-        } else {
-            self.document_index
-                .search(query, limit, kind_filter, module_filter, language_filter)
-                .map_err(Into::into)
-        };
+        let results = self
+            .document_index
+            .search(query, limit, kind_filter, module_filter, language_filter)
+            .map_err(Into::into);
         if let Ok(hits) = &results {
             self.shadow_recall_search(
                 query,
@@ -1381,15 +1274,10 @@ impl IndexFacade {
         module_filter: Option<&str>,
         language_filter: Option<&str>,
     ) -> FacadeResult<GatedRows<SearchResult>> {
-        let results: Vec<SearchResult> = if self.seed_only_active() {
-            self.seeded_search(query, limit, kind_filter, module_filter, language_filter)?
-        } else if self.settings.recall.hybrid_search {
-            self.search_hybrid(query, limit, kind_filter, module_filter, language_filter)?
-        } else {
-            self.document_index
-                .search(query, limit, kind_filter, module_filter, language_filter)
-                .map_err(crate::IndexError::from)?
-        };
+        let results: Vec<SearchResult> = self
+            .document_index
+            .search(query, limit, kind_filter, module_filter, language_filter)
+            .map_err(crate::IndexError::from)?;
         let cfg = &self.settings.recall;
         let debug = cfg.debug_flow;
         if !cfg.is_enforce() || (!cfg.ladder && !cfg.gate) {
@@ -2183,58 +2071,6 @@ impl IndexFacade {
         Ok(stats)
     }
 
-    /// Explicit capability-tree sync (write path only): rebuilds only
-    /// changed owners and persists nodes plus state atomically into
-    /// the existing index. Gate-off is a no-op returning `None`;
-    /// serving paths never call this.
-    pub fn sync_capability_tree(
-        &self,
-    ) -> FacadeResult<Option<crate::capability_tree::CapabilityTreeState>> {
-        if !self.settings.recall.capability_tree {
-            return Ok(None);
-        }
-        let root = crate::query::workspace_dir(self.settings.workspace_root.as_deref());
-        let extensions: Vec<String> = [
-            "md", "markdown", "mdx", "txt", "rst", "rs", "py", "pyi", "js", "jsx", "mjs", "cjs",
-            "ts", "tsx", "mts", "cts", "php", "go", "c", "h", "clj", "cljs", "cljc", "edn", "cpp",
-            "hpp", "cc", "cxx", "hxx", "cs", "csx", "gd", "java", "kt", "kts", "lua", "swift",
-        ]
-        .iter()
-        .map(|ext| ext.to_string())
-        .collect();
-        let mut markdown_files: Vec<String> = Vec::new();
-        let mut code_files: Vec<(String, crate::parsing::Language)> = Vec::new();
-        for path in crate::indexing::walker::walk_files(&root, &extensions) {
-            let Ok(relative) = path.strip_prefix(&root) else {
-                continue;
-            };
-            let rel = relative.to_string_lossy().replace('\\', "/");
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            match ext.as_str() {
-                "md" | "markdown" | "mdx" | "txt" | "rst" => markdown_files.push(rel),
-                _ => {
-                    if let Some(language) = crate::parsing::Language::from_extension(&ext) {
-                        code_files.push((rel, language));
-                    }
-                }
-            }
-        }
-        let scope = crate::capability_tree::CapabilitySyncScope {
-            workspace_root: root,
-            markdown_files,
-            code_files,
-        };
-        crate::capability_tree::sync_capability_tree(self.document_index(), &self.settings, &scope)
-            .map(Some)
-            .map_err(|error| IndexError::PersistenceError {
-                path: self.settings.index_path.clone(),
-                source: Box::new(std::io::Error::other(error)),
-            })
-    }
-
     fn sync_purpose_for_file(&self, rel: &Path) -> FacadeResult<PurposeSyncStats> {
         let mut stats = PurposeSyncStats::default();
         let Some(store) = self.purpose_store() else {
@@ -2833,9 +2669,6 @@ impl IndexFacade {
 
         if let Err(error) = self.sync_purpose_metadata() {
             tracing::warn!("purpose sync after config sync: {error}");
-        }
-        if let Err(error) = self.sync_capability_tree() {
-            tracing::warn!("capability tree sync after config sync: {error}");
         }
 
         Ok(stats)

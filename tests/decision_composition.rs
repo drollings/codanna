@@ -253,3 +253,269 @@ async fn branch_context_does_not_dial_models_when_disabled_or_chat_off() {
         "branch context is exposed additively in investigation JSON: {json}"
     );
 }
+
+fn save_recall_registry(settings: &codanna::config::Settings, act: f64, review: f64) {
+    use codanna::decision::{fingerprint_for, goldens_hash, registry_path};
+    use fluent_decision::decision::{
+        CalibrationRegistry, CorpusProvenance, GateReport, RegistryEntry, ThresholdSet,
+    };
+    let point = codanna::decision::DecisionPoint::RecallRelevance;
+    let mut registry = CalibrationRegistry::empty();
+    registry.upsert(RegistryEntry {
+        point: point.id().to_string(),
+        model_fingerprint: fingerprint_for("test-model"),
+        question_version: point.version(),
+        thresholds: ThresholdSet { act, review },
+        gate: GateReport {
+            threshold: act,
+            precision: 1.0,
+            recall: 1.0,
+            fpr: 0.0,
+            support: 16,
+            control_fires: 0,
+            passed: true,
+            date: "test".to_string(),
+        },
+        provenance: CorpusProvenance {
+            source: "test".to_string(),
+            labeller: "test".to_string(),
+            date: "test".to_string(),
+            dataset: goldens_hash(),
+        },
+        dataset: goldens_hash(),
+    });
+    let path = registry_path(settings);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("registry parent");
+    }
+    registry.save(&path).expect("registry saves");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn earned_relevance_authority_suppresses_only_with_registry_and_enforce_mode() {
+    let decision_stub = common::DecisionStub::canned("1", "irrelevant");
+    let live = common::live_workspace();
+    let question = "what is multiply";
+    let planned = codanna::explain::plan(&words(question)).expect("plans");
+    let intent = codanna::query::classify(question).intent;
+
+    // Control: shadow mode with the same model/stub keeps every row.
+    let shadow = {
+        let mut settings = (*live.settings).clone();
+        settings.models.decision.enabled = true;
+        settings.models.decision.backend = "remote".to_string();
+        settings.models.decision.base_url = decision_stub.url.clone();
+        settings.models.decision.model = "test-model".to_string();
+        settings.models.decision.mode = "shadow".to_string();
+        Arc::new(settings)
+    };
+    let facade = Arc::new(
+        codanna::indexing::IndexFacade::new(Arc::clone(&shadow)).expect("facade re-opens"),
+    );
+    let (shadow_native, shadow_generic, _, _) =
+        codanna::explain::adapter::live::answer_live_generic(
+            question,
+            intent,
+            &planned,
+            facade,
+            Arc::clone(&shadow),
+            8,
+            true,
+            false,
+        )
+        .await
+        .expect("shadow answer");
+    assert!(!shadow_generic.records.is_empty(), "shadow serves rows");
+    assert_eq!(
+        shadow_native.provenance.auth,
+        "shadow: advisory keep-all, no drops"
+    );
+
+    // Earned: enforce + passing registry entry suppresses the irrelevant row.
+    let earned = {
+        let mut settings = (*live.settings).clone();
+        settings.models.decision.enabled = true;
+        settings.models.decision.backend = "remote".to_string();
+        settings.models.decision.base_url = decision_stub.url.clone();
+        settings.models.decision.model = "test-model".to_string();
+        settings.models.decision.mode = "enforce".to_string();
+        settings.models.decision_gates.suppress = true;
+        settings.models.decision.threshold_act = 0.75;
+        settings.models.decision.threshold_review = 0.45;
+        save_recall_registry(&settings, 0.75, 0.45);
+        Arc::new(settings)
+    };
+    let facade = Arc::new(
+        codanna::indexing::IndexFacade::new(Arc::clone(&earned)).expect("facade re-opens"),
+    );
+    let (earned_native, earned_generic, _, _) =
+        codanna::explain::adapter::live::answer_live_generic(
+            question,
+            intent,
+            &planned,
+            facade,
+            Arc::clone(&earned),
+            8,
+            true,
+            false,
+        )
+        .await
+        .expect("earned answer");
+    assert!(
+        earned_generic.records.len() < shadow_generic.records.len(),
+        "earned relevance drops confident irrelevant rows"
+    );
+    assert!(
+        earned_generic
+            .gaps
+            .iter()
+            .any(|gap| gap.detail.contains("withheld by judgment enforce")),
+        "suppression is named in the gap ledger: {:?}",
+        earned_generic.gaps
+    );
+    assert!(
+        earned_native
+            .provenance
+            .auth
+            .starts_with("calibrated: recall.relevance authorized"),
+        "authority line names the earned point: {}",
+        earned_native.provenance.auth
+    );
+
+    // Enforce mode without a passing registry entry stays shadow keep-all.
+    let unearned = {
+        let mut settings = (*live.settings).clone();
+        settings.models.decision.enabled = true;
+        settings.models.decision.backend = "remote".to_string();
+        settings.models.decision.base_url = decision_stub.url.clone();
+        settings.models.decision.model = "test-model".to_string();
+        settings.models.decision.mode = "enforce".to_string();
+        std::fs::remove_file(codanna::decision::registry_path(&settings)).ok();
+        Arc::new(settings)
+    };
+    let facade = Arc::new(
+        codanna::indexing::IndexFacade::new(Arc::clone(&unearned)).expect("facade re-opens"),
+    );
+    let (unearned_native, unearned_generic, _, _) =
+        codanna::explain::adapter::live::answer_live_generic(
+            question,
+            intent,
+            &planned,
+            facade,
+            Arc::clone(&unearned),
+            8,
+            true,
+            false,
+        )
+        .await
+        .expect("unearned answer");
+    assert_eq!(
+        unearned_generic.records.len(),
+        shadow_generic.records.len(),
+        "unregistered enforce mode stays shadow keep-all"
+    );
+    assert_eq!(
+        unearned_native.provenance.auth,
+        "shadow: advisory keep-all, no drops"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn judge_labels_never_change_deterministic_membership_order_or_citations() {
+    let live = common::live_workspace();
+    let question = "how does multiply work";
+    let planned = codanna::explain::plan(&words(question)).expect("plans");
+    let intent = codanna::query::classify(question).intent;
+
+    async fn run(
+        live: &common::LiveWorkspace,
+        question: &str,
+        planned: &codanna::explain::plan::ExplainPlan,
+        intent: codanna::query::Intent,
+        stub: Option<&common::DecisionStub>,
+    ) -> (
+        codanna::explain::render::Answer,
+        fluent_grounding::grounded::GroundedAnswer,
+    ) {
+        let mut settings = (*live.settings).clone();
+        if let Some(stub) = stub {
+            settings.models.decision.enabled = true;
+            settings.models.decision.backend = "remote".to_string();
+            settings.models.decision.base_url = stub.url.clone();
+            settings.models.decision.model = "test-model".to_string();
+            settings.models.decision.mode = "shadow".to_string();
+        } else {
+            settings.models.decision.enabled = false;
+        }
+        let settings = Arc::new(settings);
+        let facade = Arc::new(
+            codanna::indexing::IndexFacade::new(Arc::clone(&settings)).expect("facade re-opens"),
+        );
+        let (native, generic, _, _) = codanna::explain::adapter::live::answer_live_generic(
+            question,
+            intent,
+            planned,
+            facade,
+            settings,
+            8,
+            stub.is_some(),
+            false,
+        )
+        .await
+        .expect("live answer");
+        (native, generic)
+    }
+
+    let relevant_stub = common::DecisionStub::canned("second", "relevant");
+    let irrelevant_stub = common::DecisionStub::canned("third", "irrelevant");
+    let (off_native, off_generic) = run(&live, question, &planned, intent, None).await;
+    let (rel_native, rel_generic) =
+        run(&live, question, &planned, intent, Some(&relevant_stub)).await;
+    let (irr_native, irr_generic) =
+        run(&live, question, &planned, intent, Some(&irrelevant_stub)).await;
+
+    let core = |native: &codanna::explain::render::Answer| {
+        native
+            .evidence
+            .iter()
+            .map(|item| {
+                (
+                    item.file.clone(),
+                    item.symbol.clone(),
+                    item.symbol_id,
+                    item.excerpt.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let generic_core = |generic: &fluent_grounding::grounded::GroundedAnswer| {
+        generic
+            .records
+            .iter()
+            .map(|record| {
+                (
+                    record.id.as_str().to_string(),
+                    record.citation.key.clone(),
+                    record.text.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(core(&off_native), core(&rel_native));
+    assert_eq!(core(&off_native), core(&irr_native));
+    assert_eq!(generic_core(&off_generic), generic_core(&rel_generic));
+    assert_eq!(generic_core(&off_generic), generic_core(&irr_generic));
+    let citations = |native: &codanna::explain::render::Answer| {
+        native
+            .evidence
+            .iter()
+            .map(|item| format!("{} :: {}", item.file, item.symbol))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(citations(&off_native), citations(&rel_native));
+    assert_eq!(citations(&rel_native), citations(&irr_native));
+    assert!(
+        !rel_native.evidence.is_empty(),
+        "fixture pool is non-empty; shadow labels must not withhold"
+    );
+}

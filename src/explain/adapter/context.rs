@@ -47,6 +47,9 @@ pub struct RequestContext {
     pub model_identity: crate::explain::synthesize::ModelIdentity,
     /// Judge authority line for display (deterministic when unjudged).
     pub auth: String,
+    /// Calibrated enforcement authority line when a point is earned and
+    /// active for this request; absent keeps the shadow advisory line.
+    pub judge_auth: Option<String>,
 }
 
 /// Deterministic judge authority line for pools the judgment stage never
@@ -120,6 +123,7 @@ impl RequestContext {
                 &bundle.facts.scope,
                 bundle.card_text.is_some() || bundle.facts.card_text.is_some(),
             ),
+            judge_auth: None,
         }
     }
 }

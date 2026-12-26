@@ -131,11 +131,13 @@ fn repeated_serving_is_deterministic_and_single_round_matches_gate_off() {
         answer_without_vector_precondition(&args(query, None, Some(8), true), &facade)
             .expect("answer"),
     );
-    let second = body_text(
-        answer_without_vector_precondition(&args(query, None, Some(8), true), &facade)
-            .expect("answer"),
-    );
-    assert_eq!(first, second, "gate-off serving is deterministic");
+    for _ in 0..5 {
+        let again = body_text(
+            answer_without_vector_precondition(&args(query, None, Some(8), true), &facade)
+                .expect("answer"),
+        );
+        assert_eq!(first, again, "repeated gate-off serving is byte-identical");
+    }
     let one = body_text(
         answer_without_vector_precondition(&args(query, Some(1), Some(8), true), &facade)
             .expect("answer"),
@@ -240,20 +242,17 @@ fn in_process_serving_snapshots_full_workspace_and_opens_no_writer() {
 }
 
 #[test]
-fn purpose_and_capability_serving_creates_no_files_and_keeps_index_hashes() {
-    use codanna::capability_tree::{CapabilitySyncScope, sync_capability_tree};
+fn purpose_serving_creates_no_files_and_retired_capability_keys_are_noops() {
     use codanna::explain::adapter::payload::CodannaPayloadCodec;
     use codanna::indexing::freshness::{FreshnessStore, record_indexed_files};
     use codanna::purpose::{PurposeOrigin, PurposeRecord, PurposeReviewState, PurposeSubject};
     let (dir, base_settings, facade) = fixture();
     let mut settings = (*base_settings).clone();
-    settings.recall.capability_tree = true;
-    settings.capability_tree.keyed_lookup = true;
     settings.recall.purpose_lookup_bounded = true;
     settings.recall.purpose_doc_supplement = true;
     let index = facade.document_index();
-    // Index one purpose record and a sync'd capability tree through
-    // explicit write paths before the serving snapshot begins.
+    // Index one purpose record through the explicit write path before
+    // the serving snapshot begins.
     let lib_path = dir.path().join("lib.rs");
     let lib_text = std::fs::read_to_string(&lib_path).expect("lib reads");
     let record = PurposeRecord::new(
@@ -274,12 +273,6 @@ fn purpose_and_capability_serving_creates_no_files_and_keeps_index_hashes() {
         )
         .expect("purpose written");
     index.commit_batch().expect("purpose commit");
-    let scope = CapabilitySyncScope {
-        workspace_root: dir.path().to_path_buf(),
-        markdown_files: vec!["README.md".to_string()],
-        code_files: vec![("lib.rs".to_string(), codanna::parsing::Language::Rust)],
-    };
-    sync_capability_tree(index, &settings, &scope).expect("capability sync");
     record_indexed_files(
         &settings.index_path,
         Some(dir.path()),
@@ -295,22 +288,198 @@ fn purpose_and_capability_serving_creates_no_files_and_keeps_index_hashes() {
         )
         .expect("serving answers"),
     );
-    let _ = codanna::explain::retrieval::retrieve_candidates(
+    let plain_bundle = codanna::explain::retrieval::retrieve_candidates(
         &facade,
         &settings,
         codanna::query::Intent::Conceptual,
         "install alpha engine",
         8,
     );
+    // Retired capability keys still parse and are complete no-ops:
+    // enabling both legacy keys changes nothing and emits no
+    // capability lane rounds or gaps.
+    let mut legacy = settings.clone();
+    legacy.recall.capability_tree = true;
+    legacy.capability_tree.keyed_lookup = true;
+    let legacy_bundle = codanna::explain::retrieval::retrieve_candidates(
+        &facade,
+        &legacy,
+        codanna::query::Intent::Conceptual,
+        "install alpha engine",
+        8,
+    );
+    let row_ids = |bundle: &codanna::explain::retrieval::RetrievalBundle| {
+        bundle
+            .rows
+            .iter()
+            .map(|(item, _)| item.symbol_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        row_ids(&legacy_bundle),
+        row_ids(&plain_bundle),
+        "retired capability keys never change served rows"
+    );
+    assert!(
+        !legacy_bundle
+            .investigation
+            .rounds
+            .contains(&"capability-tree")
+            && legacy_bundle
+                .gaps
+                .iter()
+                .all(|gap| !gap.kind.contains("capability")),
+        "no dead capability lane rounds or gaps: rounds={:?} gaps={:?}",
+        legacy_bundle.investigation.rounds,
+        legacy_bundle.gaps
+    );
     let _ = FreshnessStore::open(&settings.index_path, true);
     assert_eq!(
         before,
         common::snapshot_tree_inventory(dir.path()),
-        "purpose/capability serving creates or mutates no workspace or index files"
+        "purpose serving creates or mutates no workspace or index files"
     );
     assert!(
         !dir.path().join(".codanna/interpret-cache.json").exists(),
         "sidecar serving never creates an interpretation cache"
     );
     assert!(!index.writer_open(), "sidecar serving opens no writer");
+}
+
+#[test]
+fn equal_rank_keys_order_by_canonical_identity_regardless_of_input_order() {
+    use fluent_grounding::grounded::RankPolicy as _;
+
+    // Three rows with identical task-value features (same symbol, kind,
+    // signature, doc, freshness); only file/symbol-id identity differs.
+    // Their rank keys must still impose one total order independent of
+    // pool insertion order.
+    let files = [("src/c.rs", 30u32), ("src/a.rs", 10), ("src/b.rs", 20)];
+    let records: Vec<_> = files
+        .iter()
+        .map(|(file, id)| {
+            let item = common::make_item(
+                file,
+                "widget",
+                *id,
+                0,
+                "Function",
+                "fn widget()",
+                "Widget doc.",
+                codanna::query::Freshness::Fresh,
+                0,
+                None,
+                false,
+            );
+            codanna::explain::adapter::source::to_generic_record(&item)
+        })
+        .collect();
+    let plan = fluent_grounding::grounded::Plan::new("what is widget", "definition");
+    let rank = codanna::explain::adapter::rank::InvestigationRank::default();
+    // Confirm the rows really are quality-tied on the legacy stages:
+    // stripping the trailing identity encoding must not be assumed, so
+    // instead assert the key itself now separates them.
+    let keys: Vec<_> = records.iter().map(|r| rank.key(r, &plan)).collect();
+    assert_ne!(
+        keys[0], keys[1],
+        "equal rows must not share an identical key"
+    );
+    assert_ne!(
+        keys[1], keys[2],
+        "equal rows must not share an identical key"
+    );
+
+    let order_for = |mut pool: Vec<fluent_grounding::grounded::EvidenceRecord>| {
+        pool.sort_by(|a, b| {
+            rank.key(b, &plan)
+                .cmp(&rank.key(a, &plan))
+                .then_with(|| rank.advisory_tier(b).cmp(&rank.advisory_tier(a)))
+        });
+        pool.iter()
+            .map(|r| r.citation.key.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+    let forward = order_for(records.clone());
+    let mut reversed = records.clone();
+    reversed.reverse();
+    let backward = order_for(reversed);
+    let mut rotated = records.clone();
+    rotated.rotate_left(1);
+    let rotated_order = order_for(rotated);
+    assert_eq!(forward, backward, "reversed input keeps canonical order");
+    assert_eq!(
+        forward, rotated_order,
+        "rotated input keeps canonical order"
+    );
+    assert_eq!(
+        forward,
+        vec![
+            "src/a.rs :: widget".to_string(),
+            "src/b.rs :: widget".to_string(),
+            "src/c.rs :: widget".to_string(),
+        ],
+        "ties resolve by ascending canonical identity"
+    );
+}
+
+#[test]
+fn omitted_candidates_project_in_canonical_order_regardless_of_assembly_order() {
+    let candidate = |file: &str, id: u32| codanna::explain::investigation::Candidate {
+        evidence_id: codanna::explain::adapter::source::canonical_evidence_id(file, id),
+        citation: format!("{file} :: widget"),
+        symbol_id: id,
+        kind: "Function".to_string(),
+        freshness: "fresh",
+        phase: "rank-trim",
+        reason: "serving-limit",
+    };
+    let shuffled = vec![
+        candidate("src/c.rs", 30),
+        candidate("src/a.rs", 10),
+        candidate("src/b.rs", 20),
+        candidate("src/a.rs", 5),
+    ];
+    let mut answer = common::make_answer(
+        "conceptual",
+        "body\n",
+        vec![common::make_item(
+            "src/a.rs",
+            "widget",
+            10,
+            0,
+            "Function",
+            "fn widget()",
+            "",
+            codanna::query::Freshness::Fresh,
+            0,
+            None,
+            false,
+        )],
+        Vec::new(),
+        Vec::new(),
+    );
+    answer.investigation.omitted_candidates = shuffled;
+    // Production presentation (config defaults carry the compact audit
+    // projection): the capped prefix must be canonical even when an
+    // answer was assembled out of order.
+    let policy = codanna::explain::render::presentation_policy(
+        false,
+        &codanna::config::PresentationConfig::default(),
+    );
+    assert!(policy.compact_audit_json, "default presentation is compact");
+    let json = codanna::explain::render::render_answer_json_with_policy(&answer, &policy);
+    let omitted: Vec<&str> = json["investigation"]["omitted_candidates"]
+        .as_array()
+        .expect("omitted array")
+        .iter()
+        .map(|c| c["evidence_id"].as_str().expect("evidence id"))
+        .collect();
+    let mut sorted = omitted.clone();
+    sorted.sort_unstable();
+    assert_eq!(omitted, sorted, "omitted audit order is canonical");
+    assert_eq!(
+        omitted.first().copied(),
+        Some("src/a.rs:0000000005"),
+        "canonical prefix starts at the smallest identity"
+    );
 }

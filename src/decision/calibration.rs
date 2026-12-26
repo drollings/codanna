@@ -426,3 +426,305 @@ pub fn run_report(
         latency_ms,
     }
 }
+
+/// Frozen choice battery; the only scorer input for `recall.rerank`.
+pub const CHOICE_BATTERY_JSON: &str = include_str!("choice_battery.json");
+
+/// Confidence brackets swept for the choice point.
+pub const CHOICE_ACTS: [f32; 7] = [0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9];
+
+/// One frozen best-of-N choice pool.
+#[derive(Debug, Clone)]
+pub struct ChoiceGoldenCase {
+    /// Stable case id.
+    pub id: String,
+    /// Question/state sent to the choice point.
+    pub query: String,
+    /// Candidate excerpts in served order.
+    pub excerpts: Vec<String>,
+    /// Acceptable winner indices.
+    pub acceptable: Vec<usize>,
+    /// Must-not-fire control (baseline first row is acceptable).
+    pub control: bool,
+}
+
+/// Frozen choice battery.
+#[derive(Debug, Clone)]
+pub struct ChoiceGoldenSet {
+    /// Schema version.
+    pub version: u32,
+    /// Cases in file order.
+    pub cases: Vec<ChoiceGoldenCase>,
+}
+
+#[derive(Deserialize)]
+struct ChoiceBatteryFile {
+    version: u32,
+    cases: Vec<ChoiceBatteryEntry>,
+}
+
+#[derive(Deserialize)]
+struct ChoiceBatteryEntry {
+    id: String,
+    query: String,
+    excerpts: Vec<String>,
+    acceptable: Vec<usize>,
+    #[serde(default)]
+    control: bool,
+}
+
+/// Load and validate the frozen choice battery.
+pub fn load_choice_goldens() -> Result<ChoiceGoldenSet, String> {
+    let file: ChoiceBatteryFile = serde_json::from_str(CHOICE_BATTERY_JSON)
+        .map_err(|e| format!("choice battery parse: {e}"))?;
+    if file.version != 1 {
+        return Err(format!(
+            "choice battery version {} unsupported",
+            file.version
+        ));
+    }
+    if file.cases.is_empty() {
+        return Err("choice battery is empty".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut cases = Vec::with_capacity(file.cases.len());
+    for entry in file.cases {
+        if entry.id.trim().is_empty() || !seen.insert(entry.id.clone()) {
+            return Err(format!("choice battery bad or duplicate id {:?}", entry.id));
+        }
+        if entry.query.trim().is_empty() || entry.excerpts.len() < 2 {
+            return Err(format!(
+                "choice case {} needs query and at least two excerpts",
+                entry.id
+            ));
+        }
+        if entry.acceptable.is_empty()
+            || entry.acceptable.iter().any(|i| *i >= entry.excerpts.len())
+        {
+            return Err(format!(
+                "choice case {} has invalid acceptable indices",
+                entry.id
+            ));
+        }
+        cases.push(ChoiceGoldenCase {
+            id: entry.id,
+            query: entry.query,
+            excerpts: entry.excerpts,
+            acceptable: entry.acceptable,
+            control: entry.control,
+        });
+    }
+    Ok(ChoiceGoldenSet {
+        version: file.version,
+        cases,
+    })
+}
+
+/// Threshold pair selected for the choice point.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChoiceThreshold {
+    /// Float when the selected winner's confidence reaches this bar.
+    pub act: f32,
+    /// Review bar (ordered below `act`; choice floats only on `act`).
+    pub review: f32,
+}
+
+/// One swept act bar over fixed observed winner verdicts.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChoiceSweepRow {
+    /// Candidate act bar.
+    pub act: f32,
+    /// Cases with an observed winner.
+    pub judged: usize,
+    /// Total target cases.
+    pub target_cases: usize,
+    /// Target top-1 hits before any float.
+    pub baseline_top1: usize,
+    /// Target top-1 hits with floats allowed at this bar.
+    pub top1: usize,
+    /// Correct non-first winners floated.
+    pub helpful_floats: usize,
+    /// Baseline-acceptable winners displaced by a float.
+    pub harmful_floats: usize,
+    /// Must-not-fire control cases.
+    pub control_cases: usize,
+    /// Controls displaced from their acceptable baseline top-1.
+    pub control_fires: usize,
+}
+
+/// Choice calibration report; timings stay out of the stable view.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChoiceCalibrationReport {
+    /// Harness version.
+    pub version: u32,
+    /// Backend label.
+    pub backend: String,
+    /// Judge model name.
+    pub model: String,
+    /// Cases in frozen battery.
+    pub cases: usize,
+    /// Observed winner verdicts.
+    pub judged: usize,
+    /// Controls in frozen battery.
+    pub controls: usize,
+    /// Target baseline top-1 hits.
+    pub baseline_top1: usize,
+    /// One row per swept act.
+    pub candidates: Vec<ChoiceSweepRow>,
+    /// Selected thresholds when bars hold.
+    pub selected: Option<ChoiceThreshold>,
+    /// Whether a candidate pair earned the point.
+    pub bars_met: bool,
+    /// Why nothing was selected, when nothing was.
+    pub postmortem: String,
+    /// Wall-clock judging cost, excluded from golden compares.
+    #[serde(skip)]
+    pub latency_ms: u128,
+}
+
+impl ChoiceCalibrationReport {
+    /// Deterministic view for golden diffs; timings excluded by convention.
+    #[must_use]
+    pub fn stable_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Sweep observed choice verdicts `(winner_position, confidence)` over the
+/// frozen battery. Pure: no model calls, deterministic ordering.
+#[must_use]
+pub fn sweep_choice_report(
+    goldens: &ChoiceGoldenSet,
+    observed: &[Option<(usize, f32)>],
+    backend_label: &str,
+    model: &str,
+) -> ChoiceCalibrationReport {
+    let mut candidates = Vec::with_capacity(CHOICE_ACTS.len());
+    for act in CHOICE_ACTS {
+        let mut target_cases = 0usize;
+        let mut baseline_top1 = 0usize;
+        let mut top1 = 0usize;
+        let mut helpful_floats = 0usize;
+        let mut harmful_floats = 0usize;
+        let mut control_cases = 0usize;
+        let mut control_fires = 0usize;
+        let mut judged = 0usize;
+        for (case, observation) in goldens.cases.iter().zip(observed.iter()) {
+            let Some((position, confidence)) = observation else {
+                continue;
+            };
+            if !confidence.is_finite() {
+                continue;
+            }
+            judged += 1;
+            let baseline_ok = case.acceptable.contains(&0);
+            let applied = *position != 0 && *confidence >= act;
+            let landed_ok = if applied {
+                case.acceptable.contains(position)
+            } else {
+                baseline_ok
+            };
+            if case.control {
+                control_cases += 1;
+                if applied && baseline_ok && !landed_ok {
+                    control_fires += 1;
+                }
+            } else {
+                target_cases += 1;
+                if baseline_ok {
+                    baseline_top1 += 1;
+                }
+                if landed_ok {
+                    top1 += 1;
+                }
+            }
+            if applied && !baseline_ok && landed_ok {
+                helpful_floats += 1;
+            }
+            if applied && baseline_ok && !landed_ok {
+                harmful_floats += 1;
+            }
+        }
+        candidates.push(ChoiceSweepRow {
+            act,
+            judged,
+            target_cases,
+            baseline_top1,
+            top1,
+            helpful_floats,
+            harmful_floats,
+            control_cases,
+            control_fires,
+        });
+    }
+    let selected = candidates
+        .iter()
+        .find(|row| {
+            row.judged == goldens.cases.len()
+                && row.harmful_floats == 0
+                && row.control_fires == 0
+                && row.helpful_floats > 0
+                && row.top1 >= row.baseline_top1 + row.helpful_floats
+        })
+        .map(|row| ChoiceThreshold {
+            act: row.act,
+            review: row.act * 0.5,
+        });
+    let judged = observed.iter().filter(|o| o.is_some()).count();
+    let baseline_top1 = goldens
+        .cases
+        .iter()
+        .filter(|case| !case.control && case.acceptable.contains(&0))
+        .count();
+    let controls = goldens.cases.iter().filter(|case| case.control).count();
+    let bars_met = selected.is_some();
+    let postmortem = if judged == 0 {
+        "no choice verdicts observed; thresholds stay unearned".to_string()
+    } else if !bars_met {
+        "no act bar held zero harmful/control fires with net-positive target floats; thresholds stay unearned".to_string()
+    } else {
+        String::new()
+    };
+    ChoiceCalibrationReport {
+        version: 1,
+        backend: backend_label.to_string(),
+        model: model.to_string(),
+        cases: goldens.cases.len(),
+        judged,
+        controls,
+        baseline_top1,
+        candidates,
+        selected,
+        bars_met,
+        postmortem,
+        latency_ms: 0,
+    }
+}
+
+/// Run the choice calibration report against a live backend.
+#[must_use]
+pub fn run_choice_report(
+    goldens: &ChoiceGoldenSet,
+    backend: &super::endpoints::JudgeBackend,
+    settings: &crate::config::Settings,
+    backend_label: &str,
+    model: &str,
+) -> ChoiceCalibrationReport {
+    let started = std::time::Instant::now();
+    let observed: Vec<Option<(usize, f32)>> = goldens
+        .cases
+        .iter()
+        .map(|case| {
+            super::endpoints::judge_choice_best_verdict(
+                backend,
+                settings,
+                &case.query,
+                &case.excerpts,
+            )
+            .map(|(position, verdict)| (position, verdict.confidence))
+        })
+        .collect();
+    let mut report = sweep_choice_report(goldens, &observed, backend_label, model);
+    report.latency_ms = started.elapsed().as_millis();
+    report
+}

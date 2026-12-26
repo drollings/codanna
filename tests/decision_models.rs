@@ -30,6 +30,11 @@ fn models_defaults_preserve_current_behavior() {
         assert!((pair.review - 0.45).abs() < f32::EPSILON, "{name} review");
     }
     assert!(Settings::default().validate().is_ok());
+    // Specific judge-decision gates default off: earned authority alone
+    // never grants a blanket label transfer.
+    assert!(!models.decision_gates.demote);
+    assert!(!models.decision_gates.suppress);
+    assert!(!models.decision_gates.choice);
 }
 
 #[test]
@@ -182,4 +187,24 @@ fn models_env_nesting_overrides_table() {
     }
     assert_eq!(settings.models.decision.base_url, "http://127.0.0.1:9999");
     assert!(settings.models.decision.enabled);
+}
+
+#[test]
+fn models_decision_gates_env_overrides_are_schema_known() {
+    let _g = lock();
+    unsafe {
+        std::env::set_var("CODANNA_MODELS__DECISION_GATES__SUPPRESS", "true");
+        std::env::set_var("CODANNA_MODELS__DECISION_GATES__DEMOTE", "false");
+        std::env::set_var("CODANNA_MODELS__DECISION_GATES__CHOICE", "true");
+    }
+    let (_d, p) = write_tmp("");
+    let loaded = codanna::config::layered::load_stack(Some(&p), false).unwrap();
+    unsafe {
+        std::env::remove_var("CODANNA_MODELS__DECISION_GATES__SUPPRESS");
+        std::env::remove_var("CODANNA_MODELS__DECISION_GATES__DEMOTE");
+        std::env::remove_var("CODANNA_MODELS__DECISION_GATES__CHOICE");
+    }
+    assert!(loaded.settings.models.decision_gates.suppress);
+    assert!(!loaded.settings.models.decision_gates.demote);
+    assert!(loaded.settings.models.decision_gates.choice);
 }

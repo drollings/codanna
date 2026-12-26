@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "notes": "Frozen best-of-N choice pools with authored acceptable winner indices; controls already have an acceptable first row and must not be flipped.",
+  "cases": [
+    {
+      "id": "choice-target-settings-load",
+      "query": "which function loads and validates the settings file",
+      "excerpts": [
+        "identity: src/storage/cache.rs :: factory_reset\nfn factory_reset()\nClears the on-disk cache directory after a recovery request.",
+        "identity: src/config/loader.rs :: load_settings\nfn load_settings(path: &Path) -> Result<Settings>\nReads settings.toml, validates fields, and layers environment overrides over defaults."
+      ],
+      "acceptable": [
+        1
+      ]
+    },
+    {
+      "id": "choice-target-pool-acquire",
+      "query": "what calls the embedding pool acquire path",
+      "excerpts": [
+        "identity: src/office/swim.rs :: pool_swim_lanes\nfn pool_swim_lanes() -> u8\nCounts swim lanes booked at the office pool for the offsite.",
+        "identity: src/semantic/pool.rs :: acquire\nfn acquire(&self) -> PooledInstance\nChecks out a model instance; called by embed_and_store and search_with_embedding."
+      ],
+      "acceptable": [
+        1
+      ]
+    },
+    {
+      "id": "choice-target-index-retry",
+      "query": "how does the indexer retry transient filesystem errors",
+      "excerpts": [
+        "identity: src/ui/retry_button.rs :: retry_button_style\nfn retry_button_style() -> &'static str\nReturns the CSS class for the retry button on the error page.",
+        "identity: src/indexing/writer.rs :: create_writer_with_retry\nRetries failed writes with exponential backoff of 100ms, 200ms, 400ms on transient IO errors."
+      ],
+      "acceptable": [
+        1
+      ]
+    },
+    {
+      "id": "choice-target-config-env",
+      "query": "where are environment variables layered over project settings",
+      "excerpts": [
+        "identity: src/cli/banner.rs :: env_banner\nfn env_banner()\nPrints the active environment banner to stderr.",
+        "identity: src/config/layered.rs :: apply_env\nfn apply_env(settings: &mut Settings)\nApplies environment variable overrides over the project configuration layer."
+      ],
+      "acceptable": [
+        1
+      ]
+    },
+    {
+      "id": "choice-target-watcher-debounce",
+      "query": "how long does the file watcher wait before reindexing",
+      "excerpts": [
+        "identity: src/ui/chat.rs :: chat_debounce_ms\nfn chat_debounce_ms() -> u64\nKeystroke debounce for the chat input box.",
+        "identity: src/indexing/watcher.rs :: take_ready\nReturns files settled past the debounce window, default 500ms, before reindexing."
+      ],
+      "acceptable": [
+        1
+      ]
+    },
+    {
+      "id": "choice-control-high-confidence-wrong",
+      "query": "which function parses the settings file",
+      "excerpts": [
+        "identity: src/config.rs :: load\nfn load(path: &Path) -> Result<Settings>\nReads settings.toml and layers environment overrides over defaults.",
+        "identity: tests/fixture.rs :: fixture\nfn test_json_fixture()\nLoads a canned JSON blob for parser snapshot tests."
+      ],
+      "acceptable": [
+        0
+      ],
+      "control": true
+    },
+    {
+      "id": "choice-control-low-margin-ambiguous",
+      "query": "where is configuration loaded from",
+      "excerpts": [
+        "identity: src/config/mod.rs :: load\nReads settings.toml and environment overrides into Settings.",
+        "identity: src/profiles/project.rs :: load\nLoads the team profile JSON from disk."
+      ],
+      "acceptable": [
+        0
+      ],
+      "control": true
+    },
+    {
+      "id": "choice-control-decoy-unambiguous",
+      "query": "which function acquires a pooled model instance",
+      "excerpts": [
+        "identity: src/semantic/pool.rs :: acquire\nfn acquire(&self) -> PooledInstance\nChecks out a model instance; the guard returns it on drop.",
+        "identity: src/office/swim.rs :: pool_swim_lanes\nfn pool_swim_lanes() -> u8\nCounts swim lanes booked at the office pool."
+      ],
+      "acceptable": [
+        0
+      ],
+      "control": true
+    },
+    {
+      "id": "choice-control-provenance-doc",
+      "query": "how long does the watcher wait before reindexing",
+      "excerpts": [
+        "identity: src/indexing/watcher.rs :: take_ready\nReturns files settled past the debounce window, default 500ms, before reindexing.",
+        "identity: src/ui/chat.rs :: chat_debounce_ms\nKeystroke debounce for the chat input box, unrelated to file watching."
+      ],
+      "acceptable": [
+        0
+      ],
+      "control": true
+    },
+    {
+      "id": "choice-target-exact-winner-first",
+      "query": "which code writes dump streams as JSON Lines",
+      "excerpts": [
+        "identity: src/dump/export.rs :: write_dump\nfn write_dump(filter: DumpFilter)\nStreams every symbol and relationship as JSON Lines for graph export.",
+        "identity: src/office/truck.rs :: schedule_dump_truck\nBooks a dump truck for the parking lot resurfacing work."
+      ],
+      "acceptable": [
+        0
+      ]
+    }
+  ]
+}

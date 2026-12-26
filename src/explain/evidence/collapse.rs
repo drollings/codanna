@@ -99,6 +99,78 @@ pub fn expand_graph(
     )
 }
 
+/// One relation-acquisition lane over the index read verbs. Graph
+/// expansion lanes read the dependency/dependent maps; operation
+/// fan-out lanes read the direct caller/callee/implementation/usage
+/// verbs. This is the single owner for relation verb dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationLane {
+    /// Dependents implementing the seed (graph lane).
+    Implements,
+    /// Dependents using the seed (graph lane).
+    Uses,
+    /// Symbols the seed defines (graph lane).
+    Defines,
+    /// Symbols the seed calls via the dependency map (graph lane).
+    Calls,
+    /// Symbols calling the seed (fan-out lane).
+    Callers,
+    /// Symbols called by the seed (fan-out lane).
+    Callees,
+    /// Implementers of the seed (fan-out lane).
+    Implementations,
+    /// Symbols using the seed (fan-out lane).
+    Usages,
+    /// Test-attributed callers of the seed (fan-out lane).
+    Tests,
+}
+
+/// Acquire the symbols one relation lane yields for one seed through
+/// the facade read verbs. Pure dispatch: no sorting, dedupe, caps, or
+/// row construction here (callers own those budgets).
+#[must_use]
+pub fn relation_lane_symbols(
+    facade: &IndexFacade,
+    lane: RelationLane,
+    seed_id: crate::SymbolId,
+) -> Vec<crate::Symbol> {
+    use crate::relationship::RelationKind;
+    match lane {
+        RelationLane::Implements => facade
+            .get_dependents(seed_id)
+            .get(&RelationKind::Implements)
+            .cloned()
+            .unwrap_or_default(),
+        RelationLane::Uses => facade
+            .get_dependents(seed_id)
+            .get(&RelationKind::Uses)
+            .cloned()
+            .unwrap_or_default(),
+        RelationLane::Defines => facade
+            .get_dependencies(seed_id)
+            .get(&RelationKind::Defines)
+            .cloned()
+            .unwrap_or_default(),
+        RelationLane::Calls => facade
+            .get_dependencies(seed_id)
+            .get(&RelationKind::Calls)
+            .cloned()
+            .unwrap_or_default(),
+        RelationLane::Callers => facade.get_calling_functions(seed_id),
+        RelationLane::Callees => facade.get_called_functions(seed_id),
+        RelationLane::Implementations => facade.get_implementations(seed_id),
+        RelationLane::Usages => facade.get_used_by(seed_id),
+        RelationLane::Tests => facade
+            .get_calling_functions(seed_id)
+            .into_iter()
+            .filter(|symbol| {
+                test_attribution(&symbol.file_path, &symbol.name, symbol.is_test)
+                    .is_test_or_fixture()
+            })
+            .collect(),
+    }
+}
+
 /// Graph expansion under explicit seed/row caps (defaults reproduce the
 /// historical constants exactly).
 #[allow(clippy::too_many_arguments)]
@@ -112,38 +184,19 @@ pub fn expand_graph_with_caps(
     max_seeds: usize,
     max_rows: usize,
 ) -> Vec<u32> {
-    use crate::relationship::RelationKind;
     let mut added = Vec::new();
     for seed in seeds.iter().take(max_seeds) {
         let Some(id) = crate::SymbolId::new(seed.symbol_id) else {
             continue;
         };
-        let deps = facade.get_dependencies(id);
-        let dents = facade.get_dependents(id);
         let lanes = [
-            (
-                true,
-                dents
-                    .get(&RelationKind::Implements)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
-            (
-                false,
-                dents.get(&RelationKind::Uses).cloned().unwrap_or_default(),
-            ),
-            (
-                false,
-                deps.get(&RelationKind::Defines)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
-            (
-                false,
-                deps.get(&RelationKind::Calls).cloned().unwrap_or_default(),
-            ),
+            (true, RelationLane::Implements),
+            (false, RelationLane::Uses),
+            (false, RelationLane::Defines),
+            (false, RelationLane::Calls),
         ];
-        for (is_implements, mut neighbors) in lanes {
+        for (is_implements, lane) in lanes {
+            let mut neighbors = relation_lane_symbols(facade, lane, id);
             neighbors.sort_by_key(|symbol| symbol.id.value());
             for symbol in neighbors {
                 if added.len() >= max_rows {

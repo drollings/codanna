@@ -95,7 +95,12 @@ calibrated on). Rollback for either gate is setting it false in config or
 `CODANNA_PRESENTATION__COMPACT_AUDIT_JSON=false` /
 `CODANNA_PRESENTATION__DOCS_ADMISSION_DIAGNOSTICS=false`; disabled bytes remain
 legacy-identical. `presentation.docs_lead_suppresses_related` stays default
-off. Citation display uses only `src/query/cite.rs :: citation_label`/
+off. Likewise calibrated on by default: `recall.absent_subject_admission`
+(unresolved-reference lead cap with a named gap), `recall.enrich_all_edges`
+(whole-pool caller/callee hydration), and the additive presentation gates
+`presentation.inline_absence_gap` / `presentation.ambiguous_identity`;
+rollback for each is setting it `false` in config or the matching layered env
+key. Citation display uses only `src/query/cite.rs :: citation_label`/
 `citation_key`/`symbol_citation` (`file :: label`, never line numbers);
 `src/explain/docs.rs :: decode_doc_identity_key` lets `adapter/gaps.rs` decode
 withheld-document gap identities into bounded `file :: heading` citations,
@@ -119,7 +124,25 @@ evidence-only composer to live-verified documentation answers (including
 document-path scope) only when chat stages are enabled (configured
 `[models.chat]` availability or explicit `--chat`); uncited/invented prose
 falls back to the deterministic digest with the existing named gaps. No model
-confidence, margin, or label may authorize serving decisions.
+confidence, margin, or label may authorize serving decisions. Chat requests
+resolve through one shared `ChatExecutionPlan` (`src/explain/mod.rs`, used by
+CLI, MCP, and the adapter): the shadow lane runs only when its gate is on, a
+governed transport is usable, and no serving chat stage was constructed for
+the request — a built serving stage suppresses it with a trace-only
+diagnostic, so at most one governed chat turn runs per answer.
+
+**Retired experiments.** The bounded drill-down loop, hybrid serving
+composition (`recall.hybrid_search`/`hybrid_seed_only`), unanswerable and
+per-file serving caps, hybrid seed rescue, deterministic docs precedence,
+grounded/guarded/graph-walk cluster variants, operation fan-out, and
+probe-depth decoupling were all measured inert or negative and pruned;
+their config keys remain parseable as deprecated no-ops, and `--rounds` /
+`--round-chars` are accepted and ignored (single-pass always serves). The
+former capability-tree lane, sidecar store, and keyed lookup are likewise
+retired (`recall.capability_tree`, `capability_tree.keyed_lookup` parse as
+no-ops). Calibrated-on gates that remain: `recall.prose_gate` and
+`recall.premise_admission` (192-cell zero-regression plus a judge-enabled
+arm; rollback is explicit `false`).
 
 `docs.rs ::grep_scoped` reads configured Markdown and text paths through
 the shared walker. It cites heading-anchored excerpts as `file :: heading`.
@@ -146,12 +169,12 @@ refuses the reply when a citation names nothing that was served.
 | `src/decision/filter.rs` | Serving verdict partition | `RowKind::{Keep,Demote,Drop,Unjudged}`, `FilterDecision`, `classify_verdict`, `decision_filter`, `build_excerpt` (shared excerpt choke), `should_gate_query` (exact bypass), `tally_line` debug choke |
 | `src/decision/ladder.rs` | Rule → cache → judge → fallback | `Ladder::new/judge_rows`, `LadderCtx{point,model,endpoint,bypass}`, `LadderOutcome{verdicts,rungs,degraded}`, `LadderBackend` serving seam, `recall_pair/recall_ctx` helpers, strict bounds (cache 256, 3-trip breaker, 30s cooldown) |
 | `src/decision/cache.rs` | Never-cache-degraded wrapper | `VerdictCache`, `cache_key`, `should_store`, `to_decision/from_decision` over shared `DecisionCache`/`DecisionBreaker` |
-| `src/decision/registry.rs` | Promotion mechanics | `registry_path` (beside the index), `promote_entry` (fail-closed), `load_registry`, `authorize_point` (pinned triple-key → `Authorized`/`Shadow`), `effective_config`, `probe_canary`, `goldens_hash` |
+| `src/decision/registry.rs` | Promotion mechanics | `registry_path` (beside the index), `promote_entry`/`promote_choice_entry` (fail-closed), `load_registry`, `authorize_point`/`authorize_gate` (dataset-pinned triple-key → `Authorized`/`Shadow`/`PointAuthority`), `point_dataset_hash`, `effective_config`, `probe_canary` with frozen per-model `canary_profile.json`, `goldens_hash`/`choice_battery_hash` |
 | `src/decision/fluent.rs` | Adapter over shared backend | `FluentBackend` over `SystemOneBackend` + `DecisionTransport` (redact-on-every-send); the twin's second leg |
 | `src/decision/chat.rs` | Governed chat transport | `ChatClient::{new,for_settings,send}` (capped, redacted, audited, timeout-propagated, retry-once on timeout), `ChatAudit` (metadata only), `ChatFault::{Unavailable,Rejected,Timeout}`; used only by `benchmark --chat-probe` (explain chat stages use the shared `ChatTransport` via `adapter/chat.rs`) |
 | `src/decision/local.rs` | ONNX stub backend | `LocalDecideBackend` (degrades open until the tokenizer pin lands), `pack_rows` (≤16 questions/row) |
-| `src/decision/calibration.rs` | Sweep + bars + postmortem | `run_report`, `bars_hold`, `ThresholdPair`, golden battery with must-not-fire controls; report drives `--decision-report [--by-spec] [--promote]` |
-| `src/decision/*.json` | Frozen corpora | `goldens.json` (17 judge pairs), `prompt_goldens.json` (rendered prompts + compat wire), `point_baseline.json` (scorecard ratchet), `calibration_report_golden.json` |
+| `src/decision/calibration.rs` | Sweep + bars + postmortem | `run_report`, `bars_hold`, `ThresholdPair`, golden battery with must-not-fire controls; `run_choice_report`, `sweep_choice_report`, `ChoiceCalibrationReport` over frozen choice pools with controls; reports drive `--decision-report`/`--choice-report` (`[--by-spec] [--promote]`) |
+| `src/decision/*.json` | Frozen corpora | `goldens.json` (17 judge pairs), `choice_battery.json` (10 choice pools with must-not-fire controls), `canary_profile.json` (pinned per-model canary baselines), `prompt_goldens.json` (rendered prompts + compat wire), `point_baseline.json` (scorecard ratchet), `calibration_report_golden.json` |
 
 ## 4. Module inventory: query plane + explain + config
 
@@ -166,12 +189,12 @@ refuses the reply when a citation names nothing that was served.
 | `src/query/cite.rs` | Verified citations | `citation_label`/`citation_key`/`symbol_citation` (single `file :: label` display owner), `verify_excerpt`, `cite_row/cite_symbol/cite_live`, `rollup`, `ambiguity_gap`, `collision_entries`, `citation_line/gap_line`, gap-kind constants |
 | `src/query/{eval,recall_report,scorecard_baseline}.json` + `eval.rs` | Frozen NL goldens + scorecard | Per-class precision/recall/FPR/control-silence with MDE rule; ratchet test replays them |
 | `src/query/{enforce,debug}.rs` | Enforce composition + trace | `enforce_ranking` (firm/demoted/unjudged, suppression off), `debug_emit/debug_format` |
-| `src/explain/` | Shared domain and orchestration | `plan.rs` (routing table, `--plan` renders), `evidence/` (`mod.rs` types/predicates/term-ordering, `collect.rs` (`collect_file`/`collect_resolved`/`collect_single`/`collect_ambiguous`, `supplement_names`, probe targets), `recall.rs` (`collect_recall` / `fuse_pools`, `collect_card`), `docs_store.rs` (tree-first/store fallback, `collect_docs`, `docs_should_clear`, deterministic precedence), `collapse.rs` (`RowIdentity`, `collapse_rows`); `Evidence{items,citations,gaps,scope,domain,rungs,auth,docs,card_files}`), `docs.rs` (`DocSection`, `doc_identity_key`/`decode_doc_identity_key`, `sections`, `grep`, heading-focus admission, bounded sibling expansion), `snippet.rs` (`source_snippet` with focus window + `spans`, `call_sites`, `fence_language`), `prose.rs` (claim units, tidy/refusal/tool-call guards, citation scanning/normalization, witness resolution), `shadow_probe.rs` (bounded shadow analyst lane execution, capped core reads, metadata telemetry), `synthesize.rs` (deterministic digest/file listing, dedup, `ModelIdentity`/`ModelAudit`, `chat_usable`, prompt budgets 2500/1200), `render.rs` (`Answer`, `Provenance`, `PresentationPolicy`, trace-aware Markdown + compact-audit JSON twins, docs diagnostics, docs-lead Related suppression), `retrieval.rs` (shared read-only candidate assembly, `CandidateBudgets::bounded_probe`), `project.rs` (live manifest and workspace facts; crate-private), `admission.rs` (`ExplainService`, bounded shared admission), `vectors_gate.rs` (fail-closed embeddings gate; distinct from `query::gate`), `adapter/` (Codanna vocabulary over the generic `fluent-grounding` spine: `live.rs` engine wiring, `payload.rs` typed codec, `planner`/`projection`/`grounding`/`rank`/`decision`/`chat.rs` governed chat stage + `CodannaCitationDialect`, `prompts.rs` prompt facts/presentations/unit builders, `analysis.rs` structured analyst schema/parse/runner/validator, `rerank.rs` dormant rerank seam + gate, `answer`/`gaps` projection back to native twins), `mod.rs` (shared request/answer contract and generic-engine composition) |
+| `src/explain/` | Shared domain and orchestration | `plan.rs` (routing table, `--plan` renders), `evidence/` (`mod.rs` types/predicates/term-ordering, `collect.rs` (`collect_file`/`collect_resolved`/`collect_single`/`collect_ambiguous`, `supplement_names`, probe targets), `recall.rs` (`collect_recall` / `fuse_pools`, `collect_card`), `docs_store.rs` (shared read-only `DocStoreReader` for tree-first/store fallback/shadow probe, `collect_docs`, `docs_should_clear`, deterministic precedence), `collapse.rs` (`RowIdentity`, `collapse_rows`); `Evidence{items,citations,gaps,scope,domain,rungs,auth,docs,card_files}`), `docs.rs` (`DocSection`, `doc_identity_key`/`decode_doc_identity_key`, `sections`, `grep`, heading-focus admission, bounded sibling expansion), `snippet.rs` (`source_snippet` with focus window + `spans`, `call_sites`, `fence_language`), `prose.rs` (claim units, tidy/refusal/tool-call guards, citation scanning/normalization, witness resolution), `shadow_probe.rs` (bounded shadow analyst lane execution, capped core reads, metadata telemetry), `synthesize.rs` (deterministic digest/file listing, dedup, `ModelIdentity`/`ModelAudit`, `chat_usable`, prompt budgets 2500/1200), `render.rs` (`Answer`, `Provenance`, `PresentationPolicy`, trace-aware Markdown + compact-audit JSON twins, docs diagnostics, docs-lead Related suppression), `retrieval.rs` (shared read-only candidate assembly, `CandidateBudgets::bounded_probe`), `project.rs` (live manifest and workspace facts; crate-private), `admission.rs` (`ExplainService`, bounded shared admission), `vectors_gate.rs` (fail-closed embeddings gate; distinct from `query::gate`), `adapter/` (Codanna vocabulary over the generic `fluent-grounding` spine: `live.rs` root re-exporting `live/{sources,adapter,engine,chat}.rs` phase seams, single `substantiation.rs :: CodannaSubstantiationPolicy`, `payload.rs` typed codec, `planner`/`projection`/`grounding`/`rank`/`decision`/`chat.rs` governed chat stage + `CodannaCitationDialect`, `prompts.rs` prompt facts/presentations/unit builders, `analysis.rs` structured analyst schema/parse/runner/validator, `rerank.rs` dormant rerank seam + gate, `answer`/`gaps` projection back to native twins), `mod.rs` (shared request/answer contract and generic-engine composition) |
 | `src/cli/commands/explain.rs` | CLI adapter | `run` prints the shared response; the CLI shell does not own explain retrieval or policy |
 | `src/cli/commands/check.rs`, `fix.rs` | Siblings | `CheckArgs/resolve_scope` (dirty set from freshness receipts), `FixArgs` (waves/journal/revert); `fix` builds its judge via `backend_for_selection` + `FluentBackend` twin |
 | `src/dead_code/` + `src/cli/commands/prune.rs` | `prune --deadcode` (read-only dead-code report) | `Severity/Candidate/Report` over `&IndexFacade` (facade verbs only); canonical-identity join over sidecar rows + live-scan fallback, A-side alias map; text + JSON twins from one list, `check`-mirrored exit; config `[dead-code]` (`dependents`, `crate-name` override) |
 | `src/maintain/` | Fix execution | `waves.rs ::run_fix_waves`, `triage.rs ::triage_residual/triage_hold` (authorize-gated; unregistered triples hold without dialing), `journal.rs` reverts, `gates.rs`, `suggest.rs`, `breaker.rs`, `toolchain.rs` |
-| `src/config/models.rs` | `[models]` table | `DecisionModelConfig{enabled,backend,base_url,local_model,model,timeout_ms,mode,threshold_act,threshold_review,max_candidates,max_excerpt_chars}` (the single decision home — no `[decision]` table), `ModelEndpoint{...}` for chat/embedding, `ModelsConfig{chat,decision,embedding,points}`, `PointThresholds`, shared loopback-or-https validator, warn-once legacy aliases (embedding remote keys only), `CI_MODELS__*` env nesting |
+| `src/config/models.rs` | `[models]` table | `DecisionModelConfig{enabled,backend,base_url,local_model,model,timeout_ms,mode,threshold_act,threshold_review,max_candidates,max_excerpt_chars}` (the single decision home — no `[decision]` table), default-off `DecisionGates{demote,suppress,choice}` under `[models.decision_gates]`, `ModelEndpoint{...}` for chat/embedding, `ModelsConfig{chat,decision,embedding,points,decision_gates}`, `PointThresholds`, shared loopback-or-https validator, warn-once legacy aliases (embedding remote keys only), `CI_MODELS__*` env nesting |
 | `src/indexing/freshness.rs` | Receipts + dirty set | Five-bucket diff, triple-hash receipts, generation guard, 2s settle quantum; backs `check`/`fix` scope and `explain --plan`-adjacent flows |
 | `tests/decision_*.rs` (32 suites) | Per-area gates | Twin agreement, ladder/cache/breaker, registry authorize/promote/canary, points/prompts goldens, wire bodies + decode faults, endpoints/selection, chat redaction/timeout/cap/no-serving-caller pin (allowlist: `decision::ChatClient` is used only by `benchmark --chat-probe`; explain stages use the shared `ChatTransport`), budgets, calibration + recall batteries, parity + ratchet, cite/cards/freshness/debug, doctrine single-home pin, `explain_pipeline` (routing corpus, evidence, synthesis, rerank, file-scope) |
 | `tests/fixtures/explain_corpus.json` | Explain routing corpus | `{id,question,intent,searches}` goldens; extend per new intent route |
@@ -204,5 +227,5 @@ Deliberately *not* reused (documented with reasons): `flow::{rerank_items, sort_
 - Why prose was refused: `--debug` prints `chat.synthesize.reply`; gaps name `synthesis-uncited`, `synthesis-invented-citation`, `synthesis-toolcall`, `synthesis-withheld`.
 - Why `explain` refused or served without vectors: stderr names the cause (incompatible stamp → re-index; nothing loaded → enable a backend plus index); the embedding gate beside `needs_semantic_search` in `src/main.rs` is the single home of the refusal.
 - Prompt bytes served: `prompt_goldens.json` + `render_question` callers; wire bytes: `recall_batch_body` / `choice_wire_body` + `tests/decision_prompts.rs` + `tests/decision_wire.rs`.
-- Calibration state: `benchmark --decision-report --by-spec`; registry file beside the index (`.codanna/decision-registry.json`); canary via `--promote` dry path.
+- Calibration state: `benchmark --decision-report --by-spec` / `--choice-report --by-spec`; registry file beside the index (`.codanna/decision-registry.json`), entries pinned to point/version/model fingerprint and frozen battery dataset hash; per-model canary profile; promotion fails closed on unmet bars or drift.
 - Adding a decision point: `points.rs` (id/version/kind/template/options/rotation) → `models.rs` defaults → golden case in `prompt_goldens.json` → point export in `tests/decision_prompts.rs ::point_for` → authorize call site → new tests in `tests/decision_<area>.rs` (never inline `mod tests`).

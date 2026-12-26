@@ -124,6 +124,107 @@ pub fn run_decision_report(
     }
 }
 
+/// Run the recall.rerank choice calibration report over the frozen battery.
+pub fn run_choice_calibration_report(
+    config: &crate::config::Settings,
+    backend_override: Option<&str>,
+    by_spec: bool,
+    promote: bool,
+) {
+    use crate::decision::{
+        DecisionPoint, backend_for_selection_with_spec, load_choice_goldens, probe_canary,
+        run_choice_report,
+    };
+
+    let decision = &config.models.decision;
+    let kind = report_decision_kind(config, backend_override);
+    let goldens = match load_choice_goldens() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("choice battery invalid: {e}");
+            std::process::exit(2);
+        }
+    };
+    let point = DecisionPoint::RecallRerank;
+    let spec = point.spec(config);
+    let backend = match backend_for_selection_with_spec(kind, config, &spec) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("decision client build failed: {e}");
+            std::process::exit(2);
+        }
+    };
+    let report = run_choice_report(&goldens, &backend, config, backend.kind(), &decision.model);
+    let canary = match backend.kind() {
+        "remote" => probe_canary(&decision.base_url, &decision.model, decision.timeout_ms),
+        _ => crate::decision::CanaryOutcome {
+            green: false,
+            drifts: vec!["canary unavailable for local leg".to_string()],
+        },
+    };
+    if by_spec {
+        let value = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+        let canary_value = serde_json::to_value(&canary).unwrap_or(serde_json::Value::Null);
+        println!(
+            "{}",
+            serde_json::json!({"report": value, "canary": canary_value})
+        );
+    } else {
+        println!("{}", report.stable_json());
+    }
+    eprintln!(
+        "choice-report backend={} model={} judged={}/{} bars_met={} canary_green={} latency_ms={}<{}>",
+        report.backend,
+        report.model,
+        report.judged,
+        report.cases,
+        report.bars_met,
+        canary.green,
+        report.latency_ms,
+        if report.postmortem.is_empty() {
+            "selected"
+        } else {
+            &report.postmortem
+        }
+    );
+    if promote {
+        match try_promote_choice(config, &report, &canary) {
+            Ok(path) => eprintln!("choice-report promoted: {}", path.display()),
+            Err(e) => {
+                eprintln!("choice-report not promoted: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+/// Write an earned choice point beside the index; fail closed otherwise.
+fn try_promote_choice(
+    config: &crate::config::Settings,
+    report: &crate::decision::ChoiceCalibrationReport,
+    canary: &crate::decision::CanaryOutcome,
+) -> Result<std::path::PathBuf, String> {
+    use crate::decision::{DecisionPoint, fingerprint_for, promote_choice_entry, registry_path};
+    use fluent_decision::decision::CalibrationRegistry;
+    let entry = promote_choice_entry(
+        DecisionPoint::RecallRerank,
+        report,
+        &fingerprint_for(&report.model),
+        canary,
+    )?;
+    let path = registry_path(config);
+    let mut registry = if path.exists() {
+        CalibrationRegistry::load(&path)?
+    } else {
+        CalibrationRegistry::empty()
+    };
+    registry.upsert(entry);
+    registry
+        .save(&path)
+        .map_err(|e| format!("registry save failed: {e}"))?;
+    Ok(path)
+}
+
 /// Write the earned entry beside the index; unmet bars or a red canary
 /// fail closed with a reason and write nothing.
 fn try_promote(

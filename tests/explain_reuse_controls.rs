@@ -125,6 +125,28 @@ fn versioned_reuse_absence_fixture_manifest_is_well_formed() {
     assert!(content_cases.iter().any(|case| case["kind"] == "control"));
 }
 
+#[test]
+fn caps_rescue_fixture_cohorts_cover_fixed_and_eligible_routes() {
+    let controls = load_fixture("explain_controls.json");
+    let ids: HashSet<&str> = controls["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    for required in [
+        "ctl-caps-fixed-single-symbol",
+        "ctl-caps-fixed-caller-list",
+        "ctl-caps-fixed-ambiguity-list",
+        "opp-caps-thin-eligible-pool",
+    ] {
+        assert!(
+            ids.contains(required),
+            "missing cap/rescue cohort {required}"
+        );
+    }
+}
+
 struct GateWorkspace {
     _dir: tempfile::TempDir,
     settings: std::sync::Arc<codanna::config::Settings>,
@@ -285,7 +307,7 @@ fn absence_and_premise_gates_never_fire_on_any_control_category() {
     };
     let base_premise = PremiseFacts {
         content_terms: vec!["alpha".to_string()],
-        max_row_content_coverage: 1,
+        max_row_entity_coverage: 1,
         qualified_docs_present: false,
         operation: Operation::Explain,
         fixed_route: false,
@@ -300,7 +322,7 @@ fn absence_and_premise_gates_never_fire_on_any_control_category() {
                     ..base_absent
                 },
                 PremiseFacts {
-                    max_row_content_coverage: 0,
+                    max_row_entity_coverage: 0,
                     fixed_route: true,
                     ..base_premise.clone()
                 },
@@ -316,7 +338,7 @@ fn absence_and_premise_gates_never_fire_on_any_control_category() {
             "false-premise" | "premise" | "unanswerable" | "absent-subject" => (
                 base_absent,
                 PremiseFacts {
-                    max_row_content_coverage: 0,
+                    max_row_entity_coverage: 0,
                     named_entity_terms: Vec::new(),
                     ..base_premise.clone()
                 },
@@ -807,6 +829,251 @@ fn shadow_gate_fixture_measures_probe_acceptance_and_zero_control_fires() {
     assert_eq!(control_fires, 0, "zero control fires");
     assert_eq!(opportunity_hits, opportunity_total);
     assert!(validated <= proposed);
+}
+
+#[test]
+fn absent_subject_admission_defaults_on_and_caps_unresolved_leads() {
+    let workspace = gate_workspace();
+    // Default settings, no gate override: the promoted default caps.
+    assert!(workspace.settings.recall.absent_subject_admission);
+    let query = "Where does DependencyGraph use data values?";
+    let intent = codanna::query::classify(query).intent;
+    let bundle = codanna::explain::retrieval::retrieve_candidates(
+        &workspace.facade,
+        &workspace.settings,
+        intent,
+        query,
+        8,
+    );
+    assert_eq!(bundle.rows.len(), 3, "default-on cap bounds lead rows");
+    assert!(
+        bundle
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "absent-subject-capped"),
+        "cap gap is named by default: {:?}",
+        bundle.gaps
+    );
+    for (item, citation) in &bundle.rows {
+        assert_eq!(item.symbol_id, citation.symbol_id, "row/citation lockstep");
+        assert_eq!(item.file, citation.file);
+        assert_eq!(item.symbol, citation.symbol);
+    }
+    // Rollback restores the uncapped pool.
+    let rolled = retrieve_with_gates(&workspace, false, false, query, 8);
+    assert!(rolled.rows.len() > 3, "explicit false rolls back the cap");
+}
+
+#[test]
+fn enrich_all_edges_defaults_on_and_hydrates_rows_beyond_top_three() {
+    use std::sync::Arc;
+
+    let build = |enrich_all_edges: bool| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+        // A call chain: step_N calls step_{N+1}, so every row past the
+        // first has a caller and every row but the last has a callee.
+        let mut body = String::new();
+        for index in 0..6 {
+            body.push_str(&format!(
+                "/// Pipeline step {index} handles data.\npub fn pipeline_step_{index}() {{ pipeline_step_{next}(); }}\n",
+                next = index + 1
+            ));
+        }
+        body.push_str("/// Pipeline step 6 handles data.\npub fn pipeline_step_6() {}\n");
+        std::fs::write(dir.path().join("src/lib.rs"), body).expect("source writes");
+        let mut settings = codanna::config::Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        settings.recall.enrich_all_edges = enrich_all_edges;
+        let settings = Arc::new(settings);
+        let mut facade =
+            codanna::indexing::IndexFacade::new(Arc::clone(&settings)).expect("facade builds");
+        facade
+            .index_file(dir.path().join("src/lib.rs").to_str().expect("utf8"))
+            .expect("index");
+        (dir, facade)
+    };
+    let serve = |facade: &codanna::indexing::IndexFacade| {
+        let args = codanna::explain::ExplainArgs {
+            query: "how do pipeline steps handle data"
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+            json: true,
+            plan_only: false,
+            limit: Some(8),
+            chat: false,
+            trace: false,
+            rounds: None,
+            round_chars: None,
+        };
+        let out = codanna::explain::answer_without_vector_precondition(&args, facade)
+            .expect("serving answers");
+        let text = match out.body {
+            codanna::explain::ExplainBody::Json(text) => text,
+            codanna::explain::ExplainBody::Markdown(_) => panic!("json requested"),
+        };
+        serde_json::from_str::<serde_json::Value>(&text).expect("json parses")
+    };
+
+    let (_on_dir, on_facade) = build(true);
+    let on = serve(&on_facade);
+    let rows = on["evidence"].as_array().expect("evidence rows");
+    assert!(rows.len() > 3, "fixture serves beyond the historical top-3");
+    let beyond_top_three = &rows[3..];
+    assert!(
+        beyond_top_three.iter().any(|row| {
+            row["callers"].as_array().is_some_and(|v| !v.is_empty())
+                || row["callees"].as_array().is_some_and(|v| !v.is_empty())
+        }),
+        "rows beyond top-3 carry callers/callees by default: {rows:?}"
+    );
+
+    let (_off_dir, off_facade) = build(false);
+    let off = serve(&off_facade);
+    let off_rows = off["evidence"].as_array().expect("evidence rows");
+    let off_beyond: Vec<_> = off_rows[3..]
+        .iter()
+        .filter(|row| {
+            row["callers"].as_array().is_some_and(|v| !v.is_empty())
+                || row["callees"].as_array().is_some_and(|v| !v.is_empty())
+        })
+        .collect();
+    assert!(
+        off_beyond.is_empty(),
+        "rollback leaves rows beyond top-3 unhydrated: {off_beyond:?}"
+    );
+    // Enrichment changes only edge fields: citations identical.
+    let citations = |value: &serde_json::Value| {
+        value["evidence"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["citation"].as_str().expect("citation").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(citations(&on), citations(&off), "rows/citations unchanged");
+}
+
+fn deep_pool_workspace() -> GateWorkspace {
+    deep_pool_workspace_with(false)
+}
+
+fn deep_pool_workspace_with(probe_depth: bool) -> GateWorkspace {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+    let mut body = String::new();
+    for index in 0..80 {
+        body.push_str(&format!(
+            "/// Handles alpha widget values number {index}.\npub fn alpha_widget_{index}() {{}}\n"
+        ));
+    }
+    std::fs::write(dir.path().join("src/lib.rs"), body).expect("source writes");
+    let mut base = codanna::config::Settings {
+        index_path: dir.path().join("index"),
+        workspace_root: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    base.recall.explain_probe_depth = probe_depth;
+    let settings = std::sync::Arc::new(base);
+    let mut facade = codanna::indexing::IndexFacade::new(std::sync::Arc::clone(&settings))
+        .expect("facade builds");
+    facade
+        .index_file(dir.path().join("src/lib.rs").to_str().expect("utf8"))
+        .expect("index");
+    GateWorkspace {
+        _dir: dir,
+        settings,
+        facade,
+    }
+}
+
+#[test]
+fn deep_probe_pool_serving_is_deterministic_across_repeats() {
+    let workspace = deep_pool_workspace_with(true);
+    assert!(workspace.settings.recall.explain_probe_depth);
+    let facade = &workspace.facade;
+    let args = codanna::explain::ExplainArgs {
+        query: "how does alpha widget handling work"
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+        json: true,
+        plan_only: false,
+        limit: Some(8),
+        chat: false,
+        trace: true,
+        rounds: None,
+        round_chars: None,
+    };
+    let mut first: Option<String> = None;
+    for _ in 0..5 {
+        let out = codanna::explain::answer_without_vector_precondition(&args, facade)
+            .expect("serving answers");
+        let text = match out.body {
+            codanna::explain::ExplainBody::Json(text) => text,
+            codanna::explain::ExplainBody::Markdown(_) => panic!("json requested"),
+        };
+        match &first {
+            None => first = Some(text),
+            Some(prev) => assert_eq!(
+                &text, prev,
+                "deep probe pool serving is byte-identical across repeats"
+            ),
+        }
+    }
+    // Omitted counts are part of the byte stream; parse one to confirm
+    // the deep pool actually exercised omission accounting.
+    let value: serde_json::Value =
+        serde_json::from_str(first.as_deref().expect("first run")).expect("json parses");
+    let omitted = value["investigation"]["omitted_candidates"]
+        .as_array()
+        .expect("omitted candidates listed under trace");
+    assert!(
+        !omitted.is_empty(),
+        "deep pool produced omitted-candidate accounting"
+    );
+}
+
+#[test]
+fn probe_depth_budget_names_depth_cap_only_when_requested_exceeds_cap() {
+    let workspace = deep_pool_workspace();
+    let query = "how does alpha widget handling work";
+    let run = |probe_depth: bool, max_candidates: usize| {
+        let mut settings = (*workspace.settings).clone();
+        settings.recall.explain_probe_depth = probe_depth;
+        settings.recall.max_candidates = max_candidates;
+        codanna::explain::retrieval::retrieve_candidates(
+            &workspace.facade,
+            &settings,
+            codanna::query::Intent::Conceptual,
+            query,
+            8,
+        )
+    };
+    // Gate off with an oversized judge budget: requested depth exceeds
+    // the probe cap and the cap is named.
+    let capped = run(false, 200);
+    assert!(
+        capped.gaps.iter().any(|gap| gap.kind == "recall-depth-cap"),
+        "oversized requested depth names its cap: {:?}",
+        capped.gaps
+    );
+    // The retired probe-depth flag is ignored: oversized requested
+    // depth names its cap identically with the flag on.
+    let probed = run(true, 200);
+    assert!(
+        probed.gaps.iter().any(|gap| gap.kind == "recall-depth-cap"),
+        "retired probe-depth flag changes nothing: {:?}",
+        probed.gaps
+    );
+    assert!(
+        !probed.investigation.omitted_candidates.is_empty() || probed.rows.len() >= 8,
+        "deep pool serves from the larger probe budget"
+    );
 }
 
 #[test]

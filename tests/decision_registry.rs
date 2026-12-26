@@ -2,9 +2,10 @@
 
 use codanna::config::Settings;
 use codanna::decision::{
-    AuditRecord, CalibrationReport, CanaryOutcome, DecideBackend, DecisionFault, JudgeOutput,
-    ScoreVerdict, fingerprint_for, goldens_hash, load_goldens, load_registry, model_fingerprint,
-    probe_canary, promote_entry, registry_path, run_report,
+    AuditRecord, CalibrationReport, CanaryOutcome, DecideBackend, DecisionFault, DecisionPoint,
+    JudgeOutput, PointAuthority, ScoreVerdict, authorize_gate, fingerprint_for, goldens_hash,
+    load_goldens, load_registry, model_fingerprint, probe_canary, promote_entry, registry_path,
+    run_report,
 };
 use fluent_decision::decision::{
     CalibrationRegistry, CalibrationStatus, CorpusProvenance, GateReport, RegistryEntry,
@@ -216,7 +217,13 @@ fn registry_round_trips_through_its_file() {
     );
 }
 
-fn canary_stub(green: bool, requests: usize) -> String {
+fn canary_stub_with(
+    a_label: &'static str,
+    a_masses: (f64, f64),
+    y_label: &'static str,
+    y_masses: (f64, f64),
+    requests: usize,
+) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -243,11 +250,6 @@ fn canary_stub(green: bool, requests: usize) -> String {
                     }
                 }
             }
-            let (a_label, a_masses, y_label, y_masses) = if green {
-                ("A", (0.98, 0.02), "Yes", (0.97, 0.03))
-            } else {
-                ("B", (0.10, 0.90), "No", (0.05, 0.95))
-            };
             let payload = serde_json::json!({"answers": {
                 "q1": {"type": "choice", "choice": a_label, "probabilities": {"A": a_masses.0, "B": a_masses.1}},
                 "q2": {"type": "choice", "choice": y_label, "probabilities": {"Yes": y_masses.0, "No": y_masses.1}},
@@ -261,6 +263,14 @@ fn canary_stub(green: bool, requests: usize) -> String {
         }
     });
     format!("http://{addr}")
+}
+
+fn canary_stub(green: bool, requests: usize) -> String {
+    if green {
+        canary_stub_with("A", (0.98, 0.02), "Yes", (0.97, 0.03), requests)
+    } else {
+        canary_stub_with("B", (0.10, 0.90), "No", (0.05, 0.95), requests)
+    }
 }
 
 #[test]
@@ -283,6 +293,120 @@ fn canary_green_and_drift_and_unreachable() {
     let outcome = probe_canary("http://127.0.0.1:9", "decision", 500);
     assert!(!outcome.green, "refused endpoint fails closed");
     assert!(!outcome.drifts.is_empty());
+}
+
+#[test]
+fn canary_profile_pins_calibrated_model_baseline() {
+    let _g = lock();
+    let baseline = canary_stub_with(
+        "A",
+        (0.7213407596499131, 0.2786592403500868),
+        "Yes",
+        (0.5304754684767142, 0.4695245315232858),
+        1,
+    );
+    let outcome = probe_canary(&baseline, "liquidai/d1-omni-2b", 2000);
+    assert!(
+        outcome.green,
+        "frozen profile baseline verifies: {:?}",
+        outcome.drifts
+    );
+    assert!(outcome.drifts.is_empty());
+    let drifted = canary_stub(false, 1);
+    let outcome = probe_canary(&drifted, "liquidai/d1-omni-2b", 2000);
+    assert!(!outcome.green, "profile drift still closes the gate loudly");
+    assert!(!outcome.drifts.is_empty());
+    // Models without a profile keep the shared suite unchanged.
+    let shared = canary_stub(true, 1);
+    assert!(probe_canary(&shared, "decision", 2000).green);
+}
+
+#[test]
+fn authorized_gate_pins_point_triple_and_thresholds() {
+    let _g = lock();
+    let registry = registry_with(passing_entry());
+    let authority = authorize_gate(
+        Some(&registry),
+        DecisionPoint::RecallRelevance,
+        1,
+        &fingerprint_for("decision"),
+    )
+    .expect("passing pinned entry authorizes");
+    assert_eq!(authority.point, DecisionPoint::RecallRelevance);
+    assert!((authority.act - 0.75).abs() < f32::EPSILON);
+    assert!((authority.review - 0.45).abs() < f32::EPSILON);
+    let distribution = vec![
+        ("relevant".to_string(), 0.95),
+        ("partial".to_string(), 0.03),
+        ("irrelevant".to_string(), 0.02),
+    ];
+    let strong = fluent_decision::decision::Decision::from_distribution(
+        "relevant",
+        distribution.clone(),
+        "decision".to_string(),
+        1,
+        0,
+        false,
+    )
+    .unwrap()
+    .with_question_id("recall.relevance");
+    assert!(authority.gate.authorizes(&strong));
+    let weak = fluent_decision::decision::Decision::from_distribution(
+        "relevant",
+        vec![
+            ("relevant".to_string(), 0.60),
+            ("partial".to_string(), 0.25),
+            ("irrelevant".to_string(), 0.15),
+        ],
+        "decision".to_string(),
+        1,
+        0,
+        false,
+    )
+    .unwrap()
+    .with_question_id("recall.relevance");
+    assert!(!authority.gate.authorizes(&weak));
+    // Missing registry, wrong fingerprint, wrong version, and unpinned
+    // dataset all fail closed to shadow.
+    assert!(
+        authorize_gate(
+            None,
+            DecisionPoint::RecallRelevance,
+            1,
+            &fingerprint_for("decision")
+        )
+        .is_none()
+    );
+    assert!(
+        authorize_gate(
+            Some(&registry),
+            DecisionPoint::RecallRelevance,
+            1,
+            &fingerprint_for("other")
+        )
+        .is_none()
+    );
+    assert!(
+        authorize_gate(
+            Some(&registry),
+            DecisionPoint::RecallRelevance,
+            2,
+            &fingerprint_for("decision")
+        )
+        .is_none()
+    );
+    let mut unpinned = registry.clone();
+    unpinned.entries[0].dataset = "rotated".to_string();
+    assert!(
+        authorize_gate(
+            Some(&unpinned),
+            DecisionPoint::RecallRelevance,
+            1,
+            &fingerprint_for("decision")
+        )
+        .is_none()
+    );
+    let _: Option<PointAuthority> = Some(authority);
 }
 
 fn golden_report() -> CalibrationReport {
@@ -395,6 +519,119 @@ fn promote_flag_parses_on_the_benchmark_command() {
             ..
         } => {
             assert!(decision_report);
+            assert!(promote);
+        }
+        _ => panic!("benchmark subcommand"),
+    }
+}
+
+#[test]
+fn choice_promotion_pins_choice_battery_and_fails_closed() {
+    let _g = lock();
+    use codanna::decision::{
+        choice_battery_hash, load_choice_goldens, promote_choice_entry, sweep_choice_report,
+    };
+    let goldens = load_choice_goldens().expect("choice battery parses");
+    let observed: Vec<Option<(usize, f32)>> = goldens
+        .cases
+        .iter()
+        .map(|case| Some((case.acceptable[0], 0.95)))
+        .collect();
+    let report = sweep_choice_report(&goldens, &observed, "scripted", "decision");
+    let entry = promote_choice_entry(
+        DecisionPoint::RecallRerank,
+        &report,
+        &fingerprint_for("decision"),
+        &green_canary(),
+    )
+    .expect("earned choice promotes");
+    assert_eq!(entry.point, "recall.rerank");
+    assert_eq!(entry.dataset, choice_battery_hash());
+    assert_eq!(entry.gate.precision, 1.0, "target top-1 over target cases");
+    assert_eq!(entry.gate.recall, 1.0, "target top-1 over target cases");
+    assert_eq!(entry.gate.control_fires, 0);
+    let registry = registry_with(entry);
+    let authority = authorize_gate(
+        Some(&registry),
+        DecisionPoint::RecallRerank,
+        1,
+        &fingerprint_for("decision"),
+    )
+    .expect("earned choice gate authorizes its own triple");
+    assert_eq!(authority.point, DecisionPoint::RecallRerank);
+    // Sibling point and non-choice points cannot borrow the entry.
+    assert!(
+        authorize_gate(
+            Some(&registry),
+            DecisionPoint::SteerDisambiguate,
+            1,
+            &fingerprint_for("decision")
+        )
+        .is_none()
+    );
+    assert!(
+        promote_choice_entry(
+            DecisionPoint::TriageClass,
+            &report,
+            &fingerprint_for("decision"),
+            &green_canary()
+        )
+        .is_err()
+    );
+    // Red canary and unmet bars fail closed.
+    let red = CanaryOutcome {
+        green: false,
+        drifts: vec!["forced-a: drift".to_string()],
+    };
+    assert!(
+        promote_choice_entry(
+            DecisionPoint::RecallRerank,
+            &report,
+            &fingerprint_for("decision"),
+            &red
+        )
+        .is_err()
+    );
+    let missing: Vec<Option<(usize, f32)>> = vec![None; goldens.cases.len()];
+    let empty = sweep_choice_report(&goldens, &missing, "scripted", "decision");
+    assert!(
+        promote_choice_entry(
+            DecisionPoint::RecallRerank,
+            &empty,
+            &fingerprint_for("decision"),
+            &green_canary()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn choice_report_flag_parses_on_the_benchmark_command() {
+    let _g = lock();
+    use clap::Parser;
+    use codanna::cli::args::Commands;
+    #[derive(clap::Parser)]
+    struct Probe {
+        #[command(subcommand)]
+        command: Commands,
+    }
+    let probe = Probe::try_parse_from([
+        "codanna",
+        "benchmark",
+        "--choice-report",
+        "--by-spec",
+        "--promote",
+    ])
+    .expect("choice report flags parse");
+    match probe.command {
+        Commands::Benchmark {
+            choice_report,
+            by_spec,
+            promote,
+            ..
+        } => {
+            assert!(choice_report);
+            assert!(by_spec);
             assert!(promote);
         }
         _ => panic!("benchmark subcommand"),

@@ -203,6 +203,23 @@ impl DecisionModelConfig {
     }
 }
 
+/// Per-decision serving gates over one earned decision point. Each is
+/// default-off: an earned registry entry authorizes the point, and only the
+/// explicitly enabled specific decision may act on its labels. No gate is a
+/// blanket trust transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DecisionGates {
+    /// Apply earned relevance Keep/Demote ordering after task-value stages.
+    #[serde(default)]
+    pub demote: bool,
+    /// Apply earned relevance Drop classification to withhold rows.
+    #[serde(default)]
+    pub suppress: bool,
+    /// Allow an earned choice proposal to float its winner keep-all.
+    #[serde(default)]
+    pub choice: bool,
+}
+
 /// `[models]` table: one record per role plus per-point thresholds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelsConfig {
@@ -218,6 +235,9 @@ pub struct ModelsConfig {
     /// Per-point thresholds keyed by point (`recall_relevance`, …).
     #[serde(default = "default_points")]
     pub points: IndexMap<String, PointThresholds>,
+    /// Default-off per-decision gates over earned point authority.
+    #[serde(default)]
+    pub decision_gates: DecisionGates,
 }
 
 fn default_chat_endpoint() -> ModelEndpoint {
@@ -264,6 +284,7 @@ impl Default for ModelsConfig {
             decision: DecisionModelConfig::default(),
             embedding: default_embedding_endpoint(),
             points: default_points(),
+            decision_gates: DecisionGates::default(),
         }
     }
 }
@@ -371,6 +392,7 @@ impl ModelsConfig {
             decision: self.decision.clone(),
             embedding: embedding_record,
             points: self.points.clone(),
+            decision_gates: self.decision_gates.clone(),
         }
     }
 }

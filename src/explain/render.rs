@@ -1774,37 +1774,6 @@ pub fn render_markdown_with_policy(
                 ));
             }
         }
-        if let Some(loop_report) = &investigation.loop_report {
-            out.push_str(&format!(
-                "- loop: {} ({}) · {}/{} rounds · chars {:?}\n",
-                loop_report.decision,
-                loop_report.reason,
-                loop_report.rounds_used,
-                loop_report.max_rounds,
-                loop_report.chars_per_round
-            ));
-            if !loop_report.rounds.is_empty() {
-                let summary: Vec<String> = loop_report
-                    .rounds
-                    .iter()
-                    .map(|round| {
-                        format!(
-                            "r{}[{}]+{}r/+{}d",
-                            round.round,
-                            round
-                                .actions
-                                .iter()
-                                .map(|action| action.as_str())
-                                .collect::<Vec<_>>()
-                                .join(","),
-                            round.rows_added,
-                            round.docs_added
-                        )
-                    })
-                    .collect();
-                out.push_str(&format!("- loop rounds: {}\n", summary.join(" ")));
-            }
-        }
         out.push_str(&format!("- body: {}\n", provenance.body_source));
         out.push_str(&format!("- judge: {}\n", provenance.auth));
         out.push_str(&format!(
@@ -1924,7 +1893,12 @@ fn compact_investigation_json(answer: &Answer) -> serde_json::Value {
         serde_json::Value::Array(aggregate_judgment_audits(&investigation.judgments)),
     );
     let omitted = &investigation.omitted_candidates;
-    let shown = &omitted[..omitted.len().min(EXPLAIN_JSON_OMITTED_CAP)];
+    // Canonical audit order before the cap slices a prefix: assembly
+    // already sorts served answers, and this projection sort keeps
+    // capped prefixes stable for any other construction path.
+    let mut omitted_sorted = omitted.clone();
+    crate::explain::investigation::sort_omitted_candidates(&mut omitted_sorted);
+    let shown = &omitted_sorted[..omitted_sorted.len().min(EXPLAIN_JSON_OMITTED_CAP)];
     let mut by_reason: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for candidate in omitted {
         *by_reason.entry(candidate.reason).or_insert(0) += 1;

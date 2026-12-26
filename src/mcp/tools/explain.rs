@@ -92,7 +92,8 @@ impl CodeIntelligenceServer {
             }
         }
         let indexer = self.facade.read().await;
-        let chat = req.chat || crate::explain::chat_configured(indexer.settings());
+        let chat = crate::explain::ChatExecutionPlan::resolve(indexer.settings(), req.chat)
+            .serving_requested;
         let args = crate::explain::ExplainArgs {
             query: vec![req.question],
             json: matches!(req.format, ExplainFormat::Json),
